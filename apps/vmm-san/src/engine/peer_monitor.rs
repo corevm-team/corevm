@@ -82,7 +82,7 @@ fn fire_event(state: &CoreSanState, severity: &str, message: &str) {
 pub fn spawn(state: Arc<CoreSanState>) {
     tokio::spawn(async move {
         let mut tick = interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
-        let client = PeerClient::new(&state.config.peer.secret);
+        let client = PeerClient::new(state.auth_secrets.clone());
         let mut fenced_cycles: u32 = 0;
 
         loop {

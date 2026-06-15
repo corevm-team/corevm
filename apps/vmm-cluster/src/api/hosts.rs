@@ -99,11 +99,22 @@ pub async fn register(
 
     // Step 3: Register via Agent API
     let cluster_url = format!("http://{}:{}", state.config.server.bind, state.config.server.port);
+
+    // Obtain the canonical cluster-wide CoreSAN secret to push to this node. Prefer the
+    // DB-persisted value; fall back to the load-or-create helper (seeding from the canonical
+    // value already established at startup) so the node gets the SAME secret the cluster's own
+    // SanClient uses. An empty secret stays empty (= auth disabled).
+    let san_secret = {
+        let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock error".into()))?;
+        crate::services::settings::load_or_create_san_secret(&db, &state.san_secret)
+    };
+
     let register_req = vmm_core::cluster::AgentRegisterRequest {
         cluster_id: body.cluster_id.clone(),
         cluster_url,
         agent_token: agent_token.clone(),
         node_id: node_id.clone(),
+        san_secret,
     };
 
     let reg_resp = client.post(format!("{}/agent/register", &address))

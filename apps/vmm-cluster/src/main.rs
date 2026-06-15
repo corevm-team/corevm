@@ -123,7 +123,10 @@ async fn main() {
 
     // ── Build application state ─────────────────────────────────────
     let jwt_secret = config.auth.jwt_secret.clone();
-    let san_secret = config.san.secret.clone();
+    // Canonical cluster-wide CoreSAN secret: DB-persisted source of truth, seeded from
+    // config on first run. This guarantees the cluster's own SanClient uses the SAME secret
+    // it later hands to each node during enrollment.
+    let san_secret = services::settings::load_or_create_san_secret(&conn, &config.san.secret);
     let bind = config.server.bind.clone();
     let port = config.server.port;
 

@@ -13,7 +13,7 @@ use crate::storage::chunk;
 pub fn spawn(state: Arc<CoreSanState>) {
     tokio::spawn(async move {
         let mut tick = interval(Duration::from_secs(5));
-        let client = PeerClient::new(&state.config.peer.secret);
+        let client = PeerClient::new(state.auth_secrets.clone());
 
         loop {
             tick.tick().await;

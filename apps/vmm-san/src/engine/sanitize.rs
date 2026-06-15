@@ -133,7 +133,7 @@ async fn repair_chunk_from_peer(
         return false;
     }
 
-    let client = PeerClient::new(&state.config.peer.secret);
+    let client = PeerClient::new(state.auth_secrets.clone());
 
     for (peer_id, peer_addr) in &online_peers {
         match client.pull_chunk(peer_addr, volume_id, file_id, chunk_index).await {

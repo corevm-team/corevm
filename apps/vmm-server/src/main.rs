@@ -184,7 +184,6 @@ async fn main() {
     }
 
     let jwt_secret = cfg.auth.jwt_secret.clone();
-    let san_secret = cfg.san.secret.clone();
 
     // Build app state
     let vms_map = dashmap::DashMap::new();
@@ -243,11 +242,18 @@ async fn main() {
         }
     };
 
+    // Seed the initial CoreSAN secret. The cluster-issued secret (persisted in
+    // cluster.json) takes precedence over this node's own config.san.secret when present.
+    let san_secret = match managed_config.as_ref() {
+        Some(mc) if !mc.san_secret.is_empty() => mc.san_secret.clone(),
+        _ => cfg.san.secret.clone(),
+    };
+
     let state = Arc::new(AppState {
         vms: vms_map,
         db: Mutex::new(conn),
         jwt_secret,
-        san_secret,
+        san_secret: arc_swap::ArcSwap::from_pointee(san_secret),
         config: cfg,
         started_at: std::time::Instant::now(),
         managed_config: Mutex::new(managed_config),

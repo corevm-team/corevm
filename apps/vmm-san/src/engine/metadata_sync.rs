@@ -16,7 +16,7 @@ use crate::peer::client::PeerClient;
 pub fn spawn(state: Arc<CoreSanState>) {
     tokio::spawn(async move {
         let mut tick = interval(Duration::from_secs(10));
-        let client = PeerClient::new(&state.config.peer.secret);
+        let client = PeerClient::new(state.auth_secrets.clone());
         let mut last_sync_at = String::new(); // tracks last synced updated_at
 
         loop {

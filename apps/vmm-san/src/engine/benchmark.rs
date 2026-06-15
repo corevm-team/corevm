@@ -27,7 +27,7 @@ pub fn spawn(state: Arc<CoreSanState>) {
 
 /// Run benchmarks against all online peers.
 pub async fn run_benchmarks(state: &CoreSanState) {
-    let client = PeerClient::new(&state.config.peer.secret);
+    let client = PeerClient::new(state.auth_secrets.clone());
     let test_size = (state.config.benchmark.bandwidth_test_size_mb as usize) * 1024 * 1024;
 
     let peer_list: Vec<(String, String)> = state.peers.iter()

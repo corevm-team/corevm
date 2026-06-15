@@ -88,8 +88,10 @@ pub async fn require_san_auth(
         return Ok(next.run(request).await);
     }
 
-    let secret = &state.config.peer.secret;
-    let jwt_secret = &state.config.auth.jwt_secret;
+    // Read the current (hot-swappable) secrets; the guard is held for the whole fn.
+    let secrets = state.auth_secrets.load();
+    let secret = &secrets.peer_secret;
+    let jwt_secret = &secrets.jwt_secret;
 
     // Auth disabled: no credentials configured (single-node / dev / pre-upgrade).
     if secret.is_empty() && jwt_secret.is_empty() {

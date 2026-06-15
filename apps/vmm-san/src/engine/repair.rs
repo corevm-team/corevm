@@ -16,7 +16,7 @@ pub fn spawn(state: Arc<CoreSanState>) {
         // Short initial delay to let peers connect
         tokio::time::sleep(Duration::from_secs(10)).await;
         let mut tick = interval(Duration::from_secs(10));
-        let client = PeerClient::new(&state.config.peer.secret);
+        let client = PeerClient::new(state.auth_secrets.clone());
 
         loop {
             tick.tick().await;

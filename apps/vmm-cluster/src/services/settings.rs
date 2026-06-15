@@ -83,3 +83,38 @@ pub struct SmtpConfig {
     pub from_address: String,
     pub use_tls: bool,
 }
+
+/// Establish the canonical cluster-wide CoreSAN secret (load-or-create).
+///
+/// Precedence:
+///   1. DB value (`cluster_settings` key `"san.secret"`) if present & non-empty.
+///   2. Else seed from `config_secret` (`[san].secret`) if non-empty, and persist it.
+///   3. Else generate a random 32-hex secret (mirrors `generate_agent_token`) and persist it.
+///
+/// An empty string means "unset" everywhere (vmm-san treats it as auth-disabled), so an
+/// empty `config_secret` with no DB value yields a freshly generated secret. The returned
+/// value is the single source of truth used both for the cluster's own SanClient calls and
+/// for the secret pushed to nodes at enrollment.
+pub fn load_or_create_san_secret(db: &Connection, config_secret: &str) -> String {
+    // 1. Existing persisted value wins.
+    if let Some(existing) = ClusterSettingsService::get(db, "san.secret") {
+        if !existing.is_empty() {
+            return existing;
+        }
+    }
+
+    // 2. Seed from config if provided, else 3. generate a fresh random secret.
+    let secret = if !config_secret.is_empty() {
+        config_secret.to_string()
+    } else {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let bytes: Vec<u8> = (0..32).map(|_| rng.gen()).collect();
+        bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    };
+
+    if let Err(e) = ClusterSettingsService::set(db, "san.secret", &secret, "san") {
+        tracing::warn!("Failed to persist canonical SAN secret: {}", e);
+    }
+    secret
+}

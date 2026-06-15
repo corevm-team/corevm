@@ -20,7 +20,8 @@ pub struct AppState {
     /// JWT signing secret.
     pub jwt_secret: String,
     /// Shared secret for authenticating to the local CoreSAN API (vmm-san `[peer].secret`).
-    pub san_secret: String,
+    /// Wrapped in ArcSwap so the cluster-issued secret can be hot-swapped at enrollment.
+    pub san_secret: arc_swap::ArcSwap<String>,
     /// Server start time (for uptime).
     pub started_at: std::time::Instant,
     /// Managed-mode config (set when registered with a cluster).

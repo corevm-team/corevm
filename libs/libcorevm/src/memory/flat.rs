@@ -31,22 +31,68 @@ pub struct FlatMemory {
 }
 
 /// Page-aligned memory buffer for hypervisor backends.
+///
+/// On Linux this is backed by an anonymous `mmap` hinted with
+/// `MADV_HUGEPAGE`, so guest RAM is eligible for 2MB transparent hugepages.
+/// That cuts EPT/NPT TLB pressure and page-table-walk cost substantially
+/// versus 4KB pages. We deliberately do NOT pass `MAP_POPULATE`: prefaulting
+/// the whole guest RAM up front would slow VM start and risk host OOM on
+/// overcommit, while THP still backs demand-faulted regions with 2MB pages.
+/// Falls back to the global allocator off-Linux or if `mmap` fails.
 #[cfg(feature = "std")]
 struct AlignedBuffer {
     ptr: *mut u8,
     len: usize,
+    /// True when `ptr` came from `mmap` (→ `munmap` on drop) rather than the
+    /// global allocator.
+    mmapped: bool,
 }
 
 #[cfg(feature = "std")]
 impl AlignedBuffer {
     fn new(size: usize) -> Self {
+        #[cfg(all(feature = "libc", target_os = "linux"))]
+        {
+            if let Some(buf) = Self::new_mmap(size) {
+                return buf;
+            }
+        }
+        Self::new_heap(size)
+    }
+
+    /// Anonymous mmap backed by transparent hugepages. Returns `None` on
+    /// failure so the caller can fall back to the heap allocator.
+    #[cfg(all(feature = "libc", target_os = "linux"))]
+    fn new_mmap(size: usize) -> Option<Self> {
+        // SAFETY: standard anonymous private mapping; result checked for
+        // MAP_FAILED before use. MAP_ANONYMOUS guarantees zeroed pages.
+        let ptr = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        // Best-effort THP hint; harmless if THP is disabled on the host.
+        unsafe { libc::madvise(ptr, size, libc::MADV_HUGEPAGE); }
+        Some(AlignedBuffer { ptr: ptr as *mut u8, len: size, mmapped: true })
+    }
+
+    /// Page-aligned allocation via the global allocator (fallback path).
+    fn new_heap(size: usize) -> Self {
         use core::alloc::Layout;
         let layout = Layout::from_size_align(size, 4096).expect("invalid layout");
         let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
             panic!("Failed to allocate {} bytes of page-aligned guest RAM", size);
         }
-        AlignedBuffer { ptr, len: size }
+        AlignedBuffer { ptr, len: size, mmapped: false }
     }
 
     fn as_slice(&self) -> &[u8] {
@@ -61,7 +107,15 @@ impl AlignedBuffer {
 #[cfg(feature = "std")]
 impl Drop for AlignedBuffer {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
+        if self.ptr.is_null() {
+            return;
+        }
+        if self.mmapped {
+            // mmapped is only ever true under (libc + linux), so the munmap
+            // path is compiled there; other builds always take the heap branch.
+            #[cfg(all(feature = "libc", target_os = "linux"))]
+            unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len); }
+        } else {
             use core::alloc::Layout;
             let layout = Layout::from_size_align(self.len, 4096).unwrap();
             unsafe { alloc::alloc::dealloc(self.ptr, layout); }

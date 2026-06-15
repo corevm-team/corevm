@@ -276,9 +276,9 @@ pub async fn create(
         .map(|p| p.address.clone())
         .collect();
 
-    let secret = state.config.peer.secret.clone();
+    let auth_secrets = state.auth_secrets.clone();
     tokio::spawn(async move {
-        let client = crate::peer::client::PeerClient::new(&secret);
+        let client = crate::peer::client::PeerClient::new(auth_secrets);
         for addr in peers {
             if let Err(e) = client.sync_volume(&addr, &vol_json).await {
                 tracing::warn!("Failed to sync volume to {}: {}", addr, e);
@@ -580,10 +580,10 @@ pub async fn delete(
         .filter(|p| p.status == crate::state::PeerStatus::Online)
         .map(|p| p.address.clone())
         .collect();
-    let secret = state.config.peer.secret.clone();
+    let auth_secrets = state.auth_secrets.clone();
 
     tokio::spawn(async move {
-        let client = PeerClient::new(&secret);
+        let client = PeerClient::new(auth_secrets);
         for addr in peers {
             client.delete_volume(&addr, &vol_id).await.ok();
         }
@@ -886,7 +886,7 @@ pub async fn trigger_repair(
         }
     }
 
-    let client = PeerClient::new(&state.config.peer.secret);
+    let client = PeerClient::new(state.auth_secrets.clone());
     let mut repaired = 0u32;
     let mut errors: Vec<String> = Vec::new();
 

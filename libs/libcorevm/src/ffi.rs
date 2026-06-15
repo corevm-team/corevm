@@ -327,6 +327,25 @@ pub extern "C" fn corevm_create(ram_mb: u32) -> u64 {
 #[no_mangle]
 pub extern "C" fn corevm_destroy(handle: u64) {
     if handle == 0 { return; }
+
+    // Stop the AHCI I/O worker FIRST, while the VM is still reachable via
+    // get_vm() — the worker drains queued + in-flight writes/flushes and
+    // completes them before we tear anything down. Doing this after slot.take()
+    // would make get_vm() return None inside the worker and silently drop
+    // in-flight writes.
+    #[cfg(feature = "std")]
+    {
+        let worker = get_vm(handle).and_then(|vm| {
+            if let Some(queue) = vm.ahci_io_queue.take() {
+                queue.shutdown();
+            }
+            vm.ahci_io_worker.take()
+        });
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+
     let idx = (handle - 1) as usize;
     if let Some(slot) = vm_list().get_mut(idx) {
         if let Some(mut vm) = slot.take() {
@@ -2054,11 +2073,132 @@ pub extern "C" fn corevm_setup_e1000(handle: u64, mac: *const u8) -> i32 {
 const PCI_MMIO_CATCHALL_BASE: u64 = 0xF000_0000;
 const PCI_MMIO_CATCHALL_SIZE: u64 = 0xEC0_0000; // up to 0xFEBFFFFF
 
+// ── AHCI asynchronous I/O worker ─────────────────────────────────────────────
+//
+// Disk I/O (pread/pwrite, or a SAN UDS round-trip) used to run inline on the
+// vCPU thread that took the AHCI MMIO exit, fully blocking that vCPU until the
+// operation finished. Instead, the parsed DeferredIo batch is handed to a
+// single per-VM worker thread: the vCPU returns to the guest immediately (CI
+// stays set = "busy"), the worker executes the I/O, applies completion under
+// AHCI_LOCK, then asserts the completion IRQ (which wakes a halted guest via
+// the in-kernel irqchip).
+//
+// A SINGLE FIFO worker is deliberate, not just simple: it preserves
+// write→flush ordering. The durability semantics depend on a FLUSH never
+// overtaking a still-in-flight WRITE, which parallel workers could not
+// guarantee.
+/// Execute a batch of AHCI I/O inline on the current thread. Used as a
+/// fallback when no async worker is available, and on non-std builds (where
+/// `DeferredIo::execute` is a no-op). Mirrors the worker: run I/O with no lock
+/// held, then apply completions under AHCI_LOCK.
+fn execute_pending_inline(
+    ahci_ptr: *mut crate::devices::ahci::Ahci,
+    pending: &mut Vec<crate::devices::ahci::DeferredIo>,
+) {
+    for req in pending.iter_mut() {
+        req.execute();
+    }
+    ahci_lock();
+    let ahci = unsafe { &mut *ahci_ptr };
+    for req in pending.iter() {
+        ahci.complete_io(req);
+    }
+    ahci_unlock();
+}
+
+#[cfg(feature = "std")]
+pub struct AhciIoQueue {
+    inner: std::sync::Mutex<AhciIoQueueInner>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(feature = "std")]
+struct AhciIoQueueInner {
+    batches: alloc::collections::VecDeque<Vec<crate::devices::ahci::DeferredIo>>,
+    shutdown: bool,
+}
+
+#[cfg(feature = "std")]
+impl AhciIoQueue {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(AhciIoQueueInner {
+                batches: alloc::collections::VecDeque::new(),
+                shutdown: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Queue a batch of I/O for the worker (called from a vCPU thread).
+    fn push(&self, batch: Vec<crate::devices::ahci::DeferredIo>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.batches.push_back(batch);
+        }
+        self.cv.notify_one();
+    }
+
+    /// Block until a batch is available or shutdown is requested. Queued
+    /// batches are always drained first, so writes/flushes still complete
+    /// during teardown.
+    fn pop_wait(&self) -> Option<Vec<crate::devices::ahci::DeferredIo>> {
+        let mut g = self.inner.lock().ok()?;
+        loop {
+            if let Some(batch) = g.batches.pop_front() {
+                return Some(batch);
+            }
+            if g.shutdown {
+                return None;
+            }
+            g = self.cv.wait(g).ok()?;
+        }
+    }
+
+    /// Signal the worker to drain remaining work and exit.
+    fn shutdown(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.shutdown = true;
+        }
+        self.cv.notify_all();
+    }
+}
+
+/// Body of the per-VM AHCI I/O worker thread.
+#[cfg(feature = "std")]
+fn ahci_io_worker(handle: u64, queue: alloc::sync::Arc<AhciIoQueue>) {
+    while let Some(mut batch) = queue.pop_wait() {
+        // Execute the disk I/O with NO lock held — the whole point.
+        for req in &mut batch {
+            req.execute();
+        }
+        // Apply completions under AHCI_LOCK (state-only updates), then release
+        // before delivering the IRQ — corevm_ahci_poll_irq re-takes AHCI_LOCK.
+        ahci_lock();
+        if let Some(vm) = get_vm(handle) {
+            if !vm.ahci_ptr.is_null() {
+                let ahci = unsafe { &mut *vm.ahci_ptr };
+                for req in &batch {
+                    ahci.complete_io(req);
+                }
+            }
+        }
+        ahci_unlock();
+        // Assert the level-triggered AHCI IRQ (IRQ 11). With the in-kernel
+        // irqchip this wakes a guest halted in KVM_RUN immediately, so disk
+        // completions are not delayed by the cancel-kick interval.
+        corevm_ahci_poll_irq(handle);
+    }
+}
+
 /// MMIO router that forwards accesses to AHCI or E1000 based on their current
 /// PCI BAR addresses.  Registered over a wide catch-all range; dynamically
 /// reads BAR values from PCI config space to route each access.
 pub struct PciMmioRouter {
     pub ahci: *mut crate::devices::ahci::Ahci,
+    /// Queue feeding the per-VM AHCI I/O worker (shared Arc clone). When set,
+    /// AHCI disk I/O is handed off here instead of executed inline.
+    #[cfg(feature = "std")]
+    pub ahci_io_queue: Option<alloc::sync::Arc<AhciIoQueue>>,
     #[cfg(feature = "std")]
     pub e1000: Option<alloc::sync::Arc<std::sync::Mutex<crate::devices::e1000::E1000>>>,
     #[cfg(not(feature = "std"))]
@@ -2331,17 +2471,21 @@ impl crate::memory::mmio::MmioHandler for PciMmioRouter {
             ahci_unlock();
 
             if !pending.is_empty() {
-                // Disk I/O without AHCI_LOCK — the critical optimization.
-                for req in &mut pending {
-                    req.execute();
+                #[cfg(feature = "std")]
+                {
+                    if let Some(queue) = &self.ahci_io_queue {
+                        // Hand off to the per-VM I/O worker: the vCPU returns to
+                        // the guest immediately instead of blocking on disk I/O.
+                        queue.push(pending);
+                    } else {
+                        // No worker (AHCI not fully set up): execute inline.
+                        execute_pending_inline(self.ahci, &mut pending);
+                    }
                 }
-                // Apply completions (brief lock — only state updates)
-                ahci_lock();
-                let ahci = unsafe { &mut *self.ahci };
-                for req in &pending {
-                    ahci.complete_io(req);
+                #[cfg(not(feature = "std"))]
+                {
+                    execute_pending_inline(self.ahci, &mut pending);
                 }
-                ahci_unlock();
             }
             return result;
         }
@@ -2486,11 +2630,28 @@ pub extern "C" fn corevm_setup_ahci(handle: u64, num_ports: u8) -> i32 {
     let ahci = Box::new(crate::devices::ahci::Ahci::new(num_ports));
     vm.ahci_ptr = &*ahci as *const crate::devices::ahci::Ahci as *mut crate::devices::ahci::Ahci;
 
+    // Spawn the per-VM AHCI I/O worker so disk I/O runs off the vCPU thread.
+    // Stored on the Vm for clean shutdown in corevm_destroy; a clone of the
+    // queue is handed to the router below for the MMIO write path.
+    #[cfg(feature = "std")]
+    {
+        let queue = alloc::sync::Arc::new(AhciIoQueue::new());
+        let worker_queue = queue.clone();
+        let worker = std::thread::Builder::new()
+            .name("ahci-io".into())
+            .spawn(move || ahci_io_worker(handle, worker_queue))
+            .expect("failed to spawn AHCI I/O worker");
+        vm.ahci_io_worker = Some(worker);
+        vm.ahci_io_queue = Some(queue);
+    }
+
     // Create the PCI MMIO router covering the full PCI BAR allocation area.
     // The router dynamically reads BAR values from PCI config to route accesses
     // to the correct device (AHCI, E1000, etc.).
     let router = Box::new(PciMmioRouter {
         ahci: vm.ahci_ptr,
+        #[cfg(feature = "std")]
+        ahci_io_queue: vm.ahci_io_queue.clone(),
         #[cfg(feature = "std")]
         e1000: vm.e1000.clone(),
         #[cfg(not(feature = "std"))]

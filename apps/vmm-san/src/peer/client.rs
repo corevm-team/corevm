@@ -1,24 +1,34 @@
 //! HTTP client for communicating with peer CoreSAN nodes.
 
 use reqwest::Client;
+use std::sync::Arc;
 use std::time::Duration;
+use arc_swap::ArcSwap;
 
 use crate::auth::PEER_SECRET_HEADER;
+use crate::state::AuthSecrets;
 
 /// CoreSAN peer client — talks to other vmm-san instances via REST API.
 pub struct PeerClient {
     http: Client,
-    secret: String,
+    /// Shared, hot-swappable auth secrets — the outbound peer secret is read fresh
+    /// on every request so a SIGHUP reload takes effect without rebuilding clients.
+    auth: Arc<ArcSwap<AuthSecrets>>,
 }
 
 impl PeerClient {
-    pub fn new(secret: &str) -> Self {
+    pub fn new(auth: Arc<ArcSwap<AuthSecrets>>) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(3600))
             .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("Failed to build HTTP client");
-        Self { http, secret: secret.to_string() }
+        Self { http, auth }
+    }
+
+    /// Current peer/service shared secret (snapshot for one request).
+    fn peer_secret(&self) -> String {
+        self.auth.load().peer_secret.clone()
     }
 
     /// Send a heartbeat to a peer.
@@ -33,7 +43,7 @@ impl PeerClient {
     ) -> Result<(), String> {
         let url = format!("{}/api/peers/heartbeat", peer_address);
         self.http.post(&url)
-            .header(PEER_SECRET_HEADER, &self.secret)
+            .header(PEER_SECRET_HEADER, self.peer_secret())
             .json(&serde_json::json!({
                 "node_id": node_id,
                 "hostname": hostname,
@@ -56,7 +66,7 @@ impl PeerClient {
     ) -> Result<(), String> {
         let url = format!("{}/api/volumes/{}/files/{}", peer_address, volume_id, rel_path);
         let resp = self.http.put(&url)
-            .header(PEER_SECRET_HEADER, &self.secret)
+            .header(PEER_SECRET_HEADER, self.peer_secret())
             .body(data)
             .send().await
             .map_err(|e| format!("Push failed: {}", e))?;
@@ -77,7 +87,7 @@ impl PeerClient {
     ) -> Result<Vec<u8>, String> {
         let url = format!("{}/api/volumes/{}/files/{}", peer_address, volume_id, rel_path);
         let resp = self.http.get(&url)
-            .header(PEER_SECRET_HEADER, &self.secret)
+            .header(PEER_SECRET_HEADER, self.peer_secret())
             .send().await
             .map_err(|e| format!("Pull failed: {}", e))?;
 
@@ -95,7 +105,7 @@ impl PeerClient {
         let url = format!("{}/api/benchmark/ping", peer_address);
         let start = std::time::Instant::now();
         self.http.get(&url)
-            .header(PEER_SECRET_HEADER, &self.secret)
+            .header(PEER_SECRET_HEADER, self.peer_secret())
             .send().await
             .map_err(|e| format!("Ping failed: {}", e))?;
         Ok(start.elapsed())
@@ -106,7 +116,7 @@ impl PeerClient {
         let url = format!("{}/api/benchmark/echo", peer_address);
         let start = std::time::Instant::now();
         let resp = self.http.post(&url)
-            .header(PEER_SECRET_HEADER, &self.secret)
+            .header(PEER_SECRET_HEADER, self.peer_secret())
             .body(data.to_vec())
             .send().await
             .map_err(|e| format!("Echo failed: {}", e))?;
@@ -127,13 +137,13 @@ impl PeerClient {
     ) -> Result<(), String> {
         let url = format!("{}/api/peers/join", peer_address);
         let resp = self.http.post(&url)
-            .header(PEER_SECRET_HEADER, &self.secret)
+            .header(PEER_SECRET_HEADER, self.peer_secret())
             .json(&serde_json::json!({
                 "node_id": node_id,
                 "address": our_address,
                 "hostname": hostname,
                 "peer_port": peer_port,
-                "secret": &self.secret,
+                "secret": self.peer_secret(),
             }))
             .send().await
             .map_err(|e| format!("Announce failed: {}", e))?;
@@ -153,7 +163,7 @@ impl PeerClient {
     ) -> Result<(), String> {
         let url = format!("{}/api/volumes/sync", peer_address);
         let resp = self.http.post(&url)
-            .header(PEER_SECRET_HEADER, &self.secret)
+            .header(PEER_SECRET_HEADER, self.peer_secret())
             .json(volume)
             .send().await
             .map_err(|e| format!("Volume sync failed: {}", e))?;
@@ -227,7 +237,7 @@ impl PeerClient {
     ) -> Result<(), String> {
         let url = format!("{}/api/chunks/{}/{}/{}", peer_address, volume_id, file_id, chunk_index);
         let mut req = self.http.put(&url)
-            .header(PEER_SECRET_HEADER, &self.secret);
+            .header(PEER_SECRET_HEADER, self.peer_secret());
         if !rel_path.is_empty() {
             req = req.header("X-CoreSAN-Rel-Path", rel_path);
         }
@@ -255,7 +265,7 @@ impl PeerClient {
     ) -> Result<Vec<u8>, String> {
         let url = format!("{}/api/chunks/{}/{}/{}", peer_address, volume_id, file_id, chunk_index);
         let resp = self.http.get(&url)
-            .header(PEER_SECRET_HEADER, &self.secret)
+            .header(PEER_SECRET_HEADER, self.peer_secret())
             .send().await
             .map_err(|e| format!("Chunk pull failed: {}", e))?;
 
@@ -276,7 +286,7 @@ impl PeerClient {
     ) -> Result<(), String> {
         let url = format!("{}/api/file-meta/sync", peer_address);
         let resp = self.http.post(&url)
-            .header(PEER_SECRET_HEADER, &self.secret)
+            .header(PEER_SECRET_HEADER, self.peer_secret())
             .json(meta)
             .send().await
             .map_err(|e| format!("Meta sync failed: {}", e))?;
@@ -297,7 +307,7 @@ impl PeerClient {
     ) -> Result<(), String> {
         let url = format!("{}/api/volumes/{}/files/{}", peer_address, volume_id, rel_path);
         let resp = self.http.delete(&url)
-            .header(PEER_SECRET_HEADER, &self.secret)
+            .header(PEER_SECRET_HEADER, self.peer_secret())
             .send().await
             .map_err(|e| format!("File delete sync failed: {}", e))?;
 
@@ -316,7 +326,7 @@ impl PeerClient {
     ) -> Result<(), String> {
         let url = format!("{}/api/volumes/{}", peer_address, volume_id);
         let resp = self.http.delete(&url)
-            .header(PEER_SECRET_HEADER, &self.secret)
+            .header(PEER_SECRET_HEADER, self.peer_secret())
             .send().await
             .map_err(|e| format!("Volume delete sync failed: {}", e))?;
 

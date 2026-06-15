@@ -304,7 +304,7 @@ impl CoreSanFS {
             ).unwrap().filter_map(|r| r.ok()).collect()
         };
 
-        let client = PeerClient::new(&self.state.config.peer.secret);
+        let client = PeerClient::new(self.state.auth_secrets.clone());
         let volume_id = self.volume_id.clone();
 
         for (chunk_index, source_node_id) in &peer_sources {

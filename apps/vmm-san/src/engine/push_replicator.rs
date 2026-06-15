@@ -41,7 +41,7 @@ async fn run_push_replicator(
     state: Arc<CoreSanState>,
     mut rx: mpsc::UnboundedReceiver<WriteEvent>,
 ) {
-    let client = PeerClient::new(&state.config.peer.secret);
+    let client = PeerClient::new(state.auth_secrets.clone());
 
     while let Some(event) = rx.recv().await {
         // Skip push if node is fenced
@@ -136,7 +136,7 @@ async fn run_push_replicator(
                     }
                 };
 
-                let client = PeerClient::new(&state.config.peer.secret);
+                let client = PeerClient::new(state.auth_secrets.clone());
                 match client.push_chunk_full(
                     &peer_addr, &event.volume_id, event.file_id, *chunk_index, data,
                     &event.rel_path, &state.node_id,

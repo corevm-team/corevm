@@ -4,8 +4,21 @@ use std::sync::Mutex;
 use dashmap::DashMap;
 use rusqlite::Connection;
 use serde::Serialize;
+use arc_swap::ArcSwap;
 use crate::config::CoreSanConfig;
 use crate::engine::push_replicator::WriteSender;
+
+/// Hot-swappable authentication secrets. Held behind `ArcSwap` so the values used
+/// by the inbound auth middleware AND by outbound `PeerClient` calls can be
+/// atomically replaced on SIGHUP — letting the cluster distribute/rotate the
+/// CoreSAN secret without restarting vmm-san (a restart would disrupt VM I/O).
+#[derive(Clone, Debug)]
+pub struct AuthSecrets {
+    /// Shared service/peer secret (matches `[peer].secret`); empty = peer/service auth disabled.
+    pub peer_secret: String,
+    /// HS256 secret to validate web-UI user JWTs (matches `[auth].jwt_secret`); empty = UI-JWT disabled.
+    pub jwt_secret: String,
+}
 
 /// Read/write database pool for SQLite WAL mode.
 ///
@@ -116,6 +129,9 @@ pub struct CoreSanState {
     pub config: CoreSanConfig,
     /// Path to the TOML config file (for persisting runtime updates).
     pub config_path: Option<std::path::PathBuf>,
+    /// Hot-swappable auth secrets — reloaded from the config file on SIGHUP.
+    /// Read by the auth middleware and by every outbound PeerClient.
+    pub auth_secrets: std::sync::Arc<ArcSwap<AuthSecrets>>,
     /// This node's unique ID.
     pub node_id: String,
     /// This node's hostname.

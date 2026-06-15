@@ -186,11 +186,20 @@ async fn main() {
         std::process::exit(1);
     });
 
+    // Hot-swappable auth secrets, seeded from the config file (reloaded on SIGHUP).
+    let auth_secrets = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
+        crate::state::AuthSecrets {
+            peer_secret: config.peer.secret.clone(),
+            jwt_secret: config.auth.jwt_secret.clone(),
+        },
+    ));
+
     let state = Arc::new(CoreSanState {
         peers,
         db: db_pool,
         config,
         config_path: Some(std::path::PathBuf::from(&config_path)),
+        auth_secrets,
         node_id,
         hostname,
         started_at: std::time::Instant::now(),
@@ -235,7 +244,7 @@ async fn main() {
     {
         let state_clone = Arc::clone(&state);
         tokio::spawn(async move {
-            let client = PeerClient::new(&state_clone.config.peer.secret);
+            let client = PeerClient::new(state_clone.auth_secrets.clone());
             let our_address = format!("http://{}:{}",
                 engine::discovery::get_local_ip_cached(), state_clone.config.server.port);
             let our_port = state_clone.config.peer.port;
@@ -326,6 +335,41 @@ async fn main() {
         eprintln!("Cannot bind to {}: {}", addr, e);
         std::process::exit(1);
     });
+
+    // ── SIGHUP: hot-reload auth secrets from the config file ────────────
+    // Lets the cluster distribute/rotate the CoreSAN secret (written into
+    // vmm-san.toml by the node's vmm-server at enrollment) without a restart.
+    // Only the two auth secrets are swapped — no I/O paths are touched.
+    #[cfg(unix)]
+    {
+        let hup_state = state.clone();
+        tokio::spawn(async move {
+            let mut sig = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                Ok(s) => s,
+                Err(e) => { tracing::error!("Cannot install SIGHUP handler: {}", e); return; }
+            };
+            while sig.recv().await.is_some() {
+                let Some(path) = hup_state.config_path.as_ref() else {
+                    tracing::warn!("SIGHUP: no config path known; skipping reload");
+                    continue;
+                };
+                if !path.exists() {
+                    tracing::warn!("SIGHUP: config file {} missing; keeping current secrets", path.display());
+                    continue;
+                }
+                match CoreSanConfig::load(path) {
+                    Ok(cfg) => {
+                        hup_state.auth_secrets.store(std::sync::Arc::new(crate::state::AuthSecrets {
+                            peer_secret: cfg.peer.secret,
+                            jwt_secret: cfg.auth.jwt_secret,
+                        }));
+                        tracing::info!("SIGHUP: reloaded CoreSAN auth secrets from {}", path.display());
+                    }
+                    Err(e) => tracing::error!("SIGHUP: failed to reload config: {}", e),
+                }
+            }
+        });
+    }
 
     // Graceful shutdown on Ctrl+C
     let shutdown_state = state.clone();

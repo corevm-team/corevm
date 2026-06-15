@@ -52,8 +52,11 @@ pub async fn join(
     State(state): State<Arc<CoreSanState>>,
     Json(body): Json<JoinRequest>,
 ) -> Result<(StatusCode, Json<PeerResponse>), (StatusCode, String)> {
-    // Validate secret if configured
-    if !state.config.peer.secret.is_empty() && body.secret != state.config.peer.secret {
+    // Validate secret if configured. Read the hot-swappable secret (not the frozen
+    // startup config) so this check tracks SIGHUP rotations, consistent with the auth
+    // middleware and outbound PeerClient calls.
+    let expected_secret = state.auth_secrets.load().peer_secret.clone();
+    if !expected_secret.is_empty() && body.secret != expected_secret {
         return Err((StatusCode::UNAUTHORIZED, "Invalid peer secret".into()));
     }
 
@@ -101,10 +104,10 @@ pub async fn join(
 
     if !volumes.is_empty() {
         let peer_addr = body.address.clone();
-        let secret = state.config.peer.secret.clone();
+        let auth_secrets = state.auth_secrets.clone();
         let vol_count = volumes.len();
         tokio::spawn(async move {
-            let client = crate::peer::client::PeerClient::new(&secret);
+            let client = crate::peer::client::PeerClient::new(auth_secrets);
             for vol in &volumes {
                 client.sync_volume(&peer_addr, vol).await.ok();
             }

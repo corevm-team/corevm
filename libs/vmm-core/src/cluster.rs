@@ -28,6 +28,10 @@ pub struct AgentRegisterRequest {
     pub cluster_url: String,
     pub agent_token: String,
     pub node_id: String,
+    /// Cluster-wide CoreSAN shared secret. The node persists it and applies it to
+    /// its local vmm-san so the whole cluster's SAN mesh + management API share one secret.
+    #[serde(default)]
+    pub san_secret: String,
 }
 
 /// Response from vmm-server after successful registration.
@@ -263,6 +267,9 @@ pub struct ManagedNodeConfig {
     pub cluster_url: String,
     pub agent_token: String,
     pub node_id: String,
+    /// Cluster-wide CoreSAN shared secret delivered at enrollment (see AgentRegisterRequest).
+    #[serde(default)]
+    pub san_secret: String,
 }
 
 // ── Direct Host-to-Host Migration ───────────────────────────────────────

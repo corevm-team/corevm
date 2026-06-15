@@ -138,7 +138,7 @@ pub async fn start(auth: AuthUser, State(state): State<Arc<AppState>>, Path(vm_i
         vm.config.clone()
     };
     let bios_paths = state.config.vms.bios_search_paths.clone();
-    let san_secret = state.san_secret.clone();
+    let san_secret = state.san_secret.load_full().as_ref().clone();
     let running = match tokio::task::spawn_blocking(move || {
         crate::vm::manager::start_vm(&config, &bios_paths, &san_secret)
     }).await {
@@ -236,7 +236,7 @@ pub async fn start(auth: AuthUser, State(state): State<Arc<AppState>>, Path(vm_i
                 }
 
                 let bios_paths = watcher_state.config.vms.bios_search_paths.clone();
-                let san_secret = watcher_state.san_secret.clone();
+                let san_secret = watcher_state.san_secret.load_full().as_ref().clone();
                 let restarted = tokio::task::spawn_blocking(move || {
                     crate::vm::manager::start_vm(&config, &bios_paths, &san_secret)
                 }).await;

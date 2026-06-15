@@ -21,7 +21,7 @@ exclude = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.75"
+version = "0.2.76"
 
 [workspace.lints.rust]
 unused_variables = "allow"

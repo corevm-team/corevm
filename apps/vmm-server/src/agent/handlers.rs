@@ -57,7 +57,7 @@ pub async fn status(
         cpu_usage_pct: cpu_usage,
         vms,
         datastores,
-        san: query_coresan_status(&state.san_secret).await,
+        san: query_coresan_status(state.san_secret.load().as_str()).await,
     }))
 }
 
@@ -207,7 +207,7 @@ pub async fn start_vm(
     };
 
     let bios_paths = state.config.vms.bios_search_paths.clone();
-    let san_secret = state.san_secret.clone();
+    let san_secret = state.san_secret.load_full().as_ref().clone();
     let running = tokio::task::spawn_blocking(move || {
         crate::vm::manager::start_vm(&config, &bios_paths, &san_secret)
     }).await

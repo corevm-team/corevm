@@ -46,6 +46,13 @@ pub struct Vm {
     pub ps2_ptr: *mut Ps2Controller,
     pub svga_ptr: *mut Svga,
     pub ahci_ptr: *mut Ahci,
+    /// AHCI async I/O: queue feeding the per-VM disk I/O worker, and the
+    /// worker's join handle. Both `None` until `corevm_setup_ahci` runs.
+    /// std-only (the worker is a host thread).
+    #[cfg(feature = "std")]
+    pub ahci_io_queue: Option<alloc::sync::Arc<crate::ffi::AhciIoQueue>>,
+    #[cfg(feature = "std")]
+    pub ahci_io_worker: Option<std::thread::JoinHandle<()>>,
     pub pit_ptr: *mut crate::devices::pit::Pit,
     pub pic_ptr: *mut crate::devices::pic::PicPair,
     pub debug_port_ptr: *mut crate::devices::debug_port::DebugPort,
@@ -203,6 +210,10 @@ impl Vm {
             ps2_ptr: core::ptr::null_mut(),
             svga_ptr: core::ptr::null_mut(),
             ahci_ptr: core::ptr::null_mut(),
+            #[cfg(feature = "std")]
+            ahci_io_queue: None,
+            #[cfg(feature = "std")]
+            ahci_io_worker: None,
             pit_ptr: core::ptr::null_mut(),
             pic_ptr: core::ptr::null_mut(),
             debug_port_ptr: core::ptr::null_mut(),

@@ -1,6 +1,6 @@
 [package]
 name = "libcorevm"
-version = "0.2.75"
+version = "0.2.76"
 edition = "2021"
 description = "CoreVM — pure-software x86 virtual machine engine"
 

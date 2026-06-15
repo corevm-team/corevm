@@ -136,7 +136,7 @@ async fn read_from_peers(
     volume_id: String,
     rel_path: String,
 ) -> Result<Vec<u8>, (StatusCode, String)> {
-    let client = crate::peer::client::PeerClient::new(&state.config.peer.secret);
+    let client = crate::peer::client::PeerClient::new(state.auth_secrets.clone());
 
     let online_peers: Vec<(String, String)> = state.peers.iter()
         .filter(|p| p.status == crate::state::PeerStatus::Online && p.node_id != state.node_id)
@@ -321,7 +321,7 @@ pub async fn delete(
 
     // 3. Propagate deletion to all online peers (not for peer-originated requests)
     if !is_peer_request {
-        let client = crate::peer::client::PeerClient::new(&state.config.peer.secret);
+        let client = crate::peer::client::PeerClient::new(state.auth_secrets.clone());
         let online_peers: Vec<(String, String)> = state.peers.iter()
             .filter(|p| p.status == crate::state::PeerStatus::Online)
             .map(|p| (p.node_id.clone(), p.address.clone()))
