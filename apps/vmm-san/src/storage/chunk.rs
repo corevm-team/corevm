@@ -76,6 +76,28 @@ pub fn dedup_chunk_path(backend_path: &str, volume_id: &str, sha256: &str) -> Pa
         .join(sha256)
 }
 
+/// Build the full `chunk_size` buffer to persist for a chunk write.
+///
+/// If the slice covers the ENTIRE chunk (offset 0, full length) we skip reading the
+/// existing chunk file entirely — the caller already supplies the complete chunk
+/// content (the block-device hot paths flush full chunks from their RAM cache). This
+/// removes a wasted full-chunk (up to several MB) read on every flush, which also
+/// shortens the time the node-wide write lock is held. For a true sub-range write we
+/// read-modify-write: read the current chunk, patch the affected bytes, and return the
+/// full-size buffer (so partial writes never produce undersized chunk files on disk).
+fn build_full_chunk(path: &Path, chunk_size: usize, local_offset: usize, slice: &[u8]) -> Vec<u8> {
+    if local_offset == 0 && slice.len() == chunk_size {
+        return slice.to_vec();
+    }
+    let mut existing = std::fs::read(path).unwrap_or_default();
+    if existing.len() < chunk_size {
+        existing.resize(chunk_size, 0);
+    }
+    let end = local_offset + slice.len();
+    existing[local_offset..end].copy_from_slice(slice);
+    existing
+}
+
 /// Durably write `data` to `path` with crash-consistent atomic-rename semantics.
 ///
 /// Sequence: create parent dir → write to a unique temp file → fsync the temp file →
@@ -514,18 +536,10 @@ pub fn write_chunk_data(
                 }
             }
 
-            // Read-modify-write: read existing chunk, patch, write back.
-            // IMPORTANT: Always ensure the buffer is full chunk_size so that
-            // partial writes don't produce undersized chunk files on disk.
-            // Undersized chunks corrupt data: subsequent writes read back the
-            // short file and zero-fill gaps that should contain real data.
-            let full = chunk_size as usize;
-            let mut existing = std::fs::read(&path).unwrap_or_default();
-            if existing.len() < full {
-                existing.resize(full, 0);
-            }
-            let end = range.local_offset as usize + chunk_data_slice.len();
-            existing[range.local_offset as usize..end].copy_from_slice(chunk_data_slice);
+            // Build the full-size chunk buffer (skips the read for full-chunk overwrites).
+            let existing = build_full_chunk(
+                &path, chunk_size as usize, range.local_offset as usize, chunk_data_slice,
+            );
 
             // Durable atomic write: temp + fsync(temp) + rename + fsync(parent dir).
             match atomic_write_chunk(&path, &existing) {
@@ -570,15 +584,10 @@ pub fn write_chunk_data(
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent).ok();
                     }
-                    // Fallback write: also read existing data if available,
-                    // and always produce a full-size chunk.
-                    let full = chunk_size as usize;
-                    let mut existing = std::fs::read(&path).unwrap_or_default();
-                    if existing.len() < full {
-                        existing.resize(full, 0);
-                    }
-                    let end = range.local_offset as usize + chunk_data_slice.len();
-                    existing[range.local_offset as usize..end].copy_from_slice(chunk_data_slice);
+                    // Build the full-size chunk buffer (skips the read for full overwrites).
+                    let existing = build_full_chunk(
+                        &path, chunk_size as usize, range.local_offset as usize, chunk_data_slice,
+                    );
 
                     // Durable atomic write — never overwrite the live chunk file in place.
                     if atomic_write_chunk(&path, &existing).is_ok() {
@@ -804,6 +813,70 @@ mod tests {
         // never silently hand the guest zeros (the P0 silent-corruption fix).
         let res = read_chunk_data(&db, fid, 0, 16, "v1", "n1", 16);
         assert!(res.is_err(), "expected EIO for existing-but-unreadable chunk, got {:?}", res);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn build_full_chunk_skips_read_for_full_overwrite() {
+        let dir = temp_dir();
+        let path = dir.join("c");
+        // Sentinel on disk: if build_full_chunk wrongly read it, the result would differ.
+        std::fs::write(&path, vec![0xAAu8; 16]).unwrap();
+        let full: Vec<u8> = (0..16u8).collect();
+        let out = build_full_chunk(&path, 16, 0, &full);
+        assert_eq!(out, full, "full-chunk overwrite must ignore on-disk content");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn build_full_chunk_rmw_for_partial_write() {
+        let dir = temp_dir();
+        let path = dir.join("c");
+        std::fs::write(&path, vec![0xAAu8; 16]).unwrap();
+        let out = build_full_chunk(&path, 16, 4, &[1, 2, 3, 4]);
+        assert_eq!(out.len(), 16);
+        assert_eq!(&out[0..4], &[0xAA; 4]); // preserved
+        assert_eq!(&out[4..8], &[1, 2, 3, 4]); // patched
+        assert_eq!(&out[8..16], &[0xAA; 8]); // preserved
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn build_full_chunk_partial_without_existing_file_zero_fills() {
+        let dir = temp_dir();
+        let path = dir.join("missing");
+        let out = build_full_chunk(&path, 16, 8, &[9, 9]);
+        assert_eq!(out.len(), 16);
+        assert_eq!(&out[0..8], &[0u8; 8]);
+        assert_eq!(&out[8..10], &[9, 9]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn full_chunk_overwrite_replaces_content_end_to_end() {
+        let dir = temp_dir();
+        let bp = dir.to_str().unwrap().to_string();
+        let (db, fid) = setup_db(&bp);
+        write_chunk_data(&db, fid, 0, &[b'A'; 16], "v1", "n1", 16, "stripe").unwrap();
+        assert_eq!(read_chunk_data(&db, fid, 0, 16, "v1", "n1", 16).unwrap(), vec![b'A'; 16]);
+        // Full-chunk overwrite must fully replace the prior content.
+        write_chunk_data(&db, fid, 0, &[b'B'; 16], "v1", "n1", 16, "stripe").unwrap();
+        assert_eq!(read_chunk_data(&db, fid, 0, 16, "v1", "n1", 16).unwrap(), vec![b'B'; 16]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn partial_write_merges_with_existing_chunk_end_to_end() {
+        let dir = temp_dir();
+        let bp = dir.to_str().unwrap().to_string();
+        let (db, fid) = setup_db(&bp);
+        write_chunk_data(&db, fid, 0, &[b'A'; 16], "v1", "n1", 16, "stripe").unwrap();
+        // Sub-range write must read-modify-write, preserving the untouched bytes.
+        write_chunk_data(&db, fid, 4, &[b'B'; 4], "v1", "n1", 16, "stripe").unwrap();
+        let out = read_chunk_data(&db, fid, 0, 16, "v1", "n1", 16).unwrap();
+        let mut expected = vec![b'A'; 16];
+        expected[4..8].copy_from_slice(&[b'B'; 4]);
+        assert_eq!(out, expected);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
