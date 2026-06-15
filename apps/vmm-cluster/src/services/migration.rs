@@ -88,13 +88,19 @@ impl MigrationService {
             // Shared storage path: no disk transfer needed, just provision + start
             tracing::info!("Migration: Shared storage detected — skipping disk transfer");
 
-            // Stop on source
+            // Stop on source and CONFIRM it actually stopped before provisioning the
+            // target. Starting the target while the source still runs on shared storage
+            // means two writers to one disk image — guaranteed corruption.
             let _ = source_client.stop_vm(vm_id).await;
-            for _ in 0..30 {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if let Ok(status) = source_client.get_status().await {
-                    if status.vms.iter().all(|v| v.id != vm_id || v.state == "stopped") { break; }
-                }
+            let mut stopped = confirm_stopped(&source_client, vm_id, 30).await;
+            if !stopped {
+                tracing::warn!("Migration: VM '{}' did not stop gracefully — issuing force-stop", vm.name);
+                let _ = source_client.force_stop_vm(vm_id).await;
+                stopped = confirm_stopped(&source_client, vm_id, 15).await;
+            }
+            if !stopped {
+                fail_task(state, &task_id, "Source VM did not stop; aborting to avoid two writers on shared storage");
+                return;
             }
 
             if let Ok(db) = state.db.lock() { TaskService::update_progress(&db, &task_id, 30).ok(); }
@@ -112,8 +118,15 @@ impl MigrationService {
 
             if let Ok(db) = state.db.lock() { TaskService::update_progress(&db, &task_id, 60).ok(); }
 
-            // Destroy on source (keep disk files — shared storage)
-            let _ = source_client.destroy_vm(vm_id).await;
+            // Destroy on source (keep disk files — shared storage). The source is already
+            // confirmed stopped, so a destroy failure cannot cause two writers; surface it
+            // rather than silently ignoring (an orphaned stopped instance would linger).
+            match source_client.destroy_vm(vm_id).await {
+                Ok(r) if r.success => {}
+                Ok(r) => tracing::warn!("Migration: source destroy reported failure for '{}': {}",
+                    vm.name, r.error.unwrap_or_default()),
+                Err(e) => tracing::warn!("Migration: source destroy error for '{}': {}", vm.name, e),
+            }
 
             if let Ok(db) = state.db.lock() { TaskService::update_progress(&db, &task_id, 80).ok(); }
         } else {
@@ -182,24 +195,37 @@ impl MigrationService {
             if let Ok(db) = state.db.lock() { TaskService::update_progress(&db, &task_id, 80).ok(); }
         }
 
-        // Start VM on target if it was running
+        // Start VM on target if it was running before migration.
         let should_start = vm.state == "running";
+        let mut started_ok = !should_start;
         if should_start {
-            let _ = target_client.start_vm(vm_id).await;
+            match target_client.start_vm(vm_id).await {
+                Ok(r) if r.success => started_ok = true,
+                Ok(r) => tracing::error!("Migration: VM '{}' moved but failed to start on target: {}",
+                    vm.name, r.error.clone().unwrap_or_default()),
+                Err(e) => tracing::error!("Migration: VM '{}' moved but start request failed: {}", vm.name, e),
+            }
         }
 
-        // Update cluster DB
+        // The VM now lives on the target regardless of the start outcome — record the
+        // host reassignment and the ACTUAL resulting state, and surface a start failure
+        // instead of falsely reporting a clean migration.
         if let Ok(db) = state.db.lock() {
             VmService::assign_host(&db, vm_id, target_host_id).ok();
-            VmService::update_state(&db, vm_id, if should_start { "running" } else { "stopped" }).ok();
+            VmService::update_state(&db, vm_id, if started_ok && should_start { "running" } else { "stopped" }).ok();
             db.execute(
                 "UPDATE migrations SET status = 'completed', completed_at = datetime('now') WHERE vm_id = ?1 AND status = 'in_progress'",
                 rusqlite::params![vm_id],
             ).ok();
-            TaskService::complete(&db, &task_id).ok();
-            EventService::log(&db, "info", "vm",
-                &format!("VM '{}' migrated to '{}' ({}, {})", vm.name, target_node.hostname, reason,
-                    if shared_storage { "shared storage" } else { "direct transfer" }),
+            if should_start && !started_ok {
+                TaskService::fail(&db, &task_id, "VM migrated but failed to start on target host").ok();
+            } else {
+                TaskService::complete(&db, &task_id).ok();
+            }
+            EventService::log(&db, if should_start && !started_ok { "warning" } else { "info" }, "vm",
+                &format!("VM '{}' migrated to '{}' ({}, {}){}", vm.name, target_node.hostname, reason,
+                    if shared_storage { "shared storage" } else { "direct transfer" },
+                    if should_start && !started_ok { " — START FAILED on target" } else { "" }),
                 Some("vm"), Some(vm_id), Some(target_host_id));
         }
 
@@ -219,6 +245,20 @@ fn check_shared_storage(state: &Arc<ClusterState>, source_id: &str, target_id: &
         |r| r.get(0),
     ).unwrap_or(0);
     shared > 0
+}
+
+/// Poll the source host until the VM reports stopped (or `secs` elapse).
+/// Returns true only once the host confirms the VM is no longer running.
+async fn confirm_stopped(client: &NodeClient, vm_id: &str, secs: u32) -> bool {
+    for _ in 0..secs {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if let Ok(status) = client.get_status().await {
+            if status.vms.iter().all(|v| v.id != vm_id || v.state == "stopped") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn fail_task(state: &Arc<ClusterState>, task_id: &str, error: &str) {

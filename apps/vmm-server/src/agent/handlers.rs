@@ -230,6 +230,15 @@ pub async fn start_vm(
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             if control_for_watcher.is_exited() { break; }
         }
+        // Join the VM thread BEFORE reporting Stopped. The thread runs
+        // corevm_ahci_flush_caches() *after* its run loop exits, so reporting Stopped
+        // as soon as is_exited() flips would let a migration (or any reader) see a
+        // pre-flush, torn disk image. Joining guarantees the flush has completed.
+        let vm_thread = watcher_state.vms.get_mut(&watcher_id)
+            .and_then(|mut vm| vm.vm_thread.take());
+        if let Some(thread) = vm_thread {
+            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
         if let Some(mut vm) = watcher_state.vms.get_mut(&watcher_id) {
             vm.state = VmState::Stopped;
             vm.vm_handle = None; vm.control = None; vm.framebuffer = None;
@@ -509,9 +518,24 @@ pub async fn migration_send(
         .build()
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    // Refuse to migrate (and then drop) a VM whose disks we cannot fully transfer.
+    // Previously an empty/all-missing disk list skipped the loop and still deleted the
+    // source VM record — losing the VM with no copy anywhere. Fail safe instead.
+    if req.disk_paths.is_empty() {
+        return Err(AppError(StatusCode::BAD_REQUEST,
+            "Local-storage migration requires at least one disk to transfer; \
+             refusing to drop the source VM".into()));
+    }
+
+    let mut transferred = 0usize;
     for disk_path in &req.disk_paths {
         let path = std::path::Path::new(disk_path);
-        if !path.exists() { continue; }
+        if !path.exists() {
+            // A declared disk is missing on the source — aborting leaves the source VM
+            // intact rather than half-migrating and then deleting it.
+            return Err(AppError(StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Source disk missing, aborting migration (source VM left intact): {}", disk_path)));
+        }
 
         let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let file_data = tokio::fs::read(path).await
@@ -533,16 +557,22 @@ pub async fn migration_send(
             return Err(AppError(StatusCode::BAD_GATEWAY, format!("Target rejected transfer: {}", err)));
         }
 
+        transferred += 1;
         tracing::info!("Migration: Sent disk {} ({} bytes) to {}", disk_path, file_size, req.target_address);
     }
 
-    // Remove VM from local state after successful transfer
+    // Only drop the source VM after EVERY declared disk was confirmed received by the
+    // target. Reaching here means all transfers returned success.
+    if transferred != req.disk_paths.len() {
+        return Err(AppError(StatusCode::INTERNAL_SERVER_ERROR,
+            "Not all disks transferred; source VM left intact".into()));
+    }
     state.vms.remove(&req.vm_id);
     if let Ok(db) = state.db.lock() {
         let _ = db.execute("DELETE FROM vms WHERE id = ?1", rusqlite::params![&req.vm_id]);
     }
 
-    tracing::info!("Migration: VM '{}' sent to {}", vm_name, req.target_address);
+    tracing::info!("Migration: VM '{}' sent to {} ({} disks)", vm_name, req.target_address, transferred);
     Ok(Json(AgentResponse::ok()))
 }
 
