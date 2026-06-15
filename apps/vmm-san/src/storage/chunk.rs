@@ -693,3 +693,117 @@ pub fn compute_protection_status(db: &Connection, file_id: i64, ftt: u32) -> &'s
         "degraded"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn temp_dir() -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("coresan-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn setup_db(backend_path: &str) -> (Connection, i64) {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        // file_map.volume_id has a FOREIGN KEY to volumes(id), so the volume must exist.
+        db.execute(
+            "INSERT INTO volumes (id, name) VALUES ('v1','vol')",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO backends (id, node_id, path, status) VALUES ('b1','n1',?1,'online')",
+            rusqlite::params![backend_path],
+        ).unwrap();
+        let fid = deterministic_file_id("v1", "disk");
+        db.execute(
+            "INSERT INTO file_map (id, volume_id, rel_path, size_bytes, version, created_at, updated_at)
+             VALUES (?1,'v1','disk',0,1,datetime('now'),datetime('now'))",
+            rusqlite::params![fid],
+        ).unwrap();
+        (db, fid)
+    }
+
+    #[test]
+    fn affected_chunks_single_within_one_chunk() {
+        let r = affected_chunks(4, 8, 16);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].chunk_index, r[0].local_offset, r[0].size), (0, 4, 8));
+    }
+
+    #[test]
+    fn affected_chunks_spans_boundary() {
+        // offset 10, size 12, chunk_size 16 -> chunk0 [10..16]=6, chunk1 [0..6]=6
+        let r = affected_chunks(10, 12, 16);
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].chunk_index, r[0].local_offset, r[0].size), (0, 10, 6));
+        assert_eq!((r[1].chunk_index, r[1].local_offset, r[1].size), (1, 0, 6));
+    }
+
+    #[test]
+    fn affected_chunks_zero_size_is_empty() {
+        assert!(affected_chunks(0, 0, 16).is_empty());
+    }
+
+    #[test]
+    fn atomic_write_chunk_writes_overwrites_and_leaves_no_temp() {
+        let dir = temp_dir();
+        let path = dir.join("sub").join("chunk_000000");
+        atomic_write_chunk(&path, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        atomic_write_chunk(&path, b"second-longer").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second-longer");
+        let leftover_tmp = std::fs::read_dir(path.parent().unwrap()).unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("tmp."));
+        assert!(!leftover_tmp, "atomic_write_chunk left a temp file behind");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_then_read_roundtrip_including_cross_chunk() {
+        let dir = temp_dir();
+        let bp = dir.to_str().unwrap().to_string();
+        let (db, fid) = setup_db(&bp);
+        let data: &[u8] = b"hello world test data!!"; // 23 bytes, chunk_size 16 -> spans 2 chunks
+
+        write_chunk_data(&db, fid, 0, data, "v1", "n1", 16, "stripe").unwrap();
+
+        // Full read reassembled across the chunk boundary.
+        assert_eq!(read_chunk_data(&db, fid, 0, 23, "v1", "n1", 16).unwrap(), data);
+        // Partial read spanning the boundary (bytes 10..18).
+        assert_eq!(read_chunk_data(&db, fid, 10, 8, "v1", "n1", 16).unwrap(), &data[10..18]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_thin_hole_returns_zeros() {
+        let dir = temp_dir();
+        let bp = dir.to_str().unwrap().to_string();
+        let (db, fid) = setup_db(&bp);
+        // Never written -> genuine thin-provisioned hole -> zeros, Ok (NOT an error).
+        let out = read_chunk_data(&db, fid, 1000, 8, "v1", "n1", 16).unwrap();
+        assert_eq!(out, vec![0u8; 8]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_existing_but_unreadable_returns_err_not_zeros() {
+        let dir = temp_dir();
+        let bp = dir.to_str().unwrap().to_string();
+        let (db, fid) = setup_db(&bp);
+        let data: &[u8] = b"some real data here";
+        write_chunk_data(&db, fid, 0, data, "v1", "n1", 16, "stripe").unwrap();
+        // Simulate disk loss: delete the on-disk chunk file but keep the DB records.
+        let p = chunk_path(&bp, "v1", fid, 0);
+        std::fs::remove_file(&p).unwrap();
+        // The chunk EXISTS in metadata but is unreadable -> must surface EIO,
+        // never silently hand the guest zeros (the P0 silent-corruption fix).
+        let res = read_chunk_data(&db, fid, 0, 16, "v1", "n1", 16);
+        assert!(res.is_err(), "expected EIO for existing-but-unreadable chunk, got {:?}", res);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

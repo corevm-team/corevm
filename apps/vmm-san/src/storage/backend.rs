@@ -107,3 +107,25 @@ fn collect_files(base: &Path, current: &Path, out: &mut Vec<String>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_is_treated_as_mountpoint() {
+        assert!(is_mountpoint("/"));
+    }
+
+    #[test]
+    fn fresh_subdir_is_not_a_mountpoint() {
+        // A freshly created directory shares the device of its parent, so it must NOT
+        // be reported as a mountpoint — this is exactly the "claimed disk failed to
+        // mount, dir is on the root fs" case the check must catch.
+        let p = std::env::temp_dir().join(format!("coresan-mnt-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        let is_mp = is_mountpoint(p.to_str().unwrap());
+        std::fs::remove_dir_all(&p).ok();
+        assert!(!is_mp, "a fresh subdir must not be detected as a mountpoint");
+    }
+}
