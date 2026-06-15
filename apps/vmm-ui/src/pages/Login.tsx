@@ -2,6 +2,8 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuthStore } from '../stores/authStore'
 import Button from '../components/Button'
+import TextInput from '../components/TextInput'
+import FormField from '../components/FormField'
 import { Monitor } from 'lucide-react'
 
 export default function Login() {
@@ -42,24 +44,18 @@ export default function Login() {
 
         {/* Form */}
         <form onSubmit={handleSubmit} className="bg-vmm-surface border border-vmm-border rounded-xl p-6 space-y-4">
-          <div>
-            <label className="block text-xs font-medium text-vmm-text-dim mb-1.5">Username</label>
-            <input
+          <FormField label="Username">
+            <TextInput
               type="text" value={username} onChange={(e) => setUsername(e.target.value)}
-              className="w-full bg-vmm-bg border border-vmm-border rounded-lg px-3 py-2.5 text-sm text-vmm-text
-                placeholder-vmm-text-muted focus:outline-none focus:border-vmm-accent/50"
               placeholder="admin" autoFocus
             />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-vmm-text-dim mb-1.5">Password</label>
-            <input
+          </FormField>
+          <FormField label="Password">
+            <TextInput
               type="password" value={password} onChange={(e) => setPassword(e.target.value)}
-              className="w-full bg-vmm-bg border border-vmm-border rounded-lg px-3 py-2.5 text-sm text-vmm-text
-                placeholder-vmm-text-muted focus:outline-none focus:border-vmm-accent/50"
               placeholder="Password"
             />
-          </div>
+          </FormField>
           {error && <div className="text-xs text-vmm-danger">{error}</div>}
           <Button type="submit" className="w-full" disabled={loading}>
             {loading ? 'Signing in...' : 'Sign In'}

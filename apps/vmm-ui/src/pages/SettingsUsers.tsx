@@ -6,8 +6,14 @@ import type { User } from '../api/types'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
 import Button from '../components/Button'
+import TextInput from '../components/TextInput'
+import Select from '../components/Select'
+import FormField from '../components/FormField'
+import Dialog from '../components/Dialog'
 import ContextMenu from '../components/ContextMenu'
 import ConfirmDialog from '../components/ConfirmDialog'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 const roleColors: Record<string, string> = {
   admin: 'bg-vmm-danger/20 text-vmm-danger border-vmm-danger/30',
@@ -15,11 +21,19 @@ const roleColors: Record<string, string> = {
   viewer: 'bg-vmm-text-muted/20 text-vmm-text-muted border-vmm-text-muted/30',
 }
 
+const roleOptions = [
+  { value: 'viewer', label: 'Viewer' },
+  { value: 'operator', label: 'Operator' },
+  { value: 'admin', label: 'Admin' },
+]
+
 export default function SettingsUsers() {
   const [users, setUsers] = useState<User[]>([])
   const [showCreate, setShowCreate] = useState(false)
   const [deleteUser, setDeleteUser] = useState<User | null>(null)
   const [form, setForm] = useState({ username: '', password: '', role: 'viewer' })
+  const [pwUser, setPwUser] = useState<User | null>(null)
+  const [newPw, setNewPw] = useState('')
 
   const refresh = () => api.get<User[]>('/api/users').then(({ data }) => setUsers(data))
   useEffect(() => { refresh() }, [])
@@ -31,8 +45,8 @@ export default function SettingsUsers() {
       setShowCreate(false)
       setForm({ username: '', password: '', role: 'viewer' })
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to create user')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
@@ -42,19 +56,20 @@ export default function SettingsUsers() {
       await api.delete(`/api/users/${deleteUser.id}`)
       setDeleteUser(null)
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to delete user')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
-  const handleChangePassword = async (user: User) => {
-    const newPw = prompt(`New password for "${user.username}":`)
-    if (!newPw) return
+  const handleChangePassword = async () => {
+    if (!pwUser || !newPw) return
     try {
-      await api.put(`/api/users/${user.id}/password`, { new_password: newPw })
-      alert('Password changed.')
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed')
+      await api.put(`/api/users/${pwUser.id}/password`, { new_password: newPw })
+      setPwUser(null)
+      setNewPw('')
+      toast.success('Password changed.')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
@@ -62,8 +77,8 @@ export default function SettingsUsers() {
     try {
       await api.put(`/api/users/${user.id}`, { role: newRole })
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
@@ -82,26 +97,16 @@ export default function SettingsUsers() {
         <Card>
           <SectionLabel className="mb-4">New User</SectionLabel>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            <div>
-              <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Username</label>
-              <input value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })}
-                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none"
+            <FormField label="Username">
+              <TextInput value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })}
                 placeholder="johndoe" />
-            </div>
-            <div>
-              <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Password</label>
-              <input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })}
-                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none" />
-            </div>
-            <div>
-              <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Role</label>
-              <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}
-                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none">
-                <option value="viewer">Viewer</option>
-                <option value="operator">Operator</option>
-                <option value="admin">Admin</option>
-              </select>
-            </div>
+            </FormField>
+            <FormField label="Password">
+              <TextInput type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} />
+            </FormField>
+            <FormField label="Role">
+              <Select options={roleOptions} value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} />
+            </FormField>
           </div>
           <div className="flex justify-end gap-3 mt-4">
             <Button variant="ghost" onClick={() => setShowCreate(false)}>Cancel</Button>
@@ -134,13 +139,13 @@ export default function SettingsUsers() {
                 </td>
                 <td className="px-5 py-3">
                   <span className={`px-2 py-0.5 text-[10px] font-bold tracking-wider rounded border ${roleColors[u.role] || roleColors.viewer}`}>
-                    {u.role.toUpperCase()}
+                    {(u.role ?? 'viewer').toUpperCase()}
                   </span>
                 </td>
                 <td className="px-5 py-3 text-vmm-text-muted text-xs">{u.created_at}</td>
                 <td className="px-5 py-3 text-right">
                   <ContextMenu items={[
-                    { label: 'Change Password', icon: <Shield size={14} />, onClick: () => handleChangePassword(u) },
+                    { label: 'Change Password', icon: <Shield size={14} />, onClick: () => { setPwUser(u); setNewPw('') } },
                     ...(u.role !== 'admin' ? [{ label: 'Promote to Admin', icon: <Shield size={14} />, onClick: () => handleChangeRole(u, 'admin') }] : []),
                     ...(u.role !== 'operator' ? [{ label: 'Set Operator', icon: <Edit size={14} />, onClick: () => handleChangeRole(u, 'operator') }] : []),
                     ...(u.role !== 'viewer' ? [{ label: 'Set Viewer', icon: <Edit size={14} />, onClick: () => handleChangeRole(u, 'viewer') }] : []),
@@ -152,6 +157,20 @@ export default function SettingsUsers() {
           </tbody>
         </table>
       </Card>
+
+      {/* Change password dialog */}
+      <Dialog open={!!pwUser} onClose={() => { setPwUser(null); setNewPw('') }} title={`Change Password — ${pwUser?.username ?? ''}`}>
+        <div className="space-y-4">
+          <FormField label="New Password">
+            <TextInput type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)}
+              placeholder="New password" autoFocus />
+          </FormField>
+          <div className="flex justify-end gap-3">
+            <Button variant="ghost" onClick={() => { setPwUser(null); setNewPw('') }}>Cancel</Button>
+            <Button variant="primary" onClick={handleChangePassword} disabled={!newPw}>Change Password</Button>
+          </div>
+        </div>
+      </Dialog>
 
       <ConfirmDialog open={!!deleteUser} title="Delete User" danger
         message={`Permanently delete user "${deleteUser?.username}"?`}

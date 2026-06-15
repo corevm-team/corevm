@@ -38,8 +38,9 @@ async fn check_all_san_hosts(state: &ClusterState) {
 
     let mut host_results = Vec::new();
 
+    let san_secret = &state.san_secret;
     let futures: Vec<_> = hosts.iter().map(|h| {
-        let client = SanClient::new(&h.san_address);
+        let client = SanClient::new(&h.san_address, san_secret);
         let host_id = h.host_id.clone();
         let hostname = h.hostname.clone();
         let san_address = h.san_address.clone();

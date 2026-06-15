@@ -3,7 +3,7 @@
  * Use on Host detail pages, VM detail, Cluster overview, CoreSAN pages, etc.
  */
 import { useEffect, useState } from 'react'
-import { AlertTriangle, Info, AlertCircle, XOctagon } from 'lucide-react'
+import { AlertTriangle, Info, XOctagon } from 'lucide-react'
 import api from '../api/client'
 import Card from './Card'
 
@@ -52,7 +52,7 @@ export default function EventFeed({ category, hostId, targetId, limit = 10, titl
   const severityIcon = (severity: string) => {
     switch (severity) {
       case 'critical': return <XOctagon size={compact ? 12 : 14} className="text-vmm-danger" />
-      case 'warning': return <AlertTriangle size={compact ? 12 : 14} className="text-yellow-400" />
+      case 'warning': return <AlertTriangle size={compact ? 12 : 14} className="text-vmm-warning" />
       default: return <Info size={compact ? 12 : 14} className="text-vmm-accent" />
     }
   }
@@ -60,7 +60,7 @@ export default function EventFeed({ category, hostId, targetId, limit = 10, titl
   const severityBg = (severity: string) => {
     switch (severity) {
       case 'critical': return 'border-l-2 border-l-vmm-danger'
-      case 'warning': return 'border-l-2 border-l-yellow-400'
+      case 'warning': return 'border-l-2 border-l-vmm-warning'
       default: return 'border-l-2 border-l-transparent'
     }
   }

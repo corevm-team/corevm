@@ -72,7 +72,13 @@ impl Default for VmRuntimeConfig {
             virtio_input: false,
             intel_gpu: false,
             diagnostics: false,
-            cancel_interval: Duration::from_millis(1),
+            // Kick the BSP out of KVM_RUN for userspace timer advancement and
+            // device polling. The in-kernel irqchip already blocks idle (IF=1)
+            // HLT in-kernel and the in-kernel PIT/LAPIC deliver timer IRQs, so a
+            // 1ms kick just forces ~1000 redundant VM-exits/sec on an otherwise
+            // idle guest. 10ms matches the documented intent; Windows backends
+            // need the finer 1ms tick.
+            cancel_interval: Duration::from_millis(if cfg!(target_os = "windows") { 1 } else { 10 }),
             timeout: Duration::ZERO,
         }
     }

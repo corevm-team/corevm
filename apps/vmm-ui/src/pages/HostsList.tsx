@@ -1,8 +1,10 @@
 import { useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Server, Plus, Circle, Cpu, MemoryStick, Wrench, Boxes } from 'lucide-react'
+import { Server, Plus, Cpu, MemoryStick, Wrench, Boxes } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
+import Button from '../components/Button'
+import Badge, { type BadgeTone } from '../components/Badge'
 import { formatRam } from '../utils/format'
 
 export default function HostsList() {
@@ -15,12 +17,12 @@ export default function HostsList() {
     return () => clearInterval(timer)
   }, [])
 
-  const statusColor = (status: string) => {
+  const statusTone = (status: string): BadgeTone => {
     switch (status) {
-      case 'online': return 'text-vmm-success fill-vmm-success'
-      case 'maintenance': return 'text-yellow-400 fill-yellow-400'
-      case 'connecting': return 'text-blue-400 fill-blue-400'
-      default: return 'text-vmm-danger fill-vmm-danger'
+      case 'online': return 'success'
+      case 'maintenance': return 'warning'
+      case 'connecting': return 'info'
+      default: return 'danger'
     }
   }
 
@@ -33,12 +35,7 @@ export default function HostsList() {
             {hosts.length} registered hosts &bull; {hosts.filter(h => h.status === 'online').length} online
           </p>
         </div>
-        <button
-          onClick={() => navigate('/cluster/hosts/add')}
-          className="flex items-center gap-2 px-4 py-2 bg-vmm-accent hover:bg-vmm-accent-hover text-white rounded-lg text-sm font-medium transition-colors"
-        >
-          <Plus size={16} /> Add Host
-        </button>
+        <Button onClick={() => navigate('/cluster/hosts/add')} icon={<Plus size={16} />}>Add Host</Button>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
@@ -59,9 +56,8 @@ export default function HostsList() {
                     <span className="font-semibold text-vmm-text">{host.hostname}</span>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <Circle size={6} className={statusColor(host.status)} />
-                    <span className="text-xs text-vmm-text-muted capitalize">{host.status}</span>
-                    {host.maintenance_mode && <Wrench size={12} className="text-yellow-400 ml-1" />}
+                    <Badge tone={statusTone(host.status)} size="sm" dot className="capitalize">{host.status}</Badge>
+                    {host.maintenance_mode && <Wrench size={12} className="text-vmm-warning ml-1" />}
                   </div>
                 </div>
 
@@ -70,7 +66,7 @@ export default function HostsList() {
                 <div className="space-y-2">
                   <div className="flex items-center gap-2 text-xs text-vmm-text-dim">
                     <Cpu size={12} />
-                    <span>{host.cpu_cores} cores &bull; {host.cpu_usage_pct.toFixed(0)}% used</span>
+                    <span>{host.cpu_cores} cores &bull; {(host.cpu_usage_pct ?? 0).toFixed(0)}% used</span>
                   </div>
                   <div className="flex items-center gap-2 text-xs text-vmm-text-dim">
                     <MemoryStick size={12} />
@@ -78,7 +74,7 @@ export default function HostsList() {
                   </div>
                   <div className="w-full bg-vmm-bg rounded-full h-1.5">
                     <div
-                      className={`h-1.5 rounded-full transition-all ${ramPct > 90 ? 'bg-vmm-danger' : ramPct > 70 ? 'bg-yellow-400' : 'bg-vmm-accent'}`}
+                      className={`h-1.5 rounded-full transition-all ${ramPct > 90 ? 'bg-vmm-danger' : ramPct > 70 ? 'bg-vmm-warning' : 'bg-vmm-accent'}`}
                       style={{ width: `${ramPct}%` }}
                     />
                   </div>

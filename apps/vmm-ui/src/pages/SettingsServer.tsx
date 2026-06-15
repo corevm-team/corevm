@@ -1,6 +1,6 @@
 /** Server/Cluster Settings — server info, SMTP, LDAP/AD. */
 import { useEffect, useState } from 'react'
-import { Server, Clock, Shield, Activity, Mail, Save, Key, FolderTree, CheckCircle, XCircle, Send, Trash2, Plus, ToggleLeft, ToggleRight } from 'lucide-react'
+import { Server, Clock, Shield, Activity, Mail, Save, Key, FolderTree, Send, Trash2, Plus, ToggleLeft, ToggleRight } from 'lucide-react'
 import api from '../api/client'
 import { useClusterStore } from '../stores/clusterStore'
 import type { ServerSettings, SecuritySettings } from '../api/types'
@@ -8,6 +8,13 @@ import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
 import SpecRow from '../components/SpecRow'
 import TabBar from '../components/TabBar'
+import Button from '../components/Button'
+import TextInput from '../components/TextInput'
+import FormField from '../components/FormField'
+import Loading from '../components/Loading'
+import ConfirmDialog from '../components/ConfirmDialog'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 function formatUptime(secs: number): string {
   const d = Math.floor(secs / 86400)
@@ -45,6 +52,7 @@ export default function SettingsServer() {
   const [ldapConfigs, setLdapConfigs] = useState<LdapConfig[]>([])
   const [showAddLdap, setShowAddLdap] = useState(false)
   const [ldapForm, setLdapForm] = useState({ name: '', server_url: 'ldap://', base_dn: '' })
+  const [deleteLdapId, setDeleteLdapId] = useState<number | null>(null)
 
   const tabs = isCluster
     ? [{ id: 'general', label: 'General' }, { id: 'smtp', label: 'E-Mail (SMTP)' }, { id: 'ldap', label: 'Directory Services' }]
@@ -67,40 +75,53 @@ export default function SettingsServer() {
     try {
       await api.put('/api/settings/smtp', smtpForm)
       setSmtpMsg('SMTP settings saved')
-      api.get<SmtpConfig>('/api/settings/smtp').then(({ data }) => setSmtp(data))
-    } catch (e: any) {
-      setSmtpMsg(e.response?.data?.error || 'Failed to save')
+      api.get<SmtpConfig>('/api/settings/smtp').then(({ data }) => setSmtp(data)).catch(() => {})
+    } catch (e) {
+      setSmtpMsg(errorMessage(e))
     } finally { setSmtpSaving(false) }
   }
 
   const createLdap = async (e: React.FormEvent) => {
     e.preventDefault()
-    await api.post('/api/ldap', ldapForm)
-    setShowAddLdap(false); setLdapForm({ name: '', server_url: 'ldap://', base_dn: '' })
-    api.get<LdapConfig[]>('/api/ldap').then(({ data }) => setLdapConfigs(data))
+    try {
+      await api.post('/api/ldap', ldapForm)
+      setShowAddLdap(false); setLdapForm({ name: '', server_url: 'ldap://', base_dn: '' })
+      api.get<LdapConfig[]>('/api/ldap').then(({ data }) => setLdapConfigs(data)).catch(() => {})
+    } catch (err) {
+      toast.error(errorMessage(err))
+    }
   }
 
   const toggleLdap = async (id: number, enabled: boolean) => {
-    await api.put(`/api/ldap/${id}`, { enabled: !enabled })
-    api.get<LdapConfig[]>('/api/ldap').then(({ data }) => setLdapConfigs(data))
+    try {
+      await api.put(`/api/ldap/${id}`, { enabled: !enabled })
+      api.get<LdapConfig[]>('/api/ldap').then(({ data }) => setLdapConfigs(data)).catch(() => {})
+    } catch (err) {
+      toast.error(errorMessage(err))
+    }
   }
 
-  const deleteLdap = async (id: number) => {
-    if (!confirm('Delete this LDAP configuration?')) return
-    await api.delete(`/api/ldap/${id}`)
-    api.get<LdapConfig[]>('/api/ldap').then(({ data }) => setLdapConfigs(data))
+  const deleteLdap = async () => {
+    if (deleteLdapId === null) return
+    try {
+      await api.delete(`/api/ldap/${deleteLdapId}`)
+      setDeleteLdapId(null)
+      api.get<LdapConfig[]>('/api/ldap').then(({ data }) => setLdapConfigs(data)).catch(() => {})
+    } catch (err) {
+      toast.error(errorMessage(err))
+    }
   }
 
   const testLdap = async (id: number) => {
     try {
       const { data } = await api.post(`/api/ldap/${id}/test`)
-      alert(data.message || 'Test successful')
-    } catch (e: any) {
-      alert(e.response?.data?.error || 'Test failed')
+      toast.success(data.message || 'Test successful')
+    } catch (e) {
+      toast.error(errorMessage(e))
     }
   }
 
-  if (!server) return <div className="text-vmm-text-muted py-8 text-center">Loading...</div>
+  if (!server) return <Loading />
 
   return (
     <div className="space-y-6">
@@ -173,31 +194,25 @@ export default function SettingsServer() {
             Configure the outgoing mail server for notification emails. Used by notification channels of type "E-Mail".
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
-            <div>
-              <label className="block text-xs text-vmm-text-muted mb-1">SMTP Host</label>
-              <input type="text" value={smtpForm.host} onChange={e => setSmtpForm({ ...smtpForm, host: e.target.value })}
-                placeholder="smtp.example.com" className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs text-vmm-text-muted mb-1">Port</label>
-              <input type="number" value={smtpForm.port} onChange={e => setSmtpForm({ ...smtpForm, port: parseInt(e.target.value) || 587 })}
-                className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs text-vmm-text-muted mb-1">Username</label>
-              <input type="text" value={smtpForm.username} onChange={e => setSmtpForm({ ...smtpForm, username: e.target.value })}
-                placeholder="notifications@example.com" className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs text-vmm-text-muted mb-1">Password</label>
-              <input type="password" value={smtpForm.password} onChange={e => setSmtpForm({ ...smtpForm, password: e.target.value })}
-                placeholder="••••••••" className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs text-vmm-text-muted mb-1">From Address</label>
-              <input type="email" value={smtpForm.from_address} onChange={e => setSmtpForm({ ...smtpForm, from_address: e.target.value })}
-                placeholder="vmm-cluster@example.com" className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-            </div>
+            <FormField label="SMTP Host">
+              <TextInput type="text" value={smtpForm.host} onChange={e => setSmtpForm({ ...smtpForm, host: e.target.value })}
+                placeholder="smtp.example.com" />
+            </FormField>
+            <FormField label="Port">
+              <TextInput type="number" value={smtpForm.port} onChange={e => setSmtpForm({ ...smtpForm, port: parseInt(e.target.value) || 587 })} />
+            </FormField>
+            <FormField label="Username">
+              <TextInput type="text" value={smtpForm.username} onChange={e => setSmtpForm({ ...smtpForm, username: e.target.value })}
+                placeholder="notifications@example.com" />
+            </FormField>
+            <FormField label="Password">
+              <TextInput type="password" value={smtpForm.password} onChange={e => setSmtpForm({ ...smtpForm, password: e.target.value })}
+                placeholder="••••••••" />
+            </FormField>
+            <FormField label="From Address">
+              <TextInput type="email" value={smtpForm.from_address} onChange={e => setSmtpForm({ ...smtpForm, from_address: e.target.value })}
+                placeholder="vmm-cluster@example.com" />
+            </FormField>
             <div className="flex items-center gap-3 pt-5">
               <label className="text-sm text-vmm-text">Use TLS</label>
               <button onClick={() => setSmtpForm({ ...smtpForm, use_tls: !smtpForm.use_tls })}>
@@ -206,10 +221,9 @@ export default function SettingsServer() {
             </div>
           </div>
           <div className="flex items-center gap-3">
-            <button onClick={saveSmtp} disabled={smtpSaving}
-              className="flex items-center gap-2 px-4 py-2 bg-vmm-accent hover:bg-vmm-accent-hover text-white rounded-lg text-sm font-medium disabled:opacity-50">
-              <Save size={14} /> {smtpSaving ? 'Saving...' : 'Save SMTP Settings'}
-            </button>
+            <Button variant="primary" icon={<Save size={14} />} onClick={saveSmtp} disabled={smtpSaving}>
+              {smtpSaving ? 'Saving...' : 'Save SMTP Settings'}
+            </Button>
             {smtpMsg && <span className="text-xs text-vmm-success">{smtpMsg}</span>}
           </div>
         </Card>
@@ -228,26 +242,23 @@ export default function SettingsServer() {
                 Connect to Active Directory or LDAP for centralized user authentication and group-based role mapping.
               </p>
             </div>
-            <button onClick={() => setShowAddLdap(true)}
-              className="flex items-center gap-2 px-3 py-1.5 bg-vmm-accent/10 text-vmm-accent hover:bg-vmm-accent/20 rounded-lg text-xs font-medium">
-              <Plus size={12} /> Add Directory
-            </button>
+            <Button variant="primary" size="sm" icon={<Plus size={12} />} onClick={() => setShowAddLdap(true)}>Add Directory</Button>
           </div>
 
           {showAddLdap && (
             <Card>
               <form onSubmit={createLdap} className="p-4 space-y-3">
                 <div className="grid grid-cols-3 gap-3">
-                  <input type="text" value={ldapForm.name} onChange={e => setLdapForm({ ...ldapForm, name: e.target.value })}
-                    placeholder="Display name (e.g. Corporate AD)" required className="px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                  <input type="text" value={ldapForm.server_url} onChange={e => setLdapForm({ ...ldapForm, server_url: e.target.value })}
-                    placeholder="ldap://dc.example.com:389" required className="px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                  <input type="text" value={ldapForm.base_dn} onChange={e => setLdapForm({ ...ldapForm, base_dn: e.target.value })}
-                    placeholder="DC=example,DC=com" required className="px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
+                  <TextInput type="text" value={ldapForm.name} onChange={e => setLdapForm({ ...ldapForm, name: e.target.value })}
+                    placeholder="Display name (e.g. Corporate AD)" required />
+                  <TextInput type="text" value={ldapForm.server_url} onChange={e => setLdapForm({ ...ldapForm, server_url: e.target.value })}
+                    placeholder="ldap://dc.example.com:389" required />
+                  <TextInput type="text" value={ldapForm.base_dn} onChange={e => setLdapForm({ ...ldapForm, base_dn: e.target.value })}
+                    placeholder="DC=example,DC=com" required />
                 </div>
                 <div className="flex gap-2 justify-end">
-                  <button type="button" onClick={() => setShowAddLdap(false)} className="px-3 py-1.5 text-sm text-vmm-text-muted">Cancel</button>
-                  <button type="submit" className="px-4 py-1.5 bg-vmm-accent text-white rounded-lg text-sm font-medium">Create</button>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => setShowAddLdap(false)}>Cancel</Button>
+                  <Button type="submit" variant="primary" size="sm">Create</Button>
                 </div>
               </form>
             </Card>
@@ -269,7 +280,7 @@ export default function SettingsServer() {
                   <div className="flex gap-2">
                     <button onClick={() => testLdap(ldap.id)}
                       className="flex items-center gap-1 px-3 py-1.5 bg-vmm-surface text-vmm-text-muted hover:text-vmm-text rounded-lg text-xs"><Send size={11} /> Test</button>
-                    <button onClick={() => deleteLdap(ldap.id)}
+                    <button onClick={() => setDeleteLdapId(ldap.id)}
                       className="text-vmm-text-muted hover:text-vmm-danger"><Trash2 size={14} /></button>
                   </div>
                 </div>
@@ -291,6 +302,10 @@ export default function SettingsServer() {
           )}
         </div>
       )}
+
+      <ConfirmDialog open={deleteLdapId !== null} title="Delete Directory" danger
+        message="Delete this LDAP configuration?"
+        confirmLabel="Delete" onConfirm={deleteLdap} onCancel={() => setDeleteLdapId(null)} />
     </div>
   )
 }

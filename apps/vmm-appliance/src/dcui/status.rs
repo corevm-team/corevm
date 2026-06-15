@@ -420,8 +420,14 @@ fn fetch_san_status() -> Option<SanStatus> {
     // Step 2: Determine the port
     let san_port = read_port_from_toml("/etc/vmm/vmm-san.toml", "server").unwrap_or(7443);
 
+    // Read the shared CoreSAN secret ([peer].secret). When non-empty, vmm-san's
+    // auth middleware requires `Authorization: Bearer <secret>` on /api/* routes.
+    // Empty (the default) => open/backward-compat, so no header is sent.
+    let san_secret = read_string_from_toml("/etc/vmm/vmm-san.toml", "peer", "secret")
+        .unwrap_or_default();
+
     // Step 3: Fetch /api/status via raw HTTP
-    let json = match http_get_json(&format!("127.0.0.1:{}", san_port), "/api/status") {
+    let json = match http_get_json(&format!("127.0.0.1:{}", san_port), "/api/status", &san_secret) {
         Some(j) => j,
         None => return None,
     };
@@ -447,7 +453,7 @@ fn fetch_san_status() -> Option<SanStatus> {
         .unwrap_or((0, 0));
 
     // Fetch disk health info
-    let (unhealthy_disks, unsupported_smart) = http_get_json(&format!("127.0.0.1:{}", san_port), "/api/disks")
+    let (unhealthy_disks, unsupported_smart) = http_get_json(&format!("127.0.0.1:{}", san_port), "/api/disks", &san_secret)
         .and_then(|disks_json| disks_json.as_array().cloned())
         .map(|disks| {
             let unhealthy = disks.iter().filter(|d| {
@@ -476,7 +482,12 @@ fn fetch_san_status() -> Option<SanStatus> {
 }
 
 /// Minimal HTTP GET that returns parsed JSON. Uses raw TCP — no external deps.
-fn http_get_json(host_port: &str, path: &str) -> Option<serde_json::Value> {
+///
+/// `secret` is the shared CoreSAN secret. When non-empty, an
+/// `Authorization: Bearer <secret>` header is attached so vmm-san's auth
+/// middleware accepts the request. When empty, no auth header is sent
+/// (backward-compatible single-node/open behavior).
+fn http_get_json(host_port: &str, path: &str, secret: &str) -> Option<serde_json::Value> {
     use std::io::{Read as IoRead, Write as IoWrite};
     use std::net::TcpStream;
 
@@ -485,9 +496,16 @@ fn http_get_json(host_port: &str, path: &str) -> Option<serde_json::Value> {
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
 
+    // Only attach the Authorization header when a secret is configured.
+    let auth_header = if secret.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {}\r\n", secret)
+    };
+
     let request = format!(
-        "GET {} HTTP/1.0\r\nHost: {}\r\n\r\n",
-        path, host_port
+        "GET {} HTTP/1.0\r\nHost: {}\r\n{}\r\n",
+        path, host_port, auth_header
     );
     stream.write_all(request.as_bytes()).ok()?;
     stream.flush().ok();
@@ -531,6 +549,35 @@ fn read_port_from_toml(path: &str, section: &str) -> Option<u16> {
                 let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
                 if let Ok(p) = rest.trim().parse::<u16>() {
                     return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read a string value for `key` inside `[section]` of a TOML file.
+/// Mirrors `read_port_from_toml` (intentionally simple line-scan, no TOML dep).
+/// Strips surrounding double quotes from the value.
+fn read_string_from_toml(path: &str, section: &str, key: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut in_section = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == format!("[{}]", section) {
+            in_section = true;
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_section = false;
+        }
+        if in_section {
+            if let Some(rest) = trimmed.strip_prefix(key) {
+                // Ensure we matched the whole key, not a prefix (e.g. "secret" vs "secret_foo").
+                let rest = rest.trim_start();
+                if let Some(rest) = rest.strip_prefix('=') {
+                    let value = rest.trim().trim_matches('"');
+                    return Some(value.to_string());
                 }
             }
         }

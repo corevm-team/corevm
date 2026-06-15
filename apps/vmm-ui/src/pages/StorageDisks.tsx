@@ -3,14 +3,22 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Plus, HardDrive, Trash2, Link, Maximize2 } from 'lucide-react'
 import api from '../api/client'
-import type { DiskImage, StoragePool, CoreSanStatus } from '../api/types'
+import type { DiskImage, StoragePool } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
 import Button from '../components/Button'
+import Badge from '../components/Badge'
+import PageHeader from '../components/PageHeader'
+import EmptyState from '../components/EmptyState'
+import Dialog from '../components/Dialog'
+import TextInput from '../components/TextInput'
+import FormField from '../components/FormField'
 import ContextMenu from '../components/ContextMenu'
 import ConfirmDialog from '../components/ConfirmDialog'
 import { formatBytes } from '../utils/format'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 export default function StorageDisks() {
   const navigate = useNavigate()
@@ -22,6 +30,8 @@ export default function StorageDisks() {
   const [deleteImage, setDeleteImage] = useState<DiskImage | null>(null)
   const [showCreate, setShowCreate] = useState(false)
   const [filter, setFilter] = useState<'all' | 'orphaned' | 'attached'>('all')
+  const [resizeImage, setResizeImage] = useState<DiskImage | null>(null)
+  const [resizeValue, setResizeValue] = useState('')
 
   // Create form
   const [createName, setCreateName] = useState('')
@@ -29,12 +39,16 @@ export default function StorageDisks() {
   const [createPool, setCreatePool] = useState<number>(0)
 
   const refresh = () => {
-    api.get<DiskImage[]>('/api/storage/images').then(({ data }) => setImages(data))
-    api.get<StoragePool[]>('/api/storage/pools').then(({ data }) => setPools(data))
+    api.get<DiskImage[]>('/api/storage/images').then(({ data }) => setImages(data)).catch(() => setImages([]))
+    api.get<StoragePool[]>('/api/storage/pools').then(({ data }) => setPools(data)).catch(() => setPools([]))
     // Fetch CoreSAN volumes for pool dropdown
     const sanUrl = isCluster ? '/api/san/status' : `${window.location.protocol}//${window.location.hostname}:7443/api/status`
-    const sanHeaders: HeadersInit = isCluster ? { Authorization: `Bearer ${localStorage.getItem('vmm_token') || ''}` } : {}
-    fetch(sanUrl, { headers: sanHeaders }).then(r => r.json()).then(d => {
+    // Always send the user's JWT: vmm-san enforces auth on direct :7443 calls too.
+    const sanHeaders: HeadersInit = { Authorization: `Bearer ${localStorage.getItem('vmm_token') || ''}` }
+    fetch(sanUrl, { headers: sanHeaders }).then(r => {
+      if (!r.ok) throw new Error('Failed to load CoreSAN status')
+      return r.json()
+    }).then(d => {
       const status = Array.isArray(d) ? d[0] : d
       if (status?.volumes) {
         setSanVolumes(status.volumes.map((v: any) => ({ id: v.volume_id, name: v.volume_name })))
@@ -53,8 +67,8 @@ export default function StorageDisks() {
       await api.delete(`/api/storage/images/${deleteImage.id}`)
       setDeleteImage(null)
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to delete')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
@@ -66,57 +80,55 @@ export default function StorageDisks() {
       setCreateName('')
       setCreateSize('20')
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to create disk')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
-  const handleResize = async (img: DiskImage) => {
-    const newSize = prompt(`New size in GB (current: ${Math.round(img.size_bytes / 1024 / 1024 / 1024)} GB):`)
-    if (!newSize) return
+  const openResize = (img: DiskImage) => {
+    setResizeImage(img)
+    setResizeValue(String(Math.round(img.size_bytes / 1024 / 1024 / 1024)))
+  }
+
+  const handleResize = async () => {
+    if (!resizeImage || !resizeValue) return
     try {
-      await api.post(`/api/storage/images/${img.id}/resize`, { new_size_gb: parseInt(newSize) })
+      await api.post(`/api/storage/images/${resizeImage.id}/resize`, { new_size_gb: parseInt(resizeValue) })
+      setResizeImage(null)
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to resize')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
   return (
     <div className="space-y-6">
-      <div className="flex items-start justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-vmm-text">Disk Management</h1>
-          <p className="text-sm text-vmm-text-muted mt-1">
-            Create, resize, and manage virtual disk images
-          </p>
-        </div>
-        <Button variant="primary" icon={<Plus size={14} />} onClick={() => setShowCreate(true)}>
-          Create Disk
-        </Button>
-      </div>
+      <PageHeader
+        title="Disk Management"
+        subtitle="Create, resize, and manage virtual disk images"
+        actions={
+          <Button variant="primary" icon={<Plus size={14} />} onClick={() => setShowCreate(true)}>
+            Create Disk
+          </Button>
+        }
+      />
 
       {/* Create form */}
       {showCreate && (
         <Card>
           <SectionLabel className="mb-4">New Disk Image</SectionLabel>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            <div>
-              <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Name</label>
-              <input value={createName} onChange={(e) => setCreateName(e.target.value)}
-                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none"
+            <FormField label="Name">
+              <TextInput value={createName} onChange={(e) => setCreateName(e.target.value)}
                 placeholder="e.g. data-disk" />
-            </div>
-            <div>
-              <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Size (GB)</label>
-              <input value={createSize} onChange={(e) => setCreateSize(e.target.value)}
-                type="number" min="1"
-                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none" />
-            </div>
-            <div>
-              <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Storage Pool</label>
+            </FormField>
+            <FormField label="Size (GB)">
+              <TextInput value={createSize} onChange={(e) => setCreateSize(e.target.value)}
+                type="number" min="1" />
+            </FormField>
+            <FormField label="Storage Pool">
               <select value={createPool} onChange={(e) => setCreatePool(parseInt(e.target.value))}
-                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none">
+                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-4 py-3 text-sm text-vmm-text focus:outline-none focus:border-vmm-accent/50 transition-colors cursor-pointer">
                 <option value={0}>Select storage...</option>
                 {pools.length > 0 && (
                   <optgroup label="Local Pools">
@@ -129,7 +141,7 @@ export default function StorageDisks() {
                   </optgroup>
                 )}
               </select>
-            </div>
+            </FormField>
           </div>
           <div className="flex items-center justify-end gap-3 mt-4">
             <Button variant="ghost" onClick={() => setShowCreate(false)}>Cancel</Button>
@@ -141,23 +153,19 @@ export default function StorageDisks() {
       {/* Filter tabs */}
       <div className="flex items-center gap-2">
         {(['all', 'attached', 'orphaned'] as const).map((f) => (
-          <button key={f} onClick={() => setFilter(f)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer
-              ${filter === f ? 'bg-vmm-accent text-white' : 'bg-vmm-surface text-vmm-text-muted hover:text-vmm-text'}`}>
+          <Button key={f} size="sm" variant={filter === f ? 'primary' : 'ghost'} onClick={() => setFilter(f)}>
             {f === 'all' ? `All (${images.length})` : f === 'attached' ? `Attached (${images.filter(i => !!i.vm_id).length})` : `Orphaned (${images.filter(i => !i.vm_id).length})`}
-          </button>
+          </Button>
         ))}
       </div>
 
       {/* Image table */}
       {filteredImages.length === 0 ? (
         <Card>
-          <div className="flex flex-col items-center justify-center py-12 text-center">
-            <HardDrive size={28} className="text-vmm-text-muted mb-3" />
-            <p className="text-sm text-vmm-text-muted">
-              {filter === 'orphaned' ? 'No orphaned disk images.' : 'No disk images found.'}
-            </p>
-          </div>
+          <EmptyState
+            icon={HardDrive}
+            title={filter === 'orphaned' ? 'No orphaned disk images' : 'No disk images found'}
+          />
         </Card>
       ) : (
         <Card padding={false}>
@@ -188,13 +196,13 @@ export default function StorageDisks() {
                         <Link size={11} /> {img.vm_name}
                       </span>
                     ) : (
-                      <span className="text-vmm-warning text-xs">Unattached</span>
+                      <Badge tone="warning" size="sm">Unattached</Badge>
                     )}
                   </td>
                   <td className="px-5 py-3 text-vmm-text-muted text-xs">{img.created_at}</td>
                   <td className="px-5 py-3 text-right">
                     <ContextMenu items={[
-                      { label: 'Resize', icon: <Maximize2 size={14} />, onClick: () => handleResize(img) },
+                      { label: 'Resize', icon: <Maximize2 size={14} />, onClick: () => openResize(img) },
                       { label: 'Delete', icon: <Trash2 size={14} />, danger: true, onClick: () => setDeleteImage(img) },
                     ]} />
                   </td>
@@ -204,6 +212,19 @@ export default function StorageDisks() {
           </table>
         </Card>
       )}
+
+      <Dialog open={!!resizeImage} onClose={() => setResizeImage(null)} title="Resize Disk Image">
+        <form onSubmit={(e) => { e.preventDefault(); handleResize() }} className="space-y-4">
+          <FormField label={`New Size (GB) — current: ${resizeImage ? Math.round(resizeImage.size_bytes / 1024 / 1024 / 1024) : 0} GB`}>
+            <TextInput type="number" min="1" value={resizeValue}
+              onChange={(e) => setResizeValue(e.target.value)} autoFocus required />
+          </FormField>
+          <div className="flex items-center justify-end gap-3">
+            <Button variant="ghost" type="button" onClick={() => setResizeImage(null)}>Cancel</Button>
+            <Button variant="primary" type="submit">Resize</Button>
+          </div>
+        </form>
+      </Dialog>
 
       <ConfirmDialog
         open={!!deleteImage}

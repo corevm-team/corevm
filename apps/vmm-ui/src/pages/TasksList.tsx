@@ -2,6 +2,8 @@ import { useEffect } from 'react'
 import { Activity, CheckCircle, XCircle, Clock, Loader } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
+import PageHeader from '../components/PageHeader'
+import EmptyState from '../components/EmptyState'
 
 export default function TasksList() {
   const { tasks, fetchTasks } = useClusterStore()
@@ -19,10 +21,7 @@ export default function TasksList() {
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-2xl font-bold text-vmm-text">Tasks</h1>
-        <p className="text-sm text-vmm-text-muted mt-1">Long-running cluster operations</p>
-      </div>
+      <PageHeader title="Tasks" subtitle="Long-running cluster operations" />
 
       <div className="space-y-2">
         {tasks.map(task => (
@@ -32,7 +31,7 @@ export default function TasksList() {
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="text-sm font-medium text-vmm-text">{task.task_type.replace('.', ' ').replace('_', ' ')}</span>
-                  <span className="text-xs px-2 py-0.5 bg-vmm-surface rounded-full text-vmm-text-muted">{task.target_type}: {task.target_id.substring(0, 8)}</span>
+                  <span className="text-xs px-2 py-0.5 bg-vmm-surface rounded-full text-vmm-text-muted">{task.target_type}: {task.target_id?.substring(0, 8) ?? '—'}</span>
                 </div>
                 {task.error && <div className="text-xs text-vmm-danger mt-0.5">{task.error}</div>}
               </div>
@@ -51,10 +50,7 @@ export default function TasksList() {
           </Card>
         ))}
         {tasks.length === 0 && (
-          <div className="text-center text-vmm-text-muted py-12">
-            <Activity size={32} className="mx-auto mb-3 opacity-30" />
-            No recent tasks
-          </div>
+          <EmptyState icon={Activity} title="No recent tasks" />
         )}
       </div>
     </div>

@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Server, Monitor, HardDrive, Shield, Activity, AlertTriangle, Circle, Workflow, Bell } from 'lucide-react'
+import { Server, Monitor, HardDrive, Activity, AlertTriangle, Circle } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import { useVmStore } from '../stores/vmStore'
 import { useUiStore } from '../stores/uiStore'
@@ -22,7 +22,7 @@ export default function ClusterDashboard() {
     alarms, fetchAlarms,
     drsRecommendations, fetchDrsRecommendations,
   } = useClusterStore()
-  const { vms, fetchVms } = useVmStore()
+  const { fetchVms } = useVmStore()
 
   const refresh = () => {
     fetchClusterStats(); fetchHosts(); fetchClusters()
@@ -32,9 +32,11 @@ export default function ClusterDashboard() {
 
   useEffect(() => {
     refresh()
-    const interval = setInterval(refresh, dashboardRefreshSecs * 1000)
+    const interval = setInterval(refresh, Math.max(1, dashboardRefreshSecs) * 1000)
     return () => clearInterval(interval)
-  }, [])
+    // Re-arm the poll when the configured refresh interval changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dashboardRefreshSecs])
 
   const s = clusterStats
   const totalRam = s?.total_ram_mb || 0
@@ -62,20 +64,20 @@ export default function ClusterDashboard() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <MetricCard label="Hosts" value={`${onlineHosts}/${totalHosts} Online`}
           subtitle={`${s?.maintenance_hosts || 0} maintenance, ${s?.offline_hosts || 0} offline`}
-          icon={<Server size={18} />} percent={totalHosts > 0 ? Math.round((onlineHosts / totalHosts) * 100) : 100}
-          color={onlineHosts === totalHosts ? 'accent' : 'warning'} />
+          icon={<Server size={18} />} progress={totalHosts > 0 ? Math.round((onlineHosts / totalHosts) * 100) : 100}
+          progressColor={onlineHosts === totalHosts ? 'bg-vmm-accent' : 'bg-vmm-warning'} />
         <MetricCard label="Virtual Machines" value={`${runningVms} Running`}
           subtitle={`${totalVms} total, ${s?.stopped_vms || 0} stopped`}
-          icon={<Monitor size={18} />} percent={totalVms > 0 ? Math.round((runningVms / totalVms) * 100) : 100}
-          color="accent" />
+          icon={<Monitor size={18} />} progress={totalVms > 0 ? Math.round((runningVms / totalVms) * 100) : 100}
+          progressColor="bg-vmm-accent" />
         <MetricCard label="Memory" value={`${ramPct}% Used`}
           subtitle={`${formatRam(usedRam)} / ${formatRam(totalRam)}`}
-          icon={<Activity size={18} />} percent={ramPct}
-          color={ramPct > 90 ? 'danger' : ramPct > 70 ? 'warning' : 'accent'} />
+          icon={<Activity size={18} />} progress={ramPct}
+          progressColor={ramPct > 90 ? 'bg-vmm-danger' : ramPct > 70 ? 'bg-vmm-warning' : 'bg-vmm-accent'} />
         <MetricCard label="Storage" value={`${diskPct}% Used`}
           subtitle={`${formatBytes(usedDisk)} / ${formatBytes(totalDisk)}`}
-          icon={<HardDrive size={18} />} percent={diskPct}
-          color={diskPct > 90 ? 'danger' : diskPct > 70 ? 'warning' : 'accent'} />
+          icon={<HardDrive size={18} />} progress={diskPct}
+          progressColor={diskPct > 90 ? 'bg-vmm-danger' : diskPct > 70 ? 'bg-vmm-warning' : 'bg-vmm-accent'} />
       </div>
 
       {/* Warnings / Alerts */}
@@ -122,12 +124,12 @@ export default function ClusterDashboard() {
                     className="p-3 flex items-center gap-3 cursor-pointer hover:bg-vmm-surface-hover rounded-lg">
                     <Circle size={6} className={
                       host.status === 'online' ? 'fill-vmm-success text-vmm-success' :
-                      host.status === 'maintenance' ? 'fill-yellow-400 text-yellow-400' :
+                      host.status === 'maintenance' ? 'fill-vmm-warning text-vmm-warning' :
                       'fill-vmm-danger text-vmm-danger'
                     } />
                     <div className="flex-1 min-w-0">
                       <div className="text-sm font-medium text-vmm-text">{host.hostname}</div>
-                      <div className="text-[10px] text-vmm-text-muted">{host.vm_count} VMs &bull; CPU {host.cpu_usage_pct.toFixed(0)}%</div>
+                      <div className="text-[10px] text-vmm-text-muted">{host.vm_count} VMs &bull; CPU {(host.cpu_usage_pct ?? 0).toFixed(0)}%</div>
                     </div>
                     <div className="w-24">
                       <div className="text-[10px] text-vmm-text-muted text-right mb-0.5">RAM {hostRamPct}%</div>
@@ -155,7 +157,7 @@ export default function ClusterDashboard() {
                   <div className="flex items-start gap-2">
                     <Circle size={5} className={`mt-1.5 flex-shrink-0 ${
                       event.severity === 'critical' || event.severity === 'error' ? 'fill-vmm-danger text-vmm-danger' :
-                      event.severity === 'warning' ? 'fill-yellow-400 text-yellow-400' :
+                      event.severity === 'warning' ? 'fill-vmm-warning text-vmm-warning' :
                       'fill-vmm-accent text-vmm-accent'
                     }`} />
                     <div className="min-w-0">

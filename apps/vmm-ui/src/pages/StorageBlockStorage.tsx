@@ -2,10 +2,14 @@ import { useState, useEffect } from 'react'
 import { Trash2, Plus } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import api from '../api/client'
+import { sanFetch } from '../api/san'
 import type { CoreSanVolume, IscsiAcl, IscsiTarget } from '../api/types'
 import { formatBytes } from '../utils/format'
 import Button from '../components/Button'
 import Card from '../components/Card'
+import Badge from '../components/Badge'
+import type { BadgeTone } from '../components/Badge'
+import PageHeader from '../components/PageHeader'
 import CreateIscsiAclDialog from '../components/coresan/CreateIscsiAclDialog'
 import ConfirmDialog from '../components/ConfirmDialog'
 
@@ -21,7 +25,8 @@ export default function StorageBlockStorage() {
   const [deleteAclId, setDeleteAclId] = useState<string | null>(null)
   const [error, setError] = useState('')
 
-  const sanBase = 'http://localhost:7443'
+  // Match the page protocol so HTTPS deployments don't hit a mixed-content block.
+  const sanBase = `${window.location.protocol}//${window.location.hostname}:7443`
 
   const fetchData = async () => {
     try {
@@ -31,7 +36,7 @@ export default function StorageBlockStorage() {
           const { data } = await api.get<CoreSanVolume[]>('/api/san/volumes')
           vols = Array.isArray(data) ? data : []
         } else {
-          const resp = await fetch(`${sanBase}/api/volumes`)
+          const resp = await sanFetch(`${sanBase}/api/volumes`)
           if (resp.ok) { const d = await resp.json(); vols = Array.isArray(d) ? d : [] }
         }
       } catch {}
@@ -43,7 +48,7 @@ export default function StorageBlockStorage() {
           const { data } = await api.get<IscsiAcl[]>('/api/san/iscsi/acls')
           aclList = Array.isArray(data) ? data : []
         } else {
-          const resp = await fetch(`${sanBase}/api/iscsi/acls`)
+          const resp = await sanFetch(`${sanBase}/api/iscsi/acls`)
           if (resp.ok) { const d = await resp.json(); aclList = Array.isArray(d) ? d : [] }
         }
       } catch {}
@@ -55,7 +60,7 @@ export default function StorageBlockStorage() {
           const { data } = await api.get<IscsiTarget[]>('/api/san/iscsi/targets')
           tgtList = Array.isArray(data) ? data : []
         } else {
-          const resp = await fetch(`${sanBase}/api/iscsi/targets`)
+          const resp = await sanFetch(`${sanBase}/api/iscsi/targets`)
           if (resp.ok) { const d = await resp.json(); tgtList = Array.isArray(d) ? d : [] }
         }
       } catch {}
@@ -73,7 +78,8 @@ export default function StorageBlockStorage() {
       if (isCluster) {
         await api.delete(`/api/san/iscsi/acls/${deleteAclId}`)
       } else {
-        await fetch(`${sanBase}/api/iscsi/acls/${deleteAclId}`, { method: 'DELETE' })
+        const resp = await sanFetch(`${sanBase}/api/iscsi/acls/${deleteAclId}`, { method: 'DELETE' })
+        if (!resp.ok) throw new Error('Failed to delete ACL')
       }
       setDeleteAclId(null)
       fetchData()
@@ -91,12 +97,12 @@ export default function StorageBlockStorage() {
     }
   }
 
-  const aluaColor = (state: string) => {
+  const aluaTone = (state: string): BadgeTone => {
     switch (state) {
-      case 'active_optimized': return 'bg-green-500/10 text-green-400'
-      case 'active_non_optimized': return 'bg-yellow-500/10 text-yellow-400'
-      case 'standby': return 'bg-blue-500/10 text-blue-400'
-      default: return 'bg-red-500/10 text-red-400'
+      case 'active_optimized': return 'success'
+      case 'active_non_optimized': return 'warning'
+      case 'standby': return 'info'
+      default: return 'danger'
     }
   }
 
@@ -108,9 +114,7 @@ export default function StorageBlockStorage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <h1 className="text-xl font-semibold text-vmm-text">Block Storage</h1>
-      </div>
+      <PageHeader title="Block Storage" />
 
       {error && (
         <div className="bg-vmm-danger/10 border border-vmm-danger/30 text-vmm-danger rounded-lg p-3 text-sm">{error}</div>
@@ -120,7 +124,7 @@ export default function StorageBlockStorage() {
         {tabs.map(t => (
           <button key={t.key} onClick={() => setTab(t.key)}
             className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
-              tab === t.key ? 'border-vmm-accent text-vmm-accent' : 'border-transparent text-vmm-muted hover:text-vmm-text'
+              tab === t.key ? 'border-vmm-accent text-vmm-accent' : 'border-transparent text-vmm-text-muted hover:text-vmm-text'
             }`}>
             {t.label}
           </button>
@@ -130,17 +134,17 @@ export default function StorageBlockStorage() {
       {tab === 'volumes' && (
         <Card>
           <div className="p-4">
-            <p className="text-sm text-vmm-muted mb-4">
+            <p className="text-sm text-vmm-text-muted mb-4">
               Volumes with iSCSI access protocol enabled. Manage volumes in the CoreSAN page.
             </p>
             {volumes.length === 0 ? (
-              <p className="text-vmm-muted text-sm py-8 text-center">
+              <p className="text-vmm-text-muted text-sm py-8 text-center">
                 No iSCSI-enabled volumes. Create a volume with iSCSI protocol in CoreSAN, or enable iSCSI on an existing volume.
               </p>
             ) : (
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="text-left text-vmm-muted border-b border-vmm-border">
+                  <tr className="text-left text-vmm-text-muted border-b border-vmm-border">
                     <th className="pb-2 font-medium">Name</th>
                     <th className="pb-2 font-medium">Status</th>
                     <th className="pb-2 font-medium">Size</th>
@@ -154,28 +158,27 @@ export default function StorageBlockStorage() {
                   {volumes.map(v => {
                     const target = targets.find(t => t.volume_id === v.id)
                     return (
-                      <tr key={v.id} className="border-b border-vmm-border/50 hover:bg-vmm-hover">
+                      <tr key={v.id} className="border-b border-vmm-border/50 hover:bg-vmm-surface-hover">
                         <td className="py-2 font-medium text-vmm-text">{v.name}</td>
                         <td className="py-2">
-                          <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${
-                            v.status === 'online' ? 'bg-green-500/10 text-green-400' :
-                            v.status === 'degraded' ? 'bg-yellow-500/10 text-yellow-400' :
-                            'bg-red-500/10 text-red-400'
-                          }`}>{v.status}</span>
+                          <Badge size="sm" tone={
+                            v.status === 'online' ? 'success' :
+                            v.status === 'degraded' ? 'warning' : 'danger'
+                          }>{v.status}</Badge>
                         </td>
-                        <td className="py-2 text-vmm-muted">{formatBytes(v.max_size_bytes)}</td>
-                        <td className="py-2 text-vmm-muted">{formatBytes(v.total_bytes)}</td>
+                        <td className="py-2 text-vmm-text-muted">{formatBytes(v.max_size_bytes)}</td>
+                        <td className="py-2 text-vmm-text-muted">{formatBytes(v.total_bytes)}</td>
                         <td className="py-2">
                           {v.access_protocols?.map(p => (
                             <span key={p} className="px-1.5 py-0.5 rounded text-xs bg-vmm-accent/10 text-vmm-accent mr-1">{p}</span>
                           ))}
                         </td>
-                        <td className="py-2 text-vmm-muted">{v.ftt}</td>
+                        <td className="py-2 text-vmm-text-muted">{v.ftt}</td>
                         <td className="py-2">
                           {target && (
-                            <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${aluaColor(target.alua_state)}`}>
+                            <Badge size="sm" tone={aluaTone(target.alua_state)}>
                               {aluaLabel(target.alua_state)}
-                            </span>
+                            </Badge>
                           )}
                         </td>
                       </tr>
@@ -192,19 +195,19 @@ export default function StorageBlockStorage() {
         <Card>
           <div className="p-4">
             <div className="flex items-center justify-between mb-4">
-              <p className="text-sm text-vmm-muted">iSCSI initiator access control per volume.</p>
+              <p className="text-sm text-vmm-text-muted">iSCSI initiator access control per volume.</p>
               <Button size="sm" onClick={() => setShowCreateAcl(true)}>
                 <Plus size={14} className="mr-1" /> Add Initiator
               </Button>
             </div>
             {acls.length === 0 ? (
-              <p className="text-vmm-muted text-sm py-8 text-center">
+              <p className="text-vmm-text-muted text-sm py-8 text-center">
                 No ACLs configured. Add an initiator IQN to allow iSCSI access to a volume.
               </p>
             ) : (
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="text-left text-vmm-muted border-b border-vmm-border">
+                  <tr className="text-left text-vmm-text-muted border-b border-vmm-border">
                     <th className="pb-2 font-medium">Volume</th>
                     <th className="pb-2 font-medium">Initiator IQN</th>
                     <th className="pb-2 font-medium">Comment</th>
@@ -214,14 +217,14 @@ export default function StorageBlockStorage() {
                 </thead>
                 <tbody>
                   {acls.map(a => (
-                    <tr key={a.id} className="border-b border-vmm-border/50 hover:bg-vmm-hover">
+                    <tr key={a.id} className="border-b border-vmm-border/50 hover:bg-vmm-surface-hover">
                       <td className="py-2 font-medium text-vmm-text">{a.volume_name}</td>
                       <td className="py-2 font-mono text-xs text-vmm-text">{a.initiator_iqn}</td>
-                      <td className="py-2 text-vmm-muted">{a.comment || '\u2014'}</td>
-                      <td className="py-2 text-vmm-muted text-xs">{a.created_at}</td>
+                      <td className="py-2 text-vmm-text-muted">{a.comment || '\u2014'}</td>
+                      <td className="py-2 text-vmm-text-muted text-xs">{a.created_at}</td>
                       <td className="py-2">
                         <button onClick={() => setDeleteAclId(a.id)}
-                          className="p-1 rounded hover:bg-vmm-danger/10 text-vmm-muted hover:text-vmm-danger">
+                          className="p-1 rounded hover:bg-vmm-danger/10 text-vmm-text-muted hover:text-vmm-danger">
                           <Trash2 size={14} />
                         </button>
                       </td>
@@ -237,19 +240,19 @@ export default function StorageBlockStorage() {
       {tab === 'connect' && (
         <Card>
           <div className="p-4 space-y-4">
-            <p className="text-sm text-vmm-muted">
+            <p className="text-sm text-vmm-text-muted">
               Use standard iSCSI initiators to connect to block storage volumes.
             </p>
             <div className="space-y-3">
               <div>
                 <h3 className="text-sm font-medium text-vmm-text mb-1">Target Portal</h3>
-                <code className="block bg-vmm-surface-2 rounded px-3 py-2 text-sm font-mono text-vmm-text">
+                <code className="block bg-vmm-bg-alt rounded px-3 py-2 text-sm font-mono text-vmm-text">
                   &lt;host&gt;:3260
                 </code>
               </div>
               <div>
                 <h3 className="text-sm font-medium text-vmm-text mb-1">Linux Initiator (iscsiadm)</h3>
-                <pre className="bg-vmm-surface-2 rounded px-3 py-2 text-sm font-mono text-vmm-text whitespace-pre overflow-x-auto">{`# Discovery
+                <pre className="bg-vmm-bg-alt rounded px-3 py-2 text-sm font-mono text-vmm-text whitespace-pre overflow-x-auto">{`# Discovery
 iscsiadm -m discovery -t sendtargets -p <host>:3260
 
 # Login to a target
@@ -260,7 +263,7 @@ lsblk | grep sd`}</pre>
               </div>
               <div>
                 <h3 className="text-sm font-medium text-vmm-text mb-1">Multipath Setup</h3>
-                <pre className="bg-vmm-surface-2 rounded px-3 py-2 text-sm font-mono text-vmm-text whitespace-pre overflow-x-auto">{`apt install multipath-tools
+                <pre className="bg-vmm-bg-alt rounded px-3 py-2 text-sm font-mono text-vmm-text whitespace-pre overflow-x-auto">{`apt install multipath-tools
 cat >> /etc/multipath.conf <<EOF
 devices {
     device {

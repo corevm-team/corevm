@@ -128,14 +128,16 @@ async fn main() {
     tracing::info!("Node ID: {}", node_id);
     tracing::info!("Hostname: {}", hostname);
 
-    // ── Auto-generate peer secret if empty ──────────────────────────
-    let _peer_secret = if config.peer.secret.is_empty() {
-        let s = uuid::Uuid::new_v4().to_string();
-        tracing::info!("Generated peer secret (single-node mode, no auth required)");
-        s
+    // ── Report API authentication status ────────────────────────────
+    // Auth is config-driven: a non-empty [peer].secret (shared service/peer secret)
+    // and/or [auth].jwt_secret (to validate web-UI user JWTs) turns it on. When both
+    // are empty the API is open (backward-compatible single-node behaviour).
+    if config.peer.secret.is_empty() && config.auth.jwt_secret.is_empty() {
+        tracing::warn!("CoreSAN API authentication DISABLED — no [peer].secret or [auth].jwt_secret configured; all endpoints are open");
     } else {
-        config.peer.secret.clone()
-    };
+        tracing::info!("CoreSAN API authentication enabled (shared-secret{})",
+            if config.auth.jwt_secret.is_empty() { "" } else { " + UI JWT" });
+    }
 
     // ── Load existing peers into memory ─────────────────────────────
     let peers: DashMap<String, PeerConnection> = DashMap::new();
@@ -308,7 +310,10 @@ async fn main() {
     tracing::info!("Dedup engine started ({}s interval)", state.config.dedup.interval_secs);
 
     // ── Build router ────────────────────────────────────────────────
+    // Auth middleware is innermost (runs just before handlers); CORS is outer so
+    // browser preflight (OPTIONS) is answered before auth runs.
     let app = api::router()
+        .layer(axum::middleware::from_fn_with_state(state.clone(), auth::require_san_auth))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());

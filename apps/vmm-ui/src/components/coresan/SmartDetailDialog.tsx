@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { SmartDetail } from '../../api/types'
 import { useClusterStore } from '../../stores/clusterStore'
 import Dialog from '../Dialog'
+import Loading from '../Loading'
 
 interface Props {
   open: boolean
@@ -30,15 +31,17 @@ export default function SmartDetailDialog({ open, onClose, deviceName, hostId, h
         ? `${sanAddress}/api/disks/${deviceName}/smart`
         : `${window.location.protocol}//${window.location.hostname}:7443/api/disks/${deviceName}/smart`
 
-    const headers: HeadersInit = isCluster
-      ? { Authorization: `Bearer ${localStorage.getItem('vmm_token') || ''}` }
-      : {}
+    // Always send the user's JWT: vmm-san enforces auth on direct :7443 calls too.
+    const headers: HeadersInit = { Authorization: `Bearer ${localStorage.getItem('vmm_token') || ''}` }
 
     fetch(url, { headers })
-      .then(r => r.json())
+      .then(async r => {
+        if (!r.ok) throw new Error(`Failed to load SMART data (${r.status})`)
+        return r.json()
+      })
       .then(d => { setData(d); setLoading(false) })
       .catch(e => { setError(e.message); setLoading(false) })
-  }, [open, deviceName, hostId])
+  }, [open, deviceName, hostId, isCluster, sanAddress])
 
   const formatHours = (h: number | null) => {
     if (h == null) return 'N/A'
@@ -52,7 +55,7 @@ export default function SmartDetailDialog({ open, onClose, deviceName, hostId, h
 
   return (
     <Dialog open={open} title={`S.M.A.R.T. Details: /dev/${deviceName}`} onClose={onClose}>
-      {loading && <div className="py-8 text-center text-vmm-text-muted">Loading SMART data...</div>}
+      {loading && <Loading label="Loading SMART data…" />}
       {error && <div className="py-4 text-vmm-danger text-sm">{error}</div>}
       {data && !loading && (
         <div className="space-y-4">

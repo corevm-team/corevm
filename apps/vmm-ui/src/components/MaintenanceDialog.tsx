@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Wrench, ArrowRightLeft, Power, AlertTriangle, Server, Monitor } from 'lucide-react'
 import { useVmStore } from '../stores/vmStore'
 import Dialog from './Dialog'
 import Button from './Button'
-import type { Host, VmSummary } from '../api/types'
+import type { Host } from '../api/types'
 
 interface Props {
   open: boolean
@@ -35,8 +35,8 @@ export default function MaintenanceDialog({ open, onClose, host, onConfirm }: Pr
         </div>
 
         {/* VM impact summary */}
-        <div className="bg-yellow-500/10 border border-yellow-500/30 rounded-lg p-4">
-          <div className="flex items-center gap-2 text-yellow-400 text-sm font-semibold mb-2">
+        <div className="bg-vmm-warning/10 border border-vmm-warning/30 rounded-lg p-4">
+          <div className="flex items-center gap-2 text-vmm-warning text-sm font-semibold mb-2">
             <AlertTriangle size={14} />
             {runningVms.length > 0
               ? `${runningVms.length} running VM${runningVms.length > 1 ? 's' : ''} will be affected`

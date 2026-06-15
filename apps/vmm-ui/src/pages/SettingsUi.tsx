@@ -2,6 +2,8 @@
 import { Moon, Sun, Monitor } from 'lucide-react'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
+import TextInput from '../components/TextInput'
+import FormField from '../components/FormField'
 import { useUiStore } from '../stores/uiStore'
 
 export default function SettingsUi() {
@@ -64,25 +66,22 @@ export default function SettingsUi() {
       {/* Branding */}
       <Card>
         <SectionLabel className="mb-4">Branding</SectionLabel>
-        <div>
-          <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Product Name</label>
-          <input value={brandName} onChange={(e) => setBrandName(e.target.value)}
-            className="w-full max-w-xs bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none"
-            placeholder="CoreVM" />
-          <p className="text-xs text-vmm-text-muted mt-1">Shown in the sidebar header</p>
-        </div>
+        <FormField label="Product Name">
+          <TextInput value={brandName} onChange={(e) => setBrandName(e.target.value)}
+            className="max-w-xs" placeholder="CoreVM" />
+        </FormField>
+        <p className="text-xs text-vmm-text-muted mt-1">Shown in the sidebar header</p>
       </Card>
 
       {/* Dashboard */}
       <Card>
         <SectionLabel className="mb-4">Dashboard</SectionLabel>
-        <div>
-          <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Auto-Refresh Interval (seconds)</label>
-          <input type="number" min={1} max={300} value={dashboardRefreshSecs}
+        <FormField label="Auto-Refresh Interval (seconds)">
+          <TextInput type="number" min={1} max={300} value={dashboardRefreshSecs}
             onChange={(e) => setDashboardRefreshSecs(Math.max(1, parseInt(e.target.value) || 10))}
-            className="w-full max-w-xs bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none" />
-          <p className="text-xs text-vmm-text-muted mt-1">How often the dashboard polls for updates</p>
-        </div>
+            className="max-w-xs" />
+        </FormField>
+        <p className="text-xs text-vmm-text-muted mt-1">How often the dashboard polls for updates</p>
       </Card>
     </div>
   )

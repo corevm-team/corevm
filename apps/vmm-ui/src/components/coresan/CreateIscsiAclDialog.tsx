@@ -1,11 +1,13 @@
 import { useState } from 'react'
 import type { CoreSanVolume } from '../../api/types'
 import api from '../../api/client'
+import { sanFetch } from '../../api/san'
 import Dialog from '../Dialog'
 import FormField from '../FormField'
 import TextInput from '../TextInput'
 import Select from '../Select'
 import Button from '../Button'
+import { errorMessage } from '../../utils/errors'
 
 interface Props {
   open: boolean
@@ -36,7 +38,7 @@ export default function CreateIscsiAclDialog({ open, onClose, onCreated, isClust
       if (isCluster) {
         await api.post('/api/san/iscsi/acls', body)
       } else {
-        const resp = await fetch(`${sanBase}/api/iscsi/acls`, {
+        const resp = await sanFetch(`${sanBase}/api/iscsi/acls`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         })
@@ -47,7 +49,7 @@ export default function CreateIscsiAclDialog({ open, onClose, onCreated, isClust
       setComment('')
       onCreated()
     } catch (e: any) {
-      setError(e.message || 'Failed to create ACL')
+      setError(errorMessage(e, 'Failed to create ACL'))
     } finally {
       setLoading(false)
     }
@@ -69,7 +71,7 @@ export default function CreateIscsiAclDialog({ open, onClose, onCreated, isClust
         <FormField label="Initiator IQN">
           <TextInput value={iqn} onChange={e => setIqn(e.target.value)}
             placeholder="iqn.2024-01.com.example:initiator01" />
-          <p className="text-[10px] text-vmm-muted mt-1">
+          <p className="text-[10px] text-vmm-text-muted mt-1">
             Find your initiator IQN: <code>cat /etc/iscsi/initiatorname.iscsi</code>
           </p>
         </FormField>

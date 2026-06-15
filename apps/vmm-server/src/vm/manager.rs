@@ -25,7 +25,10 @@ pub struct RunningVm {
 }
 
 /// Start a VM from config. Returns RunningVm on success.
-pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<RunningVm, String> {
+///
+/// `san_secret` is the shared secret used to authenticate to the local CoreSAN API
+/// when resolving SAN volume names; empty means no Authorization header is sent.
+pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf], san_secret: &str) -> Result<RunningVm, String> {
     // Validate disk and ISO paths before allocating VM resources.
     // CoreSAN paths (/vmm/san/) are served via UDS, not the filesystem — skip exists() check.
     for (i, path) in config.disk_images.iter().enumerate() {
@@ -195,7 +198,7 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
             let iso_via_uds = if parts.len() == 2 {
                 let volume_name = parts[0];
                 let rel_path = parts[1];
-                resolve_san_volume_id(volume_name).and_then(|vid| {
+                resolve_san_volume_id(volume_name, san_secret).and_then(|vid| {
                     libcorevm::san_disk::SanDiskConnection::open(&vid, rel_path).ok()
                 })
             } else { None };
@@ -232,7 +235,7 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
                         let volume_name = parts[0];
                         let rel_path = parts[1];
                         // Resolve volume_id from volume_name via SAN API
-                        let volume_id = resolve_san_volume_id(volume_name);
+                        let volume_id = resolve_san_volume_id(volume_name, san_secret);
                         if let Some(vid) = volume_id {
                             match libcorevm::san_disk::SanDiskConnection::open(&vid, rel_path) {
                                 Ok(conn) => {
@@ -318,13 +321,24 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
 }
 
 /// Resolve a SAN volume name to its UUID by querying the local vmm-san daemon.
-fn resolve_san_volume_id(volume_name: &str) -> Option<String> {
+///
+/// `san_secret` is the CoreSAN shared secret; when non-empty an
+/// `Authorization: Bearer <secret>` header is added to the request.
+fn resolve_san_volume_id(volume_name: &str, san_secret: &str) -> Option<String> {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
     let mut stream = TcpStream::connect("127.0.0.1:7443").ok()?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).ok();
-    let req = "GET /api/volumes HTTP/1.0\r\nHost: 127.0.0.1:7443\r\n\r\n";
+    let auth_header = if san_secret.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {}\r\n", san_secret)
+    };
+    let req = format!(
+        "GET /api/volumes HTTP/1.0\r\nHost: 127.0.0.1:7443\r\n{}\r\n",
+        auth_header
+    );
     stream.write_all(req.as_bytes()).ok()?;
 
     let mut buf = Vec::new();

@@ -1,11 +1,13 @@
 import { useState } from 'react'
-import { Outlet } from 'react-router-dom'
+import { Outlet, useLocation } from 'react-router-dom'
 import Sidebar from './Sidebar'
 import Header from './Header'
 import StatusBar from './StatusBar'
+import ErrorBoundary from './ErrorBoundary'
 
 export default function Layout() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const location = useLocation()
 
   return (
     <div className="h-screen flex flex-col bg-vmm-bg">
@@ -27,7 +29,11 @@ export default function Layout() {
         )}
 
         <main className="flex-1 overflow-y-auto p-3 sm:p-4 lg:p-6">
-          <Outlet />
+          {/* Per-route boundary: a page crash shows a recoverable fallback
+              inside the shell and resets automatically on navigation. */}
+          <ErrorBoundary key={location.pathname}>
+            <Outlet />
+          </ErrorBoundary>
         </main>
       </div>
       <StatusBar />

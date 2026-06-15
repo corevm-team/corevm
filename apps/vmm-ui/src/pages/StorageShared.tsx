@@ -8,10 +8,15 @@ import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
 import Button from '../components/Button'
+import Badge from '../components/Badge'
+import PageHeader from '../components/PageHeader'
+import EmptyState from '../components/EmptyState'
 import StoragePoolRow from '../components/StoragePoolRow'
 import AddPoolDialog from '../components/AddPoolDialog'
 import ConfirmDialog from '../components/ConfirmDialog'
 import { formatBytes } from '../utils/format'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 export default function StorageShared() {
   const navigate = useNavigate()
@@ -23,13 +28,17 @@ export default function StorageShared() {
   const [deletePool, setDeletePool] = useState<StoragePool | null>(null)
 
   const refresh = () => {
-    api.get<StoragePool[]>('/api/storage/pools').then(({ data }) =>
-      setPools(data.filter(p => p.shared))
-    )
+    api.get<StoragePool[]>('/api/storage/pools')
+      .then(({ data }) => setPools(data.filter(p => p.shared)))
+      .catch(() => setPools([]))
     // Fetch CoreSAN status
     const sanUrl = isCluster ? '/api/san/status' : `${window.location.protocol}//${window.location.hostname}:7443/api/status`
-    const sanHeaders: HeadersInit = isCluster ? { Authorization: `Bearer ${localStorage.getItem('vmm_token') || ''}` } : {}
-    fetch(sanUrl, { headers: sanHeaders }).then(r => r.json()).then(d => {
+    // Always send the user's JWT: vmm-san enforces auth on direct :7443 calls too.
+    const sanHeaders: HeadersInit = { Authorization: `Bearer ${localStorage.getItem('vmm_token') || ''}` }
+    fetch(sanUrl, { headers: sanHeaders }).then(r => {
+      if (!r.ok) throw new Error('Failed to load CoreSAN status')
+      return r.json()
+    }).then(d => {
       const status = Array.isArray(d) ? d[0] : d
       setSanStatus(status?.running ? status : null)
     }).catch(() => setSanStatus(null))
@@ -42,8 +51,8 @@ export default function StorageShared() {
       await api.delete(`/api/storage/pools/${deletePool.id}`)
       setDeletePool(null)
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to delete pool')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
@@ -57,17 +66,15 @@ export default function StorageShared() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-start justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-vmm-text">Shared Storage</h1>
-          <p className="text-sm text-vmm-text-muted mt-1">
-            Shared storage accessible across cluster nodes — NFS, GlusterFS, Ceph, and CoreSAN
-          </p>
-        </div>
-        <Button variant="primary" icon={<Plus size={14} />} onClick={() => setAddOpen(true)}>
-          Add Shared Pool
-        </Button>
-      </div>
+      <PageHeader
+        title="Shared Storage"
+        subtitle="Shared storage accessible across cluster nodes — NFS, GlusterFS, Ceph, and CoreSAN"
+        actions={
+          <Button variant="primary" icon={<Plus size={14} />} onClick={() => setAddOpen(true)}>
+            Add Shared Pool
+          </Button>
+        }
+      />
 
       {/* Shared summary */}
       {(pools.length > 0 || sanStatus) && (
@@ -96,9 +103,7 @@ export default function StorageShared() {
             </div>
             <div className="flex flex-wrap gap-2 mt-2">
               {['NFS', 'GlusterFS', 'Ceph RBD', 'iSCSI', 'CoreSAN'].map((proto) => (
-                <span key={proto} className="px-2 py-1 text-[10px] font-bold tracking-wider rounded bg-vmm-accent/10 text-vmm-accent border border-vmm-accent/20">
-                  {proto}
-                </span>
+                <Badge key={proto} tone="accent" size="sm" className="tracking-wider">{proto}</Badge>
               ))}
             </div>
           </Card>
@@ -108,19 +113,16 @@ export default function StorageShared() {
       {/* Pool list */}
       {pools.length === 0 && !sanStatus ? (
         <Card>
-          <div className="flex flex-col items-center justify-center py-12 text-center">
-            <div className="w-16 h-16 rounded-2xl bg-vmm-bg-alt flex items-center justify-center mb-4">
-              <Share2 size={28} className="text-vmm-text-muted" />
-            </div>
-            <h3 className="text-lg font-semibold text-vmm-text mb-2">No Shared Storage</h3>
-            <p className="text-sm text-vmm-text-muted max-w-md mb-4">
-              Connect NFS exports, GlusterFS volumes, or Ceph pools to enable live migration
-              and high availability across cluster nodes.
-            </p>
-            <Button variant="primary" icon={<Plus size={14} />} onClick={() => setAddOpen(true)}>
-              Add Shared Pool
-            </Button>
-          </div>
+          <EmptyState
+            icon={Share2}
+            title="No Shared Storage"
+            description="Connect NFS exports, GlusterFS volumes, or Ceph pools to enable live migration and high availability across cluster nodes."
+            action={
+              <Button variant="primary" icon={<Plus size={14} />} onClick={() => setAddOpen(true)}>
+                Add Shared Pool
+              </Button>
+            }
+          />
         </Card>
       ) : (
         <div className="space-y-3">
@@ -142,13 +144,11 @@ export default function StorageShared() {
             <div className="flex items-center gap-2">
               <Boxes size={18} className="text-vmm-accent" />
               <h2 className="text-lg font-bold text-vmm-text">CoreSAN Volumes</h2>
-              <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border tracking-wider uppercase ${
-                sanStatus.quorum_status === 'active' || sanStatus.quorum_status === 'solo'
-                  ? 'bg-vmm-success/20 text-vmm-success border-vmm-success/30'
-                  : sanStatus.quorum_status === 'degraded'
-                  ? 'bg-vmm-warning/20 text-vmm-warning border-vmm-warning/30'
-                  : 'bg-vmm-danger/20 text-vmm-danger border-vmm-danger/30'
-              }`}>{sanStatus.quorum_status}</span>
+              <Badge size="sm" className="uppercase tracking-wider" tone={
+                sanStatus.quorum_status === 'active' || sanStatus.quorum_status === 'solo' ? 'success'
+                  : sanStatus.quorum_status === 'degraded' ? 'warning'
+                  : 'danger'
+              }>{sanStatus.quorum_status}</Badge>
             </div>
             <button onClick={() => navigate('/storage/coresan')}
               className="text-xs font-medium text-vmm-accent hover:text-vmm-accent-hover transition-colors cursor-pointer">
@@ -169,13 +169,11 @@ export default function StorageShared() {
                       <div>
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-medium text-vmm-text">{vol.volume_name}</span>
-                          <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border tracking-wider uppercase ${
-                            vol.status === 'online' ? 'bg-vmm-success/20 text-vmm-success border-vmm-success/30' :
-                            'bg-vmm-warning/20 text-vmm-warning border-vmm-warning/30'
-                          }`}>{vol.status}</span>
-                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold border tracking-wider uppercase bg-vmm-surface text-vmm-text-muted border-vmm-border">
+                          <Badge size="sm" className="uppercase tracking-wider"
+                            tone={vol.status === 'online' ? 'success' : 'warning'}>{vol.status}</Badge>
+                          <Badge size="sm" tone="neutral" className="uppercase tracking-wider">
                             FTT={vol.ftt} &middot; {vol.local_raid}
-                          </span>
+                          </Badge>
                         </div>
                         <div className="text-xs text-vmm-text-muted mt-0.5">
                           {formatBytes(used)} / {formatBytes(vol.total_bytes)} ({pct}%)

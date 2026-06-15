@@ -54,6 +54,15 @@ pub fn write_vmm_server_config_full(
 
     let jwt_secret = generate_jwt_secret();
 
+    // NOTE: We intentionally do NOT generate or write a per-node CoreSAN secret here.
+    // The CoreSAN shared secret ([peer].secret / [san].secret) must be ONE value shared
+    // cluster-wide; auto-generating a random per-node value would break the peer mesh.
+    // Cluster-wide secret distribution is out of scope for the installer. The default
+    // vmm-san.toml (baked in by the ISO build) ships with empty secrets = open/back-compat.
+    // The installer does not write vmm-san.toml, so there is nothing to seed here; if that
+    // ever changes, mirror vmm-server's jwt_secret into vmm-san.toml's [auth].jwt_secret so
+    // standalone web-UI JWT validation works without touching shared-secret distribution.
+
     let config = format!(
         "# CoreVM Server Configuration\n\n\
          [server]\n\

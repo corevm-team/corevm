@@ -1,11 +1,21 @@
 import { useEffect, useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
-import { Network, ArrowLeft, Wifi, Globe, Server, HardDrive, Plus, Trash2, Disc, Save } from 'lucide-react'
+import { Network, ArrowLeft, Wifi, Globe, Server, Plus, Trash2, Disc } from 'lucide-react'
 import api from '../api/client'
 import Card from '../components/Card'
+import Button from '../components/Button'
+import TextInput from '../components/TextInput'
+import Select from '../components/Select'
+import FormField from '../components/FormField'
+import Dialog from '../components/Dialog'
+import ConfirmDialog from '../components/ConfirmDialog'
+import Badge from '../components/Badge'
+import Loading from '../components/Loading'
 import SectionLabel from '../components/SectionLabel'
 import TabBar from '../components/TabBar'
 import Toggle from '../components/Toggle'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 import { formatBytes } from '../utils/format'
 
 interface VirtualNetwork {
@@ -53,6 +63,11 @@ export default function SdnNetworkDetail() {
   const [isos, setIsos] = useState<Iso[]>([])
   const [showAddPxe, setShowAddPxe] = useState(false)
   const [pxeForm, setPxeForm] = useState({ name: '', iso_path: '', boot_args: '' })
+  const [showAddReservation, setShowAddReservation] = useState(false)
+  const [reservationForm, setReservationForm] = useState({ mac_address: '', ip_address: '', hostname: '' })
+  const [showAddDns, setShowAddDns] = useState(false)
+  const [dnsForm, setDnsForm] = useState({ name: '', value: '', record_type: 'A' })
+  const [confirm, setConfirm] = useState<null | { title: string; message: string; run: () => Promise<void> }>(null)
 
   const fetchData = () => {
     if (!id) return
@@ -68,11 +83,62 @@ export default function SdnNetworkDetail() {
   useEffect(() => { fetchData() }, [id])
 
   const updateField = async (updates: Record<string, any>) => {
-    await api.put(`/api/networks/${id}`, updates)
-    fetchData()
+    try {
+      await api.put(`/api/networks/${id}`, updates)
+      fetchData()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
   }
 
-  if (!net) return <div className="text-vmm-text-muted py-8 text-center">Loading...</div>
+  const handleAddReservation = async () => {
+    try {
+      await api.post(`/api/networks/${id}/reservations`, {
+        mac_address: reservationForm.mac_address,
+        ip_address: reservationForm.ip_address,
+        hostname: reservationForm.hostname || undefined,
+      })
+      setShowAddReservation(false)
+      setReservationForm({ mac_address: '', ip_address: '', hostname: '' })
+      fetchData()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
+
+  const handleAddDnsRecord = async () => {
+    try {
+      await api.post(`/api/networks/${id}/dns-records`, {
+        record_type: dnsForm.record_type,
+        name: dnsForm.name,
+        value: dnsForm.value,
+        ttl: 3600,
+      })
+      setShowAddDns(false)
+      setDnsForm({ name: '', value: '', record_type: 'A' })
+      fetchData()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
+
+  const runConfirmed = async () => {
+    if (!confirm) return
+    const action = confirm.run
+    setConfirm(null)
+    try {
+      await action()
+      fetchData()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
+
+  if (!net) return <Loading />
+
+  const sourceBadge = (auto: boolean) => (
+    <Badge tone={auto ? 'accent' : 'neutral'} size="sm">{auto ? 'Auto' : 'Manual'}</Badge>
+  )
 
   return (
     <div className="space-y-5">
@@ -154,35 +220,27 @@ export default function SdnNetworkDetail() {
           <div className="p-5 space-y-5">
             <h3 className="text-sm font-semibold text-vmm-text">Network Configuration</h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs text-vmm-text-muted mb-1">Network Name</label>
-                <input type="text" value={net.name}
+              <FormField label="Network Name">
+                <TextInput type="text" value={net.name}
                   onChange={e => setNet({ ...net, name: e.target.value })}
-                  onBlur={e => updateField({ name: e.target.value })}
-                  className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-              </div>
-              <div>
-                <label className="block text-xs text-vmm-text-muted mb-1">Subnet (CIDR)</label>
-                <input type="text" value={net.subnet}
+                  onBlur={e => updateField({ name: e.target.value })} />
+              </FormField>
+              <FormField label="Subnet (CIDR)">
+                <TextInput type="text" value={net.subnet}
                   onChange={e => setNet({ ...net, subnet: e.target.value })}
-                  onBlur={e => updateField({ subnet: e.target.value })}
-                  className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-              </div>
-              <div>
-                <label className="block text-xs text-vmm-text-muted mb-1">Gateway</label>
-                <input type="text" value={net.gateway}
+                  onBlur={e => updateField({ subnet: e.target.value })} />
+              </FormField>
+              <FormField label="Gateway">
+                <TextInput type="text" value={net.gateway}
                   onChange={e => setNet({ ...net, gateway: e.target.value })}
-                  onBlur={e => updateField({ gateway: e.target.value })}
-                  className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-              </div>
-              <div>
-                <label className="block text-xs text-vmm-text-muted mb-1">VLAN ID (optional)</label>
-                <input type="number" value={net.vlan_id ?? ''}
+                  onBlur={e => updateField({ gateway: e.target.value })} />
+              </FormField>
+              <FormField label="VLAN ID (optional)">
+                <TextInput type="number" value={net.vlan_id ?? ''}
                   onChange={e => setNet({ ...net, vlan_id: e.target.value ? parseInt(e.target.value) : null })}
                   onBlur={e => updateField({ vlan_id: e.target.value ? parseInt(e.target.value) : null })}
-                  placeholder="None"
-                  className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-              </div>
+                  placeholder="None" />
+              </FormField>
             </div>
             <p className="text-xs text-vmm-text-muted">
               Changes are saved automatically when you leave a field.
@@ -200,32 +258,24 @@ export default function SdnNetworkDetail() {
                 enabled={net.dhcp_enabled} onChange={v => updateField({ dhcp_enabled: v })} />
               {net.dhcp_enabled && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-3">
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">Range Start</label>
-                    <input type="text" value={net.dhcp_range_start}
+                  <FormField label="Range Start">
+                    <TextInput type="text" value={net.dhcp_range_start}
                       onBlur={e => updateField({ dhcp_range_start: e.target.value })}
-                      onChange={e => setNet({ ...net, dhcp_range_start: e.target.value })}
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">Range End</label>
-                    <input type="text" value={net.dhcp_range_end}
+                      onChange={e => setNet({ ...net, dhcp_range_start: e.target.value })} />
+                  </FormField>
+                  <FormField label="Range End">
+                    <TextInput type="text" value={net.dhcp_range_end}
                       onBlur={e => updateField({ dhcp_range_end: e.target.value })}
-                      onChange={e => setNet({ ...net, dhcp_range_end: e.target.value })}
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">Lease Time (sec)</label>
-                    <input type="number" value={net.dhcp_lease_secs}
+                      onChange={e => setNet({ ...net, dhcp_range_end: e.target.value })} />
+                  </FormField>
+                  <FormField label="Lease Time (sec)">
+                    <TextInput type="number" value={net.dhcp_lease_secs}
                       onBlur={e => updateField({ dhcp_lease_secs: parseInt(e.target.value) || 3600 })}
-                      onChange={e => setNet({ ...net, dhcp_lease_secs: parseInt(e.target.value) || 3600 })}
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">Gateway</label>
-                    <input type="text" value={net.gateway} disabled
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text-muted text-sm" />
-                  </div>
+                      onChange={e => setNet({ ...net, dhcp_lease_secs: parseInt(e.target.value) || 3600 })} />
+                  </FormField>
+                  <FormField label="Gateway">
+                    <TextInput type="text" value={net.gateway} disabled />
+                  </FormField>
                 </div>
               )}
             </div>
@@ -237,18 +287,7 @@ export default function SdnNetworkDetail() {
               <div>
                 <div className="flex items-center justify-between mb-2">
                   <SectionLabel>Static Reservations (MAC → IP)</SectionLabel>
-                  <button onClick={() => {
-                    const mac = prompt('MAC Address (XX:XX:XX:XX:XX:XX):')
-                    if (!mac) return
-                    const ip = prompt('IP Address:')
-                    if (!ip) return
-                    const hostname = prompt('Hostname (optional):') || undefined
-                    api.post(`/api/networks/${id}/reservations`, { mac_address: mac, ip_address: ip, hostname })
-                      .then(fetchData).catch(e => alert(e.response?.data?.error || 'Failed'))
-                  }}
-                    className="flex items-center gap-1 px-3 py-1.5 bg-vmm-accent/10 text-vmm-accent hover:bg-vmm-accent/20 rounded-lg text-xs font-medium">
-                    <Plus size={12} /> Add Reservation
-                  </button>
+                  <Button size="sm" icon={<Plus size={12} />} onClick={() => setShowAddReservation(true)}>Add Reservation</Button>
                 </div>
                 {leases.filter(l => l.lease_end === '9999-12-31 23:59:59').length > 0 && (
                   <Card padding={false}>
@@ -268,7 +307,11 @@ export default function SdnNetworkDetail() {
                             <td className="px-4 py-2 font-mono text-vmm-accent">{l.ip_address}</td>
                             <td className="px-4 py-2 text-vmm-text">{l.hostname || '—'}</td>
                             <td className="px-4 py-2 text-right">
-                              <button onClick={() => api.delete(`/api/networks/${id}/${l.id}/reservation`).then(fetchData)}
+                              <button onClick={() => setConfirm({
+                                title: 'Delete Reservation',
+                                message: `Delete the static reservation for ${l.mac_address} (${l.ip_address})?`,
+                                run: () => api.delete(`/api/networks/${id}/${l.id}/reservation`),
+                              })}
                                 className="text-vmm-text-muted hover:text-vmm-danger"><Trash2 size={13} /></button>
                             </td>
                           </tr>
@@ -281,7 +324,7 @@ export default function SdnNetworkDetail() {
 
               {/* Dynamic Leases */}
               <div>
-                <SectionLabel>Active Leases ({leases.filter(l => l.lease_end !== '9999-12-31 23:59:59').length})</SectionLabel>
+                <SectionLabel>{`Active Leases (${leases.filter(l => l.lease_end !== '9999-12-31 23:59:59').length})`}</SectionLabel>
                 <Card padding={false}>
                   <table className="w-full text-sm">
                     <thead>
@@ -324,20 +367,16 @@ export default function SdnNetworkDetail() {
                 enabled={net.dns_enabled} onChange={v => updateField({ dns_enabled: v })} />
               {net.dns_enabled && (
                 <div className="grid grid-cols-2 gap-3 mt-3">
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">Domain</label>
-                    <input type="text" value={net.dns_domain} placeholder="vm.local"
+                  <FormField label="Domain">
+                    <TextInput type="text" value={net.dns_domain} placeholder="vm.local"
                       onBlur={e => updateField({ dns_domain: e.target.value })}
-                      onChange={e => setNet({ ...net, dns_domain: e.target.value })}
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">Upstream DNS</label>
-                    <input type="text" value={net.dns_upstream} placeholder="8.8.8.8,8.8.4.4"
+                      onChange={e => setNet({ ...net, dns_domain: e.target.value })} />
+                  </FormField>
+                  <FormField label="Upstream DNS">
+                    <TextInput type="text" value={net.dns_upstream} placeholder="8.8.8.8,8.8.4.4"
                       onBlur={e => updateField({ dns_upstream: e.target.value })}
-                      onChange={e => setNet({ ...net, dns_upstream: e.target.value })}
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                  </div>
+                      onChange={e => setNet({ ...net, dns_upstream: e.target.value })} />
+                  </FormField>
                 </div>
               )}
               {net.dns_enabled && (
@@ -350,19 +389,8 @@ export default function SdnNetworkDetail() {
           {net.dns_enabled && (
             <div>
               <div className="flex items-center justify-between mb-2">
-                <SectionLabel>DNS Records ({dnsRecords.length})</SectionLabel>
-                <button onClick={() => {
-                  const name = prompt('Record Name (e.g. myserver.vm.local):')
-                  if (!name) return
-                  const value = prompt('Value (e.g. 10.0.0.50):')
-                  if (!value) return
-                  const type_ = prompt('Record Type (A, AAAA, CNAME, PTR):', 'A') || 'A'
-                  api.post(`/api/networks/${id}/dns-records`, { record_type: type_, name, value, ttl: 3600 })
-                    .then(fetchData).catch(e => alert(e.response?.data?.error || 'Failed'))
-                }}
-                  className="flex items-center gap-1 px-3 py-1.5 bg-vmm-accent/10 text-vmm-accent hover:bg-vmm-accent/20 rounded-lg text-xs font-medium">
-                  <Plus size={12} /> Add Record
-                </button>
+                <SectionLabel>{`DNS Records (${dnsRecords.length})`}</SectionLabel>
+                <Button size="sm" icon={<Plus size={12} />} onClick={() => setShowAddDns(true)}>Add Record</Button>
               </div>
               <Card padding={false}>
                 <table className="w-full text-sm">
@@ -384,13 +412,15 @@ export default function SdnNetworkDetail() {
                         <td className="px-4 py-2 font-mono text-vmm-text-dim">{r.value}</td>
                         <td className="px-4 py-2 text-vmm-text-muted">{r.ttl}s</td>
                         <td className="px-4 py-2">
-                          <span className={`text-xs px-2 py-0.5 rounded-full ${r.auto_registered ? 'bg-vmm-accent/10 text-vmm-accent' : 'bg-vmm-surface text-vmm-text-muted'}`}>
-                            {r.auto_registered ? 'Auto' : 'Manual'}
-                          </span>
+                          {sourceBadge(r.auto_registered)}
                         </td>
                         <td className="px-4 py-2 text-right">
                           {!r.auto_registered && (
-                            <button onClick={() => api.delete(`/api/networks/${id}/${r.id}/dns-record`).then(fetchData)}
+                            <button onClick={() => setConfirm({
+                              title: 'Delete DNS Record',
+                              message: `Delete the ${r.record_type} record "${r.name}"?`,
+                              run: () => api.delete(`/api/networks/${id}/${r.id}/dns-record`),
+                            })}
                               className="text-vmm-text-muted hover:text-vmm-danger"><Trash2 size={13} /></button>
                           )}
                         </td>
@@ -416,27 +446,21 @@ export default function SdnNetworkDetail() {
                 enabled={net.pxe_enabled} onChange={v => updateField({ pxe_enabled: v })} />
               {net.pxe_enabled && (
                 <div className="grid grid-cols-3 gap-3 mt-3">
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">Boot File</label>
-                    <input type="text" value={net.pxe_boot_file} placeholder="ipxe.efi"
+                  <FormField label="Boot File">
+                    <TextInput type="text" value={net.pxe_boot_file} placeholder="ipxe.efi"
                       onBlur={e => updateField({ pxe_boot_file: e.target.value })}
-                      onChange={e => setNet({ ...net, pxe_boot_file: e.target.value })}
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">TFTP Server IP</label>
-                    <input type="text" value={net.pxe_next_server} placeholder="Cluster IP"
+                      onChange={e => setNet({ ...net, pxe_boot_file: e.target.value })} />
+                  </FormField>
+                  <FormField label="TFTP Server IP">
+                    <TextInput type="text" value={net.pxe_next_server} placeholder="Cluster IP"
                       onBlur={e => updateField({ pxe_next_server: e.target.value })}
-                      onChange={e => setNet({ ...net, pxe_next_server: e.target.value })}
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">TFTP Root</label>
-                    <input type="text" value={net.pxe_tftp_root} placeholder="/vmm/tftp"
+                      onChange={e => setNet({ ...net, pxe_next_server: e.target.value })} />
+                  </FormField>
+                  <FormField label="TFTP Root">
+                    <TextInput type="text" value={net.pxe_tftp_root} placeholder="/vmm/tftp"
                       onBlur={e => updateField({ pxe_tftp_root: e.target.value })}
-                      onChange={e => setNet({ ...net, pxe_tftp_root: e.target.value })}
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                  </div>
+                      onChange={e => setNet({ ...net, pxe_tftp_root: e.target.value })} />
+                  </FormField>
                 </div>
               )}
             </div>
@@ -446,35 +470,36 @@ export default function SdnNetworkDetail() {
             <div>
               <div className="flex items-center justify-between mb-3">
                 <SectionLabel>Boot Menu Entries (ISOs)</SectionLabel>
-                <button onClick={() => setShowAddPxe(true)}
-                  className="flex items-center gap-2 px-3 py-1.5 bg-vmm-accent/10 text-vmm-accent hover:bg-vmm-accent/20 rounded-lg text-xs font-medium">
-                  <Plus size={12} /> Add ISO Entry
-                </button>
+                <Button size="sm" icon={<Plus size={12} />} onClick={() => setShowAddPxe(true)}>Add ISO Entry</Button>
               </div>
 
               {showAddPxe && (
                 <Card>
                   <div className="p-4 space-y-3">
                     <div className="grid grid-cols-3 gap-3">
-                      <input type="text" value={pxeForm.name} onChange={e => setPxeForm({ ...pxeForm, name: e.target.value })}
-                        placeholder="Menu label (e.g. Ubuntu 24.04)" className="px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                      <select value={pxeForm.iso_path} onChange={e => setPxeForm({ ...pxeForm, iso_path: e.target.value })}
-                        className="px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                        <option value="">Select ISO...</option>
-                        {isos.map(iso => <option key={iso.id} value={iso.path}>{iso.name} ({formatBytes(iso.size_bytes)})</option>)}
-                      </select>
-                      <input type="text" value={pxeForm.boot_args} onChange={e => setPxeForm({ ...pxeForm, boot_args: e.target.value })}
-                        placeholder="Boot args (optional)" className="px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
+                      <TextInput type="text" value={pxeForm.name} onChange={e => setPxeForm({ ...pxeForm, name: e.target.value })}
+                        placeholder="Menu label (e.g. Ubuntu 24.04)" />
+                      <Select value={pxeForm.iso_path} onChange={e => setPxeForm({ ...pxeForm, iso_path: e.target.value })}
+                        options={[
+                          { value: '', label: 'Select ISO...' },
+                          ...isos.map(iso => ({ value: iso.path, label: `${iso.name} (${formatBytes(iso.size_bytes)})` })),
+                        ]} />
+                      <TextInput type="text" value={pxeForm.boot_args} onChange={e => setPxeForm({ ...pxeForm, boot_args: e.target.value })}
+                        placeholder="Boot args (optional)" />
                     </div>
                     <div className="flex gap-2 justify-end">
-                      <button type="button" onClick={() => setShowAddPxe(false)} className="px-3 py-1.5 text-sm text-vmm-text-muted">Cancel</button>
-                      <button onClick={async () => {
-                        if (!pxeForm.name || !pxeForm.iso_path) { alert('Name and ISO are required'); return }
-                        await api.post(`/api/networks/${id}/pxe-entries`, pxeForm)
-                        setShowAddPxe(false)
-                        setPxeForm({ name: '', iso_path: '', boot_args: '' })
-                        fetchData()
-                      }} className="px-4 py-1.5 bg-vmm-accent text-white rounded-lg text-sm font-medium">Add Entry</button>
+                      <Button type="button" size="sm" variant="ghost" onClick={() => setShowAddPxe(false)}>Cancel</Button>
+                      <Button size="sm" onClick={async () => {
+                        if (!pxeForm.name || !pxeForm.iso_path) { toast.error('Name and ISO are required'); return }
+                        try {
+                          await api.post(`/api/networks/${id}/pxe-entries`, pxeForm)
+                          setShowAddPxe(false)
+                          setPxeForm({ name: '', iso_path: '', boot_args: '' })
+                          fetchData()
+                        } catch (e) {
+                          toast.error(errorMessage(e))
+                        }
+                      }}>Add Entry</Button>
                     </div>
                   </div>
                 </Card>
@@ -498,7 +523,11 @@ export default function SdnNetworkDetail() {
                           <td className="px-4 py-2 text-vmm-text-dim font-mono text-xs">{e.iso_path}</td>
                           <td className="px-4 py-2 text-vmm-text-muted text-xs">{e.boot_args || '—'}</td>
                           <td className="px-4 py-2 text-right">
-                            <button onClick={() => api.delete(`/api/networks/${id}/${e.id}/pxe-entry`).then(fetchData)}
+                            <button onClick={() => setConfirm({
+                              title: 'Delete Boot Entry',
+                              message: `Delete the PXE boot entry "${e.name}"?`,
+                              run: () => api.delete(`/api/networks/${id}/${e.id}/pxe-entry`),
+                            })}
                               className="text-vmm-text-muted hover:text-vmm-danger"><Trash2 size={13} /></button>
                           </td>
                         </tr>
@@ -519,6 +548,71 @@ export default function SdnNetworkDetail() {
           )}
         </div>
       )}
+
+      {/* Add Static Reservation dialog */}
+      <Dialog open={showAddReservation} onClose={() => setShowAddReservation(false)} title="Add Static Reservation">
+        <div className="space-y-4">
+          <FormField label="MAC Address">
+            <TextInput type="text" value={reservationForm.mac_address}
+              onChange={e => setReservationForm({ ...reservationForm, mac_address: e.target.value })}
+              placeholder="XX:XX:XX:XX:XX:XX" />
+          </FormField>
+          <FormField label="IP Address">
+            <TextInput type="text" value={reservationForm.ip_address}
+              onChange={e => setReservationForm({ ...reservationForm, ip_address: e.target.value })}
+              placeholder="10.0.0.50" />
+          </FormField>
+          <FormField label="Hostname (optional)">
+            <TextInput type="text" value={reservationForm.hostname}
+              onChange={e => setReservationForm({ ...reservationForm, hostname: e.target.value })}
+              placeholder="myserver" />
+          </FormField>
+          <div className="flex gap-2 justify-end pt-2">
+            <Button variant="ghost" onClick={() => setShowAddReservation(false)}>Cancel</Button>
+            <Button onClick={handleAddReservation} disabled={!reservationForm.mac_address || !reservationForm.ip_address}>Add Reservation</Button>
+          </div>
+        </div>
+      </Dialog>
+
+      {/* Add DNS Record dialog */}
+      <Dialog open={showAddDns} onClose={() => setShowAddDns(false)} title="Add DNS Record">
+        <div className="space-y-4">
+          <FormField label="Record Type">
+            <Select value={dnsForm.record_type}
+              onChange={e => setDnsForm({ ...dnsForm, record_type: e.target.value })}
+              options={[
+                { value: 'A', label: 'A' },
+                { value: 'AAAA', label: 'AAAA' },
+                { value: 'CNAME', label: 'CNAME' },
+                { value: 'PTR', label: 'PTR' },
+              ]} />
+          </FormField>
+          <FormField label="Record Name">
+            <TextInput type="text" value={dnsForm.name}
+              onChange={e => setDnsForm({ ...dnsForm, name: e.target.value })}
+              placeholder="myserver.vm.local" />
+          </FormField>
+          <FormField label="Value">
+            <TextInput type="text" value={dnsForm.value}
+              onChange={e => setDnsForm({ ...dnsForm, value: e.target.value })}
+              placeholder="10.0.0.50" />
+          </FormField>
+          <div className="flex gap-2 justify-end pt-2">
+            <Button variant="ghost" onClick={() => setShowAddDns(false)}>Cancel</Button>
+            <Button onClick={handleAddDnsRecord} disabled={!dnsForm.name || !dnsForm.value}>Add Record</Button>
+          </div>
+        </div>
+      </Dialog>
+
+      <ConfirmDialog
+        open={!!confirm}
+        title={confirm?.title || ''}
+        message={confirm?.message || ''}
+        confirmLabel="Delete"
+        danger
+        onConfirm={runConfirmed}
+        onCancel={() => setConfirm(null)}
+      />
     </div>
   )
 }

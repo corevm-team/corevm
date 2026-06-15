@@ -2,7 +2,11 @@ import { useState } from 'react'
 import { NavLink, useLocation } from 'react-router-dom'
 import { useUiStore } from '../stores/uiStore'
 import { useClusterStore } from '../stores/clusterStore'
+import { toast } from '../stores/toastStore'
 import InventoryTree from './InventoryTree'
+import Dialog from './Dialog'
+import TextInput from './TextInput'
+import Button from './Button'
 import { Monitor, HardDrive, Network, Settings, Zap, LifeBuoy, FileText, ChevronDown, Cable, Layers, Globe, Unplug, Database, Share2, Gauge, Disc, Palette, Users, Clock, Server, Shield, LayoutDashboard, List, FolderOpen, Activity, Bell, CheckSquare, Workflow, Boxes, TreePine, LayoutList } from 'lucide-react'
 
 interface NavItem {
@@ -131,6 +135,8 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
   const [expandedSections, setExpandedSections] = useState<Set<string>>(
     () => new Set(navItems.filter(i => i.children && (location.pathname.startsWith(i.to + '/') || location.pathname === i.to)).map(i => i.to))
   )
+  const [upgradeOpen, setUpgradeOpen] = useState(false)
+  const [clusterUrlInput, setClusterUrlInput] = useState('http://localhost:9443')
 
   const toggleSection = (to: string) => {
     setExpandedSections((prev) => {
@@ -142,12 +148,13 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
   }
 
   const handleUpgradeCluster = () => {
-    const clusterUrl = prompt(
-      'Enter the URL of the running vmm-cluster instance:\n\n(e.g. http://localhost:9443)',
-      'http://localhost:9443'
-    )
-    if (!clusterUrl) return
-    window.location.href = clusterUrl
+    const url = clusterUrlInput.trim()
+    if (!/^https?:\/\//.test(url)) {
+      toast.error('Enter a valid URL starting with http:// or https://')
+      return
+    }
+    setUpgradeOpen(false)
+    window.location.href = url
   }
 
   return (
@@ -283,7 +290,7 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
       {!isClusterMode && (
         <div className="px-3 pb-3">
           <button
-            onClick={handleUpgradeCluster}
+            onClick={() => setUpgradeOpen(true)}
             className="w-full flex items-center justify-center gap-2 px-4 py-2.5
               bg-vmm-accent/10 hover:bg-vmm-accent/20 border border-vmm-accent/30
               rounded-lg text-sm font-medium text-vmm-accent transition-colors cursor-pointer"
@@ -293,6 +300,26 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
           </button>
         </div>
       )}
+
+      {/* Upgrade to cluster dialog */}
+      <Dialog open={upgradeOpen} onClose={() => setUpgradeOpen(false)} title="Connect to VMM-Cluster" width="max-w-md">
+        <div className="space-y-4">
+          <p className="text-sm text-vmm-text-muted">
+            Enter the URL of the running vmm-cluster instance. You will be redirected to its management interface.
+          </p>
+          <TextInput
+            value={clusterUrlInput}
+            onChange={(e) => setClusterUrlInput(e.target.value)}
+            placeholder="http://localhost:9443"
+            autoFocus
+            onKeyDown={(e) => { if (e.key === 'Enter') handleUpgradeCluster() }}
+          />
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="ghost" onClick={() => setUpgradeOpen(false)}>Cancel</Button>
+            <Button variant="primary" icon={<Zap size={14} />} onClick={handleUpgradeCluster}>Connect</Button>
+          </div>
+        </div>
+      </Dialog>
 
       {/* Footer links */}
       <div className="border-t border-vmm-border px-4 py-3 space-y-1">

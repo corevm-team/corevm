@@ -1,9 +1,18 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Cable, Network, Server, Monitor, HardDrive, Database, RefreshCw, Settings } from 'lucide-react'
+import { Cable, Network, Server, Monitor, HardDrive, Database, RefreshCw, Settings, AlertTriangle } from 'lucide-react'
 import api from '../api/client'
 import Card from '../components/Card'
 import Dialog from '../components/Dialog'
+import Button from '../components/Button'
+import Badge from '../components/Badge'
+import PageHeader from '../components/PageHeader'
+import Loading from '../components/Loading'
+import TextInput from '../components/TextInput'
+import Select from '../components/Select'
+import FormField from '../components/FormField'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 import type { ViSwitch, ViSwitchUplink, ViSwitchPort, HostNicInfo } from '../api/types'
 
 interface VirtualNetwork {
@@ -29,6 +38,7 @@ export default function NetworkTopology() {
   const [networks, setNetworks] = useState<VirtualNetwork[]>([])
   const [sanNodes, setSanNodes] = useState<SanNodeInfo[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(false)
 
   // IP config dialog
   const [ipDialog, setIpDialog] = useState<{ hostId: string; hostname: string; nic: string; currentIp: string | null } | null>(null)
@@ -36,6 +46,7 @@ export default function NetworkTopology() {
 
   const fetchAll = async () => {
     setLoading(true)
+    setError(false)
     try {
       const [nicsRes, switchesRes, netsRes, hostsRes] = await Promise.all([
         api.get('/api/viswitches/host-nics'),
@@ -67,7 +78,10 @@ export default function NetworkTopology() {
         status: h.status,
       }))
       setSanNodes(sans)
-    } catch {}
+    } catch (e) {
+      setError(true)
+      toast.error(errorMessage(e))
+    }
     setLoading(false)
   }
 
@@ -85,20 +99,22 @@ export default function NetworkTopology() {
     if (u.uplink_type === 'virtual' && u.network_id) connectedNetIds.add(u.network_id)
   }))
 
-  if (loading) return <div className="text-vmm-text-muted py-8 text-center">Loading topology...</div>
+  if (loading) return <Loading label="Loading topology…" />
 
   return (
     <div className="space-y-5">
-      <div className="flex items-start justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-vmm-text">Network Topology</h1>
-          <p className="text-sm text-vmm-text-muted mt-1">Visual overview of physical NICs, virtual switches, networks, VMs, and CoreSAN</p>
+      <PageHeader
+        title="Network Topology"
+        subtitle="Visual overview of physical NICs, virtual switches, networks, VMs, and CoreSAN"
+        actions={<Button variant="ghost" icon={<RefreshCw size={14} />} onClick={fetchAll}>Refresh</Button>}
+      />
+
+      {error && (
+        <div className="flex items-center gap-2.5 bg-vmm-danger/10 border border-vmm-danger/20 rounded-lg px-4 py-3">
+          <AlertTriangle size={16} className="text-vmm-danger flex-shrink-0" />
+          <div className="text-sm text-vmm-text">Failed to load network topology. Try refreshing.</div>
         </div>
-        <button onClick={fetchAll}
-          className="flex items-center gap-2 px-3 py-2 text-vmm-text-muted hover:text-vmm-text text-sm">
-          <RefreshCw size={14} /> Refresh
-        </button>
-      </div>
+      )}
 
       {/* Topology visualization */}
       <Card>
@@ -115,7 +131,7 @@ export default function NetworkTopology() {
                     <span className="text-xs font-medium text-vmm-text">{host.hostname}</span>
                   </div>
                   <div className="space-y-1 ml-5">
-                    {host.nics
+                    {(host.nics ?? [])
                       .filter(n => !['lo'].includes(n.name) && !n.name.startsWith('vs') && !n.name.startsWith('vx') && !n.name.startsWith('bond-') && !n.name.startsWith('sdn'))
                       .map(nic => {
                         const isAssigned = assignedNics.has(nic.name)
@@ -140,17 +156,19 @@ export default function NetworkTopology() {
                                 {nic.speed_mbps ? (nic.speed_mbps >= 1000 ? `${nic.speed_mbps / 1000}G` : `${nic.speed_mbps}M`) : ''}
                               </span>
                               {trafficTypes.map(tt => (
-                                <span key={tt} className={`px-1 py-0 rounded text-[8px] font-medium ${
-                                  tt === 'vm' ? 'bg-blue-500/15 text-blue-400' : 'bg-orange-500/15 text-orange-400'
-                                }`}>{tt.toUpperCase()}</span>
+                                <Badge key={tt} tone={tt === 'vm' ? 'info' : 'warning'} size="sm" className="px-1 py-0 text-[8px]">{tt.toUpperCase()}</Badge>
                               ))}
-                              <button onClick={(e) => {
-                                e.stopPropagation()
-                                setIpDialog({ hostId: host.host_id, hostname: host.hostname, nic: nic.name, currentIp: nic.ipv4 })
-                                setIpForm({ mode: nic.ipv4 ? 'static' : 'dhcp', ip_address: nic.ipv4?.split('/')[0] || '', prefix_len: 24, gateway: '' })
-                              }} className="ml-auto text-vmm-text-muted hover:text-vmm-accent" title="Configure IP">
-                                <Settings size={9} />
-                              </button>
+                              <Button
+                                variant="ghost"
+                                className="ml-auto p-0 bg-transparent hover:bg-transparent text-vmm-text-muted hover:text-vmm-accent"
+                                title="Configure IP"
+                                icon={<Settings size={9} />}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setIpDialog({ hostId: host.host_id, hostname: host.hostname, nic: nic.name, currentIp: nic.ipv4 })
+                                  setIpForm({ mode: nic.ipv4 ? 'static' : 'dhcp', ip_address: nic.ipv4?.split('/')[0] || '', prefix_len: 24, gateway: '' })
+                                }}
+                              />
                             </div>
                             {nic.ipv4 && (
                               <div className="mt-0.5 text-[9px] font-mono text-vmm-accent/80 ml-4">{nic.ipv4}</div>
@@ -218,7 +236,7 @@ export default function NetworkTopology() {
                     <div className="flex gap-1 mt-1">
                       {net.dhcp_enabled && <span className="w-1.5 h-1.5 rounded-full bg-vmm-success" title="DHCP" />}
                       {net.dns_enabled && <span className="w-1.5 h-1.5 rounded-full bg-vmm-accent" title="DNS" />}
-                      {net.pxe_enabled && <span className="w-1.5 h-1.5 rounded-full bg-yellow-400" title="PXE" />}
+                      {net.pxe_enabled && <span className="w-1.5 h-1.5 rounded-full bg-vmm-warning" title="PXE" />}
                     </div>
                   </div>
                 ))}
@@ -256,16 +274,16 @@ export default function NetworkTopology() {
               {/* CoreSAN Nodes */}
               {sanNodes.length > 0 && (
                 <>
-                  <div className="text-[10px] uppercase tracking-wider text-orange-400 font-semibold mb-3 flex items-center gap-1">
+                  <div className="text-[10px] uppercase tracking-wider text-vmm-warning font-semibold mb-3 flex items-center gap-1">
                     <Database size={10} /> CoreSAN
                   </div>
                   <div className="space-y-2">
                     {sanNodes.map(san => (
                       <div key={san.host_id}
-                        className="border border-orange-500/30 rounded px-2.5 py-2 bg-orange-500/5 cursor-pointer hover:border-orange-500/50"
+                        className="border border-vmm-warning/30 rounded px-2.5 py-2 bg-vmm-warning/5 cursor-pointer hover:border-vmm-warning/50"
                         onClick={() => navigate('/storage/coresan')}>
                         <div className="flex items-center gap-2">
-                          <Database size={10} className="text-orange-400" />
+                          <Database size={10} className="text-vmm-warning" />
                           <span className="text-xs font-medium text-vmm-text">{san.hostname}</span>
                           <span className={`w-1.5 h-1.5 rounded-full ${san.status === 'online' ? 'bg-vmm-success' : 'bg-vmm-danger'}`} />
                         </div>
@@ -275,7 +293,7 @@ export default function NetworkTopology() {
                   </div>
                   {/* Peer connections */}
                   {sanNodes.length > 1 && (
-                    <div className="mt-2 text-[9px] text-orange-400/60 italic">
+                    <div className="mt-2 text-[9px] text-vmm-warning/60 italic">
                       {sanNodes.length} nodes — peer mesh active
                     </div>
                   )}
@@ -289,11 +307,11 @@ export default function NetworkTopology() {
       {/* Legend */}
       <div className="flex items-center gap-6 text-[10px] text-vmm-text-muted">
         <div className="flex items-center gap-1.5">
-          <span className="w-3 h-2 rounded bg-blue-500/20 border border-blue-400/30" />
+          <span className="w-3 h-2 rounded bg-vmm-accent/20 border border-vmm-accent/30" />
           VM Traffic
         </div>
         <div className="flex items-center gap-1.5">
-          <span className="w-3 h-2 rounded bg-orange-500/20 border border-orange-400/30" />
+          <span className="w-3 h-2 rounded bg-vmm-warning/20 border border-vmm-warning/30" />
           CoreSAN Storage
         </div>
         <div className="flex items-center gap-1.5">
@@ -305,7 +323,7 @@ export default function NetworkTopology() {
           DNS
         </div>
         <div className="flex items-center gap-1.5">
-          <span className="w-1.5 h-1.5 rounded-full bg-yellow-400" />
+          <span className="w-1.5 h-1.5 rounded-full bg-vmm-warning" />
           PXE
         </div>
       </div>
@@ -320,50 +338,56 @@ export default function NetworkTopology() {
             </div>
           )}
 
-          <div>
-            <label className="block text-xs text-vmm-text-muted mb-1">Mode</label>
-            <select value={ipForm.mode} onChange={e => setIpForm({ ...ipForm, mode: e.target.value })}
-              className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-              <option value="dhcp">DHCP (automatic)</option>
-              <option value="static">Static IP</option>
-            </select>
-          </div>
+          <FormField label="Mode">
+            <Select
+              value={ipForm.mode}
+              onChange={e => setIpForm({ ...ipForm, mode: e.target.value })}
+              options={[
+                { value: 'dhcp', label: 'DHCP (automatic)' },
+                { value: 'static', label: 'Static IP' },
+              ]}
+            />
+          </FormField>
 
           {ipForm.mode === 'static' && (
             <>
               <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-vmm-text-muted mb-1">IP Address</label>
-                  <input type="text" value={ipForm.ip_address}
+                <FormField label="IP Address">
+                  <TextInput
+                    type="text"
+                    value={ipForm.ip_address}
                     onChange={e => setIpForm({ ...ipForm, ip_address: e.target.value })}
                     placeholder="10.0.0.5"
-                    className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                </div>
-                <div>
-                  <label className="block text-xs text-vmm-text-muted mb-1">Prefix Length</label>
-                  <select value={ipForm.prefix_len} onChange={e => setIpForm({ ...ipForm, prefix_len: parseInt(e.target.value) })}
-                    className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                    <option value={8}>/8 (255.0.0.0)</option>
-                    <option value={16}>/16 (255.255.0.0)</option>
-                    <option value={24}>/24 (255.255.255.0)</option>
-                    <option value={25}>/25 (255.255.255.128)</option>
-                    <option value={28}>/28 (255.255.255.240)</option>
-                  </select>
-                </div>
+                  />
+                </FormField>
+                <FormField label="Prefix Length">
+                  <Select
+                    value={String(ipForm.prefix_len)}
+                    onChange={e => setIpForm({ ...ipForm, prefix_len: parseInt(e.target.value) })}
+                    options={[
+                      { value: '8', label: '/8 (255.0.0.0)' },
+                      { value: '16', label: '/16 (255.255.0.0)' },
+                      { value: '24', label: '/24 (255.255.255.0)' },
+                      { value: '25', label: '/25 (255.255.255.128)' },
+                      { value: '28', label: '/28 (255.255.255.240)' },
+                    ]}
+                  />
+                </FormField>
               </div>
-              <div>
-                <label className="block text-xs text-vmm-text-muted mb-1">Gateway (optional)</label>
-                <input type="text" value={ipForm.gateway}
+              <FormField label="Gateway (optional)">
+                <TextInput
+                  type="text"
+                  value={ipForm.gateway}
                   onChange={e => setIpForm({ ...ipForm, gateway: e.target.value })}
                   placeholder="10.0.0.1"
-                  className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-              </div>
+                />
+              </FormField>
             </>
           )}
 
           <div className="flex gap-2 justify-end pt-2">
-            <button onClick={() => setIpDialog(null)} className="px-4 py-2 text-sm text-vmm-text-muted">Cancel</button>
-            <button onClick={async () => {
+            <Button variant="ghost" onClick={() => setIpDialog(null)}>Cancel</Button>
+            <Button variant="primary" onClick={async () => {
               if (!ipDialog) return
               try {
                 await api.post('/api/viswitches/configure-ip', {
@@ -376,12 +400,12 @@ export default function NetworkTopology() {
                 })
                 setIpDialog(null)
                 fetchAll()
-              } catch (e: any) {
-                alert(e.response?.data?.error || 'Failed to configure IP')
+              } catch (e) {
+                toast.error(errorMessage(e))
               }
-            }} className="px-5 py-2 bg-vmm-accent text-white rounded-lg text-sm font-medium">
+            }}>
               Apply
-            </button>
+            </Button>
           </div>
         </div>
       </Dialog>

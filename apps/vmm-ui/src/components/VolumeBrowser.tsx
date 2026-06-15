@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react'
-import { Folder, File, ArrowLeft, Plus, Trash2, Upload, FolderPlus } from 'lucide-react'
+import { Folder, File, ArrowLeft, Trash2, Upload, FolderPlus } from 'lucide-react'
 import Dialog from './Dialog'
 import Button from './Button'
 import TextInput from './TextInput'
-import FormField from './FormField'
 import { formatBytes } from '../utils/format'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
+import { sanFetch } from '../api/san'
 
 interface BrowseEntry {
   name: string
@@ -22,8 +24,9 @@ interface Props {
   sanFetch?: (url: string, init?: RequestInit) => Promise<Response>
 }
 
-export default function VolumeBrowser({ open, onClose, volumeId, volumeName, sanApi, sanFetch }: Props) {
-  const doFetch = sanFetch || fetch
+export default function VolumeBrowser({ open, onClose, volumeId, volumeName, sanApi, sanFetch: sanFetchProp }: Props) {
+  // Always authenticate: prefer the passed-in helper, else the shared one. Never fall back to bare fetch.
+  const doFetch = sanFetchProp || sanFetch
   const [currentPath, setCurrentPath] = useState('')
   const [entries, setEntries] = useState<BrowseEntry[]>([])
   const [loading, setLoading] = useState(false)
@@ -65,24 +68,34 @@ export default function VolumeBrowser({ open, onClose, volumeId, volumeName, san
   const handleMkdir = async () => {
     if (!newDirName.trim()) return
     const fullPath = currentPath ? `${currentPath}/${newDirName}` : newDirName
-    await doFetch(sanApi(`/api/volumes/${volumeId}/mkdir`), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: fullPath }),
-    })
-    setMkdirOpen(false)
-    setNewDirName('')
-    loadDir(currentPath)
+    try {
+      const resp = await doFetch(sanApi(`/api/volumes/${volumeId}/mkdir`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: fullPath }),
+      })
+      if (!resp.ok) throw new Error(await resp.text() || 'Failed to create folder')
+      setMkdirOpen(false)
+      setNewDirName('')
+      loadDir(currentPath)
+    } catch (e) {
+      toast.error(errorMessage(e, 'Failed to create folder'))
+    }
   }
 
   const handleDelete = async () => {
     if (!deleteEntry) return
     const fullPath = currentPath ? `${currentPath}/${deleteEntry.name}` : deleteEntry.name
-    await doFetch(sanApi(`/api/volumes/${volumeId}/files/${encodeURIComponent(fullPath)}`), {
-      method: 'DELETE',
-    })
-    setDeleteEntry(null)
-    loadDir(currentPath)
+    try {
+      const resp = await doFetch(sanApi(`/api/volumes/${volumeId}/files/${encodeURIComponent(fullPath)}`), {
+        method: 'DELETE',
+      })
+      if (!resp.ok) throw new Error(await resp.text() || 'Failed to delete')
+      setDeleteEntry(null)
+      loadDir(currentPath)
+    } catch (e) {
+      toast.error(errorMessage(e, 'Failed to delete'))
+    }
   }
 
   const [uploadPercent, setUploadPercent] = useState(0)
@@ -123,7 +136,7 @@ export default function VolumeBrowser({ open, onClose, volumeId, volumeName, san
         sanApi(`/api/volumes/${volumeId}/files/${encodeURIComponent(fullPath)}`),
         file,
       )
-      if (!ok) console.error(`Upload failed for ${file.name}`)
+      if (!ok) toast.error(`Upload failed for ${file.name}`)
     }
 
     setUploading(false)

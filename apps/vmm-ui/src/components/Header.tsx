@@ -1,5 +1,5 @@
 import { useNavigate } from 'react-router-dom'
-import { Search, MonitorPlay, Plus, Bell, Settings, HelpCircle, Menu } from 'lucide-react'
+import { Search, MonitorPlay, Plus, Bell, Settings, HelpCircle, Menu, Sun, Moon } from 'lucide-react'
 import Button from './Button'
 import { useAuthStore } from '../stores/authStore'
 import { useUiStore } from '../stores/uiStore'
@@ -11,7 +11,13 @@ interface Props {
 export default function Header({ onMenuToggle }: Props) {
   const navigate = useNavigate()
   const { user, logout } = useAuthStore()
-  const { brandName } = useUiStore()
+  const { brandName, theme, setTheme } = useUiStore()
+
+  // Resolve the currently rendered theme (handles the 'system' setting).
+  const isDark = theme === 'dark' ||
+    (theme === 'system' && typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches)
+  const toggleTheme = () => setTheme(isDark ? 'light' : 'dark')
 
   return (
     <header className="h-14 bg-vmm-sidebar border-b border-vmm-border flex items-center justify-between px-3 sm:px-5 gap-2 sm:gap-4">
@@ -49,9 +55,18 @@ export default function Header({ onMenuToggle }: Props) {
 
         <div className="w-px h-6 bg-vmm-border mx-1 sm:mx-2 hidden sm:block" />
 
-        <Button variant="ghost" size="icon" className="hidden sm:inline-flex"><Bell size={16} /></Button>
-        <Button variant="ghost" size="icon" className="hidden md:inline-flex"><Settings size={16} /></Button>
-        <Button variant="ghost" size="icon" className="hidden md:inline-flex"><HelpCircle size={16} /></Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={toggleTheme}
+          title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+          aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+        >
+          {isDark ? <Sun size={16} /> : <Moon size={16} />}
+        </Button>
+        <Button variant="ghost" size="icon" className="hidden sm:inline-flex" title="Notifications" aria-label="Notifications" onClick={() => navigate('/operations/notifications')}><Bell size={16} /></Button>
+        <Button variant="ghost" size="icon" className="hidden md:inline-flex" title="Settings" aria-label="Settings" onClick={() => navigate('/settings/ui')}><Settings size={16} /></Button>
+        <Button variant="ghost" size="icon" className="hidden md:inline-flex" title="Help" aria-label="Help"><HelpCircle size={16} /></Button>
 
         {/* Avatar */}
         <button

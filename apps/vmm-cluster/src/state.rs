@@ -39,6 +39,9 @@ pub struct ClusterState {
     pub config: ClusterConfig,
     /// JWT signing secret.
     pub jwt_secret: String,
+    /// Shared secret for authenticating to CoreSAN (vmm-san) management API.
+    /// Empty means no auth header is attached.
+    pub san_secret: String,
     /// Server start time for uptime tracking.
     pub started_at: std::time::Instant,
     /// UDP discovery — auto-discovered nodes on the network.

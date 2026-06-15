@@ -85,6 +85,13 @@ async fn handle_socket(socket: WebSocket, vm_id: String, state: Arc<AppState>) {
         (fb, handle)
     };
 
+    // Register as a console viewer so the VM thread only captures the
+    // framebuffer while someone is actually watching.
+    let fb_viewers = fb.clone();
+    if let Ok(mut g) = fb_viewers.lock() {
+        g.viewers = g.viewers.saturating_add(1);
+    }
+
     let fb_for_send = fb.clone();
     let state_for_send = state.clone();
     let vm_id_for_send = vm_id.clone();
@@ -185,6 +192,12 @@ async fn handle_socket(socket: WebSocket, vm_id: String, state: Arc<AppState>) {
     tokio::select! {
         _ = send_task => {},
         _ = recv_task => {},
+    }
+
+    // Deregister this viewer; once the count hits 0 the VM thread stops
+    // capturing the framebuffer.
+    if let Ok(mut g) = fb_viewers.lock() {
+        g.viewers = g.viewers.saturating_sub(1);
     }
 
     tracing::debug!("Console WebSocket closed for VM {}", vm_id);

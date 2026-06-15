@@ -1,11 +1,13 @@
 import { useEffect, useState, useMemo, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { ArrowLeft, RefreshCw, Pause, Play } from 'lucide-react'
-import type { ChunkMapResponse, ChunkMapEntry } from '../../api/types'
+import type { ChunkMapResponse } from '../../api/types'
 import { useClusterStore } from '../../stores/clusterStore'
 import Button from '../Button'
 import Card from '../Card'
+import Loading from '../Loading'
 import { formatBytes } from '../../utils/format'
+import { sanApi as sanApiBuild, sanFetch } from '../../api/san'
 
 /** Health of a logical chunk based on how many nodes have it */
 type ChunkHealth = 'protected' | 'degraded' | 'lost' | 'empty' | 'dedup_protected' | 'dedup_degraded'
@@ -61,17 +63,7 @@ export default function VolumeChunkMap() {
   const [live, setLive] = useState(true)
   const [hoveredChunk, setHoveredChunk] = useState<ConsolidatedChunk | null>(null)
 
-  const localSanBase = `${window.location.protocol}//${window.location.hostname}:7443`
-  const sanApi = (path: string) => isCluster ? `/api/san${path.replace(/^\/api/, '')}` : `${localSanBase}${path}`
-
-  const sanFetch = useCallback((url: string) => {
-    if (isCluster) {
-      const token = localStorage.getItem('vmm_token')
-      const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {}
-      return fetch(url, { headers })
-    }
-    return fetch(url)
-  }, [isCluster])
+  const sanApi = (path: string) => sanApiBuild(path, isCluster)
 
   const fetchData = useCallback(async () => {
     if (!volumeId) return
@@ -89,7 +81,7 @@ export default function VolumeChunkMap() {
     } finally {
       setLoading(false)
     }
-  }, [volumeId, sanFetch])
+  }, [volumeId, isCluster])
 
   useEffect(() => { fetchData() }, [fetchData])
 
@@ -184,7 +176,7 @@ export default function VolumeChunkMap() {
   }, [consolidated, emptySlots])
 
   if (loading) {
-    return <div className="flex items-center justify-center h-64 text-vmm-text-muted">Loading chunk map...</div>
+    return <Loading label="Loading chunk map…" size="lg" />
   }
 
   if (error || !data) {

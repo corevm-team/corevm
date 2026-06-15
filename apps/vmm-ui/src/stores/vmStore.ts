@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import api from '../api/client'
-import type { VmSummary, VmDetail } from '../api/types'
+import type { VmSummary } from '../api/types'
 
 interface VmState {
   vms: VmSummary[]

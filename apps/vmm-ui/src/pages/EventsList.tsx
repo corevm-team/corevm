@@ -2,6 +2,8 @@ import { useEffect } from 'react'
 import { AlertTriangle, Info, AlertCircle, XOctagon } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
+import PageHeader from '../components/PageHeader'
+import EmptyState from '../components/EmptyState'
 
 export default function EventsList() {
   const { events, fetchEvents } = useClusterStore()
@@ -12,17 +14,14 @@ export default function EventsList() {
     switch (severity) {
       case 'critical': return <XOctagon size={14} className="text-vmm-danger" />
       case 'error': return <AlertCircle size={14} className="text-vmm-danger" />
-      case 'warning': return <AlertTriangle size={14} className="text-yellow-400" />
+      case 'warning': return <AlertTriangle size={14} className="text-vmm-warning" />
       default: return <Info size={14} className="text-vmm-accent" />
     }
   }
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-2xl font-bold text-vmm-text">Events</h1>
-        <p className="text-sm text-vmm-text-muted mt-1">Cluster-wide event log</p>
-      </div>
+      <PageHeader title="Events" subtitle="Cluster-wide event log" />
 
       <div className="space-y-1">
         {events.map(event => (
@@ -42,6 +41,9 @@ export default function EventsList() {
             </div>
           </Card>
         ))}
+        {events.length === 0 && (
+          <EmptyState icon={Info} title="No events" description="Cluster-wide events will appear here." />
+        )}
       </div>
     </div>
   )

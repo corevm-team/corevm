@@ -12,6 +12,8 @@ pub struct CoreSanConfig {
     #[serde(default)]
     pub peer: PeerSection,
     #[serde(default)]
+    pub auth: AuthSection,
+    #[serde(default)]
     pub network: NetworkSection,
     #[serde(default)]
     pub replication: ReplicationSection,
@@ -49,6 +51,22 @@ pub struct PeerSection {
     pub port: u16,
     #[serde(default)]
     pub secret: String,
+}
+
+/// Authentication settings for the CoreSAN management API.
+#[derive(Debug, Deserialize)]
+pub struct AuthSection {
+    /// HS256 secret used to validate web-UI user JWTs (standalone mode). This must
+    /// match the `jwt_secret` of the co-located vmm-server that issues the tokens.
+    /// Empty = UI JWT validation disabled (only the shared `[peer].secret` is accepted).
+    #[serde(default)]
+    pub jwt_secret: String,
+}
+
+impl Default for AuthSection {
+    fn default() -> Self {
+        Self { jwt_secret: String::new() }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,6 +232,7 @@ impl Default for CoreSanConfig {
             server: Default::default(),
             data: Default::default(),
             peer: Default::default(),
+            auth: Default::default(),
             network: Default::default(),
             replication: Default::default(),
             benchmark: Default::default(),

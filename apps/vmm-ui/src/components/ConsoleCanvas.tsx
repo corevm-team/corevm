@@ -65,7 +65,7 @@ export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) 
 
     const connect = () => {
       if (!aliveRef.current) return
-      console.log('[console] connecting to', url)
+      // NOTE: do not log `url` — it carries the auth token in the query string.
       const ws = new WebSocket(url)
       ws.binaryType = 'arraybuffer'
       wsRef.current = ws

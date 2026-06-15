@@ -25,6 +25,10 @@ pub struct FrameBufferData {
     pub text_mode: bool,
     pub text_buffer: Vec<u16>, // 80x25 = 2000 cells
     pub dirty: bool,
+    /// Number of attached console viewers (WebSocket clients). The VM thread
+    /// skips the expensive framebuffer readback/convert while this is 0, so an
+    /// unwatched VM pays nothing for display capture.
+    pub viewers: u32,
 }
 
 impl Default for FrameBufferData {
@@ -32,6 +36,7 @@ impl Default for FrameBufferData {
         Self {
             pixels: Vec::new(), width: 0, height: 0,
             text_mode: true, text_buffer: Vec::new(), dirty: false,
+            viewers: 0,
         }
     }
 }
@@ -119,6 +124,13 @@ fn update_framebuffer(handle: u64, fb: &Arc<Mutex<FrameBufferData>>) {
         Ok(l) => l,
         Err(_) => return,
     };
+
+    // No console viewer attached → skip the ~8MB readback + per-pixel convert
+    // entirely. A connecting client bumps `viewers` and gets the first frame
+    // within one tick (~16ms).
+    if fb_lock.viewers == 0 {
+        return;
+    }
 
     // VirtIO GPU (if active)
     if corevm_has_virtio_gpu(handle) != 0 && corevm_virtio_gpu_scanout_active(handle) != 0 {

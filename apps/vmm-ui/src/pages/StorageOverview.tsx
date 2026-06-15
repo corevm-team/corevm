@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { HardDrive, Plus, Settings, CheckCircle, AlertTriangle, Trash2, Link, Workflow, Boxes, ArrowRight } from 'lucide-react'
+import { HardDrive, Plus, CheckCircle, AlertTriangle, Trash2, Link, Workflow, Boxes, ArrowRight } from 'lucide-react'
 import api from '../api/client'
 import type { StoragePool, StorageStats, DiskImage, Iso, Cluster, CoreSanStatus } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
@@ -9,11 +9,19 @@ import SectionLabel from '../components/SectionLabel'
 import SpecRow from '../components/SpecRow'
 import Button from '../components/Button'
 import Select from '../components/Select'
+import Badge from '../components/Badge'
+import PageHeader from '../components/PageHeader'
+import EmptyState from '../components/EmptyState'
+import Dialog from '../components/Dialog'
+import TextInput from '../components/TextInput'
+import FormField from '../components/FormField'
 import StoragePoolRow from '../components/StoragePoolRow'
 import AddPoolDialog from '../components/AddPoolDialog'
 import ConfirmDialog from '../components/ConfirmDialog'
 import ContextMenu from '../components/ContextMenu'
 import { formatBytes } from '../utils/format'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 export default function Storage() {
   const navigate = useNavigate()
@@ -26,9 +34,10 @@ export default function Storage() {
   const [addPoolOpen, setAddPoolOpen] = useState(false)
   const [deletePool, setDeletePool] = useState<StoragePool | null>(null)
   const [deleteImage, setDeleteImage] = useState<DiskImage | null>(null)
-  const [orphanedOpen, setOrphanedOpen] = useState(false)
   const [filter, setFilter] = useState<'all' | 'orphaned'>('all')
   const [sanStatus, setSanStatus] = useState<CoreSanStatus | null>(null)
+  const [renamePool, setRenamePool] = useState<StoragePool | null>(null)
+  const [renameValue, setRenameValue] = useState('')
 
   // Cluster-mode: cluster selector
   const [clusters, setClusters] = useState<Cluster[]>([])
@@ -53,7 +62,8 @@ export default function Storage() {
     api.get<Iso[]>('/api/storage/isos').then(({ data }) => setIsos(data)).catch(() => {})
     // Fetch CoreSAN status — use cluster proxy in cluster mode, direct in standalone
     const sanUrl = isCluster ? '/api/san/status' : `${window.location.protocol}//${window.location.hostname}:7443/api/status`
-    const sanHeaders: HeadersInit = isCluster ? { Authorization: `Bearer ${localStorage.getItem('vmm_token') || ''}` } : {}
+    // Always send the user's JWT: vmm-san enforces auth on direct :7443 calls too.
+    const sanHeaders: HeadersInit = { Authorization: `Bearer ${localStorage.getItem('vmm_token') || ''}` }
     fetch(sanUrl, { headers: sanHeaders })
       .then(r => r.json())
       .then(d => {
@@ -96,7 +106,6 @@ export default function Storage() {
   const totalBytes = (poolTotalBytes + sanTotalBytes) || 1
   const freeBytes = poolFreeBytes + sanFreeBytes
   const vmDiskBytes = stats?.vm_disk_bytes || 0
-  const usagePercent = Math.round((usedBytes / totalBytes) * 100)
   const orphanedCount = stats?.orphaned_images || 0
 
   const filteredImages = filter === 'orphaned' ? images.filter((i) => !i.vm_id) : images
@@ -107,8 +116,8 @@ export default function Storage() {
       await api.delete(`/api/storage/pools/${deletePool.id}`)
       setDeletePool(null)
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to delete pool')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
@@ -118,47 +127,53 @@ export default function Storage() {
       await api.delete(`/api/storage/images/${deleteImage.id}`)
       setDeleteImage(null)
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to delete image')
+    } catch (err) {
+      toast.error(errorMessage(err))
+    }
+  }
+
+  const handleRenamePool = async () => {
+    if (!renamePool) return
+    try {
+      await api.put(`/api/storage/pools/${renamePool.id}`, { name: renameValue })
+      setRenamePool(null)
+      refresh()
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
   return (
     <div className="space-y-6">
       {/* ── Header ────────────────────────────────────────────────── */}
-      <div className="flex items-start justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-vmm-text">Storage Management</h1>
-          <p className="text-sm text-vmm-text-muted mt-1">
-            {isCluster ? 'Cluster-wide datastores and disk images' : 'Manage storage pools, disk images and ISO files'}
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          {isCluster && (
-            <Button variant="outline" icon={<HardDrive size={14} />} onClick={() => navigate('/storage/wizard')}>
-              Create Cluster Storage
+      <PageHeader
+        title="Storage Management"
+        subtitle={isCluster ? 'Cluster-wide datastores and disk images' : 'Manage storage pools, disk images and ISO files'}
+        actions={
+          <>
+            {isCluster && (
+              <Button variant="outline" icon={<HardDrive size={14} />} onClick={() => navigate('/storage/wizard')}>
+                Create Cluster Storage
+              </Button>
+            )}
+            <Button variant="primary" icon={<Plus size={14} />} onClick={() => setAddPoolOpen(true)}>
+              {isCluster ? 'Add Datastore' : 'Add Storage Pool'}
             </Button>
-          )}
-          <Button variant="primary" icon={<Plus size={14} />} onClick={() => setAddPoolOpen(true)}>
-            {isCluster ? 'Add Datastore' : 'Add Storage Pool'}
-          </Button>
-        </div>
-      </div>
+          </>
+        }
+      />
 
       {/* Cluster selector — only in cluster mode */}
       {isCluster && clusters.length > 0 && (
         <div className="flex items-center gap-3 bg-vmm-surface border border-vmm-border rounded-xl px-4 py-3">
           <Workflow size={16} className="text-vmm-accent flex-shrink-0" />
           <span className="text-sm text-vmm-text-muted flex-shrink-0">Cluster:</span>
-          <select
+          <Select
             value={selectedClusterId}
             onChange={(e) => setSelectedClusterId(e.target.value)}
-            className="bg-vmm-bg border border-vmm-border rounded-lg px-3 py-1.5 text-sm text-vmm-text flex-1 max-w-xs"
-          >
-            {clusters.map(c => (
-              <option key={c.id} value={c.id}>{c.name} ({c.host_count} hosts)</option>
-            ))}
-          </select>
+            className="flex-1 max-w-xs"
+            options={clusters.map(c => ({ value: c.id, label: `${c.name} (${c.host_count} hosts)` }))}
+          />
           <span className="text-xs text-vmm-text-muted">
             Showing only datastores accessible by all hosts in this cluster
           </span>
@@ -249,7 +264,9 @@ export default function Storage() {
       </div>
 
       {/* ── CoreSAN Status ────────────────────────────────────────── */}
-      {sanStatus && sanStatus.running && (
+      {sanStatus && sanStatus.running && (() => {
+        const sanVolumes = sanStatus.volumes ?? []
+        return (
         <Card>
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2.5">
@@ -259,15 +276,15 @@ export default function Storage() {
               <div>
                 <div className="flex items-center gap-2">
                   <h2 className="text-sm font-bold text-vmm-text">CoreSAN</h2>
-                  <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border tracking-wider uppercase ${
-                    sanStatus.quorum_status === 'active' || sanStatus.quorum_status === 'solo' ? 'bg-vmm-success/20 text-vmm-success border-vmm-success/30' :
-                    sanStatus.quorum_status === 'degraded' ? 'bg-vmm-warning/20 text-vmm-warning border-vmm-warning/30' :
-                    sanStatus.quorum_status === 'fenced' || sanStatus.quorum_status === 'sanitizing' ? 'bg-vmm-danger/20 text-vmm-danger border-vmm-danger/30' :
-                    'bg-vmm-surface text-vmm-text-muted border-vmm-border'
-                  }`}>{sanStatus.quorum_status || 'unknown'}</span>
+                  <Badge size="sm" className="uppercase tracking-wider" tone={
+                    sanStatus.quorum_status === 'active' || sanStatus.quorum_status === 'solo' ? 'success' :
+                    sanStatus.quorum_status === 'degraded' ? 'warning' :
+                    sanStatus.quorum_status === 'fenced' || sanStatus.quorum_status === 'sanitizing' ? 'danger' :
+                    'neutral'
+                  }>{sanStatus.quorum_status || 'unknown'}</Badge>
                 </div>
                 <p className="text-[10px] text-vmm-text-muted">
-                  {sanStatus.volumes.length} volume{sanStatus.volumes.length !== 1 ? 's' : ''} &middot; {sanStatus.peer_count + 1} node{sanStatus.peer_count !== 0 ? 's' : ''} &middot; {sanStatus.hostname}{sanStatus.is_leader ? ' (leader)' : ''}
+                  {sanVolumes.length} volume{sanVolumes.length !== 1 ? 's' : ''} &middot; {sanStatus.peer_count + 1} node{sanStatus.peer_count !== 0 ? 's' : ''} &middot; {sanStatus.hostname}{sanStatus.is_leader ? ' (leader)' : ''}
                 </p>
               </div>
             </div>
@@ -276,9 +293,9 @@ export default function Storage() {
               Manage <ArrowRight size={12} />
             </button>
           </div>
-          {sanStatus.volumes.length > 0 && (
+          {sanVolumes.length > 0 && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-              {sanStatus.volumes.map(vol => {
+              {sanVolumes.map(vol => {
                 const used = vol.total_bytes - vol.free_bytes
                 const pct = vol.total_bytes > 0 ? Math.round((used / vol.total_bytes) * 100) : 0
                 return (
@@ -286,14 +303,13 @@ export default function Storage() {
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-2 mb-1">
                         <span className="text-xs font-medium text-vmm-text truncate">{vol.volume_name}</span>
-                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border tracking-wider uppercase ${
-                          vol.status === 'online' ? 'bg-vmm-success/20 text-vmm-success border-vmm-success/30' :
-                          vol.status === 'degraded' ? 'bg-vmm-warning/20 text-vmm-warning border-vmm-warning/30' :
-                          'bg-vmm-danger/20 text-vmm-danger border-vmm-danger/30'
-                        }`}>{vol.status}</span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold border tracking-wider uppercase bg-vmm-surface text-vmm-text-muted border-vmm-border">
+                        <Badge size="sm" className="uppercase tracking-wider" tone={
+                          vol.status === 'online' ? 'success' :
+                          vol.status === 'degraded' ? 'warning' : 'danger'
+                        }>{vol.status}</Badge>
+                        <Badge size="sm" tone="neutral" className="uppercase tracking-wider">
                           FTT={vol.ftt}
-                        </span>
+                        </Badge>
                       </div>
                       <div className="w-full h-1 bg-vmm-border rounded-full overflow-hidden">
                         <div className={`h-full rounded-full ${pct > 80 ? 'bg-vmm-danger' : 'bg-vmm-accent'}`}
@@ -310,16 +326,19 @@ export default function Storage() {
             </div>
           )}
         </Card>
-      )}
+        )
+      })()}
 
       {/* ── Storage Pools ─────────────────────────────────────────── */}
       <div>
         <h2 className="text-lg font-bold text-vmm-text mb-3">Storage Pools</h2>
         {pools.length === 0 ? (
           <Card>
-            <div className="text-vmm-text-muted text-sm py-8 text-center">
-              No storage pools configured. Click "Add Storage Pool" to get started.
-            </div>
+            <EmptyState
+              icon={HardDrive}
+              title="No storage pools configured"
+              description='Click "Add Storage Pool" to get started.'
+            />
           </Card>
         ) : (
           <div className="space-y-3">
@@ -328,11 +347,8 @@ export default function Storage() {
                 key={pool.id}
                 pool={pool}
                 onEdit={() => {
-                  const name = prompt('Pool name:', pool.name)
-                  if (name === null) return
-                  api.put(`/api/storage/pools/${pool.id}`, { name })
-                    .then(refresh)
-                    .catch(e => alert(e.response?.data?.error || 'Failed to update'))
+                  setRenamePool(pool)
+                  setRenameValue(pool.name)
                 }}
                 onDelete={() => setDeletePool(pool)}
               />
@@ -347,9 +363,7 @@ export default function Storage() {
           <div className="flex items-center gap-3">
             <h2 className="text-lg font-bold text-vmm-text">Disk Images</h2>
             {filter === 'orphaned' && (
-              <span className="px-2 py-0.5 text-[10px] font-bold tracking-wider rounded bg-vmm-warning/20 text-vmm-warning border border-vmm-warning/30">
-                SHOWING ORPHANED ONLY
-              </span>
+              <Badge tone="warning" size="sm" className="tracking-wider">SHOWING ORPHANED ONLY</Badge>
             )}
           </div>
           {filter === 'orphaned' && (
@@ -358,9 +372,10 @@ export default function Storage() {
         </div>
         {filteredImages.length === 0 ? (
           <Card>
-            <div className="text-vmm-text-muted text-sm py-6 text-center">
-              {filter === 'orphaned' ? 'No orphaned images found.' : 'No disk images yet.'}
-            </div>
+            <EmptyState
+              icon={HardDrive}
+              title={filter === 'orphaned' ? 'No orphaned images found' : 'No disk images yet'}
+            />
           </Card>
         ) : (
           <Card padding={false}>
@@ -435,6 +450,18 @@ export default function Storage() {
       {/* Dialogs */}
       <AddPoolDialog open={addPoolOpen} onClose={() => setAddPoolOpen(false)} onCreated={refresh}
         clusterId={isCluster ? selectedClusterId : undefined} />
+
+      <Dialog open={!!renamePool} onClose={() => setRenamePool(null)} title="Rename Storage Pool">
+        <form onSubmit={(e) => { e.preventDefault(); handleRenamePool() }} className="space-y-4">
+          <FormField label="Pool Name">
+            <TextInput value={renameValue} onChange={(e) => setRenameValue(e.target.value)} autoFocus required />
+          </FormField>
+          <div className="flex items-center justify-end gap-3">
+            <Button variant="ghost" type="button" onClick={() => setRenamePool(null)}>Cancel</Button>
+            <Button variant="primary" type="submit">Save</Button>
+          </div>
+        </form>
+      </Dialog>
 
       <ConfirmDialog
         open={!!deletePool}

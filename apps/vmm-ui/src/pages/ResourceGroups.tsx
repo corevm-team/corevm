@@ -1,13 +1,20 @@
 /** Resource Groups — manage VM groupings with granular per-group permissions. */
 import { useEffect, useState } from 'react'
-import { Plus, Trash2, Shield, FolderOpen, Users, Settings, ChevronDown, ChevronRight, Check } from 'lucide-react'
+import { Plus, Trash2, FolderOpen, Users, Settings, ChevronDown, ChevronRight } from 'lucide-react'
 import api from '../api/client'
 import type { ResourceGroup, Group, PermissionsList } from '../api/types'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
 import Button from '../components/Button'
+import PageHeader from '../components/PageHeader'
+import Dialog from '../components/Dialog'
+import TextInput from '../components/TextInput'
+import FormField from '../components/FormField'
+import Select from '../components/Select'
 import ContextMenu from '../components/ContextMenu'
 import ConfirmDialog from '../components/ConfirmDialog'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 const permLabels: Record<string, string> = {
   'vm.create': 'Create VMs',
@@ -33,9 +40,9 @@ export default function ResourceGroups() {
   const [form, setForm] = useState({ name: '', description: '' })
 
   const refresh = () => {
-    api.get<ResourceGroup[]>('/api/resource-groups').then(({ data }) => setGroups(data))
-    api.get<Group[]>('/api/settings/groups').then(({ data }) => setUserGroups(data))
-    api.get<PermissionsList>('/api/resource-groups/permissions-list').then(({ data }) => setPermsList(data))
+    api.get<ResourceGroup[]>('/api/resource-groups').then(({ data }) => setGroups(data)).catch(() => {})
+    api.get<Group[]>('/api/settings/groups').then(({ data }) => setUserGroups(data)).catch(() => {})
+    api.get<PermissionsList>('/api/resource-groups/permissions-list').then(({ data }) => setPermsList(data)).catch(() => {})
   }
   useEffect(() => { refresh() }, [])
 
@@ -46,7 +53,7 @@ export default function ResourceGroups() {
       setShowCreate(false)
       setForm({ name: '', description: '' })
       refresh()
-    } catch (err: any) { alert(err?.response?.data?.error || 'Failed') }
+    } catch (e) { toast.error(errorMessage(e)) }
   }
 
   const handleDelete = async () => {
@@ -55,21 +62,21 @@ export default function ResourceGroups() {
       await api.delete(`/api/resource-groups/${deleteGroup.id}`)
       setDeleteGroup(null)
       refresh()
-    } catch (err: any) { alert(err?.response?.data?.error || 'Failed') }
+    } catch (e) { toast.error(errorMessage(e)) }
   }
 
   const handleSetPerms = async (rgId: number, groupId: number, perms: string[]) => {
     try {
       await api.post(`/api/resource-groups/${rgId}/permissions`, { group_id: groupId, permissions: perms })
       refresh()
-    } catch (err: any) { alert(err?.response?.data?.error || 'Failed') }
+    } catch (e) { toast.error(errorMessage(e)) }
   }
 
   const handleRemovePerms = async (rgId: number, groupId: number) => {
     try {
       await api.delete(`/api/resource-groups/${rgId}/permissions`, { data: { group_id: groupId } })
       refresh()
-    } catch (err: any) { alert(err?.response?.data?.error || 'Failed') }
+    } catch (e) { toast.error(errorMessage(e)) }
   }
 
   const handleAddPermGroup = async () => {
@@ -95,33 +102,25 @@ export default function ResourceGroups() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-start justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-vmm-text">Resource Groups</h1>
-          <p className="text-sm text-vmm-text-muted mt-1">
-            Organize VMs into groups and assign granular permissions per user-group
-          </p>
-        </div>
-        <Button variant="primary" icon={<Plus size={14} />} onClick={() => setShowCreate(true)}>Create Group</Button>
-      </div>
+      <PageHeader
+        title="Resource Groups"
+        subtitle="Organize VMs into groups and assign granular permissions per user-group"
+        actions={<Button variant="primary" icon={<Plus size={14} />} onClick={() => setShowCreate(true)}>Create Group</Button>}
+      />
 
       {/* Create form */}
       {showCreate && (
         <Card>
           <SectionLabel className="mb-4">New Resource Group</SectionLabel>
           <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Name</label>
-              <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })}
-                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none"
+            <FormField label="Name">
+              <TextInput value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })}
                 placeholder="e.g. Development Cluster" />
-            </div>
-            <div>
-              <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Description</label>
-              <input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })}
-                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none"
+            </FormField>
+            <FormField label="Description">
+              <TextInput value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })}
                 placeholder="Optional" />
-            </div>
+            </FormField>
           </div>
           <div className="flex justify-end gap-3 mt-4">
             <Button variant="ghost" onClick={() => setShowCreate(false)}>Cancel</Button>
@@ -131,10 +130,9 @@ export default function ResourceGroups() {
       )}
 
       {/* Permission editor dialog */}
-      {editPerms && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={() => setEditPerms(null)}>
-          <div className="bg-vmm-surface border border-vmm-border rounded-xl p-6 w-full max-w-lg" onClick={(e) => e.stopPropagation()}>
-            <h3 className="text-lg font-bold text-vmm-text mb-1">Edit Permissions</h3>
+      <Dialog open={!!editPerms} onClose={() => setEditPerms(null)} title="Edit Permissions">
+        {editPerms && (
+          <>
             <p className="text-sm text-vmm-text-muted mb-4">
               {editPerms.rg.name} → {userGroups.find(g => g.id === editPerms.groupId)?.name}
             </p>
@@ -157,9 +155,9 @@ export default function ResourceGroups() {
               <Button variant="ghost" onClick={() => setEditPerms(null)}>Cancel</Button>
               <Button variant="primary" onClick={saveEditPerms}>Save Permissions</Button>
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </Dialog>
 
       {/* Resource groups list */}
       <div className="space-y-3">
@@ -212,13 +210,19 @@ export default function ResourceGroups() {
                   {/* Add group selector */}
                   {addPermRg?.id === rg.id && (
                     <div className="flex items-center gap-3 mb-3 bg-vmm-bg-alt rounded-lg p-3">
-                      <select value={addPermGroupId} onChange={(e) => setAddPermGroupId(parseInt(e.target.value))}
-                        className="flex-1 bg-vmm-surface border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none">
-                        <option value={0}>Select user group...</option>
-                        {userGroups.filter(ug => !rg.permissions.some(p => p.group_id === ug.id)).map(ug => (
-                          <option key={ug.id} value={ug.id}>{ug.name} ({ug.role})</option>
-                        ))}
-                      </select>
+                      <div className="flex-1">
+                        <Select
+                          options={[
+                            { value: '0', label: 'Select user group...' },
+                            ...userGroups.filter(ug => !rg.permissions.some(p => p.group_id === ug.id)).map(ug => ({
+                              value: String(ug.id),
+                              label: `${ug.name} (${ug.role})`,
+                            })),
+                          ]}
+                          value={String(addPermGroupId)}
+                          onChange={(e) => setAddPermGroupId(parseInt(e.target.value))}
+                        />
+                      </div>
                       <Button variant="primary" size="sm" onClick={handleAddPermGroup} disabled={!addPermGroupId}>Add</Button>
                       <Button variant="ghost" size="sm" onClick={() => setAddPermRg(null)}>Cancel</Button>
                     </div>
@@ -246,14 +250,14 @@ export default function ResourceGroups() {
                             </div>
                           </div>
                           <div className="flex items-center gap-1">
-                            <button onClick={() => setEditPerms({ rg, groupId: perm.group_id, perms: [...perm.permissions] })}
-                              className="p-1.5 text-vmm-text-muted hover:text-vmm-text transition-colors cursor-pointer rounded hover:bg-vmm-surface-hover">
+                            <Button variant="ghost" size="icon" title="Edit permissions"
+                              onClick={() => setEditPerms({ rg, groupId: perm.group_id, perms: [...perm.permissions] })}>
                               <Settings size={14} />
-                            </button>
-                            <button onClick={() => handleRemovePerms(rg.id, perm.group_id)}
-                              className="p-1.5 text-vmm-text-muted hover:text-vmm-danger transition-colors cursor-pointer rounded hover:bg-vmm-danger/10">
+                            </Button>
+                            <Button variant="ghost" size="icon" title="Remove group"
+                              onClick={() => handleRemovePerms(rg.id, perm.group_id)}>
                               <Trash2 size={14} />
-                            </button>
+                            </Button>
                           </div>
                         </div>
                       ))}

@@ -1,12 +1,13 @@
 /** Network Overview — topology map + summary stats. */
 import { useEffect, useState, useRef } from 'react'
-import { useOutletContext, useNavigate } from 'react-router-dom'
-import { Plus, CheckCircle, AlertTriangle, Globe, Cable, Wifi, Network as NetworkIcon } from 'lucide-react'
+import { useOutletContext } from 'react-router-dom'
+import { Plus, CheckCircle, AlertTriangle } from 'lucide-react'
 import api from '../api/client'
 import type { NetworkInterface, NetworkStats, VmSummary } from '../api/types'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
 import Button from '../components/Button'
+import PageHeader from '../components/PageHeader'
 import { formatBytes } from '../utils/format'
 
 /** Simple topology node for the canvas visualization. */
@@ -30,11 +31,16 @@ export default function NetworkOverview() {
   const [interfaces, setInterfaces] = useState<NetworkInterface[]>([])
   const [vms, setVms] = useState<VmSummary[]>([])
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const navigate = useNavigate()
 
   useEffect(() => {
-    api.get<NetworkInterface[]>('/api/network/interfaces').then(({ data }) => setInterfaces(data))
-    api.get<VmSummary[]>('/api/vms').then(({ data }) => setVms(data))
+    api
+      .get<NetworkInterface[]>('/api/network/interfaces')
+      .then(({ data }) => setInterfaces(data ?? []))
+      .catch(() => {})
+    api
+      .get<VmSummary[]>('/api/vms')
+      .then(({ data }) => setVms(data ?? []))
+      .catch(() => {})
   }, [])
 
   // Draw topology on canvas
@@ -62,7 +68,7 @@ export default function NetworkOverview() {
     nodes.push({ id: 'wan', label: 'WAN\nUplink', kind: 'wan', x: W - 70, y: H / 2 })
 
     // Virtual switch in the center
-    const physicalNics = interfaces.filter(i => i.kind === 'ethernet' || i.kind === 'wireless')
+    const physicalNics = (interfaces ?? []).filter(i => i.kind === 'ethernet' || i.kind === 'wireless')
     const switchLabel = physicalNics.length > 0 ? physicalNics[0].name : 'vSwitch'
     nodes.push({ id: 'switch', label: `vSwitch\n${switchLabel}`, kind: 'switch', x: W / 2, y: H / 2 })
 
@@ -73,8 +79,7 @@ export default function NetworkOverview() {
     links.push({ from: 'switch', to: 'wan' })
 
     // VMs distributed above and below the switch
-    const runningVms = vms.filter(v => v.state === 'running')
-    const allVmNodes = vms.slice(0, 6) // Max 6 VMs in topology
+    const allVmNodes = (vms ?? []).slice(0, 6) // Max 6 VMs in topology
     allVmNodes.forEach((vm, i) => {
       const col = i % 3
       const row = Math.floor(i / 3)
@@ -162,15 +167,11 @@ export default function NetworkOverview() {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-start justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-vmm-text">Network Overview</h1>
-          <p className="text-sm text-vmm-text-muted mt-1">
-            Live network topology and traffic monitoring
-          </p>
-        </div>
-        <Button variant="primary" icon={<Plus size={14} />}>Create Bridge</Button>
-      </div>
+      <PageHeader
+        title="Network Overview"
+        subtitle="Live network topology and traffic monitoring"
+        actions={<Button variant="primary" icon={<Plus size={14} />}>Create Bridge</Button>}
+      />
 
       {/* Topology + Stats */}
       <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-5">
@@ -252,7 +253,7 @@ export default function NetworkOverview() {
       <div>
         <h2 className="text-lg font-bold text-vmm-text mb-3">Interface Summary</h2>
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {interfaces.filter(i => i.kind !== 'loopback').slice(0, 8).map((iface) => (
+          {(interfaces ?? []).filter(i => i.kind !== 'loopback').slice(0, 8).map((iface) => (
             <Card key={iface.name}>
               <div className="flex items-center justify-between mb-2">
                 <span className="text-sm font-semibold text-vmm-text">{iface.name}</span>

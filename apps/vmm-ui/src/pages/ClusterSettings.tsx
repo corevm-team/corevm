@@ -1,22 +1,43 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Plus, Trash2, Shield, Zap, Activity } from 'lucide-react'
+import { Plus, Trash2, Shield, Activity } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
+import Button from '../components/Button'
+import TextInput from '../components/TextInput'
+import ConfirmDialog from '../components/ConfirmDialog'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 export default function ClusterSettings() {
   const { clusters, fetchClusters, createCluster, deleteCluster } = useClusterStore()
   const [showCreate, setShowCreate] = useState(false)
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
+  const [confirmDelete, setConfirmDelete] = useState<null | { id: string; name: string }>(null)
   const navigate = useNavigate()
 
   useEffect(() => { fetchClusters() }, [])
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
-    await createCluster(name, description)
-    setName(''); setDescription(''); setShowCreate(false)
+    try {
+      await createCluster(name, description)
+      setName(''); setDescription(''); setShowCreate(false)
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
+
+  const handleDelete = async () => {
+    if (!confirmDelete) return
+    try {
+      await deleteCluster(confirmDelete.id)
+    } catch (e) {
+      toast.error(errorMessage(e))
+    } finally {
+      setConfirmDelete(null)
+    }
   }
 
   return (
@@ -26,23 +47,17 @@ export default function ClusterSettings() {
           <h1 className="text-2xl font-bold text-vmm-text">Clusters</h1>
           <p className="text-sm text-vmm-text-muted mt-1">Manage logical clusters and their HA/DRS settings</p>
         </div>
-        <button onClick={() => setShowCreate(true)}
-          className="flex items-center gap-2 px-4 py-2 bg-vmm-accent hover:bg-vmm-accent-hover text-white rounded-lg text-sm font-medium">
-          <Plus size={16} /> New Cluster
-        </button>
+        <Button onClick={() => setShowCreate(true)} icon={<Plus size={16} />}>New Cluster</Button>
       </div>
 
       {showCreate && (
         <Card>
           <form onSubmit={handleCreate} className="p-4 space-y-3">
-            <input type="text" value={name} onChange={e => setName(e.target.value)} placeholder="Cluster name"
-              className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" required />
-            <input type="text" value={description} onChange={e => setDescription(e.target.value)} placeholder="Description (optional)"
-              className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
+            <TextInput type="text" value={name} onChange={e => setName(e.target.value)} placeholder="Cluster name" required />
+            <TextInput type="text" value={description} onChange={e => setDescription(e.target.value)} placeholder="Description (optional)" />
             <div className="flex gap-2 justify-end">
-              <button type="button" onClick={() => setShowCreate(false)}
-                className="px-4 py-2 text-sm text-vmm-text-muted hover:text-vmm-text">Cancel</button>
-              <button type="submit" className="px-4 py-2 bg-vmm-accent text-white rounded-lg text-sm font-medium">Create</button>
+              <Button type="button" variant="ghost" onClick={() => setShowCreate(false)}>Cancel</Button>
+              <Button type="submit">Create</Button>
             </div>
           </form>
         </Card>
@@ -55,7 +70,7 @@ export default function ClusterSettings() {
               onClick={() => navigate(`/cluster/detail/${cluster.id}`)}>
               <div className="flex items-center justify-between mb-2">
                 <h3 className="font-semibold text-vmm-text">{cluster.name}</h3>
-                <button onClick={() => { if (confirm(`Delete cluster "${cluster.name}"?`)) deleteCluster(cluster.id) }}
+                <button onClick={(e) => { e.stopPropagation(); setConfirmDelete({ id: cluster.id, name: cluster.name }) }}
                   className="text-vmm-text-muted hover:text-vmm-danger"><Trash2 size={14} /></button>
               </div>
               {cluster.description && <p className="text-sm text-vmm-text-muted mb-3">{cluster.description}</p>}
@@ -75,6 +90,16 @@ export default function ClusterSettings() {
           </Card>
         ))}
       </div>
+
+      <ConfirmDialog
+        open={confirmDelete !== null}
+        title="Delete Cluster"
+        message={confirmDelete ? `Delete cluster "${confirmDelete.name}"? This cannot be undone.` : ''}
+        confirmLabel="Delete"
+        danger
+        onConfirm={handleDelete}
+        onCancel={() => setConfirmDelete(null)}
+      />
     </div>
   )
 }

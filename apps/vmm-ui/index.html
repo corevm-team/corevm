@@ -2,6 +2,16 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <!--
+      Defense-in-depth via meta tag. The strong directives (script-src, connect-src,
+      frame-ancestors) must be delivered as an HTTP response header by the server that
+      serves these static assets — meta-delivered CSP ignores frame-ancestors, and a
+      strict script-src/connect-src would break the Vite module bundle and the
+      standalone CoreSAN API calls. The directives below are the subset that works
+      reliably via meta and carries no breakage risk.
+    -->
+    <meta http-equiv="Content-Security-Policy" content="object-src 'none'; base-uri 'self'; form-action 'self'" />
+    <meta name="referrer" content="same-origin" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="mobile-web-app-capable" content="yes" />

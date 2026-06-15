@@ -5,6 +5,7 @@ import FormField from './FormField'
 import TextInput from './TextInput'
 import Select from './Select'
 import Button from './Button'
+import { errorMessage } from '../utils/errors'
 
 const poolTypes = [
   { value: 'local', label: 'Local Directory' },
@@ -61,7 +62,7 @@ export default function AddPoolDialog({ open, onClose, onCreated, clusterId }: P
       onClose()
       setName(''); setPath(''); setPoolType(isCluster ? 'nfs' : 'local'); setMountSource(''); setMountOpts('')
     } catch (e: any) {
-      setError(e.response?.data?.error || 'Failed to create')
+      setError(errorMessage(e, 'Failed to create'))
     } finally {
       setSaving(false)
     }

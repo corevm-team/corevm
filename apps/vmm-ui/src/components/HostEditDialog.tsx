@@ -2,11 +2,13 @@ import { useState, useEffect } from 'react'
 import { Network, Boxes } from 'lucide-react'
 import type { Host } from '../api/types'
 import api from '../api/client'
+import { sanFetch } from '../api/san'
 import Dialog from './Dialog'
 import FormField from './FormField'
 import TextInput from './TextInput'
-import Select from './Select'
 import Button from './Button'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 interface Props {
   open: boolean
@@ -35,9 +37,12 @@ export default function HostEditDialog({ open, onClose, host, onSaved }: Props) 
 
     // Load network interfaces from CoreSAN if active
     if (host.san_enabled && host.san_address) {
-      fetch(`${host.san_address}/api/network/interfaces`)
-        .then(r => r.json())
-        .then(setSanInterfaces)
+      sanFetch(`${host.san_address}/api/network/interfaces`)
+        .then(r => {
+          if (!r.ok) throw new Error(`Failed to load interfaces (${r.status})`)
+          return r.json()
+        })
+        .then(data => setSanInterfaces(Array.isArray(data) ? data : []))
         .catch(() => setSanInterfaces([]))
     }
   }, [open, host])
@@ -48,8 +53,8 @@ export default function HostEditDialog({ open, onClose, host, onSaved }: Props) 
       await api.put(`/api/hosts/${host.id}/rename`, { display_name: displayName })
       onSaved()
       onClose()
-    } catch (e: any) {
-      alert(e.response?.data?.error || 'Failed to save')
+    } catch (e) {
+      toast.error(errorMessage(e))
     } finally {
       setSaving(false)
     }

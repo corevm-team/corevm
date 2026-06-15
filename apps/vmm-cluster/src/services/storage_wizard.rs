@@ -458,6 +458,9 @@ impl StorageWizardService {
 
     /// Setup CoreSAN — install vmm-san, configure volumes and peers, start FUSE mounts.
     async fn setup_coresan(state: &Arc<ClusterState>, config: &WizardConfig, steps: &mut Vec<WizardStep>) -> Result<(), String> {
+        // CoreSAN shared secret — attached as `Authorization: Bearer <secret>` to
+        // every raw SAN request below when non-empty.
+        let san_secret = state.san_secret.clone();
         let volume_name = config.coresan_volume_name.as_deref().unwrap_or(&config.datastore_name);
         let resilience = config.coresan_resilience_mode.as_deref().unwrap_or("mirror");
         let replicas = config.coresan_replica_count.unwrap_or(2);
@@ -495,8 +498,11 @@ impl StorageWizardService {
 
             // Try to reach the local CoreSAN daemon on the agent host
             let san_url = node.address.replace(":8443", ":7443");
-            let resp = client.get(format!("{}/api/health", san_url))
-                .send().await;
+            let mut health_req = client.get(format!("{}/api/health", san_url));
+            if !san_secret.is_empty() {
+                health_req = health_req.header("Authorization", format!("Bearer {}", san_secret));
+            }
+            let resp = health_req.send().await;
 
             if resp.is_err() || !resp.unwrap().status().is_success() {
                 // CoreSAN not running — try to start it via agent exec
@@ -524,14 +530,17 @@ impl StorageWizardService {
             .timeout(std::time::Duration::from_secs(10))
             .build().unwrap_or_else(|_| reqwest::Client::new());
 
-        let resp = client.post(format!("{}/api/volumes", san_url))
+        let mut create_req = client.post(format!("{}/api/volumes", san_url))
             .json(&serde_json::json!({
                 "name": volume_name,
                 "resilience_mode": resilience,
                 "replica_count": replicas,
                 "sync_mode": "async",
-            }))
-            .send().await
+            }));
+        if !san_secret.is_empty() {
+            create_req = create_req.header("Authorization", format!("Bearer {}", san_secret));
+        }
+        let resp = create_req.send().await
             .map_err(|e| format!("Failed to create CoreSAN volume: {}", e))?;
 
         if !resp.status().is_success() {
@@ -566,9 +575,12 @@ impl StorageWizardService {
 
             // Add backends via CoreSAN API
             for bp in paths_to_add {
-                client.post(format!("{}/api/volumes/{}/backends", host_san_url, volume_id))
-                    .json(&serde_json::json!({ "path": bp }))
-                    .send().await.ok();
+                let mut backend_req = client.post(format!("{}/api/volumes/{}/backends", host_san_url, volume_id))
+                    .json(&serde_json::json!({ "path": bp }));
+                if !san_secret.is_empty() {
+                    backend_req = backend_req.header("Authorization", format!("Bearer {}", san_secret));
+                }
+                backend_req.send().await.ok();
             }
         }
         if let Some(s) = steps.last_mut() { s.status = "done".into(); }
@@ -587,7 +599,11 @@ impl StorageWizardService {
                 let peer_san = node.address.replace(":8443", ":7443");
 
                 // Get the peer's node_id
-                let peer_status = client.get(format!("{}/api/status", peer_san))
+                let mut peer_status_req = client.get(format!("{}/api/status", peer_san));
+                if !san_secret.is_empty() {
+                    peer_status_req = peer_status_req.header("Authorization", format!("Bearer {}", san_secret));
+                }
+                let peer_status = peer_status_req
                     .send().await.ok()
                     .and_then(|r| futures::executor::block_on(r.json::<serde_json::Value>()).ok());
 
@@ -596,29 +612,41 @@ impl StorageWizardService {
                     let peer_hostname = ps.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
 
                     // Register on first host
-                    client.post(format!("{}/api/peers/join", first_san))
+                    let mut join_first_req = client.post(format!("{}/api/peers/join", first_san))
                         .json(&serde_json::json!({
                             "address": peer_san,
                             "node_id": peer_node_id,
                             "hostname": peer_hostname,
-                        }))
-                        .send().await.ok();
+                            "secret": san_secret.clone(),
+                        }));
+                    if !san_secret.is_empty() {
+                        join_first_req = join_first_req.header("Authorization", format!("Bearer {}", san_secret));
+                    }
+                    join_first_req.send().await.ok();
 
                     // Register first host on peer
-                    let first_status = client.get(format!("{}/api/status", first_san))
+                    let mut first_status_req = client.get(format!("{}/api/status", first_san));
+                    if !san_secret.is_empty() {
+                        first_status_req = first_status_req.header("Authorization", format!("Bearer {}", san_secret));
+                    }
+                    let first_status = first_status_req
                         .send().await.ok()
                         .and_then(|r| futures::executor::block_on(r.json::<serde_json::Value>()).ok());
 
                     if let Some(fs) = first_status {
                         let first_node_id = fs.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
                         let first_hostname = fs.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
-                        client.post(format!("{}/api/peers/join", peer_san))
+                        let mut join_peer_req = client.post(format!("{}/api/peers/join", peer_san))
                             .json(&serde_json::json!({
                                 "address": first_san,
                                 "node_id": first_node_id,
                                 "hostname": first_hostname,
-                            }))
-                            .send().await.ok();
+                                "secret": san_secret.clone(),
+                            }));
+                        if !san_secret.is_empty() {
+                            join_peer_req = join_peer_req.header("Authorization", format!("Bearer {}", san_secret));
+                        }
+                        join_peer_req.send().await.ok();
                     }
                 }
             }

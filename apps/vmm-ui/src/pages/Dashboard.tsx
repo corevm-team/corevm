@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Heart, Cpu, MemoryStick, HardDrive, Play, AlertTriangle, Activity, Upload, Layout, Network } from 'lucide-react'
+import { Heart, HardDrive, Upload, Layout, Network, Server, Plus } from 'lucide-react'
 import api from '../api/client'
 import { useVmStore } from '../stores/vmStore'
 import type { DashboardStats, AuditEntry, NetworkStats } from '../api/types'
 import MetricCard from '../components/MetricCard'
 import VmPriorityCard from '../components/VmPriorityCard'
 import Card from '../components/Card'
+import Button from '../components/Button'
+import EmptyState from '../components/EmptyState'
 import SectionLabel from '../components/SectionLabel'
 import { formatBytes, formatRam } from '../utils/format'
 import { formatJournalLine, getActionSeverity } from '../utils/auditLabels'
@@ -22,20 +24,20 @@ export default function Dashboard() {
 
   const refresh = () => {
     fetchVms()
-    api.get<DashboardStats>('/api/system/stats').then(({ data }) => setStats(data))
+    api.get<DashboardStats>('/api/system/stats').then(({ data }) => setStats(data)).catch(() => {})
     api.get<NetworkStats>('/api/network/stats').then(({ data }) => setNetStats(data)).catch(() => {})
-    api.get<AuditEntry[]>('/api/system/activity?limit=8').then(({ data }) => setActivities(data))
+    api.get<AuditEntry[]>('/api/system/activity?limit=8').then(({ data }) => setActivities(data)).catch(() => {})
   }
 
   useEffect(() => {
     refresh()
-    const interval = setInterval(refresh, dashboardRefreshSecs * 1000)
+    const interval = setInterval(refresh, Math.max(1, dashboardRefreshSecs) * 1000)
     return () => clearInterval(interval)
-  }, [])
+    // Re-arm the poll when the configured refresh interval changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dashboardRefreshSecs])
 
   const totalRamMb = stats?.total_ram_mb || 0
-  const usedRamMb = stats?.used_ram_mb || 0
-  const ramPercent = totalRamMb > 0 ? Math.round((usedRamMb / totalRamMb) * 100) : 0
   const totalDisk = stats?.total_disk_bytes || 0
   const usedDisk = stats?.used_disk_bytes || 0
   const runningVms = stats?.running_vms || 0
@@ -72,9 +74,12 @@ export default function Dashboard() {
 
         {vms.length === 0 ? (
           <Card>
-            <div className="text-vmm-text-muted text-sm py-8 text-center">
-              No virtual machines yet. Click "Create VM" to get started.
-            </div>
+            <EmptyState
+              icon={Server}
+              title="No virtual machines yet"
+              description="Create your first VM to get started."
+              action={<Button size="sm" icon={<Plus size={14} />} onClick={() => navigate('/vms/create')}>Create VM</Button>}
+            />
           </Card>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 lg:overflow-y-auto lg:max-h-[calc(100vh-480px)]">
@@ -85,7 +90,7 @@ export default function Dashboard() {
                 guestOs={vm.guest_os}
                 state={vm.state}
                 tag={`${vm.cpu_cores} vCPU • ${formatRam(vm.ram_mb)}`}
-                cpuPercent={vm.state === 'running' ? Math.floor(Math.random() * 60 + 5) : 0}
+                cpuPercent={undefined}
                 ramPercent={vm.state === 'running' ? Math.round((vm.ram_mb / (totalRamMb || 1)) * 100) : 0}
                 onClick={() => navigate(`/vms/${vm.id}`)}
                 onConsole={() => navigate(`/vms/${vm.id}/console`)}

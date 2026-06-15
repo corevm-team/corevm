@@ -9,14 +9,17 @@ interface TerminalProps {
   className?: string
 }
 
+// The terminal intentionally stays dark in both themes (it renders on
+// --color-vmm-console-bg). Output colors are console-palette tones chosen for
+// readability on a dark surface; they are not theme tokens.
 const LINE_COLORS: Record<string, string> = {
-  stdout: 'text-gray-200',
+  stdout: 'text-slate-200',
   stderr: 'text-red-400',
   success: 'text-emerald-400',
-  warning: 'text-yellow-400',
-  info: 'text-gray-500',
+  warning: 'text-amber-400',
+  info: 'text-slate-400',
   tableheader: 'text-vmm-accent font-semibold',
-  tablerow: 'text-gray-300',
+  tablerow: 'text-slate-300',
 }
 
 export default function Terminal({ className = '' }: TerminalProps) {
@@ -25,7 +28,7 @@ export default function Terminal({ className = '' }: TerminalProps) {
   const [history, setHistory] = useState<string[]>([])
   const [historyIdx, setHistoryIdx] = useState(-1)
   const [connected, setConnected] = useState(false)
-  const [completions, setCompletions] = useState<string[]>([])
+  const [, setCompletions] = useState<string[]>([])
 
   const wsRef = useRef<WebSocket | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -169,20 +172,20 @@ export default function Terminal({ className = '' }: TerminalProps) {
 
   return (
     <div
-      className={`bg-gray-950 rounded-lg border border-gray-800 flex flex-col font-mono text-sm ${className}`}
+      className={`bg-vmm-console-bg rounded-lg border border-white/10 flex flex-col font-mono text-sm ${className}`}
       onClick={handleClick}
     >
       {/* Title bar */}
-      <div className="flex items-center justify-between px-4 py-2 border-b border-gray-800 bg-gray-900/50 rounded-t-lg">
+      <div className="flex items-center justify-between px-4 py-2 border-b border-white/10 bg-black/20 rounded-t-lg">
         <div className="flex items-center gap-2">
           <div className={`w-2 h-2 rounded-full ${connected ? 'bg-emerald-400' : 'bg-red-400'}`} />
-          <span className="text-xs text-gray-400">
+          <span className="text-xs text-slate-400">
             CoreVM Terminal {connected ? '— Connected' : '— Disconnected'}
           </span>
         </div>
         <button
           onClick={(e) => { e.stopPropagation(); setLines([]) }}
-          className="text-xs text-gray-500 hover:text-gray-300 px-2 py-0.5 rounded hover:bg-gray-800"
+          className="text-xs text-slate-400 hover:text-slate-200 px-2 py-0.5 rounded hover:bg-white/10 cursor-pointer"
         >
           Clear
         </button>
@@ -191,14 +194,14 @@ export default function Terminal({ className = '' }: TerminalProps) {
       {/* Output area */}
       <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 min-h-0">
         {lines.map((line, i) => (
-          <div key={i} className={`${LINE_COLORS[line.kind] || 'text-gray-200'} whitespace-pre leading-5`}>
+          <div key={i} className={`${LINE_COLORS[line.kind] || 'text-slate-200'} whitespace-pre leading-5`}>
             {line.text || '\u00A0'}
           </div>
         ))}
       </div>
 
       {/* Input line */}
-      <div className="flex items-center px-4 py-2 border-t border-gray-800 bg-gray-900/30">
+      <div className="flex items-center px-4 py-2 border-t border-white/10 bg-black/20">
         <span className="text-vmm-accent mr-2 select-none shrink-0">vmm&gt;</span>
         <input
           ref={inputRef}
@@ -206,7 +209,7 @@ export default function Terminal({ className = '' }: TerminalProps) {
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          className="flex-1 bg-transparent text-gray-200 outline-none caret-vmm-accent"
+          className="flex-1 bg-transparent text-slate-200 outline-none caret-vmm-accent"
           placeholder={connected ? 'Type a command...' : 'Connecting...'}
           disabled={!connected}
           autoFocus

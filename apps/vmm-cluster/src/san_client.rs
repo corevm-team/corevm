@@ -3,7 +3,7 @@
 //! The cluster uses this to forward vSAN operations to the correct SAN host.
 //! Modeled after `node_client` but targets vmm-san's REST API (port 7443).
 
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::time::Duration;
@@ -12,6 +12,9 @@ use std::time::Duration;
 pub struct SanClient {
     http: Client,
     base_url: String,
+    /// Shared secret for the CoreSAN management API. When non-empty, sent as
+    /// `Authorization: Bearer <secret>` on every request.
+    secret: String,
 }
 
 /// Minimal SAN host info from the hosts table.
@@ -23,7 +26,7 @@ pub struct SanHost {
 }
 
 impl SanClient {
-    pub fn new(san_address: &str) -> Self {
+    pub fn new(san_address: &str, secret: &str) -> Self {
         let http = Client::builder()
             .danger_accept_invalid_certs(true)
             .timeout(Duration::from_secs(3600))
@@ -34,6 +37,17 @@ impl SanClient {
         Self {
             http,
             base_url: san_address.trim_end_matches('/').to_string(),
+            secret: secret.to_string(),
+        }
+    }
+
+    /// Attach the CoreSAN bearer token to a request builder when a secret is
+    /// configured. Centralized so no outgoing request can miss auth.
+    fn auth(&self, req: RequestBuilder) -> RequestBuilder {
+        if self.secret.is_empty() {
+            req
+        } else {
+            req.header("Authorization", format!("Bearer {}", self.secret))
         }
     }
 
@@ -166,7 +180,7 @@ impl SanClient {
 
     pub async fn upload_file(&self, volume_id: &str, path: &str, data: Vec<u8>) -> Result<Value, String> {
         let url = format!("{}/api/volumes/{}/files/{}", self.base_url, volume_id, path);
-        let resp = self.http.put(&url)
+        let resp = self.auth(self.http.put(&url))
             .header("Content-Type", "application/octet-stream")
             .body(data)
             .send().await
@@ -204,7 +218,7 @@ impl SanClient {
 
     pub async fn delete_s3_credential(&self, id: &str) -> Result<(), String> {
         let url = format!("{}/api/s3/credentials/{}", self.base_url, id);
-        let resp = self.http.delete(&url).send().await.map_err(|e| format!("SAN request failed ({}): {}", url, e))?;
+        let resp = self.auth(self.http.delete(&url)).send().await.map_err(|e| format!("SAN request failed ({}): {}", url, e))?;
         if resp.status().is_success() { Ok(()) } else { Err(format!("Delete failed: {}", resp.status())) }
     }
 
@@ -224,7 +238,7 @@ impl SanClient {
 
     pub async fn delete_iscsi_acl(&self, id: &str) -> Result<(), String> {
         let url = format!("{}/api/iscsi/acls/{}", self.base_url, id);
-        let resp = self.http.delete(&url).send().await.map_err(|e| format!("SAN request failed ({}): {}", url, e))?;
+        let resp = self.auth(self.http.delete(&url)).send().await.map_err(|e| format!("SAN request failed ({}): {}", url, e))?;
         if resp.status().is_success() { Ok(()) } else { Err(format!("Delete failed: {}", resp.status())) }
     }
 
@@ -236,7 +250,7 @@ impl SanClient {
 
     async fn get(&self, path: &str) -> Result<Value, String> {
         let url = format!("{}{}", self.base_url, path);
-        let resp = self.http.get(&url)
+        let resp = self.auth(self.http.get(&url))
             .send().await
             .map_err(|e| format!("SAN request failed ({}): {}", url, e))?;
 
@@ -252,7 +266,7 @@ impl SanClient {
 
     async fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
         let url = format!("{}{}", self.base_url, path);
-        let resp = self.http.post(&url)
+        let resp = self.auth(self.http.post(&url))
             .json(body)
             .send().await
             .map_err(|e| format!("SAN request failed ({}): {}", url, e))?;
@@ -269,7 +283,7 @@ impl SanClient {
 
     async fn put(&self, path: &str, body: &Value) -> Result<Value, String> {
         let url = format!("{}{}", self.base_url, path);
-        let resp = self.http.put(&url)
+        let resp = self.auth(self.http.put(&url))
             .json(body)
             .send().await
             .map_err(|e| format!("SAN request failed ({}): {}", url, e))?;
@@ -286,7 +300,7 @@ impl SanClient {
 
     async fn delete(&self, path: &str) -> Result<Value, String> {
         let url = format!("{}{}", self.base_url, path);
-        let resp = self.http.delete(&url)
+        let resp = self.auth(self.http.delete(&url))
             .send().await
             .map_err(|e| format!("SAN request failed ({}): {}", url, e))?;
 

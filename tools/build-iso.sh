@@ -370,7 +370,16 @@ fuse_root = "/vmm/san"
 
 [peer]
 port = 7444
+# Shared CoreSAN secret. Distribute the SAME value to every node cluster-wide to
+# enable API auth (service callers send Authorization: Bearer <secret>).
+# Empty = open / backward-compatible single-node behavior (current default).
 secret = ""
+
+# CoreSAN management-API auth. Empty = open (current behavior).
+# When set, this MUST match the co-located vmm-server's [auth].jwt_secret so the
+# standalone web UI's user JWTs validate against vmm-san.
+[auth]
+jwt_secret = ""
 
 [replication]
 sync_mode = "async"
@@ -420,6 +429,12 @@ default_mode = "slirp"
 [vms]
 config_dir = "/var/lib/vmm/vms"
 
+# Shared CoreSAN secret used when calling the vmm-san management API.
+# Distribute the SAME value cluster-wide to enable API auth.
+# Empty = open / backward-compatible (current default).
+[san]
+secret = ""
+
 [logging]
 level = "info"
 log_file = "/var/log/vmm/vmm-server.log"
@@ -433,6 +448,12 @@ port = 9443
 
 [data]
 data_dir = "/var/lib/vmm-cluster"
+
+# Shared CoreSAN secret used when calling the vmm-san management API.
+# Distribute the SAME value cluster-wide to enable API auth.
+# Empty = open / backward-compatible (current default).
+[san]
+secret = ""
 
 [logging]
 level = "info"

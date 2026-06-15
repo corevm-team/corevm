@@ -5,6 +5,7 @@ import FormField from '../FormField'
 import TextInput from '../TextInput'
 import Select from '../Select'
 import Button from '../Button'
+import { errorMessage } from '../../utils/errors'
 
 interface Props {
   open: boolean
@@ -17,7 +18,7 @@ interface Props {
 }
 
 export default function CreateFileDiskDialog({
-  open, onClose, onCreated, isCluster, sanHosts, sanFetch, sanApi,
+  open, onClose, onCreated, isCluster, sanHosts = [], sanFetch, sanApi,
 }: Props) {
   const [sizeGb, setSizeGb] = useState(10)
   const [fsType, setFsType] = useState('ext4')
@@ -63,7 +64,7 @@ export default function CreateFileDiskDialog({
       resetForm()
       onClose()
     } catch (e: any) {
-      setError(e.message || 'Failed to create virtual disk')
+      setError(errorMessage(e, 'Failed to create virtual disk'))
     } finally {
       setSaving(false)
     }
@@ -89,7 +90,7 @@ export default function CreateFileDiskDialog({
           <div className="bg-vmm-danger/10 border border-vmm-danger/30 text-vmm-danger rounded-lg p-3 text-sm">{error}</div>
         )}
 
-        <div className="bg-vmm-accent/5 border border-vmm-accent/20 rounded-lg p-3 text-sm text-vmm-muted">
+        <div className="bg-vmm-accent/5 border border-vmm-accent/20 rounded-lg p-3 text-sm text-vmm-text-muted">
           Creates a sparse file-backed disk for development and testing.
           No physical disk required.
         </div>

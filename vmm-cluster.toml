@@ -6,6 +6,9 @@ port = 9443
 jwt_secret = "cluster-dev-secret-change-in-production"
 session_timeout_hours = 24
 
+[san]
+secret = "dev-coresan-secret"
+
 [data]
 data_dir = "/tmp/vmm-cluster"
 

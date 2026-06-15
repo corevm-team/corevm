@@ -13,6 +13,8 @@ pub struct ClusterConfig {
     pub data: DataSection,
     #[serde(default)]
     pub logging: LoggingSection,
+    #[serde(default)]
+    pub san: SanSection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +46,15 @@ pub struct LoggingSection {
     #[serde(default = "default_log_level")]
     pub level: String,
     pub log_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SanSection {
+    /// Shared secret for authenticating to CoreSAN (vmm-san) management API.
+    /// Sent as `Authorization: Bearer <secret>` on every cluster→vmm-san request.
+    /// Empty (default) means no auth header is attached (single-node / backward-compat).
+    #[serde(default)]
+    pub secret: String,
 }
 
 // ── Defaults ─────────────────────────────────────────────────────────────
@@ -80,6 +91,7 @@ impl Default for ClusterConfig {
         Self {
             server: Default::default(), auth: Default::default(),
             data: Default::default(), logging: Default::default(),
+            san: Default::default(),
         }
     }
 }

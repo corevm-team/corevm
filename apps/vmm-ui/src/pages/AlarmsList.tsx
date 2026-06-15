@@ -2,6 +2,10 @@ import { useEffect } from 'react'
 import { Bell, AlertTriangle, Check } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
+import PageHeader from '../components/PageHeader'
+import EmptyState from '../components/EmptyState'
+import Badge from '../components/Badge'
+import Button from '../components/Button'
 
 export default function AlarmsList() {
   const { alarms, fetchAlarms, acknowledgeAlarm } = useClusterStore()
@@ -12,22 +16,20 @@ export default function AlarmsList() {
   const acknowledged = alarms.filter(a => a.acknowledged)
   const cleared = alarms.filter(a => !a.triggered && !a.acknowledged)
 
-  const severityColor = (s: string) => {
+  const severityTone = (s: string): 'danger' | 'warning' | 'neutral' => {
     switch (s) {
-      case 'critical': return 'text-vmm-danger bg-vmm-danger/10'
-      case 'warning': return 'text-yellow-400 bg-yellow-500/10'
-      default: return 'text-vmm-text-muted bg-vmm-surface'
+      case 'critical': return 'danger'
+      case 'warning': return 'warning'
+      default: return 'neutral'
     }
   }
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-2xl font-bold text-vmm-text">Alarms</h1>
-        <p className="text-sm text-vmm-text-muted mt-1">
-          {active.length} active &bull; {acknowledged.length} acknowledged &bull; {cleared.length} cleared
-        </p>
-      </div>
+      <PageHeader
+        title="Alarms"
+        subtitle={`${active.length} active • ${acknowledged.length} acknowledged • ${cleared.length} cleared`}
+      />
 
       {active.length > 0 && (
         <div className="space-y-2">
@@ -37,13 +39,11 @@ export default function AlarmsList() {
           {active.map(alarm => (
             <Card key={alarm.id}>
               <div className="p-3 flex items-center gap-3">
-                <span className={`text-xs px-2 py-0.5 rounded-full font-medium uppercase ${severityColor(alarm.severity)}`}>
-                  {alarm.severity}
-                </span>
+                <Badge tone={severityTone(alarm.severity)} size="sm">{alarm.severity}</Badge>
                 <div className="flex-1">
                   <div className="text-sm font-medium text-vmm-text">{alarm.name}</div>
                   <div className="text-xs text-vmm-text-muted">
-                    {alarm.condition_type} on {alarm.target_type}:{alarm.target_id.substring(0, 8)}
+                    {alarm.condition_type} on {alarm.target_type}:{alarm.target_id?.substring(0, 8) ?? '—'}
                     {alarm.threshold && ` (threshold: ${alarm.threshold}%)`}
                   </div>
                   {alarm.triggered_at && (
@@ -52,12 +52,9 @@ export default function AlarmsList() {
                     </div>
                   )}
                 </div>
-                <button
-                  onClick={() => acknowledgeAlarm(alarm.id)}
-                  className="flex items-center gap-1 px-3 py-1.5 bg-vmm-surface hover:bg-vmm-surface-hover rounded-lg text-xs font-medium text-vmm-text-muted"
-                >
-                  <Check size={12} /> Acknowledge
-                </button>
+                <Button size="sm" variant="ghost" icon={<Check size={12} />} onClick={() => acknowledgeAlarm(alarm.id)}>
+                  Acknowledge
+                </Button>
               </div>
             </Card>
           ))}
@@ -65,10 +62,7 @@ export default function AlarmsList() {
       )}
 
       {active.length === 0 && (
-        <div className="text-center py-12">
-          <Bell size={32} className="mx-auto mb-3 text-vmm-text-muted opacity-30" />
-          <div className="text-vmm-text-muted">No active alarms</div>
-        </div>
+        <EmptyState icon={Bell} title="No active alarms" />
       )}
 
       {acknowledged.length > 0 && (
@@ -77,7 +71,7 @@ export default function AlarmsList() {
           {acknowledged.map(alarm => (
             <Card key={alarm.id}>
               <div className="p-3 flex items-center gap-3 opacity-60">
-                <span className="text-xs px-2 py-0.5 rounded-full bg-vmm-surface text-vmm-text-muted uppercase">{alarm.severity}</span>
+                <Badge tone="neutral" size="sm">{alarm.severity}</Badge>
                 <div className="flex-1">
                   <div className="text-sm text-vmm-text">{alarm.name}</div>
                   <div className="text-xs text-vmm-text-muted">{alarm.condition_type} on {alarm.target_type}</div>

@@ -1,7 +1,5 @@
 //! Framebuffer → JPEG encoding with delta detection.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use crate::vm::event_handler::FrameBufferData;
 
 /// Encode the framebuffer as JPEG if it changed since the last frame.
@@ -15,9 +13,6 @@ pub fn encode_frame(
         return None;
     }
 
-    // Skip delta detection — always encode every frame
-    let _ = prev_hash;
-
     // Convert RGBA → RGB (JPEG doesn't support alpha)
     let w = fb.width as usize;
     let h = fb.height as usize;
@@ -25,6 +20,15 @@ pub fn encode_frame(
     if fb.pixels.len() < expected {
         return None;
     }
+
+    // Delta detection: skip the RGB repack + JPEG encode entirely when the
+    // frame is byte-for-byte identical to the last one we sent on this
+    // connection. The caller treats None as "no change" (keepalive).
+    let hash = frame_hash(fb.width, fb.height, &fb.pixels[..expected]);
+    if hash == *prev_hash {
+        return None;
+    }
+    *prev_hash = hash;
 
     let mut rgb = Vec::with_capacity(w * h * 3);
     for chunk in fb.pixels[..expected].chunks_exact(4) {
@@ -46,29 +50,31 @@ pub fn encode_frame(
     Some(buf)
 }
 
-/// Hash resolution + ~4KB of pixel samples spread across the buffer.
+/// Reliable, fast change-detection hash over resolution + the FULL pixel
+/// buffer (FNV-1a folded 8 bytes at a time). A previous sampled version missed
+/// small on-screen changes (cursor/text) and made the display look frozen, so
+/// every byte must contribute. In release this is memory-bandwidth bound
+/// (~1-2ms for a 1080p frame), cheap next to the JPEG encode it guards.
 fn frame_hash(w: u32, h: u32, pixels: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    // Always include resolution so mode switches are detected
-    w.hash(&mut hasher);
-    h.hash(&mut hasher);
-    pixels.len().hash(&mut hasher);
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-    let len = pixels.len();
-    if len == 0 { return hasher.finish(); }
+    let mut hash = FNV_OFFSET;
+    let mut fold = |v: u64, h: &mut u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(FNV_PRIME);
+    };
+    // Resolution first, so mode switches are always detected.
+    fold(w as u64, &mut hash);
+    fold(h as u64, &mut hash);
+    fold(pixels.len() as u64, &mut hash);
 
-    // Sample 16 evenly-spaced 256-byte chunks across the buffer
-    let num_samples = 16;
-    let chunk_size = 256;
-    let step = if len > num_samples * chunk_size { len / num_samples } else { 1 };
-
-    let mut offset = 0;
-    for _ in 0..num_samples {
-        if offset >= len { break; }
-        let end = (offset + chunk_size).min(len);
-        pixels[offset..end].hash(&mut hasher);
-        offset += step;
+    let mut chunks = pixels.chunks_exact(8);
+    for c in &mut chunks {
+        fold(u64::from_le_bytes(c.try_into().unwrap()), &mut hash);
     }
-
-    hasher.finish()
+    for &b in chunks.remainder() {
+        fold(b as u64, &mut hash);
+    }
+    hash
 }

@@ -57,18 +57,21 @@ pub async fn status(
         cpu_usage_pct: cpu_usage,
         vms,
         datastores,
-        san: query_coresan_status().await,
+        san: query_coresan_status(&state.san_secret).await,
     }))
 }
 
 /// Query local CoreSAN daemon for status (if running).
-async fn query_coresan_status() -> Option<vmm_core::cluster::CoreSanNodeStatus> {
+async fn query_coresan_status(san_secret: &str) -> Option<vmm_core::cluster::CoreSanNodeStatus> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
         .build().ok()?;
 
-    let resp = client.get("http://127.0.0.1:7443/api/status")
-        .send().await.ok()?;
+    let mut req = client.get("http://127.0.0.1:7443/api/status");
+    if !san_secret.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", san_secret));
+    }
+    let resp = req.send().await.ok()?;
 
     if !resp.status().is_success() {
         return None;
@@ -204,8 +207,9 @@ pub async fn start_vm(
     };
 
     let bios_paths = state.config.vms.bios_search_paths.clone();
+    let san_secret = state.san_secret.clone();
     let running = tokio::task::spawn_blocking(move || {
-        crate::vm::manager::start_vm(&config, &bios_paths)
+        crate::vm::manager::start_vm(&config, &bios_paths, &san_secret)
     }).await
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("Spawn error: {}", e)))?
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))?;

@@ -1,14 +1,15 @@
 import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { Info, Monitor, Zap, SlidersHorizontal, HardDrive, Cpu, MemoryStick, Clock, Search, Plus, Server, Workflow, Boxes } from 'lucide-react'
+import { Info, Monitor, SlidersHorizontal, HardDrive, Cpu, MemoryStick, Clock, Search, Plus, Workflow, Boxes } from 'lucide-react'
 import api from '../api/client'
 import type { VmConfig, VmDetail, Cluster, Host } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 import TabBar from '../components/TabBar'
 import SectionCard from '../components/SectionCard'
 import FormField from '../components/FormField'
 import TextInput from '../components/TextInput'
-import TextArea from '../components/TextArea'
 import Select from '../components/Select'
 import Toggle from '../components/Toggle'
 import Button from '../components/Button'
@@ -173,8 +174,10 @@ export default function VmCreate() {
         const { data } = await api.post('/api/vms', { ...form, uuid: '' })
         navigate(`/vms/${data.id}`)
       }
-    } catch (e: any) {
-      setError(e.response?.data?.error || 'Failed to save VM')
+    } catch (e) {
+      const msg = errorMessage(e, 'Failed to save VM')
+      setError(msg)
+      toast.error(msg)
     } finally {
       setSaving(false)
     }
@@ -227,7 +230,7 @@ export default function VmCreate() {
                 </FormField>
               </div>
               {selectedClusterId && clusterHosts.length === 0 && (
-                <div className="mt-3 bg-yellow-500/10 border border-yellow-500/30 text-yellow-400 rounded-lg p-3 text-xs">
+                <div className="mt-3 bg-vmm-warning/10 border border-vmm-warning/30 text-vmm-warning rounded-lg p-3 text-xs">
                   No online hosts in this cluster. Add hosts before creating VMs.
                 </div>
               )}

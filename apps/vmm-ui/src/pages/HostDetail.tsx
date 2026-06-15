@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
-import { Server, Cpu, MemoryStick, HardDrive, Circle, Wrench, ArrowLeft, Trash2, Boxes, Check, X, Pencil, FileText } from 'lucide-react'
+import { Server, Cpu, Circle, Wrench, ArrowLeft, Trash2, Boxes, Pencil } from 'lucide-react'
 import HostEditDialog from '../components/HostEditDialog'
 import HostLogs from '../components/HostLogs'
 import EventFeed from '../components/EventFeed'
@@ -8,11 +8,16 @@ import { useClusterStore } from '../stores/clusterStore'
 import { useVmStore } from '../stores/vmStore'
 import api from '../api/client'
 import Card from '../components/Card'
+import Button from '../components/Button'
+import Badge from '../components/Badge'
+import ConfirmDialog from '../components/ConfirmDialog'
 import SpecRow from '../components/SpecRow'
 import TabBar from '../components/TabBar'
 import VmPriorityCard from '../components/VmPriorityCard'
 import MaintenanceDialog from '../components/MaintenanceDialog'
-import { formatRam, formatBytes } from '../utils/format'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
+import { formatRam } from '../utils/format'
 import type { Host } from '../api/types'
 
 export default function HostDetail() {
@@ -21,6 +26,7 @@ export default function HostDetail() {
   const { hosts, fetchHosts, setMaintenance, deregisterHost } = useClusterStore()
   const [maintenanceOpen, setMaintenanceOpen] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
+  const [confirmRemove, setConfirmRemove] = useState(false)
   const [activeTab, setActiveTab] = useState('overview')
   const { vms, fetchVms, startVm, stopVm } = useVmStore()
   const [host, setHost] = useState<Host | null>(null)
@@ -45,12 +51,7 @@ export default function HostDetail() {
           <p className="text-sm text-vmm-text-muted">{host.address}</p>
         </div>
         <div className="flex gap-2">
-          <button
-            onClick={() => setEditOpen(true)}
-            className="flex items-center gap-2 px-4 py-2 bg-vmm-surface hover:bg-vmm-surface-hover border border-vmm-border rounded-lg text-sm font-medium text-vmm-text transition-colors cursor-pointer"
-          >
-            <Pencil size={14} /> Edit
-          </button>
+          <Button variant="outline" onClick={() => setEditOpen(true)} icon={<Pencil size={14} />}>Edit</Button>
           <button
             onClick={() => {
               if (host.maintenance_mode) {
@@ -59,21 +60,16 @@ export default function HostDetail() {
                 setMaintenanceOpen(true)
               }
             }}
-            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+            className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
               host.maintenance_mode
                 ? 'bg-vmm-accent/10 text-vmm-accent hover:bg-vmm-accent/20'
-                : 'bg-yellow-500/10 text-yellow-400 hover:bg-yellow-500/20'
+                : 'bg-vmm-warning/10 text-vmm-warning hover:bg-vmm-warning/20'
             }`}
           >
             <Wrench size={14} />
             {host.maintenance_mode ? 'Exit Maintenance' : 'Enter Maintenance'}
           </button>
-          <button
-            onClick={async () => { if (confirm('Remove this host from the cluster?')) { await deregisterHost(host.id); navigate('/cluster/hosts') } }}
-            className="flex items-center gap-2 px-4 py-2 bg-vmm-danger/10 text-vmm-danger hover:bg-vmm-danger/20 rounded-lg text-sm font-medium transition-colors"
-          >
-            <Trash2 size={14} /> Remove
-          </button>
+          <Button variant="danger" onClick={() => setConfirmRemove(true)} icon={<Trash2 size={14} />}>Remove</Button>
         </div>
       </div>
 
@@ -98,7 +94,7 @@ export default function HostDetail() {
               <SpecRow icon={<Server size={14} />} label="Version" value={`v${host.version}`} />
               <SpecRow icon={<Cpu size={14} />} label="CPU" value={`${host.cpu_model}`} />
               <SpecRow icon={<Cpu size={14} />} label="Cores / Threads" value={`${host.cpu_cores} / ${host.cpu_threads}`} />
-              <SpecRow icon={<Cpu size={14} />} label="CPU Usage" value={`${host.cpu_usage_pct.toFixed(1)}%`} />
+              <SpecRow icon={<Cpu size={14} />} label="CPU Usage" value={`${(host.cpu_usage_pct ?? 0).toFixed(1)}%`} />
             </div>
           </div>
         </Card>
@@ -112,7 +108,7 @@ export default function HostDetail() {
             </div>
             <div className="w-full bg-vmm-bg rounded-full h-2">
               <div
-                className={`h-2 rounded-full ${ramPct > 90 ? 'bg-vmm-danger' : ramPct > 70 ? 'bg-yellow-400' : 'bg-vmm-accent'}`}
+                className={`h-2 rounded-full ${ramPct > 90 ? 'bg-vmm-danger' : ramPct > 70 ? 'bg-vmm-warning' : 'bg-vmm-accent'}`}
                 style={{ width: `${ramPct}%` }}
               />
             </div>
@@ -138,13 +134,9 @@ export default function HostDetail() {
             <Boxes size={16} className={host.san_enabled ? 'text-vmm-accent' : 'text-vmm-text-muted'} />
             <h3 className="text-sm font-semibold text-vmm-text">CoreSAN</h3>
             {host.san_enabled ? (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-vmm-success/20 text-vmm-success border border-vmm-success/30">
-                <Check size={8} /> ACTIVE
-              </span>
+              <Badge tone="success" size="sm" dot>ACTIVE</Badge>
             ) : (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-vmm-text-muted/20 text-vmm-text-muted border border-vmm-border">
-                <X size={8} /> NOT RUNNING
-              </span>
+              <Badge tone="neutral" size="sm">NOT RUNNING</Badge>
             )}
           </div>
           {host.san_enabled ? (
@@ -191,8 +183,12 @@ export default function HostDetail() {
         onClose={() => setMaintenanceOpen(false)}
         host={host}
         onConfirm={async (mode) => {
-          await api.post(`/api/hosts/${host.id}/maintenance`, { mode })
-          fetchHosts()
+          try {
+            await api.post(`/api/hosts/${host.id}/maintenance`, { mode })
+            fetchHosts()
+          } catch (e) {
+            toast.error(errorMessage(e))
+          }
         }}
       />
 
@@ -205,6 +201,25 @@ export default function HostDetail() {
         onClose={() => setEditOpen(false)}
         host={host}
         onSaved={fetchHosts}
+      />
+
+      {/* Remove host confirmation */}
+      <ConfirmDialog
+        open={confirmRemove}
+        title="Remove Host"
+        message="Remove this host from the cluster?"
+        confirmLabel="Remove"
+        danger
+        onConfirm={async () => {
+          setConfirmRemove(false)
+          try {
+            await deregisterHost(host.id)
+            navigate('/cluster/hosts')
+          } catch (e) {
+            toast.error(errorMessage(e))
+          }
+        }}
+        onCancel={() => setConfirmRemove(false)}
       />
     </div>
   )

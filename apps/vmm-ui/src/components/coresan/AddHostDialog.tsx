@@ -16,7 +16,7 @@ interface Props {
 }
 
 export default function AddHostDialog({
-  open, onClose, onSubmit, availableHosts, selectedVolume,
+  open, onClose, onSubmit, availableHosts = [], selectedVolume,
   addHostId, setAddHostId, addHostError,
 }: Props) {
   return (

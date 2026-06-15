@@ -6,6 +6,9 @@ import type { TimeSettings } from '../api/types'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
 import Button from '../components/Button'
+import Select from '../components/Select'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 const commonTimezones = [
   'UTC', 'Europe/Berlin', 'Europe/London', 'Europe/Paris', 'Europe/Moscow',
@@ -13,6 +16,8 @@ const commonTimezones = [
   'Asia/Tokyo', 'Asia/Shanghai', 'Asia/Kolkata',
   'Australia/Sydney', 'Pacific/Auckland',
 ]
+
+const timezoneOptions = commonTimezones.map((tz) => ({ value: tz, label: tz }))
 
 export default function SettingsTime() {
   const [time, setTime] = useState<TimeSettings | null>(null)
@@ -24,12 +29,12 @@ export default function SettingsTime() {
       setTime(data)
       setSelectedTz(data.timezone)
       setCurrentTime(data.current_time)
-    })
+    }).catch(() => {})
   }
   useEffect(() => {
     refresh()
     const interval = setInterval(() => {
-      api.get<TimeSettings>('/api/settings/time').then(({ data }) => setCurrentTime(data.current_time))
+      api.get<TimeSettings>('/api/settings/time').then(({ data }) => setCurrentTime(data.current_time)).catch(() => {})
     }, 1000)
     return () => clearInterval(interval)
   }, [])
@@ -38,8 +43,8 @@ export default function SettingsTime() {
     try {
       await api.put('/api/settings/time/timezone', { timezone: selectedTz })
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
@@ -70,10 +75,8 @@ export default function SettingsTime() {
         {/* Timezone */}
         <Card>
           <SectionLabel className="mb-4">Timezone</SectionLabel>
-          <select value={selectedTz} onChange={(e) => setSelectedTz(e.target.value)}
-            className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none mb-3">
-            {commonTimezones.map((tz) => <option key={tz} value={tz}>{tz}</option>)}
-          </select>
+          <Select options={timezoneOptions} value={selectedTz} onChange={(e) => setSelectedTz(e.target.value)}
+            className="mb-3" />
           {selectedTz !== time.timezone && (
             <Button variant="primary" size="sm" onClick={handleSaveTz}>Apply Timezone</Button>
           )}
@@ -91,7 +94,7 @@ export default function SettingsTime() {
           </div>
           <div className="space-y-2 text-sm">
             <div className="text-[10px] text-vmm-text-muted uppercase tracking-wider">NTP Servers</div>
-            {time.ntp_servers.map((srv, i) => (
+            {(time.ntp_servers ?? []).map((srv, i) => (
               <div key={i} className="flex items-center gap-2 text-vmm-text-dim font-mono text-xs bg-vmm-bg-alt px-3 py-2 rounded-lg">
                 <RefreshCw size={12} className="text-vmm-accent" /> {srv}
               </div>

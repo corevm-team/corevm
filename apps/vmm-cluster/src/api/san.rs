@@ -25,7 +25,7 @@ fn any_san_client(state: &ClusterState) -> Result<(SanClient, String), AppError>
     let host = hosts.into_iter().next()
         .ok_or_else(|| AppError(StatusCode::SERVICE_UNAVAILABLE, "No SAN hosts available".into()))?;
     let host_id = host.host_id.clone();
-    Ok((SanClient::new(&host.san_address), host_id))
+    Ok((SanClient::new(&host.san_address, &state.san_secret), host_id))
 }
 
 /// Route a request to a specific SAN host by cluster host_id.
@@ -33,7 +33,7 @@ fn san_client_for_host(state: &ClusterState, host_id: &str) -> Result<SanClient,
     let db = state.db.lock().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let host = get_san_host_by_id(&db, host_id)
         .ok_or_else(|| AppError(StatusCode::NOT_FOUND, format!("SAN host '{}' not found or not SAN-enabled", host_id)))?;
-    Ok(SanClient::new(&host.san_address))
+    Ok(SanClient::new(&host.san_address, &state.san_secret))
 }
 
 fn san_err(e: String) -> AppError {
@@ -53,8 +53,9 @@ pub async fn status(
     };
 
     let mut results = Vec::new();
+    let san_secret = &state.san_secret;
     let futures: Vec<_> = hosts.iter().map(|h| {
-        let client = SanClient::new(&h.san_address);
+        let client = SanClient::new(&h.san_address, san_secret);
         let host_id = h.host_id.clone();
         let hostname = h.hostname.clone();
         async move {
@@ -176,8 +177,9 @@ pub async fn list_backends(
         get_san_hosts(&db)
     };
 
+    let san_secret = &state.san_secret;
     let futures: Vec<_> = hosts.iter().map(|h| {
-        let client = SanClient::new(&h.san_address);
+        let client = SanClient::new(&h.san_address, san_secret);
         let host_id = h.host_id.clone();
         let hostname = h.hostname.clone();
         let vol_id = id.clone();
@@ -278,8 +280,9 @@ pub async fn list_disks(
         get_san_hosts(&db)
     };
 
+    let san_secret = &state.san_secret;
     let futures: Vec<_> = hosts.iter().map(|h| {
-        let client = SanClient::new(&h.san_address);
+        let client = SanClient::new(&h.san_address, san_secret);
         let host_id = h.host_id.clone();
         let hostname = h.hostname.clone();
         async move {
@@ -490,8 +493,9 @@ pub async fn chunk_map(
 
     // Fan-out: query chunk-map from every SAN host
     let vol_id = id.clone();
+    let san_secret = &state.san_secret;
     let futures: Vec<_> = hosts.iter().map(|h| {
-        let client = SanClient::new(&h.san_address);
+        let client = SanClient::new(&h.san_address, san_secret);
         let vid = vol_id.clone();
         let hostname = h.hostname.clone();
         async move {

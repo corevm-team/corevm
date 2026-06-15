@@ -123,6 +123,7 @@ async fn main() {
 
     // ── Build application state ─────────────────────────────────────
     let jwt_secret = config.auth.jwt_secret.clone();
+    let san_secret = config.san.secret.clone();
     let bind = config.server.bind.clone();
     let port = config.server.port;
 
@@ -132,6 +133,7 @@ async fn main() {
         nodes,
         db: Mutex::new(conn),
         jwt_secret,
+        san_secret,
         config,
         started_at: std::time::Instant::now(),
         discovery: discovery_store.clone(),

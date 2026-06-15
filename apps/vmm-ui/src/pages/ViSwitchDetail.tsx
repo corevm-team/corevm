@@ -3,9 +3,18 @@ import { useParams, useNavigate } from 'react-router-dom'
 import { Cable, ArrowLeft, Plus, Trash2, Network, Server, HardDrive, Monitor } from 'lucide-react'
 import api from '../api/client'
 import Card from '../components/Card'
+import Button from '../components/Button'
+import TextInput from '../components/TextInput'
+import Select from '../components/Select'
+import FormField from '../components/FormField'
+import Badge from '../components/Badge'
 import SectionLabel from '../components/SectionLabel'
 import TabBar from '../components/TabBar'
 import Toggle from '../components/Toggle'
+import ConfirmDialog from '../components/ConfirmDialog'
+import Loading from '../components/Loading'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 import type { ViSwitch, ViSwitchUplink, ViSwitchPort, HostNicInfo } from '../api/types'
 
 interface VirtualNetwork {
@@ -35,6 +44,7 @@ export default function ViSwitchDetail() {
   const [hostNics, setHostNics] = useState<HostNicInfo[]>([])
   const [networks, setNetworks] = useState<VirtualNetwork[]>([])
   const [showAddUplink, setShowAddUplink] = useState(false)
+  const [deleteUplink, setDeleteUplink] = useState<ViSwitchUplink | null>(null)
   const [uplinkForm, setUplinkForm] = useState({
     uplink_type: 'physical', physical_nic: '', network_id: null as number | null,
     active: true, traffic_types: ['vm'] as string[],
@@ -56,22 +66,41 @@ export default function ViSwitchDetail() {
   }, [id])
 
   const updateField = async (updates: Record<string, any>) => {
-    await api.put(`/api/viswitches/${id}`, updates)
-    fetchData()
+    try {
+      await api.put(`/api/viswitches/${id}`, updates)
+      fetchData()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
   }
 
   const handleAddUplink = async () => {
     const tt = uplinkForm.traffic_types.join(',')
-    await api.post(`/api/viswitches/${id}/uplinks`, {
-      uplink_type: uplinkForm.uplink_type,
-      physical_nic: uplinkForm.physical_nic,
-      network_id: uplinkForm.uplink_type === 'virtual' ? uplinkForm.network_id : null,
-      active: uplinkForm.active,
-      traffic_types: tt,
-    })
-    setShowAddUplink(false)
-    setUplinkForm({ uplink_type: 'physical', physical_nic: '', network_id: null, active: true, traffic_types: ['vm'] })
-    fetchData()
+    try {
+      await api.post(`/api/viswitches/${id}/uplinks`, {
+        uplink_type: uplinkForm.uplink_type,
+        physical_nic: uplinkForm.physical_nic,
+        network_id: uplinkForm.uplink_type === 'virtual' ? uplinkForm.network_id : null,
+        active: uplinkForm.active,
+        traffic_types: tt,
+      })
+      setShowAddUplink(false)
+      setUplinkForm({ uplink_type: 'physical', physical_nic: '', network_id: null, active: true, traffic_types: ['vm'] })
+      fetchData()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
+
+  const handleDeleteUplink = async () => {
+    if (!deleteUplink) return
+    try {
+      await api.delete(`/api/viswitches/${id}/${deleteUplink.id}/uplink`)
+      setDeleteUplink(null)
+      fetchData()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
   }
 
   const toggleTrafficType = (tt: string) => {
@@ -83,7 +112,9 @@ export default function ViSwitchDetail() {
     }))
   }
 
-  if (!vs) return <div className="text-vmm-text-muted py-8 text-center">Loading...</div>
+  if (!vs) return <Loading />
+
+  const trafficBadgeTone = (tt: string) => (tt.trim() === 'vm' ? 'info' : 'warning')
 
   return (
     <div className="space-y-5">
@@ -136,9 +167,7 @@ export default function ViSwitchDetail() {
                     {u.uplink_type === 'physical' ? <HardDrive size={11} className="text-vmm-text-muted" /> : <Network size={11} className="text-vmm-accent" />}
                     <span className="text-vmm-text">{u.uplink_type === 'physical' ? u.physical_nic : (u.network_name || `Net #${u.network_id}`)}</span>
                     {u.traffic_types.split(',').map(tt => (
-                      <span key={tt} className={`px-1.5 py-0.5 rounded text-[9px] font-medium ${tt.trim() === 'vm' ? 'bg-blue-500/10 text-blue-400' : 'bg-orange-500/10 text-orange-400'}`}>
-                        {tt.trim().toUpperCase()}
-                      </span>
+                      <Badge key={tt} tone={trafficBadgeTone(tt)} size="sm">{tt.trim().toUpperCase()}</Badge>
                     ))}
                   </div>
                 )) : <div className="text-vmm-text-muted italic">No uplinks</div>}
@@ -172,38 +201,32 @@ export default function ViSwitchDetail() {
         <Card><div className="p-5 space-y-5">
           <h3 className="text-sm font-semibold text-vmm-text">viSwitch Configuration</h3>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs text-vmm-text-muted mb-1">Name</label>
-              <input type="text" value={vs.name}
+            <FormField label="Name">
+              <TextInput type="text" value={vs.name}
                 onChange={e => setVs({ ...vs, name: e.target.value })}
-                onBlur={e => updateField({ name: e.target.value })}
-                className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs text-vmm-text-muted mb-1">Description</label>
-              <input type="text" value={vs.description}
+                onBlur={e => updateField({ name: e.target.value })} />
+            </FormField>
+            <FormField label="Description">
+              <TextInput type="text" value={vs.description}
                 onChange={e => setVs({ ...vs, description: e.target.value })}
-                onBlur={e => updateField({ description: e.target.value })}
-                className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs text-vmm-text-muted mb-1">Uplink Policy</label>
-              <select value={vs.uplink_policy}
+                onBlur={e => updateField({ description: e.target.value })} />
+            </FormField>
+            <FormField label="Uplink Policy">
+              <Select value={vs.uplink_policy}
                 onChange={e => { setVs({ ...vs, uplink_policy: e.target.value as any }); updateField({ uplink_policy: e.target.value }) }}
-                className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                <option value="failover">Failover (active / standby)</option>
-                <option value="roundrobin">Round-Robin (load balance)</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs text-vmm-text-muted mb-1">MTU</label>
-              <select value={vs.mtu}
+                options={[
+                  { value: 'failover', label: 'Failover (active / standby)' },
+                  { value: 'roundrobin', label: 'Round-Robin (load balance)' },
+                ]} />
+            </FormField>
+            <FormField label="MTU">
+              <Select value={vs.mtu}
                 onChange={e => { const v = parseInt(e.target.value); setVs({ ...vs, mtu: v }); updateField({ mtu: v }) }}
-                className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                <option value={1500}>1500 (Standard)</option>
-                <option value={9000}>9000 (Jumbo Frames)</option>
-              </select>
-            </div>
+                options={[
+                  { value: '1500', label: '1500 (Standard)' },
+                  { value: '9000', label: '9000 (Jumbo Frames)' },
+                ]} />
+            </FormField>
           </div>
           <Toggle label="Enabled" description="Activate this virtual switch"
             enabled={vs.enabled} onChange={v => updateField({ enabled: v })} />
@@ -215,50 +238,43 @@ export default function ViSwitchDetail() {
       {tab === 'uplinks' && (
         <div className="space-y-4">
           <div className="flex items-center justify-between">
-            <SectionLabel>Configured Uplinks ({uplinks.length})</SectionLabel>
-            <button onClick={() => setShowAddUplink(true)}
-              className="flex items-center gap-2 px-3 py-1.5 bg-vmm-accent/10 text-vmm-accent hover:bg-vmm-accent/20 rounded-lg text-xs font-medium">
-              <Plus size={12} /> Add Uplink
-            </button>
+            <SectionLabel>{`Configured Uplinks (${uplinks.length})`}</SectionLabel>
+            <Button size="sm" icon={<Plus size={12} />} onClick={() => setShowAddUplink(true)}>Add Uplink</Button>
           </div>
 
           {showAddUplink && (
             <Card><div className="p-4 space-y-3">
               <h4 className="text-sm font-semibold text-vmm-text">New Uplink</h4>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-vmm-text-muted mb-1">Type</label>
-                  <select value={uplinkForm.uplink_type} onChange={e => setUplinkForm({ ...uplinkForm, uplink_type: e.target.value, physical_nic: '', network_id: null })}
-                    className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                    <option value="physical">Physical Network Adapter</option>
-                    <option value="virtual">Virtual Network</option>
-                  </select>
-                </div>
+                <FormField label="Type">
+                  <Select value={uplinkForm.uplink_type} onChange={e => setUplinkForm({ ...uplinkForm, uplink_type: e.target.value, physical_nic: '', network_id: null })}
+                    options={[
+                      { value: 'physical', label: 'Physical Network Adapter' },
+                      { value: 'virtual', label: 'Virtual Network' },
+                    ]} />
+                </FormField>
                 {uplinkForm.uplink_type === 'physical' ? (
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">Network Adapter</label>
-                    <select value={uplinkForm.physical_nic} onChange={e => setUplinkForm({ ...uplinkForm, physical_nic: e.target.value })}
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                      <option value="">Select adapter...</option>
-                      {hostNics.map(h => (
-                        h.nics.filter(n => n.state === 'up' && !['lo', 'virbr0'].includes(n.name) && !n.name.startsWith('vs') && !n.name.startsWith('vx') && !n.name.startsWith('bond-'))
-                          .map(n => (
-                            <option key={`${h.host_id}-${n.name}`} value={n.name}>
-                              {h.hostname} — {n.name} ({n.speed_mbps ? `${n.speed_mbps >= 1000 ? `${n.speed_mbps/1000}Gbps` : `${n.speed_mbps}Mbps`}` : 'unknown speed'})
-                            </option>
-                          ))
-                      ))}
-                    </select>
-                  </div>
+                  <FormField label="Network Adapter">
+                    <Select value={uplinkForm.physical_nic} onChange={e => setUplinkForm({ ...uplinkForm, physical_nic: e.target.value })}
+                      options={[
+                        { value: '', label: 'Select adapter...' },
+                        ...hostNics.flatMap(h =>
+                          h.nics.filter(n => n.state === 'up' && !['lo', 'virbr0'].includes(n.name) && !n.name.startsWith('vs') && !n.name.startsWith('vx') && !n.name.startsWith('bond-'))
+                            .map(n => ({
+                              value: n.name,
+                              label: `${h.hostname} — ${n.name} (${n.speed_mbps ? `${n.speed_mbps >= 1000 ? `${n.speed_mbps / 1000}Gbps` : `${n.speed_mbps}Mbps`}` : 'unknown speed'})`,
+                            }))
+                        ),
+                      ]} />
+                  </FormField>
                 ) : (
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">Virtual Network</label>
-                    <select value={uplinkForm.network_id ?? ''} onChange={e => setUplinkForm({ ...uplinkForm, network_id: parseInt(e.target.value) || null })}
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                      <option value="">Select network...</option>
-                      {networks.map(n => <option key={n.id} value={n.id}>{n.name} ({n.subnet})</option>)}
-                    </select>
-                  </div>
+                  <FormField label="Virtual Network">
+                    <Select value={uplinkForm.network_id ?? ''} onChange={e => setUplinkForm({ ...uplinkForm, network_id: parseInt(e.target.value) || null })}
+                      options={[
+                        { value: '', label: 'Select network...' },
+                        ...networks.map(n => ({ value: String(n.id), label: `${n.name} (${n.subnet})` })),
+                      ]} />
+                  </FormField>
                 )}
               </div>
 
@@ -269,13 +285,13 @@ export default function ViSwitchDetail() {
                   <label className="flex items-center gap-2 text-sm text-vmm-text cursor-pointer">
                     <input type="checkbox" checked={uplinkForm.traffic_types.includes('vm')} onChange={() => toggleTrafficType('vm')}
                       className="rounded border-vmm-border" />
-                    <span className="px-2 py-0.5 rounded text-xs font-medium bg-blue-500/10 text-blue-400">VM Traffic</span>
+                    <Badge tone="info" size="sm">VM Traffic</Badge>
                     <span className="text-xs text-vmm-text-muted">Virtual machine data</span>
                   </label>
                   <label className="flex items-center gap-2 text-sm text-vmm-text cursor-pointer">
                     <input type="checkbox" checked={uplinkForm.traffic_types.includes('san')} onChange={() => toggleTrafficType('san')}
                       className="rounded border-vmm-border" />
-                    <span className="px-2 py-0.5 rounded text-xs font-medium bg-orange-500/10 text-orange-400">CoreSAN Storage</span>
+                    <Badge tone="warning" size="sm">CoreSAN Storage</Badge>
                     <span className="text-xs text-vmm-text-muted">Replication traffic</span>
                   </label>
                 </div>
@@ -288,8 +304,8 @@ export default function ViSwitchDetail() {
               )}
 
               <div className="flex gap-2 justify-end">
-                <button onClick={() => setShowAddUplink(false)} className="px-3 py-1.5 text-sm text-vmm-text-muted">Cancel</button>
-                <button onClick={handleAddUplink} className="px-4 py-1.5 bg-vmm-accent text-white rounded-lg text-sm font-medium">Add Uplink</button>
+                <Button size="sm" variant="ghost" onClick={() => setShowAddUplink(false)}>Cancel</Button>
+                <Button size="sm" onClick={handleAddUplink}>Add Uplink</Button>
               </div>
             </div></Card>
           )}
@@ -333,19 +349,15 @@ export default function ViSwitchDetail() {
                       <td className="px-4 py-2">
                         <div className="flex gap-1">
                           {u.traffic_types.split(',').map(tt => (
-                            <span key={tt} className={`px-2 py-0.5 rounded text-[10px] font-medium ${tt.trim() === 'vm' ? 'bg-blue-500/10 text-blue-400' : 'bg-orange-500/10 text-orange-400'}`}>
-                              {tt.trim().toUpperCase()}
-                            </span>
+                            <Badge key={tt} tone={trafficBadgeTone(tt)} size="sm">{tt.trim().toUpperCase()}</Badge>
                           ))}
                         </div>
                       </td>
                       <td className="px-4 py-2">
-                        <span className={`text-xs px-2 py-0.5 rounded-full ${u.active ? 'bg-vmm-success/10 text-vmm-success' : 'bg-vmm-surface text-vmm-text-muted'}`}>
-                          {u.active ? 'Active' : 'Standby'}
-                        </span>
+                        <Badge tone={u.active ? 'success' : 'neutral'} size="sm">{u.active ? 'Active' : 'Standby'}</Badge>
                       </td>
                       <td className="px-4 py-2 text-right">
-                        <button onClick={() => api.delete(`/api/viswitches/${id}/${u.id}/uplink`).then(fetchData)}
+                        <button onClick={() => setDeleteUplink(u)}
                           className="text-vmm-text-muted hover:text-vmm-danger"><Trash2 size={13} /></button>
                       </td>
                     </tr>
@@ -366,7 +378,7 @@ export default function ViSwitchDetail() {
       {/* ── Ports ── */}
       {tab === 'ports' && (
         <div className="space-y-4">
-          <SectionLabel>Connected VMs ({ports.length} / {vs.max_ports})</SectionLabel>
+          <SectionLabel>{`Connected VMs (${ports.length} / ${vs.max_ports})`}</SectionLabel>
 
           {/* Port utilization bar */}
           <div className="w-full bg-vmm-surface rounded-full h-2">
@@ -404,6 +416,16 @@ export default function ViSwitchDetail() {
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={!!deleteUplink}
+        title="Remove Uplink"
+        message={`Remove uplink "${deleteUplink?.uplink_type === 'physical' ? deleteUplink?.physical_nic : (deleteUplink?.network_name || `Network #${deleteUplink?.network_id}`)}" from this viSwitch?`}
+        confirmLabel="Remove"
+        danger
+        onConfirm={handleDeleteUplink}
+        onCancel={() => setDeleteUplink(null)}
+      />
     </div>
   )
 }

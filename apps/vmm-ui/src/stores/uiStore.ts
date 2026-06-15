@@ -42,6 +42,9 @@ function applyTheme(theme: 'dark' | 'light' | 'system') {
   document.documentElement.classList.toggle('dark', effective === 'dark')
   document.documentElement.classList.toggle('light', effective === 'light')
   document.documentElement.setAttribute('data-theme', effective)
+  // Keep the mobile browser chrome (status bar) in sync with the theme.
+  const meta = document.querySelector('meta[name="theme-color"]')
+  if (meta) meta.setAttribute('content', effective === 'light' ? '#F8FAFC' : '#0B1120')
 }
 
 /** Apply accent color as CSS custom property. */
@@ -66,7 +69,7 @@ function adjustBrightness(hex: string, amount: number): string {
   return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`
 }
 
-export const useUiStore = create<UiState>((set, get) => ({
+export const useUiStore = create<UiState>((set) => ({
   theme: 'dark',
   accentColor: '#38bdf8',
   brandName: 'CoreVM',

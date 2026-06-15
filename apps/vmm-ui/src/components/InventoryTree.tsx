@@ -96,7 +96,6 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
         {/* Clusters → Hosts → VMs */}
         {clusters.map(cluster => {
           const clusterHosts = hostsByCluster.get(cluster.id) || []
-          const clusterVmCount = clusterHosts.reduce((sum, h) => sum + (vmsByHost.get(h.id)?.length || 0), 0)
           return (
             <TreeNode
               key={cluster.id}

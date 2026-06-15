@@ -574,7 +574,7 @@ async fn push_san_network_config(state: &Arc<ClusterState>, cluster_id: &str) {
     };
 
     for san_addr in &san_hosts {
-        let client = crate::san_client::SanClient::new(san_addr);
+        let client = crate::san_client::SanClient::new(san_addr, &state.san_secret);
         match client.update_network(&san_interfaces, &teaming, mtu).await {
             Ok(_) => tracing::info!("SAN network config pushed to {}", san_addr),
             Err(e) => tracing::warn!("Failed to push SAN network config to {}: {}", san_addr, e),

@@ -4,6 +4,13 @@ import { Network, Plus, Trash2, Wifi, Globe, Server, Circle, Shield } from 'luci
 import api from '../api/client'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
+import Button from '../components/Button'
+import TextInput from '../components/TextInput'
+import Select from '../components/Select'
+import FormField from '../components/FormField'
+import ConfirmDialog from '../components/ConfirmDialog'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 interface VirtualNetwork {
   id: number; cluster_id: string; name: string; vlan_id: number | null
@@ -19,6 +26,7 @@ export default function SdnNetworks() {
   const { clusters, fetchClusters } = useClusterStore()
   const [networks, setNetworks] = useState<VirtualNetwork[]>([])
   const [showCreate, setShowCreate] = useState(false)
+  const [deleteTarget, setDeleteTarget] = useState<VirtualNetwork | null>(null)
   const [form, setForm] = useState({ cluster_id: '', name: '', subnet: '10.0.0.0/24', gateway: '10.0.0.1', vlan_id: '' })
 
   const fetchNetworks = () => api.get<VirtualNetwork[]>('/api/networks').then(({ data }) => setNetworks(data)).catch(() => {})
@@ -28,10 +36,25 @@ export default function SdnNetworks() {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
-    await api.post('/api/networks', { ...form, vlan_id: form.vlan_id ? parseInt(form.vlan_id) : null })
-    setShowCreate(false)
-    setForm({ cluster_id: clusters[0]?.id || '', name: '', subnet: '10.0.0.0/24', gateway: '10.0.0.1', vlan_id: '' })
-    fetchNetworks()
+    try {
+      await api.post('/api/networks', { ...form, vlan_id: form.vlan_id ? parseInt(form.vlan_id) : null })
+      setShowCreate(false)
+      setForm({ cluster_id: clusters[0]?.id || '', name: '', subnet: '10.0.0.0/24', gateway: '10.0.0.1', vlan_id: '' })
+      fetchNetworks()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
+
+  const handleDelete = async () => {
+    if (!deleteTarget) return
+    try {
+      await api.delete(`/api/networks/${deleteTarget.id}`)
+      setDeleteTarget(null)
+      fetchNetworks()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
   }
 
   const clusterName = (id: string) => clusters.find(c => c.id === id)?.name || id.substring(0, 8)
@@ -43,10 +66,7 @@ export default function SdnNetworks() {
           <h1 className="text-2xl font-bold text-vmm-text">Networks</h1>
           <p className="text-sm text-vmm-text-muted mt-1">Software-defined virtual networks with integrated DHCP, DNS and PXE</p>
         </div>
-        <button onClick={() => setShowCreate(true)}
-          className="flex items-center gap-2 px-4 py-2 bg-vmm-accent hover:bg-vmm-accent-hover text-white rounded-lg text-sm font-medium">
-          <Plus size={16} /> New Network
-        </button>
+        <Button icon={<Plus size={16} />} onClick={() => setShowCreate(true)}>New Network</Button>
       </div>
 
       {/* Create form */}
@@ -55,37 +75,30 @@ export default function SdnNetworks() {
           <form onSubmit={handleCreate} className="p-5 space-y-4">
             <h3 className="text-sm font-semibold text-vmm-text">Create Virtual Network</h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              <div>
-                <label className="block text-xs text-vmm-text-muted mb-1">Network Name</label>
-                <input type="text" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })}
-                  placeholder="Production-LAN" required className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-              </div>
-              <div>
-                <label className="block text-xs text-vmm-text-muted mb-1">Assigned Cluster</label>
-                <select value={form.cluster_id} onChange={e => setForm({ ...form, cluster_id: e.target.value })}
-                  className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                  {clusters.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs text-vmm-text-muted mb-1">Subnet (CIDR)</label>
-                <input type="text" value={form.subnet} onChange={e => setForm({ ...form, subnet: e.target.value })}
-                  placeholder="10.0.0.0/24" className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-              </div>
-              <div>
-                <label className="block text-xs text-vmm-text-muted mb-1">Gateway</label>
-                <input type="text" value={form.gateway} onChange={e => setForm({ ...form, gateway: e.target.value })}
-                  placeholder="10.0.0.1" className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-              </div>
-              <div>
-                <label className="block text-xs text-vmm-text-muted mb-1">VLAN ID (optional)</label>
-                <input type="number" value={form.vlan_id} onChange={e => setForm({ ...form, vlan_id: e.target.value })}
-                  placeholder="None" className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-              </div>
+              <FormField label="Network Name">
+                <TextInput type="text" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })}
+                  placeholder="Production-LAN" required />
+              </FormField>
+              <FormField label="Assigned Cluster">
+                <Select value={form.cluster_id} onChange={e => setForm({ ...form, cluster_id: e.target.value })}
+                  options={clusters.map(c => ({ value: c.id, label: c.name }))} />
+              </FormField>
+              <FormField label="Subnet (CIDR)">
+                <TextInput type="text" value={form.subnet} onChange={e => setForm({ ...form, subnet: e.target.value })}
+                  placeholder="10.0.0.0/24" />
+              </FormField>
+              <FormField label="Gateway">
+                <TextInput type="text" value={form.gateway} onChange={e => setForm({ ...form, gateway: e.target.value })}
+                  placeholder="10.0.0.1" />
+              </FormField>
+              <FormField label="VLAN ID (optional)">
+                <TextInput type="number" value={form.vlan_id} onChange={e => setForm({ ...form, vlan_id: e.target.value })}
+                  placeholder="None" />
+              </FormField>
             </div>
             <div className="flex gap-2 justify-end pt-2">
-              <button type="button" onClick={() => setShowCreate(false)} className="px-4 py-2 text-sm text-vmm-text-muted">Cancel</button>
-              <button type="submit" className="px-5 py-2 bg-vmm-accent text-white rounded-lg text-sm font-medium">Create Network</button>
+              <Button type="button" variant="ghost" onClick={() => setShowCreate(false)}>Cancel</Button>
+              <Button type="submit">Create Network</Button>
             </div>
           </form>
         </Card>
@@ -130,7 +143,7 @@ export default function SdnNetworks() {
                     <div className="flex gap-1 ml-3">
                       {net.dhcp_enabled && <span className="w-1.5 h-1.5 rounded-full bg-vmm-success" title="DHCP" />}
                       {net.dns_enabled && <span className="w-1.5 h-1.5 rounded-full bg-vmm-accent" title="DNS" />}
-                      {net.pxe_enabled && <span className="w-1.5 h-1.5 rounded-full bg-yellow-400" title="PXE" />}
+                      {net.pxe_enabled && <span className="w-1.5 h-1.5 rounded-full bg-vmm-warning" title="PXE" />}
                     </div>
                   </div>
                 ))}
@@ -158,7 +171,7 @@ export default function SdnNetworks() {
                     </div>
                   </div>
                 </div>
-                <button onClick={(e) => { e.stopPropagation(); if (confirm(`Delete "${net.name}"?`)) api.delete(`/api/networks/${net.id}`).then(fetchNetworks) }}
+                <button onClick={(e) => { e.stopPropagation(); setDeleteTarget(net) }}
                   className="text-vmm-text-muted hover:text-vmm-danger p-1"><Trash2 size={14} /></button>
               </div>
 
@@ -194,6 +207,16 @@ export default function SdnNetworks() {
           <p className="text-sm text-vmm-text-muted">Create a software-defined network to provide DHCP, DNS, and PXE boot to your VMs.</p>
         </div>
       )}
+
+      <ConfirmDialog
+        open={!!deleteTarget}
+        title="Delete Network"
+        message={`Delete "${deleteTarget?.name}"?`}
+        confirmLabel="Delete"
+        danger
+        onConfirm={handleDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </div>
   )
 }

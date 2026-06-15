@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react'
-import { Folder, File, HardDrive, Boxes, ArrowLeft } from 'lucide-react'
+import { Folder, File, ArrowLeft } from 'lucide-react'
 import api from '../api/client'
 import type { StoragePool, PoolFile, CoreSanVolume } from '../api/types'
 import Dialog from './Dialog'
 import Select from './Select'
 import Button from './Button'
+import Loading from './Loading'
 import { formatBytes } from '../utils/format'
 import { useClusterStore } from '../stores/clusterStore'
+import { sanApi as sanApiBuild, sanFetch } from '../api/san'
 
 interface Props {
   open: boolean
@@ -35,16 +37,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
   const [sanPath, setSanPath] = useState('')
   const [loading, setLoading] = useState(false)
 
-  const sanApi = (path: string) => isCluster ? `/api/san${path.replace(/^\/api/, '')}` : `${window.location.protocol}//${window.location.hostname}:7443${path}`
-  const sanFetch = (url: string, init?: RequestInit) => {
-    if (isCluster) {
-      const token = localStorage.getItem('vmm_token')
-      const headers = new Headers(init?.headers)
-      if (token) headers.set('Authorization', `Bearer ${token}`)
-      return fetch(url, { ...init, headers })
-    }
-    return fetch(url, init)
-  }
+  const sanApi = (path: string) => sanApiBuild(path, isCluster)
 
   // Load sources on open
   useEffect(() => {
@@ -62,6 +55,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
     const fetchSan = async () => {
       try {
         const resp = await sanFetch(sanApi('/api/volumes'))
+        if (!resp.ok) return
         const vols: CoreSanVolume[] = await resp.json()
         for (const v of vols.filter(v => v.status === 'online')) {
           result.push({ type: 'san', volume: v })
@@ -91,7 +85,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
     } else {
       loadSanDir(src.volume.id, sanPath)
     }
-  }, [selectedIdx, sources, open, sanPath])
+  }, [selectedIdx, sources, open, sanPath, filterExt])
 
   const loadSanDir = async (volumeId: string, path: string) => {
     setLoading(true)
@@ -169,7 +163,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
         {/* File list */}
         <div className="border border-vmm-border rounded-lg max-h-80 overflow-y-auto bg-vmm-bg-alt">
           {loading ? (
-            <div className="text-vmm-text-muted text-sm py-8 text-center">Loading...</div>
+            <Loading size="sm" />
           ) : selected?.type === 'pool' ? (
             // Local pool files
             files.length === 0 ? (

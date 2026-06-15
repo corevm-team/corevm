@@ -6,14 +6,25 @@ import type { Group } from '../api/types'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
 import Button from '../components/Button'
+import TextInput from '../components/TextInput'
+import Select from '../components/Select'
+import FormField from '../components/FormField'
 import ContextMenu from '../components/ContextMenu'
 import ConfirmDialog from '../components/ConfirmDialog'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 const roleColors: Record<string, string> = {
   admin: 'bg-vmm-danger/20 text-vmm-danger border-vmm-danger/30',
   operator: 'bg-vmm-accent/20 text-vmm-accent border-vmm-accent/30',
   viewer: 'bg-vmm-text-muted/20 text-vmm-text-muted border-vmm-text-muted/30',
 }
+
+const roleOptions = [
+  { value: 'viewer', label: 'Viewer' },
+  { value: 'operator', label: 'Operator' },
+  { value: 'admin', label: 'Admin' },
+]
 
 const roleDescriptions: Record<string, string> = {
   admin: 'Full access — manage VMs, storage, users, and system settings',
@@ -37,8 +48,8 @@ export default function SettingsGroups() {
       setShowCreate(false)
       setForm({ name: '', role: 'viewer', description: '' })
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
@@ -48,8 +59,8 @@ export default function SettingsGroups() {
       await api.delete(`/api/settings/groups/${deleteGroup.id}`)
       setDeleteGroup(null)
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed')
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }
 
@@ -83,27 +94,17 @@ export default function SettingsGroups() {
         <Card>
           <SectionLabel className="mb-4">New Group</SectionLabel>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            <div>
-              <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Group Name</label>
-              <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })}
-                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none"
+            <FormField label="Group Name">
+              <TextInput value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })}
                 placeholder="e.g. DevOps Team" />
-            </div>
-            <div>
-              <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Role</label>
-              <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}
-                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none">
-                <option value="viewer">Viewer</option>
-                <option value="operator">Operator</option>
-                <option value="admin">Admin</option>
-              </select>
-            </div>
-            <div>
-              <label className="text-[10px] text-vmm-text-muted uppercase tracking-wider block mb-1">Description</label>
-              <input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })}
-                className="w-full bg-vmm-bg-alt border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:border-vmm-accent focus:outline-none"
+            </FormField>
+            <FormField label="Role">
+              <Select options={roleOptions} value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} />
+            </FormField>
+            <FormField label="Description">
+              <TextInput value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })}
                 placeholder="Optional description" />
-            </div>
+            </FormField>
           </div>
           <div className="flex justify-end gap-3 mt-4">
             <Button variant="ghost" onClick={() => setShowCreate(false)}>Cancel</Button>

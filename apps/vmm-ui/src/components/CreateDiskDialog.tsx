@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react'
 import { Boxes, HardDrive } from 'lucide-react'
 import api from '../api/client'
+import { sanFetch } from '../api/san'
 import type { StoragePool, CoreSanVolume } from '../api/types'
 import { formatBytes } from '../utils/format'
 import Dialog from './Dialog'
 import FormField from './FormField'
 import TextInput from './TextInput'
 import Button from './Button'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 interface Props {
   open: boolean
@@ -49,7 +52,7 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
         const sanBase = clusterId ? '/api/san' : `${window.location.protocol}//${window.location.hostname}:7443/api`
         const resp = await (clusterId
           ? api.get<CoreSanVolume[]>(`${sanBase}/volumes`)
-          : fetch(`${sanBase}/volumes`).then(r => r.json()))
+          : sanFetch(`${sanBase}/volumes`).then(r => r.json()))
         const vols: CoreSanVolume[] = Array.isArray(resp) ? resp : (resp as any).data || []
         for (const v of vols.filter(v => v.status === 'online')) {
           results.push({ type: 'san', volume: v })
@@ -101,17 +104,20 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
         if (clusterId) {
           await api.post(allocUrl, { path: diskPath, size_gb: sizeGb })
         } else {
-          await fetch(allocUrl, {
+          const resp = await sanFetch(allocUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path: diskPath, size_gb: sizeGb }),
           })
+          if (!resp.ok) throw new Error(await resp.text() || 'Failed to create disk')
         }
         onCreated(`/vmm/san/${selected.volume.name}/${diskPath}`)
       }
       onClose()
     } catch (e: any) {
-      setError(e.response?.data?.error || e.message || 'Failed to create disk')
+      const msg = errorMessage(e, 'Failed to create disk')
+      setError(msg)
+      toast.error(msg)
     } finally {
       setSaving(false)
     }

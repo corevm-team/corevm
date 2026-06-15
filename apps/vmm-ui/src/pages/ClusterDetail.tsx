@@ -8,7 +8,7 @@ import MetricCard from '../components/MetricCard'
 import VmPriorityCard from '../components/VmPriorityCard'
 import SectionLabel from '../components/SectionLabel'
 import { formatRam, formatBytes } from '../utils/format'
-import type { Cluster, Host } from '../api/types'
+import type { Cluster } from '../api/types'
 
 export default function ClusterDetail() {
   const { id } = useParams<{ id: string }>()
@@ -32,9 +32,6 @@ export default function ClusterDetail() {
   const usedRam = totalRam - freeRam
   const ramPct = totalRam > 0 ? Math.round((usedRam / totalRam) * 100) : 0
   const avgCpu = clusterHosts.length > 0 ? clusterHosts.reduce((s, h) => s + h.cpu_usage_pct, 0) / clusterHosts.length : 0
-  const totalDisk = clusterDatastores.reduce((s, d) => s + d.total_bytes, 0)
-  const freeDisk = clusterDatastores.reduce((s, d) => s + d.free_bytes, 0)
-  const diskPct = totalDisk > 0 ? Math.round(((totalDisk - freeDisk) / totalDisk) * 100) : 0
 
   return (
     <div className="space-y-5">
@@ -62,20 +59,20 @@ export default function ClusterDetail() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <MetricCard label="Hosts" value={`${onlineHosts.length}/${clusterHosts.length}`}
           subtitle="Online" icon={<Server size={18} />}
-          percent={clusterHosts.length > 0 ? Math.round((onlineHosts.length / clusterHosts.length) * 100) : 100}
-          color="accent" />
+          progress={clusterHosts.length > 0 ? Math.round((onlineHosts.length / clusterHosts.length) * 100) : 100}
+          progressColor="bg-vmm-accent" />
         <MetricCard label="VMs" value={`${runningVms.length} Running`}
           subtitle={`${clusterVms.length} total`} icon={<Monitor size={18} />}
-          percent={clusterVms.length > 0 ? Math.round((runningVms.length / clusterVms.length) * 100) : 100}
-          color="accent" />
+          progress={clusterVms.length > 0 ? Math.round((runningVms.length / clusterVms.length) * 100) : 100}
+          progressColor="bg-vmm-accent" />
         <MetricCard label="CPU" value={`${avgCpu.toFixed(0)}% Avg`}
           subtitle={`${clusterHosts.reduce((s, h) => s + h.cpu_cores, 0)} total cores`}
-          icon={<Cpu size={18} />} percent={Math.round(avgCpu)}
-          color={avgCpu > 80 ? 'danger' : avgCpu > 60 ? 'warning' : 'accent'} />
+          icon={<Cpu size={18} />} progress={Math.round(avgCpu)}
+          progressColor={avgCpu > 80 ? 'bg-vmm-danger' : avgCpu > 60 ? 'bg-vmm-warning' : 'bg-vmm-accent'} />
         <MetricCard label="Memory" value={`${ramPct}%`}
           subtitle={`${formatRam(usedRam)} / ${formatRam(totalRam)}`}
-          icon={<MemoryStick size={18} />} percent={ramPct}
-          color={ramPct > 90 ? 'danger' : ramPct > 70 ? 'warning' : 'accent'} />
+          icon={<MemoryStick size={18} />} progress={ramPct}
+          progressColor={ramPct > 90 ? 'bg-vmm-danger' : ramPct > 70 ? 'bg-vmm-warning' : 'bg-vmm-accent'} />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -89,10 +86,10 @@ export default function ClusterDetail() {
                 <Card key={host.id}>
                   <div onClick={() => navigate(`/cluster/hosts/${host.id}`)}
                     className="p-3 flex items-center gap-3 cursor-pointer hover:bg-vmm-surface-hover rounded-lg">
-                    <Circle size={6} className={host.status === 'online' ? 'fill-vmm-success text-vmm-success' : host.status === 'maintenance' ? 'fill-yellow-400 text-yellow-400' : 'fill-vmm-danger text-vmm-danger'} />
+                    <Circle size={6} className={host.status === 'online' ? 'fill-vmm-success text-vmm-success' : host.status === 'maintenance' ? 'fill-vmm-warning text-vmm-warning' : 'fill-vmm-danger text-vmm-danger'} />
                     <div className="flex-1">
                       <div className="text-sm font-medium text-vmm-text">{host.hostname}</div>
-                      <div className="text-[10px] text-vmm-text-muted">{host.vm_count} VMs &bull; CPU {host.cpu_usage_pct.toFixed(0)}% &bull; RAM {hRamPct}%</div>
+                      <div className="text-[10px] text-vmm-text-muted">{host.vm_count} VMs &bull; CPU {(host.cpu_usage_pct ?? 0).toFixed(0)}% &bull; RAM {hRamPct}%</div>
                     </div>
                     <div className="w-20">
                       <div className="w-full bg-vmm-bg rounded-full h-1.5">
@@ -144,9 +141,14 @@ export default function ClusterDetail() {
           <SectionLabel>Virtual Machines ({clusterVms.length})</SectionLabel>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 mt-2">
             {clusterVms.map(vm => (
-              <VmPriorityCard key={vm.id} vm={vm}
-                onStart={() => startVm(vm.id)} onStop={() => stopVm(vm.id)}
-                onClick={() => navigate(`/vms/${vm.id}`)} />
+              <VmPriorityCard key={vm.id}
+                name={vm.name}
+                guestOs={vm.guest_os}
+                state={vm.state}
+                tag={vm.id.slice(0, 8)}
+                ramPercent={vm.ram_mb > 0 && totalRam > 0 ? Math.round((vm.ram_mb / totalRam) * 100) : 0}
+                onClick={() => navigate(`/vms/${vm.id}`)}
+                onPower={() => vm.state === 'running' ? stopVm(vm.id) : startVm(vm.id)} />
             ))}
           </div>
         </div>

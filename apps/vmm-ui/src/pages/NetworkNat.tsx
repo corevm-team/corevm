@@ -1,13 +1,14 @@
 /** NAT Bridges — shows host interfaces configured as NAT bridges. */
 import { useEffect, useState } from 'react'
 import { useOutletContext } from 'react-router-dom'
-import { Plus, CheckCircle, AlertTriangle, Activity } from 'lucide-react'
+import { Plus, CheckCircle, AlertTriangle, Network } from 'lucide-react'
 import api from '../api/client'
 import type { NetworkInterface, NetworkStats } from '../api/types'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
-import SpecRow from '../components/SpecRow'
 import Button from '../components/Button'
+import PageHeader from '../components/PageHeader'
+import EmptyState from '../components/EmptyState'
 import NetworkInterfaceRow from '../components/NetworkInterfaceRow'
 import { formatBytes } from '../utils/format'
 
@@ -16,7 +17,11 @@ export default function NetworkNat() {
   const [interfaces, setInterfaces] = useState<NetworkInterface[]>([])
 
   useEffect(() => {
-    const load = () => api.get<NetworkInterface[]>('/api/network/interfaces').then(({ data }) => setInterfaces(data))
+    const load = () =>
+      api
+        .get<NetworkInterface[]>('/api/network/interfaces')
+        .then(({ data }) => setInterfaces(data ?? []))
+        .catch(() => {})
     load()
     const interval = setInterval(load, 5000)
     return () => clearInterval(interval)
@@ -29,15 +34,11 @@ export default function NetworkNat() {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-start justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-vmm-text">NAT Bridges</h1>
-          <p className="text-sm text-vmm-text-muted mt-1">
-            Manage virtual translation layers and gateway configurations
-          </p>
-        </div>
-        <Button variant="primary" icon={<Plus size={14} />}>Create Bridge</Button>
-      </div>
+      <PageHeader
+        title="NAT Bridges"
+        subtitle="Manage virtual translation layers and gateway configurations"
+        actions={<Button variant="primary" icon={<Plus size={14} />}>Create Bridge</Button>}
+      />
 
       {/* Stats Row */}
       <div className="grid grid-cols-1 lg:grid-cols-[1fr_1fr_300px] gap-5">
@@ -126,9 +127,7 @@ export default function NetworkNat() {
           </div>
 
           {interfaces.length === 0 ? (
-            <div className="text-vmm-text-muted text-sm py-8 text-center">
-              No network interfaces detected.
-            </div>
+            <EmptyState icon={Network} title="No network interfaces detected" />
           ) : (
             interfaces.map((iface) => (
               <NetworkInterfaceRow key={iface.name} iface={iface} />

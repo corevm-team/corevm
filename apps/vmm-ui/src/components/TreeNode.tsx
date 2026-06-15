@@ -15,10 +15,10 @@ export interface TreeNodeProps {
 }
 
 const dotColors: Record<string, string> = {
-  green: 'bg-emerald-400',
-  yellow: 'bg-amber-400',
-  red: 'bg-red-400',
-  gray: 'bg-gray-500',
+  green: 'bg-vmm-success',
+  yellow: 'bg-vmm-warning',
+  red: 'bg-vmm-danger',
+  gray: 'bg-vmm-text-muted',
 }
 
 export default function TreeNode({ icon: Icon, label, to, statusDot, children, defaultExpanded = false, onNavigate, depth = 0, count }: TreeNodeProps) {

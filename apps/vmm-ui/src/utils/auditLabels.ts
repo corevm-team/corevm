@@ -81,9 +81,10 @@ export function getActionSeverity(action: string): AuditSeverity {
 
 /** Format an audit entry as a single log line for the System Journal. */
 export function formatJournalLine(entry: AuditEntry): string {
-  const time = entry.created_at.includes('T')
-    ? entry.created_at.split('T')[1]?.slice(0, 8) || entry.created_at
-    : entry.created_at
+  const created = entry.created_at ?? ''
+  const time = created.includes('T')
+    ? created.split('T')[1]?.slice(0, 8) || created
+    : created
   const label = getActionLabel(entry.action)
   const detail = entry.details ? ` — ${entry.details}` : ''
   const target = entry.target_id ? ` (${entry.target_id.slice(0, 8)})` : ''

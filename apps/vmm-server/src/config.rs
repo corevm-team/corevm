@@ -19,6 +19,8 @@ pub struct ServerConfig {
     pub logging: LoggingSection,
     #[serde(default)]
     pub api: ApiSection,
+    #[serde(default)]
+    pub san: SanSection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +89,14 @@ pub struct ApiSection {
     pub allowed_ips: Vec<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct SanSection {
+    /// Shared secret for authenticating to the local CoreSAN API (vmm-san `[peer].secret`).
+    /// When empty, no Authorization header is sent (backward-compat / single-node).
+    #[serde(default)]
+    pub secret: String,
+}
+
 // ── Defaults ─────────────────────────────────────────────────────────────
 
 fn default_cli_access() -> bool { true }
@@ -145,7 +155,7 @@ impl Default for ServerConfig {
         Self {
             server: Default::default(), auth: Default::default(), storage: Default::default(),
             network: Default::default(), vms: Default::default(), logging: Default::default(),
-            api: Default::default(),
+            api: Default::default(), san: Default::default(),
         }
     }
 }

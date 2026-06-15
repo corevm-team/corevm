@@ -5,6 +5,13 @@ import api from '../api/client'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
 import Button from '../components/Button'
+import PageHeader from '../components/PageHeader'
+import TextInput from '../components/TextInput'
+import Select from '../components/Select'
+import FormField from '../components/FormField'
+import Badge from '../components/Badge'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 interface HostPkgStatus {
   host_id: string; hostname: string; installed: string[]; missing: string[]; distro: string; is_root: boolean
@@ -92,7 +99,7 @@ export default function StorageWizard() {
     // Check if non-root hosts have sudo passwords
     const needsSudo = pkgStatus.filter(h => !h.is_root && h.missing.length > 0 && !sudoPasswords[h.host_id])
     if (needsSudo.length > 0) {
-      alert(`Please enter sudo passwords for: ${needsSudo.map(h => h.hostname).join(', ')}`)
+      toast.warning(`Please enter sudo passwords for: ${needsSudo.map(h => h.hostname).join(', ')}`)
       return
     }
     setInstallLoading(true)
@@ -100,7 +107,7 @@ export default function StorageWizard() {
       await api.post('/api/storage/wizard/install', { host_ids: hostsWithMissing, fs_type: fsType, sudo_passwords: sudoPasswords })
       await checkPackages()
     } catch (e: any) {
-      alert(e.response?.data?.error || 'Installation failed')
+      toast.error(errorMessage(e, 'Installation failed'))
     } finally { setInstallLoading(false) }
   }
 
@@ -135,16 +142,13 @@ export default function StorageWizard() {
       setSetupSteps(data.steps || [])
       setStep(5)
     } catch (e: any) {
-      setSetupError(e.response?.data?.error || 'Setup failed')
+      setSetupError(errorMessage(e, 'Setup failed'))
     } finally { setSetupRunning(false) }
   }
 
   return (
     <div className="space-y-5 max-w-3xl mx-auto">
-      <div>
-        <h1 className="text-2xl font-bold text-vmm-text">Create Cluster Storage</h1>
-        <p className="text-sm text-vmm-text-muted mt-1">Guided setup for shared cluster filesystems</p>
-      </div>
+      <PageHeader title="Create Cluster Storage" subtitle="Guided setup for shared cluster filesystems" />
 
       {/* Progress bar */}
       <div className="flex items-center gap-2">
@@ -212,13 +216,10 @@ export default function StorageWizard() {
             ))}
           </div>
           {clusters.length > 1 && (
-            <div>
-              <label className="block text-xs text-vmm-text-muted mb-1">Cluster</label>
-              <select value={clusterId} onChange={e => setClusterId(e.target.value)}
-                className="px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                {clusters.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-              </select>
-            </div>
+            <FormField label="Cluster" className="max-w-xs">
+              <Select value={clusterId} onChange={e => setClusterId(e.target.value)}
+                options={clusters.map(c => ({ value: c.id, label: c.name }))} />
+            </FormField>
           )}
           <div className="flex justify-end">
             <Button variant="primary" disabled={!fsType} onClick={() => { setStep(2); checkPackages() }}>
@@ -246,9 +247,9 @@ export default function StorageWizard() {
                       <span className="text-sm font-medium text-vmm-text">{h.hostname}</span>
                       <span className="text-xs text-vmm-text-muted ml-2">({h.distro})</span>
                       {h.is_root ? (
-                        <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-vmm-success/10 text-vmm-success">root</span>
+                        <Badge tone="success" size="sm" className="ml-2">root</Badge>
                       ) : (
-                        <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-yellow-500/10 text-yellow-400">non-root</span>
+                        <Badge tone="warning" size="sm" className="ml-2">non-root</Badge>
                       )}
                     </div>
                     {h.missing.length > 0 ? (
@@ -261,10 +262,10 @@ export default function StorageWizard() {
                   {!h.is_root && h.missing.length > 0 && (
                     <div className="ml-8 flex items-center gap-2">
                       <label className="text-xs text-vmm-text-muted whitespace-nowrap">sudo password:</label>
-                      <input type="password" placeholder="Enter sudo password for this host"
+                      <TextInput type="password" placeholder="Enter sudo password for this host"
                         value={sudoPasswords[h.host_id] || ''}
                         onChange={e => setSudoPasswords({ ...sudoPasswords, [h.host_id]: e.target.value })}
-                        className="flex-1 px-2 py-1 bg-vmm-bg border border-vmm-border rounded text-vmm-text text-xs" />
+                        className="flex-1 !px-2 !py-1 text-xs" />
                     </div>
                   )}
                 </div>
@@ -301,15 +302,14 @@ export default function StorageWizard() {
           <Card>
             <div className="p-5 space-y-4">
               {/* Common */}
-              <div>
-                <label className="block text-xs text-vmm-text-muted mb-1">Datastore Name</label>
-                <input type="text" value={datastoreName} onChange={e => {
+              <FormField label="Datastore Name">
+                <TextInput type="text" value={datastoreName} onChange={e => {
                   setDatastoreName(e.target.value)
                   setMountPath(`/vmm/datastores/${e.target.value}`)
                   setGlusterVolume(e.target.value.replace(/[^a-zA-Z0-9-]/g, '-'))
                   setGlusterBrick(`/data/gluster/${e.target.value}`)
-                }} className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-              </div>
+                }} />
+              </FormField>
 
               {/* CoreSAN */}
               {fsType === 'coresan' && (
@@ -323,35 +323,31 @@ export default function StorageWizard() {
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-xs text-vmm-text-muted mb-1">Resilience Mode</label>
-                      <select value={coresanResilience} onChange={e => {
+                    <FormField label="Resilience Mode">
+                      <Select value={coresanResilience} onChange={e => {
                         setCoresanResilience(e.target.value)
                         if (e.target.value === 'none') setCoresanReplicas(1)
                         else if (coresanReplicas < 2) setCoresanReplicas(2)
                       }}
-                        className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                        <option value="none">No Protection (RAID-0) — maximum space</option>
-                        <option value="mirror">Mirror (RAID-1) — maximum safety</option>
-                      </select>
-                    </div>
+                        options={[
+                          { value: 'none', label: 'No Protection (RAID-0) — maximum space' },
+                          { value: 'mirror', label: 'Mirror (RAID-1) — maximum safety' },
+                        ]} />
+                    </FormField>
                     {coresanResilience === 'mirror' && (
-                      <div>
-                        <label className="block text-xs text-vmm-text-muted mb-1">Replica Count</label>
-                        <select value={String(coresanReplicas)} onChange={e => setCoresanReplicas(Number(e.target.value))}
-                          className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                          <option value="2">2 copies — tolerates 1 node failure</option>
-                          <option value="3">3 copies — tolerates 2 node failures</option>
-                        </select>
-                      </div>
+                      <FormField label="Replica Count">
+                        <Select value={String(coresanReplicas)} onChange={e => setCoresanReplicas(Number(e.target.value))}
+                          options={[
+                            { value: '2', label: '2 copies — tolerates 1 node failure' },
+                            { value: '3', label: '3 copies — tolerates 2 node failures' },
+                          ]} />
+                      </FormField>
                     )}
                   </div>
-                  <div>
-                    <label className="block text-xs text-vmm-text-muted mb-1">Backend Storage Path (per host)</label>
-                    <input type="text" value={coresanBackendPath} onChange={e => setCoresanBackendPath(e.target.value)}
-                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
+                  <FormField label="Backend Storage Path (per host)">
+                    <TextInput type="text" value={coresanBackendPath} onChange={e => setCoresanBackendPath(e.target.value)} />
                     <p className="text-[10px] text-vmm-text-muted mt-1">Local directory on each host that provides storage to the volume. Must be a mounted filesystem (ext4, xfs, etc.).</p>
-                  </div>
+                  </FormField>
                 </div>
               )}
 
@@ -372,33 +368,27 @@ export default function StorageWizard() {
                   </div>
                   {nfsMode === 'create' ? (
                     <div className="grid grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-xs text-vmm-text-muted mb-1">NFS Server Host</label>
-                        <select value={nfsServerHostId} onChange={e => setNfsServerHostId(e.target.value)}
-                          className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                          <option value="">Select a host...</option>
-                          {clusterHosts.map(h => <option key={h.id} value={h.id}>{h.hostname}</option>)}
-                        </select>
+                      <FormField label="NFS Server Host">
+                        <Select value={nfsServerHostId} onChange={e => setNfsServerHostId(e.target.value)}
+                          options={[
+                            { value: '', label: 'Select a host...' },
+                            ...clusterHosts.map(h => ({ value: h.id, label: h.hostname })),
+                          ]} />
                         <p className="text-[10px] text-vmm-text-muted mt-1">This host will run the NFS server. nfs-kernel-server will be installed automatically.</p>
-                      </div>
-                      <div>
-                        <label className="block text-xs text-vmm-text-muted mb-1">Export Directory</label>
-                        <input type="text" value={nfsExport} onChange={e => setNfsExport(e.target.value)}
-                          className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                      </div>
+                      </FormField>
+                      <FormField label="Export Directory">
+                        <TextInput type="text" value={nfsExport} onChange={e => setNfsExport(e.target.value)} />
+                      </FormField>
                     </div>
                   ) : (
                     <div className="grid grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-xs text-vmm-text-muted mb-1">NFS Server Address</label>
-                        <input type="text" value={nfsServer} onChange={e => setNfsServer(e.target.value)}
-                          placeholder="192.168.1.100" className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-vmm-text-muted mb-1">Export Path</label>
-                        <input type="text" value={nfsExport} onChange={e => setNfsExport(e.target.value)}
-                          className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                      </div>
+                      <FormField label="NFS Server Address">
+                        <TextInput type="text" value={nfsServer} onChange={e => setNfsServer(e.target.value)}
+                          placeholder="192.168.1.100" />
+                      </FormField>
+                      <FormField label="Export Path">
+                        <TextInput type="text" value={nfsExport} onChange={e => setNfsExport(e.target.value)} />
+                      </FormField>
                     </div>
                   )}
                 </div>
@@ -444,16 +434,13 @@ export default function StorageWizard() {
                     </div>
                   ) : (
                     <div className="grid grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-xs text-vmm-text-muted mb-1">Monitor Addresses</label>
-                        <input type="text" value={cephMonitors} onChange={e => setCephMonitors(e.target.value)}
-                          placeholder="mon1,mon2,mon3" className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-vmm-text-muted mb-1">Ceph Secret / Keyring</label>
-                        <input type="password" value={cephSecret} onChange={e => setCephSecret(e.target.value)}
-                          className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                      </div>
+                      <FormField label="Monitor Addresses">
+                        <TextInput type="text" value={cephMonitors} onChange={e => setCephMonitors(e.target.value)}
+                          placeholder="mon1,mon2,mon3" />
+                      </FormField>
+                      <FormField label="Ceph Secret / Keyring">
+                        <TextInput type="password" value={cephSecret} onChange={e => setCephSecret(e.target.value)} />
+                      </FormField>
                     </div>
                   )}
                 </div>
@@ -464,52 +451,39 @@ export default function StorageWizard() {
                 <div className="border-t border-vmm-border pt-4 space-y-3">
                   <h4 className="text-xs font-semibold text-vmm-text-muted uppercase">Advanced Settings</h4>
                   <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs text-vmm-text-muted mb-1">Mount Path</label>
-                      <input type="text" value={mountPath} onChange={e => setMountPath(e.target.value)}
-                        className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                    </div>
+                    <FormField label="Mount Path">
+                      <TextInput type="text" value={mountPath} onChange={e => setMountPath(e.target.value)} />
+                    </FormField>
                     {fsType === 'nfs' && (
-                      <div>
-                        <label className="block text-xs text-vmm-text-muted mb-1">Mount Options</label>
-                        <input type="text" value={nfsOpts} onChange={e => setNfsOpts(e.target.value)}
-                          className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                      </div>
+                      <FormField label="Mount Options">
+                        <TextInput type="text" value={nfsOpts} onChange={e => setNfsOpts(e.target.value)} />
+                      </FormField>
                     )}
                     {fsType === 'glusterfs' && (
                       <>
-                        <div>
-                          <label className="block text-xs text-vmm-text-muted mb-1">Volume Name</label>
-                          <input type="text" value={glusterVolume} onChange={e => setGlusterVolume(e.target.value)}
-                            className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                        </div>
-                        <div>
-                          <label className="block text-xs text-vmm-text-muted mb-1">Brick Path</label>
-                          <input type="text" value={glusterBrick} onChange={e => setGlusterBrick(e.target.value)}
-                            className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                        </div>
-                        <div>
-                          <label className="block text-xs text-vmm-text-muted mb-1">Replica Count</label>
-                          <select value={glusterReplica} onChange={e => setGlusterReplica(parseInt(e.target.value))}
-                            className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm">
-                            <option value={2}>2 (2 copies)</option>
-                            <option value={3}>3 (3 copies)</option>
-                          </select>
-                        </div>
+                        <FormField label="Volume Name">
+                          <TextInput type="text" value={glusterVolume} onChange={e => setGlusterVolume(e.target.value)} />
+                        </FormField>
+                        <FormField label="Brick Path">
+                          <TextInput type="text" value={glusterBrick} onChange={e => setGlusterBrick(e.target.value)} />
+                        </FormField>
+                        <FormField label="Replica Count">
+                          <Select value={String(glusterReplica)} onChange={e => setGlusterReplica(parseInt(e.target.value))}
+                            options={[
+                              { value: '2', label: '2 (2 copies)' },
+                              { value: '3', label: '3 (3 copies)' },
+                            ]} />
+                        </FormField>
                       </>
                     )}
                     {fsType === 'cephfs' && (
                       <>
-                        <div>
-                          <label className="block text-xs text-vmm-text-muted mb-1">Ceph Path</label>
-                          <input type="text" value={cephPath} onChange={e => setCephPath(e.target.value)}
-                            className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                        </div>
-                        <div>
-                          <label className="block text-xs text-vmm-text-muted mb-1">Ceph Secret</label>
-                          <input type="password" value={cephSecret} onChange={e => setCephSecret(e.target.value)}
-                            className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm" />
-                        </div>
+                        <FormField label="Ceph Path">
+                          <TextInput type="text" value={cephPath} onChange={e => setCephPath(e.target.value)} />
+                        </FormField>
+                        <FormField label="Ceph Secret">
+                          <TextInput type="password" value={cephSecret} onChange={e => setCephSecret(e.target.value)} />
+                        </FormField>
                       </>
                     )}
                   </div>

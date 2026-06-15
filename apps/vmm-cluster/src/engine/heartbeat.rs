@@ -104,15 +104,17 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
                                     let new_san_node_id = san.node_id.clone();
                                     let new_hostname = node.hostname.clone();
                                     let new_node_id = node_id.clone();
+                                    let san_secret = state.san_secret.clone();
                                     tokio::spawn(async move {
-                                        let client = crate::san_client::SanClient::new(&new_san_addr);
+                                        let client = crate::san_client::SanClient::new(&new_san_addr, &san_secret);
                                         for (other_node_id, other_addr, other_hostname) in &other_san_hosts {
                                             // Register the new host on the existing host
-                                            let other_client = crate::san_client::SanClient::new(other_addr);
+                                            let other_client = crate::san_client::SanClient::new(other_addr, &san_secret);
                                             let join_body = serde_json::json!({
                                                 "address": new_san_addr,
                                                 "node_id": new_san_node_id,
                                                 "hostname": new_hostname,
+                                                "secret": san_secret.clone(),
                                             });
                                             if let Err(e) = other_client.join_peer(&join_body).await {
                                                 tracing::warn!("Auto-peer: failed to register {} on {}: {}",
@@ -127,6 +129,7 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
                                                 "address": other_addr,
                                                 "node_id": other_node_id,
                                                 "hostname": other_hostname,
+                                                "secret": san_secret.clone(),
                                             });
                                             if let Err(e) = client.join_peer(&reverse_body).await {
                                                 tracing::warn!("Auto-peer: failed to register {} on {}: {}",

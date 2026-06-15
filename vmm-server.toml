@@ -15,3 +15,6 @@ config_dir = "/tmp/vmm/vms"
 
 [logging]
 level = "info"
+
+[san]
+secret = "dev-coresan-secret"

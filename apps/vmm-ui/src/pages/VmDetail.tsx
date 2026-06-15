@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { Power, RefreshCw, Square, Cpu, MemoryStick, HardDrive, Camera, Clock, FileText, Minimize2, Keyboard, Trash2, ArrowRightLeft } from 'lucide-react'
 import { useMobileLandscape } from '../hooks/useMobileLandscape'
@@ -7,6 +7,11 @@ import type { VmDetail as VmDetailType, AuditEntry } from '../api/types'
 import StatusBadge from '../components/StatusBadge'
 import Button from '../components/Button'
 import Card from '../components/Card'
+import Dialog from '../components/Dialog'
+import ConfirmDialog from '../components/ConfirmDialog'
+import FormField from '../components/FormField'
+import Select from '../components/Select'
+import Loading from '../components/Loading'
 import SectionLabel from '../components/SectionLabel'
 import SpecRow from '../components/SpecRow'
 import ProgressBar from '../components/ProgressBar'
@@ -20,6 +25,8 @@ import { guestOsLabel, formatRam, formatBytes } from '../utils/format'
 import { getActionLabel, getActionSeverity } from '../utils/auditLabels'
 import { useVmStore } from '../stores/vmStore'
 import { useClusterStore } from '../stores/clusterStore'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 
 const tabs = [
   { id: 'general', label: 'General' },
@@ -41,7 +48,6 @@ export default function VmDetail() {
   const isMobileLandscape = useMobileLandscape()
   const [landscapeExitOverride, setLandscapeExitOverride] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
-  const [deleteError, setDeleteError] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [showMigrateDialog, setShowMigrateDialog] = useState(false)
   const [migrateTargetId, setMigrateTargetId] = useState<string>('')
@@ -59,13 +65,15 @@ export default function VmDetail() {
     if (!id) return
     const load = () => {
       api.get(`/api/vms/${id}`).then(({ data }) => {
-        // Cluster mode returns { vm: {...}, config: {...} }, standalone returns flat object
-        if (data.vm) {
-          setVm({ ...data.vm, config: data.config || data.vm.config, disks: data.disks || [] })
-        } else {
-          setVm(data)
-        }
-      })
+        // Cluster mode returns { vm: {...}, config: {...} }, standalone returns flat object.
+        // Normalize both shapes so config/disks are always present and the render can't crash.
+        const base = data.vm ? { ...data.vm } : { ...data }
+        setVm({
+          ...base,
+          config: data.config || data.vm?.config || base.config || {},
+          disks: data.disks || base.disks || [],
+        })
+      }).catch(() => {})
       api.get<AuditEntry[]>(`/api/system/activity?limit=5&target_id=${id}`).then(({ data }) => setActivities(data)).catch(() => {})
     }
     load()
@@ -73,23 +81,31 @@ export default function VmDetail() {
     return () => clearInterval(interval)
   }, [id])
 
-  if (!vm) return <div className="text-vmm-text-muted">Loading...</div>
+  if (!vm) return <Loading label="Loading VM..." />
 
   const isRunning = vm.state === 'running'
   const isStopped = vm.state === 'stopped'
 
-  const handleStart = async () => { await startVm(vm.id); setVm({ ...vm, state: 'running' }) }
-  const handleStop = async () => { await stopVm(vm.id); setVm({ ...vm, state: 'stopping' }) }
-  const handleForceStop = async () => { await forceStopVm(vm.id); setVm({ ...vm, state: 'stopped' }) }
+  const handleStart = async () => {
+    try { await startVm(vm.id); setVm({ ...vm, state: 'running' }) }
+    catch (e) { toast.error(errorMessage(e)) }
+  }
+  const handleStop = async () => {
+    try { await stopVm(vm.id); setVm({ ...vm, state: 'stopping' }) }
+    catch (e) { toast.error(errorMessage(e)) }
+  }
+  const handleForceStop = async () => {
+    try { await forceStopVm(vm.id); setVm({ ...vm, state: 'stopped' }) }
+    catch (e) { toast.error(errorMessage(e)) }
+  }
 
   const handleDelete = async () => {
     setDeleting(true)
-    setDeleteError(null)
     try {
       await deleteVm(vm.id)
       navigate('/machines')
-    } catch (err: any) {
-      setDeleteError(err?.response?.data?.error || err?.message || 'Failed to delete VM')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Failed to delete VM'))
       setDeleting(false)
     }
   }
@@ -110,8 +126,8 @@ export default function VmDetail() {
       await migrateVm(vm.id, migrateTargetId)
       setMigrateSuccess(true)
       setTimeout(() => { setShowMigrateDialog(false); setMigrateSuccess(false) }, 2000)
-    } catch (err: any) {
-      setMigrateError(err?.response?.data?.error || err?.message || 'Migration failed')
+    } catch (e) {
+      setMigrateError(errorMessage(e, 'Migration failed'))
     } finally {
       setMigrating(false)
     }
@@ -282,7 +298,7 @@ export default function VmDetail() {
               <QuickAction label="Take Snapshot" onClick={() => setActiveTab('snapshots')} />
               <QuickAction label="Edit Settings" onClick={() => {
                 if (isStopped) navigate(`/vms/${vm.id}/settings`)
-                else alert('VM must be stopped to edit settings.')
+                else toast.warning('VM must be stopped to edit settings.')
               }} />
               <QuickAction label="Clone Machine" onClick={() => {}} />
             </Card>
@@ -392,69 +408,52 @@ export default function VmDetail() {
       )}
 
       {/* ── Delete Confirmation Dialog ─────────────────────────────── */}
-      {showDeleteConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div className="bg-vmm-surface border border-vmm-border rounded-xl p-6 w-full max-w-sm mx-4 space-y-4">
-            <h3 className="text-lg font-semibold text-vmm-text">Delete Virtual Machine</h3>
-            <p className="text-sm text-vmm-text-muted">
-              Are you sure you want to permanently delete <span className="font-semibold text-vmm-text">{vm.name}</span>? This action cannot be undone and all associated disks will be removed.
-            </p>
-            {deleteError && (
-              <div className="text-sm text-vmm-danger bg-vmm-danger/10 rounded-lg px-3 py-2">{deleteError}</div>
-            )}
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" size="sm" onClick={() => { setShowDeleteConfirm(false); setDeleteError(null) }} disabled={deleting}>
-                Cancel
-              </Button>
-              <Button variant="danger" size="sm" icon={<Trash2 size={14} />} onClick={handleDelete} disabled={deleting}>
-                {deleting ? 'Deleting...' : 'Delete VM'}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={showDeleteConfirm}
+        title="Delete Virtual Machine"
+        message={`Permanently delete "${vm.name}"? This action cannot be undone and all associated disks will be removed.`}
+        confirmLabel={deleting ? 'Deleting...' : 'Delete VM'}
+        danger
+        onConfirm={handleDelete}
+        onCancel={() => setShowDeleteConfirm(false)}
+      />
 
       {/* ── Migrate Dialog ─────────────────────────────────────────── */}
-      {showMigrateDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div className="bg-vmm-surface border border-vmm-border rounded-xl p-6 w-full max-w-md mx-4 space-y-4">
-            <h3 className="text-lg font-semibold text-vmm-text">Migrate VM</h3>
-            <p className="text-sm text-vmm-text-muted">
-              Select a target host to migrate <span className="font-semibold text-vmm-text">{vm.name}</span> to.
-              {isRunning && ' The VM will be stopped before migration and restarted on the target host.'}
-            </p>
-            <div>
-              <label className="block text-xs font-medium text-vmm-text-muted mb-1.5">Target Host</label>
-              <select
-                value={migrateTargetId}
-                onChange={(e) => setMigrateTargetId(e.target.value)}
-                className="w-full bg-vmm-bg border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:outline-none focus:border-vmm-accent"
-              >
-                <option value="">Select a host...</option>
-                {hosts.filter(h => h.status === 'online' && !h.maintenance_mode).map(h => (
-                  <option key={h.id} value={h.id}>
-                    {h.hostname} ({h.address}) - {h.free_ram_mb} MB free
-                  </option>
-                ))}
-              </select>
-            </div>
-            {migrateError && (
-              <div className="text-sm text-vmm-danger bg-vmm-danger/10 rounded-lg px-3 py-2">{migrateError}</div>
-            )}
-            {migrateSuccess && (
-              <div className="text-sm text-vmm-success bg-vmm-success/10 rounded-lg px-3 py-2">Migration initiated successfully.</div>
-            )}
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" size="sm" onClick={() => setShowMigrateDialog(false)} disabled={migrating}>
-                Cancel
-              </Button>
-              <Button variant="primary" size="sm" icon={<ArrowRightLeft size={14} />} onClick={handleMigrate} disabled={migrating || !migrateTargetId}>
-                {migrating ? 'Migrating...' : 'Migrate'}
-              </Button>
-            </div>
+      <Dialog open={showMigrateDialog} onClose={() => setShowMigrateDialog(false)} title="Migrate VM" width="max-w-md">
+        <div className="space-y-4">
+          <p className="text-sm text-vmm-text-muted">
+            Select a target host to migrate <span className="font-semibold text-vmm-text">{vm.name}</span> to.
+            {isRunning && ' The VM will be stopped before migration and restarted on the target host.'}
+          </p>
+          <FormField label="Target Host">
+            <Select
+              options={[
+                { value: '', label: 'Select a host...' },
+                ...hosts.filter(h => h.status === 'online' && !h.maintenance_mode).map(h => ({
+                  value: h.id,
+                  label: `${h.hostname} (${h.address}) - ${h.free_ram_mb} MB free`,
+                })),
+              ]}
+              value={migrateTargetId}
+              onChange={(e) => setMigrateTargetId(e.target.value)}
+            />
+          </FormField>
+          {migrateError && (
+            <div className="text-sm text-vmm-danger bg-vmm-danger/10 rounded-lg px-3 py-2">{migrateError}</div>
+          )}
+          {migrateSuccess && (
+            <div className="text-sm text-vmm-success bg-vmm-success/10 rounded-lg px-3 py-2">Migration initiated successfully.</div>
+          )}
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="outline" size="sm" onClick={() => setShowMigrateDialog(false)} disabled={migrating}>
+              Cancel
+            </Button>
+            <Button variant="primary" size="sm" icon={<ArrowRightLeft size={14} />} onClick={handleMigrate} disabled={migrating || !migrateTargetId}>
+              {migrating ? 'Migrating...' : 'Migrate'}
+            </Button>
           </div>
         </div>
-      )}
+      </Dialog>
     </div>
   )
 }

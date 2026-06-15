@@ -19,6 +19,8 @@ pub struct AppState {
     pub config: ServerConfig,
     /// JWT signing secret.
     pub jwt_secret: String,
+    /// Shared secret for authenticating to the local CoreSAN API (vmm-san `[peer].secret`).
+    pub san_secret: String,
     /// Server start time (for uptime).
     pub started_at: std::time::Instant,
     /// Managed-mode config (set when registered with a cluster).

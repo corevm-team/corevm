@@ -184,6 +184,7 @@ async fn main() {
     }
 
     let jwt_secret = cfg.auth.jwt_secret.clone();
+    let san_secret = cfg.san.secret.clone();
 
     // Build app state
     let vms_map = dashmap::DashMap::new();
@@ -246,6 +247,7 @@ async fn main() {
         vms: vms_map,
         db: Mutex::new(conn),
         jwt_secret,
+        san_secret,
         config: cfg,
         started_at: std::time::Instant::now(),
         managed_config: Mutex::new(managed_config),

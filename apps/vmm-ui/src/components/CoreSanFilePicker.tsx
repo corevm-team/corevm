@@ -8,8 +8,10 @@ import type { CoreSanVolume } from '../api/types'
 import Dialog from './Dialog'
 import Button from './Button'
 import Select from './Select'
+import Loading from './Loading'
 import { formatBytes } from '../utils/format'
 import { useClusterStore } from '../stores/clusterStore'
+import { sanApi as sanApiBuild, sanFetch } from '../api/san'
 
 interface BrowseEntry {
   name: string
@@ -26,23 +28,12 @@ interface Props {
   onSelect: (fusePath: string) => void
 }
 
-const LOCAL_SAN_API = `${window.location.protocol}//${window.location.hostname}:7443`
-
 export default function CoreSanFilePicker({ open, onClose, title, filterExt, onSelect }: Props) {
   const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
 
-  const sanApi = (path: string) => isCluster ? `/api/san${path.replace(/^\/api/, '')}` : `${LOCAL_SAN_API}${path}`
+  const sanApi = (path: string) => sanApiBuild(path, isCluster)
 
-  const sanFetch = (url: string, init?: RequestInit) => {
-    if (isCluster) {
-      const token = localStorage.getItem('vmm_token')
-      const headers = new Headers(init?.headers)
-      if (token) headers.set('Authorization', `Bearer ${token}`)
-      return fetch(url, { ...init, headers })
-    }
-    return fetch(url, init)
-  }
   const [volumes, setVolumes] = useState<CoreSanVolume[]>([])
   const [selectedVolume, setSelectedVolume] = useState('')
   const [currentPath, setCurrentPath] = useState('')
@@ -52,7 +43,11 @@ export default function CoreSanFilePicker({ open, onClose, title, filterExt, onS
 
   useEffect(() => {
     if (!open) return
-    sanFetch(sanApi('/api/volumes')).then(r => r.json())
+    sanFetch(sanApi('/api/volumes'))
+      .then(r => {
+        if (!r.ok) throw new Error('CoreSAN unavailable')
+        return r.json()
+      })
       .then((vols: CoreSanVolume[]) => {
         setVolumes(vols)
         if (vols.length > 0 && !selectedVolume) setSelectedVolume(vols[0].id)
@@ -141,7 +136,7 @@ export default function CoreSanFilePicker({ open, onClose, title, filterExt, onS
             {/* File list */}
             <div className="border border-vmm-border rounded-lg overflow-hidden max-h-[40vh] overflow-y-auto">
               {loading ? (
-                <div className="text-center py-6 text-sm text-vmm-text-muted">Loading...</div>
+                <Loading size="sm" />
               ) : filteredEntries.length === 0 ? (
                 <div className="text-center py-6 text-sm text-vmm-text-muted">
                   {entries.length === 0 ? 'Empty directory' : `No ${filterExt || ''} files here`}

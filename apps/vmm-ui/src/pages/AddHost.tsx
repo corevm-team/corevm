@@ -5,6 +5,11 @@ import { useClusterStore } from '../stores/clusterStore'
 import api from '../api/client'
 import type { DiscoveredNode } from '../api/types'
 import Card from '../components/Card'
+import Button from '../components/Button'
+import TextInput from '../components/TextInput'
+import Select from '../components/Select'
+import FormField from '../components/FormField'
+import { errorMessage } from '../utils/errors'
 
 export default function AddHost() {
   const navigate = useNavigate()
@@ -95,9 +100,8 @@ export default function AddHost() {
         setProbeStatus(`Registering ${addr}...${progress}`)
         await registerHost(resolvedAddress, clusterId, adminUser, adminPass)
         registerResults.push({ address: addr, ok: true })
-      } catch (err: any) {
-        const msg = err.response?.data?.error || err.message || 'Registration failed'
-        registerResults.push({ address: addr, ok: false, error: msg })
+      } catch (err) {
+        registerResults.push({ address: addr, ok: false, error: errorMessage(err, 'Registration failed') })
       }
     }
 
@@ -208,13 +212,10 @@ export default function AddHost() {
           )}
 
           <div className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-vmm-text mb-1">Host Address</label>
-              <input
+            <FormField label="Host Address">
+              <TextInput
                 type="text" value={address} onChange={e => setAddress(e.target.value)}
                 placeholder="192.168.1.10, 192.168.1.11, 192.168.1.12"
-                className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm
-                  focus:ring-1 focus:ring-vmm-accent focus:border-vmm-accent"
                 required
               />
               <p className="text-xs text-vmm-text-muted mt-1">
@@ -226,20 +227,15 @@ export default function AddHost() {
                   {probeStatus}
                 </p>
               )}
-            </div>
+            </FormField>
 
-            <div>
-              <label className="block text-sm font-medium text-vmm-text mb-1">Cluster</label>
+            <FormField label="Cluster">
               {clusters.length > 0 ? (
-                <select
+                <Select
                   value={clusterId} onChange={e => setClusterId(e.target.value)}
-                  className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
+                  options={clusters.map(c => ({ value: c.id, label: c.name }))}
                   required
-                >
-                  {clusters.map(c => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
-                  ))}
-                </select>
+                />
               ) : (
                 <div className="space-y-3">
                   <div className="flex items-center gap-2 p-3 rounded-lg bg-vmm-warning/5 border border-vmm-warning/20">
@@ -249,35 +245,34 @@ export default function AddHost() {
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
-                    <input
+                    <TextInput
                       type="text" value={newClusterName} onChange={e => setNewClusterName(e.target.value)}
                       placeholder="Cluster name"
-                      className="flex-1 px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
                     />
-                    <button
+                    <Button
                       type="button"
                       disabled={creatingCluster || !newClusterName.trim()}
+                      icon={<Plus size={14} />}
+                      className="whitespace-nowrap"
                       onClick={async () => {
                         setCreatingCluster(true)
                         try {
                           const { data } = await api.post('/api/clusters', { name: newClusterName })
                           setClusterId(data.id)
                           fetchClusters()
-                        } catch (err: any) {
-                          setError(err.response?.data?.error || 'Failed to create cluster')
+                        } catch (err) {
+                          setError(errorMessage(err, 'Failed to create cluster'))
                         } finally {
                           setCreatingCluster(false)
                         }
                       }}
-                      className="flex items-center gap-1.5 px-4 py-2 bg-vmm-accent hover:bg-vmm-accent-hover text-white
-                        rounded-lg text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
                     >
-                      <Plus size={14} /> {creatingCluster ? 'Creating...' : 'Create Cluster'}
-                    </button>
+                      {creatingCluster ? 'Creating...' : 'Create Cluster'}
+                    </Button>
                   </div>
                 </div>
               )}
-            </div>
+            </FormField>
 
             <div className="border-t border-vmm-border pt-4">
               <h3 className="text-sm font-semibold text-vmm-text mb-3 flex items-center gap-2">
@@ -288,34 +283,26 @@ export default function AddHost() {
               </p>
 
               <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-sm font-medium text-vmm-text mb-1">Username</label>
-                  <input
+                <FormField label="Username">
+                  <TextInput
                     type="text" value={adminUser} onChange={e => setAdminUser(e.target.value)}
-                    className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
                     required
                   />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-vmm-text mb-1">Password</label>
-                  <input
+                </FormField>
+                <FormField label="Password">
+                  <TextInput
                     type="password" value={adminPass} onChange={e => setAdminPass(e.target.value)}
-                    className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
                     required
                   />
-                </div>
+                </FormField>
               </div>
             </div>
           </div>
 
           <div className="flex justify-end pt-2">
-            <button
-              type="submit" disabled={loading || !clusterId}
-              className="flex items-center gap-2 px-6 py-2.5 bg-vmm-accent hover:bg-vmm-accent-hover text-white
-                rounded-lg text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer"
-            >
-              <Plus size={16} /> {loading ? 'Registering...' : 'Register Host'}
-            </button>
+            <Button type="submit" size="lg" disabled={loading || !clusterId} icon={<Plus size={16} />}>
+              {loading ? 'Registering...' : 'Register Host'}
+            </Button>
           </div>
         </form>
       </Card>

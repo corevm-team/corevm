@@ -73,7 +73,16 @@ fuse_root = "/tmp/vmm-san/mnt"
 
 [peer]
 port = 7444
+# Shared CoreSAN secret. Distribute the SAME value cluster-wide to enable API
+# auth (service callers send Authorization: Bearer <secret>).
+# Empty = open / backward-compatible single-node behavior (current default).
 secret = ""
+
+# CoreSAN management-API auth. Empty = open (current behavior).
+# When set, this MUST match the co-located vmm-server's [auth].jwt_secret so the
+# standalone web UI's user JWTs validate against vmm-san.
+[auth]
+jwt_secret = ""
 
 [replication]
 sync_mode = "async"

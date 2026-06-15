@@ -33,9 +33,9 @@ interface Props {
 }
 
 export default function CreateVolumeDialog({
-  open, onClose, onSubmit, status, sanHosts, availableHosts,
+  open, onClose, onSubmit, status, sanHosts = [], availableHosts = [],
   newVolName, setNewVolName, newVolSizeGb, setNewVolSizeGb, newVolFtt, setNewVolFtt, newVolRaid, setNewVolRaid,
-  newVolSelectedHosts, setNewVolSelectedHosts, newVolProtocols, setNewVolProtocols, newVolDedup, setNewVolDedup, newVolError, volumes,
+  newVolSelectedHosts, setNewVolSelectedHosts, newVolProtocols, setNewVolProtocols, newVolDedup, setNewVolDedup, newVolError, volumes = [],
 }: Props) {
   // RAID disk requirements
   const claimedDisks = status?.claimed_disks || 0
@@ -68,10 +68,8 @@ export default function CreateVolumeDialog({
           <TextInput value={newVolName} onChange={(e) => setNewVolName(e.target.value)} placeholder="e.g. pool-a" />
         </FormField>
         <FormField label={`Maximum Size (GB) — up to ${maxSizeGb} GB available`}>
-          <input type="number" min={1} max={maxSizeGb || 999999} value={newVolSizeGb}
-            onChange={(e) => setNewVolSizeGb(Math.max(1, Math.min(maxSizeGb || 999999, Number(e.target.value))))}
-            className="w-full px-3 py-2 rounded-lg bg-vmm-input border border-vmm-border text-vmm-text text-sm
-              focus:outline-none focus:ring-1 focus:ring-vmm-accent focus:border-vmm-accent" />
+          <TextInput type="number" min={1} max={maxSizeGb || 999999} value={newVolSizeGb}
+            onChange={(e) => setNewVolSizeGb(Math.max(1, Math.min(maxSizeGb || 999999, Number(e.target.value))))} />
           {/* Capacity bar */}
           {diskTotal > 0 && (
             <div className="mt-2">
@@ -166,12 +164,12 @@ export default function CreateVolumeDialog({
             </label>
           </div>
           {newVolProtocols.includes('s3') && (
-            <p className="text-xs text-vmm-muted mt-1">
+            <p className="text-xs text-vmm-text-muted mt-1">
               S3 access requires vmm-s3gw running on the host. Manage keys in Object Storage page.
             </p>
           )}
           {newVolProtocols.includes('iscsi') && (
-            <p className="text-xs text-vmm-muted mt-1">
+            <p className="text-xs text-vmm-text-muted mt-1">
               iSCSI access requires vmm-iscsi running on the host. Manage ACLs in Block Storage page.
             </p>
           )}

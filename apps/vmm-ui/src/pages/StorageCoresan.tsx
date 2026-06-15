@@ -9,8 +9,15 @@ import SpecRow from '../components/SpecRow'
 import Button from '../components/Button'
 import ProgressBar from '../components/ProgressBar'
 import ConfirmDialog from '../components/ConfirmDialog'
+import Dialog from '../components/Dialog'
+import FormField from '../components/FormField'
+import Select from '../components/Select'
+import PageHeader from '../components/PageHeader'
+import Loading from '../components/Loading'
 import VolumeBrowser from '../components/VolumeBrowser'
 import { formatBytes } from '../utils/format'
+import { toast } from '../stores/toastStore'
+import { errorMessage } from '../utils/errors'
 import { Badge, fttLabels, fttColors, raidLabels, statusColors } from '../components/coresan/constants'
 import CreateVolumeDialog from '../components/coresan/CreateVolumeDialog'
 import AddHostDialog from '../components/coresan/AddHostDialog'
@@ -19,6 +26,7 @@ import AutoClaimDialog from '../components/coresan/AutoClaimDialog'
 import SmartDetailDialog from '../components/coresan/SmartDetailDialog'
 import CreateFileDiskDialog from '../components/coresan/CreateFileDiskDialog'
 import EventFeed from '../components/EventFeed'
+import { sanApi as sanApiBuild, sanFetch } from '../api/san'
 
 export default function StorageCoresan() {
   const navigate = useNavigate()
@@ -65,8 +73,9 @@ export default function StorageCoresan() {
   const [volumeHealth, setVolumeHealth] = useState<any>(null)
   const [healthLoading, setHealthLoading] = useState(false)
 
-  // Remove host from volume
-  const [removeHostNode, setRemoveHostNode] = useState<string>('')
+  // Confirm dialogs for destructive actions (replace native confirm())
+  const [releaseDiskConfirm, setReleaseDiskConfirm] = useState<DiscoveredDisk | null>(null)
+  const [removeHostConfirm, setRemoveHostConfirm] = useState<{ nodeId: string; nodeName: string } | null>(null)
 
   // SMART detail dialog
   const [smartDisk, setSmartDisk] = useState<DiscoveredDisk | null>(null)
@@ -100,32 +109,34 @@ export default function StorageCoresan() {
   const [addHostError, setAddHostError] = useState('')
 
   // SAN API helpers
-  const localSanBase = `${window.location.protocol}//${window.location.hostname}:7443`
-  const sanApi = (path: string) => isCluster ? `/api/san${path.replace(/^\/api/, '')}` : `${localSanBase}${path}`
+  const sanApi = (path: string) => sanApiBuild(path, isCluster)
   const sanHosts = isCluster ? hosts.filter(h => h.san_enabled && h.san_address) : []
-
-  const sanFetch = (url: string, init?: RequestInit) => {
-    if (isCluster) {
-      const token = localStorage.getItem('vmm_token')
-      const headers = new Headers(init?.headers)
-      if (token) headers.set('Authorization', `Bearer ${token}`)
-      return fetch(url, { ...init, headers })
-    }
-    return fetch(url, init)
-  }
 
   // ── Data fetching ────────────────────────────────────────────
 
   const refresh = async () => {
     if (isCluster) fetchHosts()
+
+    // First, reach the SAN daemon. A connection failure (daemon down / unreachable)
+    // means CoreSAN is unavailable — that's an expected state, not an error to surface.
+    let sRes: Response, vRes: Response, pRes: Response
     try {
-      const [sRes, vRes, pRes] = await Promise.all([
+      [sRes, vRes, pRes] = await Promise.all([
         sanFetch(sanApi('/api/status')),
         sanFetch(sanApi('/api/volumes')),
         sanFetch(sanApi('/api/peers')),
       ])
-      if (!sRes.ok) { setSanAvailable(false); setLoading(false); return }
-      setSanAvailable(true)
+    } catch {
+      setSanAvailable(false)
+      setLoading(false)
+      return
+    }
+
+    if (!sRes.ok) { setSanAvailable(false); setLoading(false); return }
+    setSanAvailable(true)
+
+    // The SAN is reachable — from here, failures are genuine errors worth surfacing.
+    try {
       const statusData = await sRes.json()
       if (isCluster && Array.isArray(statusData)) {
         setStatus(statusData[0] || null)
@@ -141,9 +152,9 @@ export default function StorageCoresan() {
       if (isCluster) {
         sanFetch(sanApi('/api/health')).then(r => r.ok ? r.json() : null).then(setSanHealth).catch(() => {})
       }
-      setLoading(false)
-    } catch {
-      setSanAvailable(false)
+    } catch (e) {
+      toast.error(errorMessage(e, 'Failed to load CoreSAN status'))
+    } finally {
       setLoading(false)
     }
   }
@@ -174,12 +185,17 @@ export default function StorageCoresan() {
     }
     // Create volume — backends are automatically the claimed disks on each node.
     // No manual backend creation needed.
-    const resp = await sanFetch(sanApi('/api/volumes'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: newVolName, max_size_bytes: newVolSizeGb * 1024 * 1024 * 1024, ftt: newVolFtt, local_raid: newVolRaid, access_protocols: newVolProtocols, dedup: newVolDedup }),
-    })
-    if (!resp.ok) { setNewVolError(await resp.text() || 'Failed to create volume'); return }
+    try {
+      const resp = await sanFetch(sanApi('/api/volumes'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newVolName, max_size_bytes: newVolSizeGb * 1024 * 1024 * 1024, ftt: newVolFtt, local_raid: newVolRaid, access_protocols: newVolProtocols, dedup: newVolDedup }),
+      })
+      if (!resp.ok) { setNewVolError(await resp.text() || 'Failed to create volume'); return }
+    } catch (e) {
+      setNewVolError(errorMessage(e, 'Failed to create volume'))
+      return
+    }
     setCreateVolumeOpen(false)
     setNewVolName('')
     setNewVolSelectedHosts([])
@@ -200,7 +216,7 @@ export default function StorageCoresan() {
       sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends`))
         .then(r => r.json()).then(setBackends).catch(() => {})
     } catch (e: any) {
-      setAddHostError(e.message || 'Failed to add host')
+      setAddHostError(errorMessage(e, 'Failed to add host'))
     }
   }
 
@@ -209,7 +225,12 @@ export default function StorageCoresan() {
     const url = forceDeleteVolume
       ? sanApi(`/api/volumes/${deleteVolume.id}?force=true`)
       : sanApi(`/api/volumes/${deleteVolume.id}`)
-    await sanFetch(url, { method: 'DELETE' })
+    try {
+      const resp = await sanFetch(url, { method: 'DELETE' })
+      if (!resp.ok) toast.error(await resp.text() || 'Failed to delete volume')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Failed to delete volume'))
+    }
     setDeleteVolume(null)
     setForceDeleteVolume(false)
     if (selectedVolume === deleteVolume.id) setSelectedVolume('')
@@ -242,14 +263,18 @@ export default function StorageCoresan() {
 
   const handleRemoveHost = async (nodeId: string) => {
     if (!selectedVolume) return
-    const resp = await sanFetch(sanApi(`/api/volumes/${selectedVolume}/remove-host`), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ node_id: nodeId }),
-    })
-    if (!resp.ok) {
-      const data = await resp.json().catch(() => ({}))
-      alert(data.error || 'Failed to remove host')
+    try {
+      const resp = await sanFetch(sanApi(`/api/volumes/${selectedVolume}/remove-host`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node_id: nodeId }),
+      })
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}))
+        toast.error(data.error || 'Failed to remove host')
+      }
+    } catch (e) {
+      toast.error(errorMessage(e, 'Failed to remove host'))
     }
     refresh()
   }
@@ -282,18 +307,23 @@ export default function StorageCoresan() {
       setEditVolumeOpen(false)
       refresh()
     } catch (e: any) {
-      setEditError(e.message || 'Failed to update volume')
+      setEditError(errorMessage(e, 'Failed to update volume'))
     }
     setEditSaving(false)
   }
 
   const handleDeleteBackend = async () => {
     if (!deleteBackend) return
-    await sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends/${deleteBackend.id}`), {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ host_id: (deleteBackend as any)._host_id || '' }),
-    })
+    try {
+      const resp = await sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends/${deleteBackend.id}`), {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host_id: (deleteBackend as any)._host_id || '' }),
+      })
+      if (!resp.ok) toast.error(await resp.text() || 'Failed to remove backend')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Failed to remove backend'))
+    }
     setDeleteBackend(null)
     sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends`))
       .then(r => r.json()).then(setBackends).catch(() => {})
@@ -359,23 +389,31 @@ export default function StorageCoresan() {
 
   const handleResetDisk = async () => {
     if (!resetDisk) return
-    const resp = await sanFetch(sanApi('/api/disks/reset'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ host_id: resetDisk._host_id || '', device_path: resetDisk.path }),
-    })
-    if (!resp.ok) alert(await resp.text() || 'Reset failed')
+    try {
+      const resp = await sanFetch(sanApi('/api/disks/reset'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host_id: resetDisk._host_id || '', device_path: resetDisk.path }),
+      })
+      if (!resp.ok) toast.error(await resp.text() || 'Reset failed')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Reset failed'))
+    }
     setResetDisk(null)
     refresh()
   }
 
   const handleReleaseDisk = async (disk: DiscoveredDisk) => {
-    if (!confirm('Release this disk? Data will be drained to other backends.')) return
-    await sanFetch(sanApi('/api/disks/release'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ host_id: disk._host_id || '', device_path: disk.path }),
-    })
+    try {
+      const resp = await sanFetch(sanApi('/api/disks/release'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host_id: disk._host_id || '', device_path: disk.path }),
+      })
+      if (!resp.ok) toast.error(await resp.text() || 'Failed to release disk')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Failed to release disk'))
+    }
     refresh()
   }
 
@@ -394,7 +432,7 @@ export default function StorageCoresan() {
   // ── Render ───────────────────────────────────────────────────
 
   if (loading) {
-    return <div className="p-6 text-vmm-text-dim">Loading CoreSAN status...</div>
+    return <Loading label="Loading CoreSAN status…" />
   }
 
   if (!sanAvailable) {
@@ -431,26 +469,30 @@ export default function StorageCoresan() {
   return (
     <div className="p-6 space-y-6 max-w-7xl">
       {/* Header */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-vmm-accent/10 flex items-center justify-center">
-            <Boxes size={22} className="text-vmm-accent" />
-          </div>
-          <div>
-            <h1 className="text-lg font-bold text-vmm-text">CoreSAN</h1>
-            <p className="text-xs text-vmm-text-muted">Software-Defined Storage</p>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="ghost" onClick={refresh}><RefreshCw size={14} /></Button>
-          <Button variant="outline" onClick={openAutoClaim} disabled={!sanAvailable}>
-            <Disc size={14} /> Auto-Claim
-          </Button>
-          <Button variant="primary" onClick={() => setCreateVolumeOpen(true)} disabled={!sanAvailable}>
-            <Plus size={14} /> New Volume
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        title={
+          <span className="flex items-center gap-3">
+            <span className="w-10 h-10 rounded-xl bg-vmm-accent/10 flex items-center justify-center">
+              <Boxes size={22} className="text-vmm-accent" />
+            </span>
+            <span>
+              <span className="block text-lg font-bold text-vmm-text leading-tight">CoreSAN</span>
+              <span className="block text-xs font-normal text-vmm-text-muted">Software-Defined Storage</span>
+            </span>
+          </span>
+        }
+        actions={
+          <>
+            <Button variant="ghost" onClick={refresh}><RefreshCw size={14} /></Button>
+            <Button variant="outline" onClick={openAutoClaim} disabled={!sanAvailable}>
+              <Disc size={14} /> Auto-Claim
+            </Button>
+            <Button variant="primary" onClick={() => setCreateVolumeOpen(true)} disabled={!sanAvailable}>
+              <Plus size={14} /> New Volume
+            </Button>
+          </>
+        }
+      />
 
       {/* Cluster Health Banner */}
       {(() => {
@@ -653,7 +695,7 @@ export default function StorageCoresan() {
                         </button>
                       )}
                       {d.status === 'claimed' && (
-                        <button onClick={() => handleReleaseDisk(d)}
+                        <button onClick={() => setReleaseDiskConfirm(d)}
                           className="px-2 py-1 text-[10px] font-bold text-vmm-danger hover:bg-vmm-danger/10 rounded transition-colors cursor-pointer">
                           RELEASE
                         </button>
@@ -981,7 +1023,7 @@ export default function StorageCoresan() {
                                 {isLocal && <span className="text-[9px] text-vmm-text-muted">(local)</span>}
                                 {Object.keys(backendsByNode).length >= 2 && (
                                   <button
-                                    onClick={() => { if (confirm(`Remove host "${nodeName}" from this volume? Its backends will be drained.`)) handleRemoveHost(nodeId) }}
+                                    onClick={() => setRemoveHostConfirm({ nodeId, nodeName: nodeName || nodeId })}
                                     className="p-0.5 rounded hover:bg-vmm-danger/10 text-vmm-text-muted hover:text-vmm-danger transition-colors cursor-pointer ml-auto"
                                     title="Remove Host">
                                     <X size={12} />
@@ -1207,68 +1249,79 @@ export default function StorageCoresan() {
       />
 
       {/* Edit Volume Dialog */}
-      {editVolumeOpen && sel && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={() => setEditVolumeOpen(false)}>
-          <div className="bg-vmm-surface border border-vmm-border rounded-xl shadow-xl w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-base font-bold text-vmm-text">Edit Volume: {sel.name}</h3>
-              <button onClick={() => setEditVolumeOpen(false)} className="p-1 rounded hover:bg-vmm-bg text-vmm-text-muted cursor-pointer">
-                <X size={16} />
-              </button>
-            </div>
-            <div className="space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-vmm-text-muted mb-1">Failure Tolerance (FTT)</label>
-                <select
-                  value={editFtt}
-                  onChange={e => setEditFtt(Number(e.target.value))}
-                  className="w-full px-3 py-2 text-sm rounded-lg bg-vmm-bg border border-vmm-border text-vmm-text focus:outline-none focus:ring-1 focus:ring-vmm-accent">
-                  <option value={0}>FTT=0 — No redundancy</option>
-                  <option value={1}>FTT=1 — Tolerate 1 failure</option>
-                  <option value={2}>FTT=2 — Tolerate 2 failures</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-vmm-text-muted mb-1">RAID Mode</label>
-                <select
-                  value={editRaid}
-                  onChange={e => setEditRaid(e.target.value)}
-                  className="w-full px-3 py-2 text-sm rounded-lg bg-vmm-bg border border-vmm-border text-vmm-text focus:outline-none focus:ring-1 focus:ring-vmm-accent">
-                  <option value="stripe">Stripe — Distribute across disks</option>
-                  <option value="mirror">Mirror — Mirror across disks</option>
-                  <option value="stripe_mirror">Stripe+Mirror — Striped mirrors</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-vmm-text-muted mb-1">Deduplication</label>
-                <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-vmm-bg border border-vmm-border">
-                  <div>
-                    <div className="text-sm text-vmm-text">{editDedup ? 'Enabled' : 'Disabled'}</div>
-                    <div className="text-xs text-vmm-text-muted">Consolidates identical data blocks to save space.</div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setEditDedup(!editDedup)}
-                    className={`relative w-11 h-6 rounded-full transition-colors cursor-pointer shrink-0 ml-3
-                      ${editDedup ? 'bg-vmm-accent' : 'bg-vmm-border-light'}`}>
-                    <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white transition-transform
-                      ${editDedup ? 'translate-x-5' : 'translate-x-0'}`} />
-                  </button>
+      {sel && (
+        <Dialog open={editVolumeOpen} onClose={() => setEditVolumeOpen(false)} title={`Edit Volume: ${sel.name}`} width="max-w-md">
+          <div className="space-y-4">
+            <FormField label="Failure Tolerance (FTT)">
+              <Select
+                value={String(editFtt)}
+                onChange={e => setEditFtt(Number(e.target.value))}
+                options={[
+                  { value: '0', label: 'FTT=0 — No redundancy' },
+                  { value: '1', label: 'FTT=1 — Tolerate 1 failure' },
+                  { value: '2', label: 'FTT=2 — Tolerate 2 failures' },
+                ]} />
+            </FormField>
+            <FormField label="RAID Mode">
+              <Select
+                value={editRaid}
+                onChange={e => setEditRaid(e.target.value)}
+                options={[
+                  { value: 'stripe', label: 'Stripe — Distribute across disks' },
+                  { value: 'mirror', label: 'Mirror — Mirror across disks' },
+                  { value: 'stripe_mirror', label: 'Stripe+Mirror — Striped mirrors' },
+                ]} />
+            </FormField>
+            <FormField label="Deduplication">
+              <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-vmm-bg border border-vmm-border">
+                <div>
+                  <div className="text-sm text-vmm-text">{editDedup ? 'Enabled' : 'Disabled'}</div>
+                  <div className="text-xs text-vmm-text-muted">Consolidates identical data blocks to save space.</div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setEditDedup(!editDedup)}
+                  className={`relative w-11 h-6 rounded-full transition-colors cursor-pointer shrink-0 ml-3
+                    ${editDedup ? 'bg-vmm-accent' : 'bg-vmm-border-light'}`}>
+                  <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white transition-transform
+                    ${editDedup ? 'translate-x-5' : 'translate-x-0'}`} />
+                </button>
               </div>
-              {editError && (
-                <div className="text-sm text-vmm-danger bg-vmm-danger/10 border border-vmm-danger/30 rounded-lg px-3 py-2">{editError}</div>
-              )}
-              <div className="flex justify-end gap-2 pt-2">
-                <Button variant="ghost" onClick={() => setEditVolumeOpen(false)}>Cancel</Button>
-                <Button variant="primary" onClick={handleEditVolume} disabled={editSaving}>
-                  {editSaving ? 'Saving...' : 'Save Changes'}
-                </Button>
-              </div>
+            </FormField>
+            {editError && (
+              <div className="text-sm text-vmm-danger bg-vmm-danger/10 border border-vmm-danger/30 rounded-lg px-3 py-2">{editError}</div>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="ghost" onClick={() => setEditVolumeOpen(false)}>Cancel</Button>
+              <Button variant="primary" onClick={handleEditVolume} disabled={editSaving}>
+                {editSaving ? 'Saving...' : 'Save Changes'}
+              </Button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
+
+      {/* Release Disk Confirm */}
+      <ConfirmDialog
+        open={!!releaseDiskConfirm}
+        title="Release Disk"
+        message="Release this disk? Data will be drained to other backends."
+        confirmLabel="Release"
+        danger
+        onConfirm={() => { if (releaseDiskConfirm) handleReleaseDisk(releaseDiskConfirm); setReleaseDiskConfirm(null) }}
+        onCancel={() => setReleaseDiskConfirm(null)}
+      />
+
+      {/* Remove Host Confirm */}
+      <ConfirmDialog
+        open={!!removeHostConfirm}
+        title="Remove Host"
+        message={removeHostConfirm ? `Remove host "${removeHostConfirm.nodeName}" from this volume? Its backends will be drained.` : ''}
+        confirmLabel="Remove"
+        danger
+        onConfirm={() => { if (removeHostConfirm) handleRemoveHost(removeHostConfirm.nodeId); setRemoveHostConfirm(null) }}
+        onCancel={() => setRemoveHostConfirm(null)}
+      />
     </div>
   )
 }

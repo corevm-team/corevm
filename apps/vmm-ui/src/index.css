@@ -24,8 +24,15 @@
   --color-vmm-console-bg: #0A0E17;
 }
 
+/* Default (dark) — tells the browser to render native controls/scrollbars dark */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+}
+
 /* Light theme overrides */
 [data-theme="light"] {
+  color-scheme: light;
   --color-vmm-bg: #F8FAFC;
   --color-vmm-bg-alt: #F1F5F9;
   --color-vmm-surface: #FFFFFF;
@@ -38,10 +45,10 @@
   --color-vmm-danger-hover: #B91C1C;
   --color-vmm-text: #1E293B;
   --color-vmm-text-dim: #475569;
-  --color-vmm-text-muted: #94A3B8;
+  --color-vmm-text-muted: #64748B;
   --color-vmm-sidebar: #F1F5F9;
   --color-vmm-sidebar-active: #DBEAFE;
-  --color-vmm-console-bg: #1E293B;
+  --color-vmm-console-bg: #0F172A;
 }
 
 body {
@@ -49,6 +56,11 @@ body {
   background-color: var(--color-vmm-bg);
   color: var(--color-vmm-text);
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+/* Subtle elevation for surfaces in light mode (dark mode relies on bg contrast) */
+[data-theme="light"] .vmm-elevate {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.06);
 }
 
 /* Scrollbar */

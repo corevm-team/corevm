@@ -9,7 +9,8 @@ interface Props {
   guestOs: string
   state: VmState
   tag: string
-  cpuPercent: number
+  /** Undefined when no live CPU metric is available — shown as "—" rather than a fake value. */
+  cpuPercent?: number
   ramPercent: number
   onClick?: () => void
   onConsole?: () => void
@@ -54,7 +55,7 @@ export default function VmPriorityCard({ name, guestOs, state, tag, cpuPercent, 
         </div>
       </div>
       <div className="grid grid-cols-2 gap-4">
-        <ProgressBar label="CPU USAGE" detail={`${cpuPercent}%`} value={cpuPercent} />
+        <ProgressBar label="CPU USAGE" detail={cpuPercent === undefined ? '—' : `${cpuPercent}%`} value={cpuPercent ?? 0} />
         <ProgressBar label="RAM USAGE" detail={`${ramPercent}%`} value={ramPercent} />
       </div>
     </div>
