@@ -53,6 +53,7 @@ async fn run_integrity_check(state: &CoreSanState) {
 
     let mut passed = 0u64;
     let mut failed = 0u64;
+    let mut skipped = 0u64;
 
     for (chunk_id, file_id, expected_sha256, chunk_index, backend_id, backend_path, dedup_sha256) in chunks {
         // Get volume_id for chunk path
@@ -72,9 +73,16 @@ async fn run_integrity_check(state: &CoreSanState) {
 
         let actual_sha256 = match tokio::fs::read(&path).await {
             Ok(data) => format!("{:x}", Sha256::digest(&data)),
-            Err(_) => {
-                mark_chunk_error(state, chunk_id, &backend_id, &expected_sha256, "MISSING");
-                failed += 1;
+            Err(e) => {
+                // A read FAILURE is not proof of corruption. Transient errors (EIO from a
+                // flaky disk, EMFILE, a momentarily-unmounted backend) must NEVER mark the
+                // replica 'error' — doing so can permanently degrade, and with FTT=0
+                // destroy, the only good copy of a chunk. Genuinely missing chunks are
+                // recovered by the repair engine's under-replication path; here we just
+                // skip and retry on the next cycle.
+                tracing::warn!("Integrity: chunk {} unreadable on backend {} (transient?): {} — skipping (not degrading)",
+                    chunk_id, backend_id, e);
+                skipped += 1;
                 continue;
             }
         };
@@ -82,27 +90,52 @@ async fn run_integrity_check(state: &CoreSanState) {
         if actual_sha256 == expected_sha256 {
             passed += 1;
         } else {
+            // CONFIRMED corruption: the chunk was read but its hash differs. Only degrade
+            // this replica if another synced copy still exists — never strand the LAST
+            // good copy with no recovery path (and guard against the known false-positive
+            // where a concurrent un-dedup changed the content between query and verify).
             failed += 1;
-            mark_chunk_error(state, chunk_id, &backend_id, &expected_sha256, &actual_sha256);
-            tracing::warn!("Integrity FAIL: chunk {} (expected={}, actual={})",
-                chunk_id, &expected_sha256[..8.min(expected_sha256.len())],
-                &actual_sha256[..8.min(actual_sha256.len())]);
-        }
+            let synced_copies: i64 = {
+                let db = state.db.read();
+                db.query_row(
+                    "SELECT COUNT(*) FROM chunk_replicas WHERE chunk_id = ?1 AND state = 'synced'",
+                    rusqlite::params![chunk_id], |row| row.get(0),
+                ).unwrap_or(0)
+            };
+            if synced_copies > 1 {
+                mark_chunk_error(state, chunk_id, &backend_id, &expected_sha256, &actual_sha256);
+                tracing::warn!("Integrity FAIL: chunk {} corrupt on backend {} (expected={}, actual={}) — marked error ({} other synced copies remain)",
+                    chunk_id, backend_id,
+                    &expected_sha256[..8.min(expected_sha256.len())],
+                    &actual_sha256[..8.min(actual_sha256.len())],
+                    synced_copies - 1);
+            } else {
+                tracing::error!("Integrity CRITICAL: chunk {} corrupt on backend {} but it is the LAST synced copy — NOT degrading (would lose the chunk); peer/manual recovery required",
+                    chunk_id, backend_id);
+            }
 
-        // Log result
-        {
+            // Record the verification result.
             let db = state.db.write();
-            // Reuse integrity_log for chunk-level too (file_id for backwards compat)
             db.execute(
                 "INSERT INTO integrity_log (file_id, backend_id, expected_sha256, actual_sha256, passed)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![file_id, &backend_id, &expected_sha256, &actual_sha256,
-                    (actual_sha256 == expected_sha256) as i32],
+                 VALUES (?1, ?2, ?3, ?4, 0)",
+                rusqlite::params![file_id, &backend_id, &expected_sha256, &actual_sha256],
+            ).ok();
+            continue;
+        }
+
+        // Log a passing result.
+        {
+            let db = state.db.write();
+            db.execute(
+                "INSERT INTO integrity_log (file_id, backend_id, expected_sha256, actual_sha256, passed)
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+                rusqlite::params![file_id, &backend_id, &expected_sha256, &actual_sha256],
             ).ok();
         }
     }
 
-    tracing::info!("Integrity check complete: {} passed, {} failed", passed, failed);
+    tracing::info!("Integrity check complete: {} passed, {} failed, {} skipped (unreadable/transient)", passed, failed, skipped);
 }
 
 fn mark_chunk_error(state: &CoreSanState, chunk_id: i64, backend_id: &str, _expected: &str, _actual: &str) {

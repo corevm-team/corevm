@@ -102,10 +102,32 @@ async fn handle_connection(
 ) -> Result<(), String> {
     let mut session: Option<DiskSession> = None;
     let mut req_buf = [0u8; SanRequestHeader::SIZE];
+    // Periodic flusher: bound the crash-loss window for dirty RAM-cached chunks even
+    // when the client goes idle without sending FLUSH. The header is read with
+    // cancellation-safe `read()` calls so a timer tick never desyncs the framing.
+    let mut flush_timer = tokio::time::interval(tokio::time::Duration::from_secs(2));
+    flush_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        // Read request header
-        if stream.read_exact(&mut req_buf).await.is_err() {
+        // Read request header (cancellation-safe, interleaved with the flush timer).
+        let mut got = 0usize;
+        let mut closed = false;
+        while got < SanRequestHeader::SIZE {
+            tokio::select! {
+                r = stream.read(&mut req_buf[got..]) => {
+                    match r {
+                        Ok(0) | Err(_) => { closed = true; break; }
+                        Ok(n) => got += n,
+                    }
+                }
+                _ = flush_timer.tick() => {
+                    if let Some(sess) = session.as_mut() {
+                        flush_stale(&state, sess);
+                    }
+                }
+            }
+        }
+        if closed {
             // Connection closed
             break;
         }
@@ -212,30 +234,56 @@ async fn handle_connection(
                 let offset = req.offset;
                 let size = req.size as u64;
 
-                // Check cache first
-                let chunk_idx = (offset / sess.chunk_size) as u32;
-                let local_offset = (offset % sess.chunk_size) as usize;
-                let read_size = size as usize;
+                // Chunk-aware read: a single guest read can span multiple chunks. For each
+                // affected chunk, serve dirty/cached bytes from the write-back cache and
+                // the rest from the chunk store, then return EXACTLY `size` bytes. Serving
+                // only the first chunk (the old behaviour) made the guest zero-fill the
+                // remainder of a cross-chunk read — silent corruption after writes.
+                let ranges = crate::storage::chunk::affected_chunks(offset, size, sess.chunk_size);
+                let mut out: Vec<u8> = Vec::with_capacity(size as usize);
+                let mut io_err = false;
 
-                if let Some(buf) = sess.cache.get(&chunk_idx) {
-                    // Cache hit — serve from RAM
-                    let end = (local_offset + read_size).min(buf.data.len());
-                    let data = if local_offset < buf.data.len() {
-                        &buf.data[local_offset..end]
+                for range in &ranges {
+                    if let Some(buf) = sess.cache.get(&range.chunk_index) {
+                        let start = range.local_offset as usize;
+                        let end = start + range.size as usize;
+                        if start >= buf.data.len() {
+                            out.extend(std::iter::repeat(0u8).take(range.size as usize));
+                        } else {
+                            let avail_end = end.min(buf.data.len());
+                            out.extend_from_slice(&buf.data[start..avail_end]);
+                            if avail_end < end {
+                                out.extend(std::iter::repeat(0u8).take(end - avail_end));
+                            }
+                        }
                     } else {
-                        &[]
-                    };
-                    send_response(&mut stream, SanResponseHeader::ok(data.len() as u32), data).await;
+                        let chunk_off = range.chunk_index as u64 * sess.chunk_size + range.local_offset;
+                        let res = {
+                            let db = state.db.read();
+                            crate::storage::chunk::read_chunk_data(
+                                &db, sess.file_id, chunk_off, range.size,
+                                &sess.volume_id, &state.node_id, sess.chunk_size,
+                            )
+                        };
+                        match res {
+                            Ok(d) => out.extend_from_slice(&d),
+                            Err(e) => {
+                                tracing::warn!("Disk server READ EIO file_id={} off={} size={}: {}",
+                                    sess.file_id, chunk_off, range.size, e);
+                                io_err = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if io_err {
+                    send_response(&mut stream, SanResponseHeader::err(SanStatus::ErrIo), &[]).await;
                 } else {
-                    // Cache miss — read from chunk system
-                    let data = {
-                        let db = state.db.read();
-                        crate::storage::chunk::read_chunk_data(
-                            &db, sess.file_id, offset, size,
-                            &sess.volume_id, &state.node_id, sess.chunk_size,
-                        ).unwrap_or_else(|_| vec![0u8; size as usize])
-                    };
-                    send_response(&mut stream, SanResponseHeader::ok(data.len() as u32), &data).await;
+                    if out.len() < size as usize {
+                        out.resize(size as usize, 0);
+                    }
+                    send_response(&mut stream, SanResponseHeader::ok(out.len() as u32), &out).await;
                 }
             }
 
@@ -268,6 +316,7 @@ async fn handle_connection(
                 let chunk_size = sess.chunk_size;
                 let mut remaining = &data[..];
                 let mut write_off = offset;
+                let mut io_err = false;
 
                 while !remaining.is_empty() {
                     let chunk_idx = (write_off / chunk_size) as u32;
@@ -275,18 +324,39 @@ async fn handle_connection(
                     let space_in_chunk = chunk_size as usize - local_offset;
                     let write_len = remaining.len().min(space_in_chunk);
 
-                    let buf = sess.cache.entry(chunk_idx).or_insert_with(|| {
-                        let chunk_data = {
-                            let db = state.db.read();
-                            crate::storage::chunk::read_chunk_data(
-                                &db, sess.file_id, chunk_idx as u64 * chunk_size,
-                                chunk_size, &sess.volume_id, &state.node_id, chunk_size,
-                            ).unwrap_or_else(|_| vec![0u8; chunk_size as usize])
+                    // Load the chunk for read-modify-write if not cached. A *partial* write
+                    // needs the existing content; if that content EXISTS but can't be read,
+                    // we must fail the write rather than zero-fill (and thereby destroy) the
+                    // untouched part of the chunk.
+                    if !sess.cache.contains_key(&chunk_idx) {
+                        let is_full_chunk = local_offset == 0 && write_len == chunk_size as usize;
+                        let loaded = if is_full_chunk {
+                            vec![0u8; chunk_size as usize]
+                        } else {
+                            let res = {
+                                let db = state.db.read();
+                                crate::storage::chunk::read_chunk_data(
+                                    &db, sess.file_id, chunk_idx as u64 * chunk_size,
+                                    chunk_size, &sess.volume_id, &state.node_id, chunk_size,
+                                )
+                            };
+                            match res {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    tracing::warn!("Disk server WRITE RMW load EIO file_id={} chunk={}: {}",
+                                        sess.file_id, chunk_idx, e);
+                                    io_err = true;
+                                    break;
+                                }
+                            }
                         };
                         let now = std::time::Instant::now();
-                        ChunkBuf { data: chunk_data, dirty: false, first_dirty: now, last_write: now }
-                    });
+                        sess.cache.insert(chunk_idx, ChunkBuf {
+                            data: loaded, dirty: false, first_dirty: now, last_write: now,
+                        });
+                    }
 
+                    let buf = sess.cache.get_mut(&chunk_idx).unwrap();
                     let end = local_offset + write_len;
                     if buf.data.len() < end {
                         buf.data.resize(chunk_size as usize, 0);
@@ -302,6 +372,11 @@ async fn handle_connection(
                     write_off += write_len as u64;
                 }
 
+                if io_err {
+                    send_response(&mut stream, SanResponseHeader::err(SanStatus::ErrIo), &[]).await;
+                    continue;
+                }
+
                 // Flush stale chunks (>5s idle or >10s dirty)
                 flush_stale(&state, sess);
 
@@ -314,9 +389,10 @@ async fn handle_connection(
             }
 
             SanCommand::Flush => {
+                let mut flush_ok = true;
                 if let Some(sess) = session.as_mut() {
                     tracing::info!("Disk server FLUSH: file_id={} cache_size={}", sess.file_id, sess.cache.len());
-                    flush_all(&state, sess);
+                    flush_ok = flush_all(&state, sess);
                     // Also update file_map size
                     let max_size: u64 = sess.cache.iter()
                         .map(|(idx, buf)| *idx as u64 * sess.chunk_size + buf.data.len() as u64)
@@ -329,7 +405,13 @@ async fn handle_connection(
                         ).ok();
                     }
                 }
-                send_response(&mut stream, SanResponseHeader::ok(0), &[]).await;
+                if flush_ok {
+                    send_response(&mut stream, SanResponseHeader::ok(0), &[]).await;
+                } else {
+                    // Durability could NOT be guaranteed — surface an I/O error so the
+                    // guest's fsync() fails honestly instead of falsely succeeding.
+                    send_response(&mut stream, SanResponseHeader::err(SanStatus::ErrIo), &[]).await;
+                }
             }
 
             SanCommand::Close => {
@@ -380,7 +462,9 @@ async fn send_response(stream: &mut UnixStream, header: SanResponseHeader, data:
     }
 }
 
-/// Flush stale cached chunks to disk (>5s idle or >10s dirty).
+/// Flush stale cached chunks to disk (>5s idle or >10s dirty). Chunks that fail to
+/// persist are kept dirty so a later flush/FLUSH retries them — unpersisted data is
+/// never dropped.
 fn flush_stale(state: &CoreSanState, sess: &mut DiskSession) {
     let now = std::time::Instant::now();
     let idle = std::time::Duration::from_secs(5);
@@ -403,43 +487,45 @@ fn flush_stale(state: &CoreSanState, sess: &mut DiskSession) {
     }
 
     for idx in stale {
-        if let Some(buf) = sess.cache.get(&idx) {
-            if buf.dirty {
-                write_chunk(state, sess, idx, &buf.data);
+        let ok = if let Some(buf) = sess.cache.get(&idx) {
+            if buf.dirty { write_chunk(state, sess, idx, &buf.data) } else { true }
+        } else { true };
+        // Only mark clean if it actually persisted; keep dirty on failure for retry.
+        if ok {
+            if let Some(buf) = sess.cache.get_mut(&idx) {
+                buf.dirty = false;
             }
-        }
-        // Mark as clean but keep in cache — removing would lose data
-        // if a new write hits the same chunk before the next load.
-        if let Some(buf) = sess.cache.get_mut(&idx) {
-            buf.dirty = false;
         }
     }
 }
 
-/// Flush ALL dirty chunks to disk + trigger replication.
-fn flush_all(state: &CoreSanState, sess: &mut DiskSession) {
+/// Flush ALL dirty chunks to disk + trigger replication for the ones that persisted.
+/// Returns true only if every dirty chunk was durably written.
+fn flush_all(state: &CoreSanState, sess: &mut DiskSession) -> bool {
     let dirty_indices: Vec<u32> = sess.cache.iter()
         .filter(|(_, b)| b.dirty)
         .map(|(k, _)| *k)
         .collect();
 
+    let mut all_ok = true;
+    let mut flushed: Vec<u32> = Vec::new();
     for idx in &dirty_indices {
-        if let Some(buf) = sess.cache.get(idx) {
-            write_chunk(state, sess, *idx, &buf.data);
-        }
+        let ok = if let Some(buf) = sess.cache.get(idx) {
+            write_chunk(state, sess, *idx, &buf.data)
+        } else { true };
+        if ok { flushed.push(*idx); } else { all_ok = false; }
     }
 
-    // Mark all flushed chunks as clean but keep them in cache.
-    // This avoids losing data when reads come in after flush
-    // and prevents unnecessary disk re-reads.
-    for idx in &dirty_indices {
+    // Only successfully-persisted chunks are marked clean; failed ones stay dirty
+    // (and the caller surfaces the failure to the guest as an I/O error).
+    for idx in &flushed {
         if let Some(buf) = sess.cache.get_mut(idx) {
             buf.dirty = false;
         }
     }
 
-    if !dirty_indices.is_empty() {
-        tracing::info!("Disk server: flushed {} chunks for file_id={}", dirty_indices.len(), sess.file_id);
+    if !flushed.is_empty() {
+        tracing::info!("Disk server: flushed {} chunks for file_id={}", flushed.len(), sess.file_id);
 
         // Trigger push replication
         let version = {
@@ -459,32 +545,43 @@ fn flush_all(state: &CoreSanState, sess: &mut DiskSession) {
             writer_node_id: state.node_id.clone(),
         });
     }
+
+    all_ok
 }
 
-/// Evict the oldest cached chunk.
+/// Evict the oldest cached chunk. A dirty chunk that fails to persist is NOT evicted
+/// (evicting it would silently drop unpersisted data).
 fn evict_oldest(state: &CoreSanState, sess: &mut DiskSession) {
     let oldest = sess.cache.iter()
         .min_by_key(|(_, b)| b.last_write)
         .map(|(k, _)| *k);
 
     if let Some(idx) = oldest {
-        if let Some(buf) = sess.cache.remove(&idx) {
-            if buf.dirty {
-                write_chunk(state, sess, idx, &buf.data);
+        let dirty = sess.cache.get(&idx).map(|b| b.dirty).unwrap_or(false);
+        if dirty {
+            let ok = if let Some(buf) = sess.cache.get(&idx) {
+                write_chunk(state, sess, idx, &buf.data)
+            } else { true };
+            if !ok {
+                return; // keep the dirty chunk cached and retry later
             }
         }
+        sess.cache.remove(&idx);
     }
 }
 
-/// Write a chunk to disk via the chunk system.
-fn write_chunk(state: &CoreSanState, sess: &DiskSession, chunk_index: u32, data: &[u8]) {
+/// Write a chunk to disk via the chunk system. Returns true on success.
+fn write_chunk(state: &CoreSanState, sess: &DiskSession, chunk_index: u32, data: &[u8]) -> bool {
     let offset = chunk_index as u64 * sess.chunk_size;
     let db = state.db.write();
     match crate::storage::chunk::write_chunk_data(
         &db, sess.file_id, offset, data,
         &sess.volume_id, &state.node_id, sess.chunk_size, &sess.local_raid,
     ) {
-        Ok(_) => {}
-        Err(e) => tracing::error!("Disk server: write_chunk_data FAILED for {}/{}: {}", sess.volume_id, sess.rel_path, e),
+        Ok(_) => true,
+        Err(e) => {
+            tracing::error!("Disk server: write_chunk_data FAILED for {}/{}: {}", sess.volume_id, sess.rel_path, e);
+            false
+        }
     }
 }

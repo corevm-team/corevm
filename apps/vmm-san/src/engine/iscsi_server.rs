@@ -131,9 +131,28 @@ async fn handle_connection(
     };
 
     let mut hdr_buf = [0u8; IscsiRequestHeader::SIZE];
+    // Periodic flusher: bound the crash-loss window for dirty RAM-cached chunks even
+    // when the initiator goes idle. Cancellation-safe `read()` keeps framing intact.
+    let mut flush_timer = tokio::time::interval(tokio::time::Duration::from_secs(2));
+    flush_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        if stream.read_exact(&mut hdr_buf).await.is_err() {
+        let mut got = 0usize;
+        let mut closed = false;
+        while got < IscsiRequestHeader::SIZE {
+            tokio::select! {
+                r = stream.read(&mut hdr_buf[got..]) => {
+                    match r {
+                        Ok(0) | Err(_) => { closed = true; break; }
+                        Ok(n) => got += n,
+                    }
+                }
+                _ = flush_timer.tick() => {
+                    flush_stale(&state, &mut session);
+                }
+            }
+        }
+        if closed {
             flush_all(&state, &mut session);
             break;
         }
@@ -161,8 +180,10 @@ async fn handle_connection(
                     continue;
                 }
 
-                let data = read_blocks(&state, &mut session, byte_offset, length as u64);
-                send_response(&mut stream, IscsiResponseHeader::ok(data.len() as u32), &data).await;
+                match read_blocks(&state, &mut session, byte_offset, length as u64) {
+                    Ok(data) => send_response(&mut stream, IscsiResponseHeader::ok(data.len() as u32), &data).await,
+                    Err(()) => send_response(&mut stream, IscsiResponseHeader::err(IscsiStatus::IoError), &[]).await,
+                }
             }
 
             IscsiCommand::WriteBlocks => {
@@ -182,20 +203,27 @@ async fn handle_connection(
                     break;
                 }
 
-                write_blocks(&state, &mut session, byte_offset, &data);
-
-                // Flush stale and evict if needed
-                flush_stale(&state, &mut session);
-                if session.cache.len() > MAX_CHUNK_CACHE {
-                    evict_oldest(&state, &mut session);
+                match write_blocks(&state, &mut session, byte_offset, &data) {
+                    Ok(()) => {
+                        // Flush stale and evict if needed
+                        flush_stale(&state, &mut session);
+                        if session.cache.len() > MAX_CHUNK_CACHE {
+                            evict_oldest(&state, &mut session);
+                        }
+                        send_response(&mut stream, IscsiResponseHeader::ok(0), &[]).await;
+                    }
+                    Err(()) => {
+                        send_response(&mut stream, IscsiResponseHeader::err(IscsiStatus::IoError), &[]).await;
+                    }
                 }
-
-                send_response(&mut stream, IscsiResponseHeader::ok(0), &[]).await;
             }
 
             IscsiCommand::Flush => {
-                flush_all(&state, &mut session);
-                send_response(&mut stream, IscsiResponseHeader::ok(0), &[]).await;
+                if flush_all(&state, &mut session) {
+                    send_response(&mut stream, IscsiResponseHeader::ok(0), &[]).await;
+                } else {
+                    send_response(&mut stream, IscsiResponseHeader::err(IscsiStatus::IoError), &[]).await;
+                }
             }
 
             IscsiCommand::GetCapacity => {
@@ -222,88 +250,105 @@ async fn handle_connection(
     Ok(())
 }
 
-fn read_blocks(state: &CoreSanState, sess: &mut BlockSession, offset: u64, size: u64) -> Vec<u8> {
-    let chunk_idx = (offset / sess.chunk_size) as u32;
-    let local_offset = (offset % sess.chunk_size) as usize;
-    let read_size = size as usize;
+/// Chunk-aware block read. Serves dirty/cached bytes from the write-back cache and the
+/// rest from the chunk store, always returning exactly `size` bytes. Returns Err on a
+/// genuine I/O error (data exists but is unreadable) so the LUN reports a SCSI error
+/// instead of silently handing the initiator zeros.
+fn read_blocks(state: &CoreSanState, sess: &mut BlockSession, offset: u64, size: u64) -> Result<Vec<u8>, ()> {
+    let ranges = crate::storage::chunk::affected_chunks(offset, size, sess.chunk_size);
+    let mut out: Vec<u8> = Vec::with_capacity(size as usize);
 
-    // Simple case: single chunk read
-    if local_offset + read_size <= sess.chunk_size as usize {
-        if let Some(buf) = sess.cache.get(&chunk_idx) {
-            let end = (local_offset + read_size).min(buf.data.len());
-            if local_offset < buf.data.len() {
-                return buf.data[local_offset..end].to_vec();
+    for range in &ranges {
+        if let Some(buf) = sess.cache.get(&range.chunk_index) {
+            let start = range.local_offset as usize;
+            let end = start + range.size as usize;
+            if start >= buf.data.len() {
+                out.extend(std::iter::repeat(0u8).take(range.size as usize));
+            } else {
+                let avail_end = end.min(buf.data.len());
+                out.extend_from_slice(&buf.data[start..avail_end]);
+                if avail_end < end {
+                    out.extend(std::iter::repeat(0u8).take(end - avail_end));
+                }
             }
-            return vec![0u8; read_size];
+        } else {
+            let chunk_off = range.chunk_index as u64 * sess.chunk_size + range.local_offset;
+            let db = state.db.read();
+            match crate::storage::chunk::read_chunk_data(
+                &db, sess.file_id, chunk_off, range.size,
+                &sess.volume_id, &state.node_id, sess.chunk_size,
+            ) {
+                Ok(d) => out.extend_from_slice(&d),
+                Err(e) => {
+                    tracing::warn!("iSCSI READ EIO file_id={} off={} size={}: {}",
+                        sess.file_id, chunk_off, range.size, e);
+                    return Err(());
+                }
+            }
         }
-
-        // Cache miss — read from chunk system
-        let db = state.db.read();
-        crate::storage::chunk::read_chunk_data(
-            &db, sess.file_id, offset, size,
-            &sess.volume_id, &state.node_id, sess.chunk_size,
-        ).unwrap_or_else(|_| vec![0u8; size as usize])
-    } else {
-        // Cross-chunk read — delegate to chunk system (handles spanning)
-        let db = state.db.read();
-        crate::storage::chunk::read_chunk_data(
-            &db, sess.file_id, offset, size,
-            &sess.volume_id, &state.node_id, sess.chunk_size,
-        ).unwrap_or_else(|_| vec![0u8; size as usize])
     }
+
+    if out.len() < size as usize {
+        out.resize(size as usize, 0);
+    }
+    Ok(out)
 }
 
-fn write_blocks(state: &CoreSanState, sess: &mut BlockSession, offset: u64, data: &[u8]) {
-    let chunk_idx = (offset / sess.chunk_size) as u32;
-    let local_offset = (offset % sess.chunk_size) as usize;
+/// Chunk-aware block write. Splits across chunk boundaries and patches each chunk's
+/// write-back cache buffer (mirroring disk_server) so a write that spans a chunk boundary
+/// can never bypass — and silently revert — dirty cached data. Returns Err if a partial
+/// write needs existing content that exists but is unreadable.
+fn write_blocks(state: &CoreSanState, sess: &mut BlockSession, offset: u64, data: &[u8]) -> Result<(), ()> {
+    let chunk_size = sess.chunk_size;
+    let mut remaining = data;
+    let mut write_off = offset;
 
-    // Simple case: single chunk write
-    if local_offset + data.len() <= sess.chunk_size as usize {
-        let buf = sess.cache.entry(chunk_idx).or_insert_with(|| {
-            let has_data = {
-                let db = state.db.read();
-                db.query_row(
-                    "SELECT COUNT(*) FROM chunk_replicas cr
-                     JOIN file_chunks fc ON fc.id = cr.chunk_id
-                     WHERE fc.file_id = ?1 AND fc.chunk_index = ?2
-                       AND cr.node_id = ?3 AND cr.state = 'synced'",
-                    rusqlite::params![sess.file_id, chunk_idx, &state.node_id],
-                    |row| row.get::<_, i64>(0),
-                ).unwrap_or(0) > 0
-            };
+    while !remaining.is_empty() {
+        let chunk_idx = (write_off / chunk_size) as u32;
+        let local_offset = (write_off % chunk_size) as usize;
+        let space_in_chunk = chunk_size as usize - local_offset;
+        let write_len = remaining.len().min(space_in_chunk);
 
-            let chunk_data = if has_data {
-                let db = state.db.read();
-                crate::storage::chunk::read_chunk_data(
-                    &db, sess.file_id, chunk_idx as u64 * sess.chunk_size,
-                    sess.chunk_size, &sess.volume_id, &state.node_id, sess.chunk_size,
-                ).unwrap_or_else(|_| vec![0u8; sess.chunk_size as usize])
+        if !sess.cache.contains_key(&chunk_idx) {
+            let is_full_chunk = local_offset == 0 && write_len == chunk_size as usize;
+            let loaded = if is_full_chunk {
+                vec![0u8; chunk_size as usize]
             } else {
-                vec![0u8; sess.chunk_size as usize]
+                let db = state.db.read();
+                match crate::storage::chunk::read_chunk_data(
+                    &db, sess.file_id, chunk_idx as u64 * chunk_size,
+                    chunk_size, &sess.volume_id, &state.node_id, chunk_size,
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::warn!("iSCSI WRITE RMW load EIO file_id={} chunk={}: {}",
+                            sess.file_id, chunk_idx, e);
+                        return Err(());
+                    }
+                }
             };
-
             let now = std::time::Instant::now();
-            ChunkBuf { data: chunk_data, dirty: false, first_dirty: now, last_write: now }
-        });
-
-        let end = local_offset + data.len();
-        if buf.data.len() < end {
-            buf.data.resize(end, 0);
+            sess.cache.insert(chunk_idx, ChunkBuf {
+                data: loaded, dirty: false, first_dirty: now, last_write: now,
+            });
         }
-        buf.data[local_offset..end].copy_from_slice(data);
+
+        let buf = sess.cache.get_mut(&chunk_idx).unwrap();
+        let end = local_offset + write_len;
+        if buf.data.len() < end {
+            buf.data.resize(chunk_size as usize, 0);
+        }
+        buf.data[local_offset..end].copy_from_slice(&remaining[..write_len]);
         if !buf.dirty {
             buf.first_dirty = std::time::Instant::now();
         }
         buf.dirty = true;
         buf.last_write = std::time::Instant::now();
-    } else {
-        // Cross-chunk write — write directly without cache
-        let db = state.db.write();
-        let _ = crate::storage::chunk::write_chunk_data(
-            &db, sess.file_id, offset, data,
-            &sess.volume_id, &state.node_id, sess.chunk_size, &sess.local_raid,
-        );
+
+        remaining = &remaining[write_len..];
+        write_off += write_len as u64;
     }
+    Ok(())
 }
 
 async fn send_response(stream: &mut UnixStream, header: IscsiResponseHeader, data: &[u8]) {
@@ -313,7 +358,8 @@ async fn send_response(stream: &mut UnixStream, header: IscsiResponseHeader, dat
     }
 }
 
-/// Flush stale cached chunks to disk (>5s idle or >10s dirty).
+/// Flush stale cached chunks to disk (>5s idle or >10s dirty). Chunks that fail to
+/// persist are kept dirty (and cached) for retry — unpersisted data is never dropped.
 fn flush_stale(state: &CoreSanState, sess: &mut BlockSession) {
     let now = std::time::Instant::now();
     let idle = std::time::Duration::from_secs(5);
@@ -328,53 +374,80 @@ fn flush_stale(state: &CoreSanState, sess: &mut BlockSession) {
         .collect();
 
     for idx in stale {
-        if let Some(buf) = sess.cache.remove(&idx) {
-            if buf.dirty {
-                write_chunk(state, sess, idx, &buf.data);
+        let ok = if let Some(buf) = sess.cache.get(&idx) {
+            if buf.dirty { write_chunk(state, sess, idx, &buf.data) } else { true }
+        } else { true };
+        if ok {
+            if let Some(buf) = sess.cache.get_mut(&idx) {
+                buf.dirty = false;
             }
         }
     }
 }
 
-/// Flush ALL dirty chunks to disk.
-fn flush_all(state: &CoreSanState, sess: &mut BlockSession) {
-    let dirty: Vec<(u32, Vec<u8>)> = sess.cache.drain()
+/// Flush ALL dirty chunks to disk. Returns true only if every dirty chunk was durably
+/// written. Failed chunks are kept dirty (never drained/dropped) so the caller surfaces
+/// the failure to the initiator as a SCSI I/O error.
+fn flush_all(state: &CoreSanState, sess: &mut BlockSession) -> bool {
+    let dirty_indices: Vec<u32> = sess.cache.iter()
         .filter(|(_, b)| b.dirty)
-        .map(|(k, b)| (k, b.data))
+        .map(|(k, _)| *k)
         .collect();
 
-    for (idx, data) in &dirty {
-        write_chunk(state, sess, *idx, data);
+    let mut all_ok = true;
+    let mut flushed = 0usize;
+    for idx in &dirty_indices {
+        let ok = if let Some(buf) = sess.cache.get(idx) {
+            write_chunk(state, sess, *idx, &buf.data)
+        } else { true };
+        if ok {
+            if let Some(buf) = sess.cache.get_mut(idx) {
+                buf.dirty = false;
+            }
+            flushed += 1;
+        } else {
+            all_ok = false;
+        }
     }
 
-    if !dirty.is_empty() {
-        tracing::info!("iSCSI block server: flushed {} chunks for volume {}", dirty.len(), sess.volume_id);
+    if flushed > 0 {
+        tracing::info!("iSCSI block server: flushed {} chunks for volume {}", flushed, sess.volume_id);
     }
+    all_ok
 }
 
-/// Evict the oldest cached chunk.
+/// Evict the oldest cached chunk. A dirty chunk that fails to persist is NOT evicted.
 fn evict_oldest(state: &CoreSanState, sess: &mut BlockSession) {
     let oldest = sess.cache.iter()
         .min_by_key(|(_, b)| b.last_write)
         .map(|(k, _)| *k);
 
     if let Some(idx) = oldest {
-        if let Some(buf) = sess.cache.remove(&idx) {
-            if buf.dirty {
-                write_chunk(state, sess, idx, &buf.data);
+        let dirty = sess.cache.get(&idx).map(|b| b.dirty).unwrap_or(false);
+        if dirty {
+            let ok = if let Some(buf) = sess.cache.get(&idx) {
+                write_chunk(state, sess, idx, &buf.data)
+            } else { true };
+            if !ok {
+                return; // keep the dirty chunk cached, retry later
             }
         }
+        sess.cache.remove(&idx);
     }
 }
 
-/// Write a chunk to disk via the chunk system.
-fn write_chunk(state: &CoreSanState, sess: &BlockSession, chunk_index: u32, data: &[u8]) {
+/// Write a chunk to disk via the chunk system. Returns true on success.
+fn write_chunk(state: &CoreSanState, sess: &BlockSession, chunk_index: u32, data: &[u8]) -> bool {
     let offset = chunk_index as u64 * sess.chunk_size;
     let db = state.db.write();
-    if let Err(e) = crate::storage::chunk::write_chunk_data(
+    match crate::storage::chunk::write_chunk_data(
         &db, sess.file_id, offset, data,
         &sess.volume_id, &state.node_id, sess.chunk_size, &sess.local_raid,
     ) {
-        tracing::error!("iSCSI block server: write_chunk FAILED for volume {}: {}", sess.volume_id, e);
+        Ok(_) => true,
+        Err(e) => {
+            tracing::error!("iSCSI block server: write_chunk FAILED for volume {}: {}", sess.volume_id, e);
+            false
+        }
     }
 }

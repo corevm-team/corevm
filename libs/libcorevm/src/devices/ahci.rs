@@ -45,6 +45,9 @@ pub struct DeferredIo {
     pub prdt_base: u64,
     pub prdtl: u32,
     pub total: usize,
+    /// Set by `execute()` when the backend I/O failed, so `complete_io()` reports a
+    /// task-file error to the guest instead of falsely signalling success.
+    pub error: bool,
     /// Optional custom I/O backend (bypasses fd-based pread/pwrite).
     #[cfg(feature = "std")]
     pub io_backend: Option<*const dyn DiskIoBackend>,
@@ -60,11 +63,13 @@ impl DeferredIo {
             if self.is_flush {
                 if let Err(e) = backend.flush() {
                     eprintln!("[ahci] SAN FLUSH ERROR: {}", e);
+                    self.error = true;
                 }
             } else if self.is_write {
                 if let Err(e) = backend.write_at(&self.buf, self.disk_offset) {
                     eprintln!("[ahci] SAN WRITE ERROR port={} offset=0x{:X} len={}: {}",
                         self.port_idx, self.disk_offset, self.buf.len(), e);
+                    self.error = true;
                 }
             } else {
                 match backend.read_at(&mut self.buf, self.disk_offset) {
@@ -75,6 +80,7 @@ impl DeferredIo {
                         eprintln!("[ahci] SAN READ ERROR port={} offset=0x{:X} len={}: {}",
                             self.port_idx, self.disk_offset, self.buf.len(), e);
                         self.buf.fill(0);
+                        self.error = true;
                     }
                 }
             }
@@ -785,14 +791,23 @@ impl Ahci {
         let dma = self.dma();
         let port = &mut self.ports[io.port_idx];
 
-        // Write read data to guest memory
-        if !io.is_write && io.prdtl > 0 {
+        // Write read data to guest memory — but only on success. On error the buffer is
+        // not valid data and must not be presented to the guest as if it were.
+        if !io.is_write && io.prdtl > 0 && !io.error {
             dma.write_prdt(io.prdt_base, io.prdtl, &io.buf);
         }
         dma.write_u32(io.cmd_hdr_addr + 4, io.total as u32);
 
-        // Set completion status
-        port.tfd = TFD_STS_DRDY | TFD_STS_DSC;
+        // Set completion status. If the backend I/O failed, report a task-file error to
+        // the guest (ERR + ABRT, raise TFES) instead of signalling success — otherwise a
+        // failed WRITE/FLUSH would make the guest's fsync() "succeed" on data that was
+        // never made durable, silently corrupting the guest filesystem.
+        if io.error {
+            port.tfd = TFD_STS_DRDY | TFD_STS_DSC | (0x04 << 8) | 1; // ERR + ABRT
+            port.is |= PORT_IS_TFES;
+        } else {
+            port.tfd = TFD_STS_DRDY | TFD_STS_DSC;
+        }
 
         // Post D2H FIS and set IS flag
         port.is |= PORT_IS_DHRS;
@@ -986,6 +1001,7 @@ impl Ahci {
                             fd: port.drive.disk_fd, disk_offset: lba * ss as u64,
                             buf: vec![0u8; total], is_write: false, is_flush: false,
                             port_idx, slot, cmd_hdr_addr, prdt_base, prdtl, total,
+                            error: false,
                             #[cfg(feature = "std")]
                             io_backend: port.drive.io_backend.as_deref().map(|b| b as *const dyn DiskIoBackend),
                         });
@@ -1017,6 +1033,7 @@ impl Ahci {
                             fd: port.drive.disk_fd, disk_offset: lba * ss as u64,
                             buf, is_write: true, is_flush: false,
                             port_idx, slot, cmd_hdr_addr, prdt_base, prdtl, total,
+                            error: false,
                             #[cfg(feature = "std")]
                             io_backend: port.drive.io_backend.as_deref().map(|b| b as *const dyn DiskIoBackend),
                         });
@@ -1036,6 +1053,7 @@ impl Ahci {
                             fd: port.drive.disk_fd, disk_offset: 0,
                             buf: Vec::new(), is_write: false, is_flush: true,
                             port_idx, slot, cmd_hdr_addr, prdt_base, prdtl, total: 0,
+                            error: false,
                             #[cfg(feature = "std")]
                             io_backend: port.drive.io_backend.as_deref().map(|b| b as *const dyn DiskIoBackend),
                         });
@@ -1421,6 +1439,7 @@ fn process_atapi(port: &mut AhciPort, dma: &GuestDma, acmd: &[u8], prdt_base: u6
                     fd: port.drive.disk_fd, disk_offset: lba * ss as u64,
                     buf: vec![0u8; total], is_write: false, is_flush: false,
                     port_idx, slot, cmd_hdr_addr, prdt_base, prdtl, total,
+                    error: false,
                     #[cfg(feature = "std")]
                     io_backend: port.drive.io_backend.as_deref().map(|b| b as *const dyn DiskIoBackend),
                 });
@@ -1560,6 +1579,7 @@ fn process_atapi(port: &mut AhciPort, dma: &GuestDma, acmd: &[u8], prdt_base: u6
                     fd: port.drive.disk_fd, disk_offset: lba * ss as u64,
                     buf: vec![0u8; total], is_write: false, is_flush: false,
                     port_idx, slot, cmd_hdr_addr, prdt_base, prdtl, total,
+                    error: false,
                     #[cfg(feature = "std")]
                     io_backend: port.drive.io_backend.as_deref().map(|b| b as *const dyn DiskIoBackend),
                 });

@@ -76,6 +76,48 @@ pub fn dedup_chunk_path(backend_path: &str, volume_id: &str, sha256: &str) -> Pa
         .join(sha256)
 }
 
+/// Durably write `data` to `path` with crash-consistent atomic-rename semantics.
+///
+/// Sequence: create parent dir → write to a unique temp file → fsync the temp file →
+/// rename temp into place → **fsync the parent directory** so the new directory entry
+/// is itself durable. Without the final directory fsync a power-loss can lose the
+/// rename even though the file contents were synced, leaving the chunk missing or
+/// reverted to its old contents while the DB already records it as 'synced'.
+///
+/// On any error the temp file is removed and the error is returned (callers must NOT
+/// mark the replica 'synced' on failure).
+pub fn atomic_write_chunk(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+
+    // Write + fsync the data file.
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    // Atomically move into place.
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    // fsync the parent directory so the rename survives power loss.
+    if let Some(parent) = path.parent() {
+        let dir = std::fs::File::open(parent)?;
+        dir.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Select backend(s) for a new chunk based on local RAID policy.
 /// Returns Vec of (backend_id, backend_path) — 1 for stripe, N for mirror.
 pub fn place_chunk(
@@ -277,11 +319,37 @@ pub fn read_chunk_data(
         }
 
         if !read_ok {
-            // No local replica could serve this chunk — fill with zeros
-            // The repair engine will fetch the chunk from a peer later.
-            // TODO: Could do a synchronous peer fetch here for immediate recovery.
-            tracing::warn!("Chunk {}/{} idx {} unreadable on all local replicas",
-                volume_id, file_id, range.chunk_index);
+            // Distinguish a genuine thin-provisioned hole (never written → zeros are the
+            // correct content) from data that EXISTS but cannot be served locally (all
+            // local replicas unreadable/corrupt, or the chunk only lives on a peer).
+            // In the latter case we MUST surface an I/O error instead of silently handing
+            // the guest zeros — zero-filling real data is silent corruption of the guest
+            // filesystem (superblocks, journals, B-tree nodes, DB pages).
+            let chunk_exists = if !replicas.is_empty() {
+                // Local synced replica rows exist but none was readable → data exists.
+                true
+            } else {
+                // No synced local replica: the chunk exists iff it was ever written
+                // (non-empty recorded SHA256) or a replica row exists on any node/state.
+                db.query_row(
+                    "SELECT (COALESCE(fc.sha256,'') != '') OR EXISTS(
+                                SELECT 1 FROM chunk_replicas cr WHERE cr.chunk_id = fc.id)
+                     FROM file_chunks fc WHERE fc.file_id = ?1 AND fc.chunk_index = ?2",
+                    rusqlite::params![file_id, range.chunk_index],
+                    |row| row.get::<_, bool>(0),
+                ).unwrap_or(false)
+            };
+
+            if chunk_exists {
+                tracing::warn!("Chunk {}/{} idx {} exists but is unreadable on this node — returning EIO",
+                    volume_id, file_id, range.chunk_index);
+                return Err(format!(
+                    "chunk {}/{} idx {} unreadable (data exists, no local replica could serve it)",
+                    volume_id, file_id, range.chunk_index
+                ));
+            }
+
+            // Genuine thin-provisioned hole — never written, zeros are correct.
             result.extend(std::iter::repeat(0u8).take(range.size as usize));
         }
     }
@@ -459,43 +527,22 @@ pub fn write_chunk_data(
             let end = range.local_offset as usize + chunk_data_slice.len();
             existing[range.local_offset as usize..end].copy_from_slice(chunk_data_slice);
 
-            // Atomic write: temp + fsync + rename
-            let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-            match std::fs::write(&tmp, &existing) {
-                Ok(_) => {
-                    if let Ok(f) = std::fs::File::open(&tmp) {
-                        f.sync_all().ok();
-                    }
-                    match std::fs::rename(&tmp, &path) {
-                        Ok(_) => {
-                            let sha = format!("{:x}", Sha256::digest(&existing));
-                            chunk_sha = sha.clone();
+            // Durable atomic write: temp + fsync(temp) + rename + fsync(parent dir).
+            match atomic_write_chunk(&path, &existing) {
+                Ok(()) => {
+                    let sha = format!("{:x}", Sha256::digest(&existing));
+                    chunk_sha = sha.clone();
 
-                            let now = chrono::Utc::now().to_rfc3339();
-                            db.execute(
-                                "UPDATE chunk_replicas SET state = 'synced', synced_at = ?1
-                                 WHERE chunk_id = ?2 AND backend_id = ?3",
-                                rusqlite::params![&now, chunk_id, backend_id],
-                            ).ok();
-                            at_least_one_write_ok = true;
-                        }
-                        Err(e) => {
-                            std::fs::remove_file(&tmp).ok();
-                            tracing::warn!("Chunk write rename failed on backend {}: {}", backend_id, e);
-                            db.execute(
-                                "UPDATE chunk_replicas SET state = 'error' WHERE chunk_id = ?1 AND backend_id = ?2",
-                                rusqlite::params![chunk_id, backend_id],
-                            ).ok();
-                            db.execute(
-                                "UPDATE backends SET status = 'degraded' WHERE id = ?1",
-                                rusqlite::params![backend_id],
-                            ).ok();
-                        }
-                    }
+                    let now = chrono::Utc::now().to_rfc3339();
+                    db.execute(
+                        "UPDATE chunk_replicas SET state = 'synced', synced_at = ?1
+                         WHERE chunk_id = ?2 AND backend_id = ?3",
+                        rusqlite::params![&now, chunk_id, backend_id],
+                    ).ok();
+                    at_least_one_write_ok = true;
                 }
                 Err(e) => {
-                    tracing::warn!("Chunk write failed on backend {}: {} — marking degraded", backend_id, e);
-                    std::fs::remove_file(&tmp).ok();
+                    tracing::warn!("Chunk write failed on backend {}: {} — marking error", backend_id, e);
                     db.execute(
                         "UPDATE chunk_replicas SET state = 'error' WHERE chunk_id = ?1 AND backend_id = ?2",
                         rusqlite::params![chunk_id, backend_id],
@@ -533,7 +580,8 @@ pub fn write_chunk_data(
                     let end = range.local_offset as usize + chunk_data_slice.len();
                     existing[range.local_offset as usize..end].copy_from_slice(chunk_data_slice);
 
-                    if std::fs::write(&path, &existing).is_ok() {
+                    // Durable atomic write — never overwrite the live chunk file in place.
+                    if atomic_write_chunk(&path, &existing).is_ok() {
                         let sha = format!("{:x}", Sha256::digest(&existing));
                         chunk_sha = sha;
                         let now = chrono::Utc::now().to_rfc3339();

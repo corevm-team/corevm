@@ -28,7 +28,12 @@ impl DbPool {
     pub fn new(db_path: &std::path::Path) -> Result<Self, String> {
         let write = Connection::open(db_path)
             .map_err(|e| format!("Cannot open write connection: {}", e))?;
-        write.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+        // synchronous=FULL: in WAL mode this fsyncs the WAL on every commit so that
+        // committed metadata survives power loss. This is load-bearing because chunk
+        // *data* is written (and fsync'd) before the metadata commit — with the WAL
+        // default (NORMAL) a power-cut could lose the metadata that points at durable
+        // chunk data, orphaning chunks or reverting a chunk's recorded SHA256.
+        write.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
             .map_err(|e| format!("Write PRAGMA failed: {}", e))?;
         write.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| format!("Write busy_timeout: {}", e))?;

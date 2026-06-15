@@ -22,6 +22,39 @@ pub fn refresh_stats(path: &str) -> (u64, u64) {
     }
 }
 
+/// Returns true if `path` is a real mount point — its filesystem device differs from
+/// its parent directory's. Used to detect a FAILED disk mount: when a claimed disk's
+/// systemd `.mount` unit didn't activate (wrong UUID, fsck pause, disk gone), the
+/// backend directory is just an empty dir on the OS root filesystem. Writing chunks
+/// there silently puts data on the wrong disk and loses it the moment the real mount
+/// succeeds — with no error. Returns true for `/` (no parent) so the root itself passes.
+pub fn is_mountpoint(path: &str) -> bool {
+    use std::ffi::CString;
+    let p = Path::new(path);
+    let parent = match p.parent() {
+        Some(par) if !par.as_os_str().is_empty() => par,
+        _ => return true, // root or relative single component — treat as mounted
+    };
+    let (c_path, c_parent) = match (
+        CString::new(path),
+        CString::new(parent.to_string_lossy().as_bytes()),
+    ) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => return false,
+    };
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        let mut st_parent: libc::stat = std::mem::zeroed();
+        if libc::stat(c_path.as_ptr(), &mut st) != 0 {
+            return false;
+        }
+        if libc::stat(c_parent.as_ptr(), &mut st_parent) != 0 {
+            return false;
+        }
+        st.st_dev != st_parent.st_dev
+    }
+}
+
 /// Check if a backend path is accessible and writable.
 pub fn is_healthy(path: &str) -> bool {
     let p = Path::new(path);
