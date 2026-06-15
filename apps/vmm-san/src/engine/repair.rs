@@ -117,20 +117,19 @@ async fn repair_single_chunk(
         // Pull the chunk via the chunk API endpoint (peer verifies SHA256 before serving)
         match client.pull_chunk(&peer_addr, volume_id, file_id, chunk_index).await {
             Ok(data) => {
-                let expected_sha = {
+                let (expected_sha, expected_crc) = {
                     let db = state.db.read();
-                    ChunkService::get_chunk_sha256(&db, chunk_id)
+                    ChunkService::get_chunk_checksums(&db, chunk_id)
                 };
 
                 use sha2::{Sha256, Digest};
                 let actual_sha = format!("{:x}", Sha256::digest(&data));
 
-                if let Some(ref expected) = expected_sha {
-                    if *expected != actual_sha {
-                        tracing::warn!("Repair: SHA256 MISMATCH from peer {} for chunk {} — rejecting",
-                            source_node_id, chunk_id);
-                        return false;
-                    }
+                // Verify the pulled bytes against whatever checksum we have (crc32 preferred).
+                if !chunk::verify_chunk(&data, &expected_sha, &expected_crc) {
+                    tracing::warn!("Repair: checksum MISMATCH from peer {} for chunk {} — rejecting",
+                        source_node_id, chunk_id);
+                    return false;
                 }
 
                 // Find a local backend to store it
@@ -160,7 +159,7 @@ async fn repair_single_chunk(
                             let db = state.db.write();
                             log_err!(ChunkService::set_replica_synced(&db, chunk_id, &backend_id, &state.node_id),
                                 "repair: set_replica_synced");
-                            if expected_sha.is_none() {
+                            if expected_sha.is_empty() && expected_crc.is_empty() {
                                 log_err!(ChunkService::update_chunk_sha256_by_id(&db, chunk_id, &actual_sha),
                                     "repair: update_chunk_sha256");
                             }
@@ -186,7 +185,7 @@ async fn repair_single_chunk(
         ChunkService::find_local_chunk_path(&db, chunk_id, &state.node_id)
     };
 
-    let (backend_path, expected_sha) = match local_chunk_info {
+    let (backend_path, _expected_sha) = match local_chunk_info {
         Some(info) => info,
         None => return false,
     };
@@ -209,18 +208,18 @@ async fn repair_single_chunk(
         Err(_) => return false,
     };
 
-    // Verify our own copy before spreading it
-    if !expected_sha.is_empty() {
-        use sha2::{Sha256, Digest};
-        let local_sha = format!("{:x}", Sha256::digest(&data));
-        if local_sha != expected_sha {
-            tracing::warn!("Repair: LOCAL chunk {} is corrupt (expected={}, actual={}) — skipping push",
-                chunk_id, &expected_sha[..8], &local_sha[..8]);
-            let db = state.db.write();
-            log_err!(ChunkService::mark_replica_error(&db, chunk_id, &state.node_id),
-                "repair: mark local chunk error");
-            return false;
-        }
+    // Verify our own copy before spreading it (crc32 preferred, sha256 fallback).
+    let (expected_sha, expected_crc) = {
+        let db = state.db.read();
+        ChunkService::get_chunk_checksums(&db, chunk_id)
+    };
+    if (!expected_sha.is_empty() || !expected_crc.is_empty())
+        && !chunk::verify_chunk(&data, &expected_sha, &expected_crc) {
+        tracing::warn!("Repair: LOCAL chunk {} is corrupt — skipping push", chunk_id);
+        let db = state.db.write();
+        log_err!(ChunkService::mark_replica_error(&db, chunk_id, &state.node_id),
+            "repair: mark local chunk error");
+        return false;
     }
 
     // Push to a peer that doesn't have it

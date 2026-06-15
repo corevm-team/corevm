@@ -27,6 +27,30 @@ pub fn deterministic_chunk_id(file_id: i64, chunk_index: u32) -> i64 {
     (i64::from_le_bytes(bytes) & 0x7FFF_FFFF_FFFF_FFFF)
 }
 
+/// Compute the fast hot-path integrity checksum (crc32, SIMD-accelerated) as hex.
+/// Used on the chunk write/read hot path instead of SHA-256 (≈10x cheaper). SHA-256
+/// is reserved for dedup content-addressing and cross-node content hashing.
+pub fn chunk_checksum(data: &[u8]) -> String {
+    let mut h = crc32fast::Hasher::new();
+    h.update(data);
+    format!("{:08x}", h.finalize())
+}
+
+/// Verify chunk bytes against the stored checksum(s). Prefers the fast crc32 checksum;
+/// falls back to a stored SHA-256 for chunks written before the crc32 migration (or
+/// received via paths that still store sha256). Returns true if a checksum matches OR
+/// if none is stored (nothing to verify against — same acceptance as the prior
+/// empty-sha256 behaviour). This keeps mixed old/new chunks verifying correctly.
+pub fn verify_chunk(data: &[u8], expected_sha256: &str, expected_crc32: &str) -> bool {
+    if !expected_crc32.is_empty() {
+        return chunk_checksum(data) == expected_crc32;
+    }
+    if !expected_sha256.is_empty() {
+        return format!("{:x}", Sha256::digest(data)) == expected_sha256;
+    }
+    true
+}
+
 /// Describes which part of a chunk is affected by a read/write operation.
 #[derive(Debug, Clone)]
 pub struct ChunkRange {
@@ -253,10 +277,10 @@ pub fn read_chunk_data(
     let mut result = Vec::with_capacity(size as usize);
 
     for range in ranges {
-        // Find ALL local replicas for this chunk with expected SHA256 and dedup status
-        let replicas: Vec<(String, String, String, Option<String>)> = {
+        // Find ALL local replicas for this chunk with expected checksums and dedup status
+        let replicas: Vec<(String, String, String, String, Option<String>)> = {
             let mut stmt = db.prepare(
-                "SELECT cr.backend_id, b.path, COALESCE(fc.sha256, ''), fc.dedup_sha256 FROM chunk_replicas cr
+                "SELECT cr.backend_id, b.path, COALESCE(fc.sha256, ''), COALESCE(fc.crc32, ''), fc.dedup_sha256 FROM chunk_replicas cr
                  JOIN backends b ON b.id = cr.backend_id
                  JOIN file_chunks fc ON fc.id = cr.chunk_id
                  WHERE fc.file_id = ?1 AND fc.chunk_index = ?2
@@ -264,36 +288,37 @@ pub fn read_chunk_data(
             ).unwrap();
             stmt.query_map(
                 rusqlite::params![file_id, range.chunk_index, node_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             ).unwrap().filter_map(|r| r.ok()).collect()
         };
 
         let mut read_ok = false;
 
         // Try each local replica until one succeeds with valid data
-        for (backend_id, bp, expected_sha, dedup_sha) in &replicas {
+        for (backend_id, bp, expected_sha, expected_crc, dedup_sha) in &replicas {
             let path = if let Some(ref dsha) = dedup_sha {
                 dedup_chunk_path(bp, volume_id, dsha)
             } else {
                 chunk_path(bp, volume_id, file_id, range.chunk_index)
             };
 
-            // For full-chunk reads (offset=0, size=full), verify SHA256 before serving.
-            // For partial reads within a chunk, skip verification (too expensive for FUSE seeks).
+            // For full-chunk reads (offset=0), verify the integrity checksum before
+            // serving. For partial reads within a chunk, skip verification (too expensive
+            // for random seeks). verify_chunk prefers crc32 and falls back to sha256.
             let is_full_chunk_read = range.local_offset == 0;
+            let has_checksum = !expected_crc.is_empty() || !expected_sha.is_empty();
 
             match std::fs::File::open(&path) {
                 Ok(mut file) => {
-                    // If we have an expected SHA and this is a full-chunk read, verify first
-                    if is_full_chunk_read && !expected_sha.is_empty() {
+                    // If we have a checksum and this is a full-chunk read, verify first
+                    if is_full_chunk_read && has_checksum {
                         // Read the whole chunk for verification
                         let full_data = match std::fs::read(&path) {
                             Ok(d) => d,
                             Err(_) => { continue; }
                         };
-                        let actual_sha = format!("{:x}", Sha256::digest(&full_data));
-                        if actual_sha != *expected_sha {
-                            tracing::warn!("Chunk SHA256 MISMATCH on read: {}/{}/idx{} backend={} — trying next replica",
+                        if !verify_chunk(&full_data, expected_sha, expected_crc) {
+                            tracing::warn!("Chunk checksum MISMATCH on read: {}/{}/idx{} backend={} — trying next replica",
                                 volume_id, file_id, range.chunk_index, backend_id);
                             // Note: cannot mark as 'error' here — we're on a read-only connection.
                             // The integrity engine will detect and flag corrupt replicas.
@@ -514,7 +539,7 @@ pub fn write_chunk_data(
 
         // Write to each backend replica (mirror writes).
         // If a backend fails, mark it as error and try to write to a fallback backend.
-        let mut chunk_sha = String::new();
+        let mut chunk_crc = String::new();
         let mut at_least_one_write_ok = false;
 
         for (chunk_id, backend_id, backend_path) in &chunk_backends {
@@ -544,8 +569,8 @@ pub fn write_chunk_data(
             // Durable atomic write: temp + fsync(temp) + rename + fsync(parent dir).
             match atomic_write_chunk(&path, &existing) {
                 Ok(()) => {
-                    let sha = format!("{:x}", Sha256::digest(&existing));
-                    chunk_sha = sha.clone();
+                    let sha = chunk_checksum(&existing);
+                    chunk_crc = sha.clone();
 
                     let now = chrono::Utc::now().to_rfc3339();
                     db.execute(
@@ -591,8 +616,8 @@ pub fn write_chunk_data(
 
                     // Durable atomic write — never overwrite the live chunk file in place.
                     if atomic_write_chunk(&path, &existing).is_ok() {
-                        let sha = format!("{:x}", Sha256::digest(&existing));
-                        chunk_sha = sha;
+                        let sha = chunk_checksum(&existing);
+                        chunk_crc = sha;
                         let now = chrono::Utc::now().to_rfc3339();
                         let chunk_id = chunk_backends.first().map(|(id, _, _)| *id).unwrap_or(0);
                         db.execute(
@@ -611,12 +636,13 @@ pub fn write_chunk_data(
             }
         }
 
-        // Update chunk SHA256
-        if !chunk_sha.is_empty() {
+        // Update the fast per-chunk integrity checksum (crc32). SHA-256 is no longer
+        // computed on this hot path; verification reads crc32 first (see verify_chunk).
+        if !chunk_crc.is_empty() {
             db.execute(
-                "UPDATE file_chunks SET sha256 = ?1
+                "UPDATE file_chunks SET crc32 = ?1
                  WHERE file_id = ?2 AND chunk_index = ?3",
-                rusqlite::params![&chunk_sha, file_id, range.chunk_index],
+                rusqlite::params![&chunk_crc, file_id, range.chunk_index],
             ).ok();
         }
 
@@ -629,7 +655,7 @@ pub fn write_chunk_data(
             ).ok();
         }
 
-        changed.push((range.chunk_index, chunk_sha));
+        changed.push((range.chunk_index, chunk_crc));
     }
 
     // Update file size — use MAX to never shrink (writes only grow the logical size)
@@ -863,6 +889,30 @@ mod tests {
         write_chunk_data(&db, fid, 0, &[b'B'; 16], "v1", "n1", 16, "stripe").unwrap();
         assert_eq!(read_chunk_data(&db, fid, 0, 16, "v1", "n1", 16).unwrap(), vec![b'B'; 16]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn chunk_checksum_is_deterministic_and_distinguishes() {
+        assert_eq!(chunk_checksum(b"hello"), chunk_checksum(b"hello"));
+        assert_ne!(chunk_checksum(b"hello"), chunk_checksum(b"hellp"));
+        assert_eq!(chunk_checksum(b"").len(), 8); // 32-bit checksum as 8 hex chars
+    }
+
+    #[test]
+    fn verify_chunk_prefers_crc_then_sha_then_accepts() {
+        let data = b"integrity payload";
+        let crc = chunk_checksum(data);
+        let sha = format!("{:x}", Sha256::digest(data));
+        // crc present + correct -> ok
+        assert!(verify_chunk(data, "", &crc));
+        // crc present + wrong -> reject (crc takes precedence even if sha would pass)
+        assert!(!verify_chunk(data, &sha, "deadbeef"));
+        // crc empty, sha present + correct (legacy/pre-migration chunk) -> ok
+        assert!(verify_chunk(data, &sha, ""));
+        // crc empty, sha present + wrong -> reject
+        assert!(!verify_chunk(data, "0000000000000000000000000000000000000000000000000000000000000000", ""));
+        // neither present -> nothing to verify against -> accept
+        assert!(verify_chunk(data, "", ""));
     }
 
     #[test]

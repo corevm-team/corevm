@@ -226,6 +226,16 @@ impl ChunkService {
         ).ok().filter(|s| !s.is_empty())
     }
 
+    /// Get both stored integrity checksums for a chunk as (sha256, crc32); empty strings
+    /// if unset. Verification prefers crc32 (hot-path checksum) and falls back to sha256.
+    pub fn get_chunk_checksums(db: &Connection, chunk_id: i64) -> (String, String) {
+        db.query_row(
+            "SELECT COALESCE(sha256, ''), COALESCE(crc32, '') FROM file_chunks WHERE id = ?1",
+            rusqlite::params![chunk_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ).unwrap_or_default()
+    }
+
     /// Find local backend path for a chunk source.
     pub fn find_local_chunk_path(db: &Connection, chunk_id: i64, node_id: &str) -> Option<(String, String)> {
         db.query_row(

@@ -29,19 +29,19 @@ pub fn spawn(state: Arc<CoreSanState>) {
 /// Run one full integrity check cycle — verifies all local chunk replicas.
 async fn run_integrity_check(state: &CoreSanState) {
     // Get all local synced chunk replicas with expected checksums
-    let chunks: Vec<(i64, i64, String, u32, String, String, Option<String>)> = {
+    let chunks: Vec<(i64, i64, String, String, u32, String, String, Option<String>)> = {
         let db = state.db.read();
         let mut stmt = db.prepare(
-            "SELECT fc.id, fc.file_id, fc.sha256, fc.chunk_index, cr.backend_id, b.path, fc.dedup_sha256
+            "SELECT fc.id, fc.file_id, fc.sha256, fc.crc32, fc.chunk_index, cr.backend_id, b.path, fc.dedup_sha256
              FROM chunk_replicas cr
              JOIN file_chunks fc ON fc.id = cr.chunk_id
              JOIN backends b ON b.id = cr.backend_id
              JOIN file_map fm ON fm.id = fc.file_id
-             WHERE cr.node_id = ?1 AND cr.state = 'synced' AND fc.sha256 != ''"
+             WHERE cr.node_id = ?1 AND cr.state = 'synced' AND (fc.sha256 != '' OR fc.crc32 != '')"
         ).unwrap();
         stmt.query_map(
             rusqlite::params![&state.node_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
         ).unwrap().filter_map(|r| r.ok()).collect()
     };
 
@@ -55,7 +55,7 @@ async fn run_integrity_check(state: &CoreSanState) {
     let mut failed = 0u64;
     let mut skipped = 0u64;
 
-    for (chunk_id, file_id, expected_sha256, chunk_index, backend_id, backend_path, dedup_sha256) in chunks {
+    for (chunk_id, file_id, expected_sha256, expected_crc32, chunk_index, backend_id, backend_path, dedup_sha256) in chunks {
         // Get volume_id for chunk path
         let volume_id: String = {
             let db = state.db.read();
@@ -71,8 +71,8 @@ async fn run_integrity_check(state: &CoreSanState) {
             chunk::chunk_path(&backend_path, &volume_id, file_id, chunk_index)
         };
 
-        let actual_sha256 = match tokio::fs::read(&path).await {
-            Ok(data) => format!("{:x}", Sha256::digest(&data)),
+        let data = match tokio::fs::read(&path).await {
+            Ok(d) => d,
             Err(e) => {
                 // A read FAILURE is not proof of corruption. Transient errors (EIO from a
                 // flaky disk, EMFILE, a momentarily-unmounted backend) must NEVER mark the
@@ -85,6 +85,13 @@ async fn run_integrity_check(state: &CoreSanState) {
                 skipped += 1;
                 continue;
             }
+        };
+
+        // Verify against whichever checksum is stored (crc32 preferred, sha256 fallback).
+        let (expected_sha256, actual_sha256) = if !expected_crc32.is_empty() {
+            (expected_crc32.clone(), chunk::chunk_checksum(&data))
+        } else {
+            (expected_sha256.clone(), format!("{:x}", Sha256::digest(&data)))
         };
 
         if actual_sha256 == expected_sha256 {

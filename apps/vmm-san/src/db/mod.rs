@@ -383,6 +383,9 @@ fn migrate(db: &Connection) {
     db.execute_batch("ALTER TABLE volumes ADD COLUMN dedup INTEGER NOT NULL DEFAULT 0;").ok();
     // Dedup: tracks whether a chunk has been moved to the content-addressed store
     db.execute_batch("ALTER TABLE file_chunks ADD COLUMN dedup_sha256 TEXT DEFAULT NULL;").ok();
+    // Fast per-chunk integrity checksum (crc32) for the hot path. Empty for chunks
+    // written before this migration — verification falls back to sha256 for those.
+    db.execute_batch("ALTER TABLE file_chunks ADD COLUMN crc32 TEXT NOT NULL DEFAULT '';").ok();
 
     // Migrate chunk_replicas: remove FK on backend_id, change PK to (chunk_id, node_id)
     // SQLite can't ALTER constraints, so we recreate the table if the old schema has

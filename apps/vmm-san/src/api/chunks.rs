@@ -157,10 +157,10 @@ pub async fn read_chunk(
     State(state): State<Arc<CoreSanState>>,
     Path((volume_id, file_id, chunk_index)): Path<(String, i64, u32)>,
 ) -> Result<Vec<u8>, (StatusCode, String)> {
-    let replicas: Vec<(String, String, String)> = {
+    let replicas: Vec<(String, String, String, String)> = {
         let db = state.db.read();
         let mut stmt = db.prepare(
-            "SELECT b.path, cr.backend_id, COALESCE(fc.sha256, '') FROM chunk_replicas cr
+            "SELECT b.path, cr.backend_id, COALESCE(fc.sha256, ''), COALESCE(fc.crc32, '') FROM chunk_replicas cr
              JOIN backends b ON b.id = cr.backend_id
              JOIN file_chunks fc ON fc.id = cr.chunk_id
              WHERE fc.file_id = ?1 AND fc.chunk_index = ?2
@@ -168,24 +168,21 @@ pub async fn read_chunk(
         ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{}", e)))?;
         let rows = stmt.query_map(
             rusqlite::params![file_id, chunk_index, &state.node_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{}", e)))?;
         rows.filter_map(|r| r.ok()).collect()
     };
 
-    for (backend_path, backend_id, expected_sha256) in &replicas {
+    for (backend_path, backend_id, expected_sha256, expected_crc32) in &replicas {
         let path = chunk::chunk_path(backend_path, &volume_id, file_id, chunk_index);
         if let Ok(data) = std::fs::read(&path) {
-            // Verify SHA256 before serving
-            if !expected_sha256.is_empty() {
-                let actual = format!("{:x}", Sha256::digest(&data));
-                if actual != *expected_sha256 {
-                    tracing::warn!("read_chunk: SHA256 mismatch on {}, marking error", path.display());
-                    let db = state.db.write();
-                    log_err!(ChunkService::mark_replica_error_by_backend(&db, file_id, chunk_index, backend_id),
-                        "read_chunk: mark error");
-                    continue;
-                }
+            // Verify the integrity checksum before serving (crc32 preferred, sha256 fallback).
+            if !chunk::verify_chunk(&data, expected_sha256, expected_crc32) {
+                tracing::warn!("read_chunk: checksum mismatch on {}, marking error", path.display());
+                let db = state.db.write();
+                log_err!(ChunkService::mark_replica_error_by_backend(&db, file_id, chunk_index, backend_id),
+                    "read_chunk: mark error");
+                continue;
             }
             return Ok(data);
         }

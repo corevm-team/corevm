@@ -36,6 +36,10 @@ jsonwebtoken = "9"
 
 # Crypto (checksums for integrity)
 sha2 = "0.10"
+# Fast (SIMD-accelerated) checksum for the chunk I/O hot path. SHA-256 stays for
+# dedup content-addressing; crc32 is the cheap per-chunk integrity checksum
+# computed and verified on every write/read.
+crc32fast = "1"
 
 # Utilities
 uuid = { version = "1", features = ["v4", "serde"] }

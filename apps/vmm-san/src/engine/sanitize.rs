@@ -24,10 +24,10 @@ pub async fn run_startup_sanitize(state: &Arc<CoreSanState>) -> (u64, u64, u64) 
 
 
     // Get all local chunk replicas that should be synced
-    let chunks: Vec<(i64, i64, String, u32, String, String, String, Option<String>)> = {
+    let chunks: Vec<(i64, i64, String, String, u32, String, String, String, Option<String>)> = {
         let db = state.db.read();
         let mut stmt = db.prepare(
-            "SELECT fc.id, fc.file_id, COALESCE(fc.sha256, ''), fc.chunk_index,
+            "SELECT fc.id, fc.file_id, COALESCE(fc.sha256, ''), COALESCE(fc.crc32, ''), fc.chunk_index,
                     cr.backend_id, b.path, fm.volume_id, fc.dedup_sha256
              FROM chunk_replicas cr
              JOIN file_chunks fc ON fc.id = cr.chunk_id
@@ -38,7 +38,7 @@ pub async fn run_startup_sanitize(state: &Arc<CoreSanState>) -> (u64, u64, u64) 
         stmt.query_map(
             rusqlite::params![&state.node_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,
-                       row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
+                       row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)),
         ).unwrap().filter_map(|r| r.ok()).collect()
     };
 
@@ -53,7 +53,7 @@ pub async fn run_startup_sanitize(state: &Arc<CoreSanState>) -> (u64, u64, u64) 
     let mut failed = 0u64;
     let mut repaired = 0u64;
 
-    for (chunk_id, file_id, expected_sha256, chunk_index, backend_id, backend_path, volume_id, dedup_sha256) in &chunks {
+    for (chunk_id, file_id, expected_sha256, expected_crc32, chunk_index, backend_id, backend_path, volume_id, dedup_sha256) in &chunks {
         let path = if let Some(ref dsha) = dedup_sha256 {
             chunk::dedup_chunk_path(backend_path, volume_id, dsha)
         } else {
@@ -77,23 +77,19 @@ pub async fn run_startup_sanitize(state: &Arc<CoreSanState>) -> (u64, u64, u64) 
             }
         };
 
-        // Check 2: Does the SHA-256 match? (skip if no expected hash stored)
-        if !expected_sha256.is_empty() {
-            let actual = format!("{:x}", Sha256::digest(&data));
-            if actual != *expected_sha256 {
-                tracing::warn!("Sanitize: chunk CORRUPT — {}/{}/idx{} expected={} actual={}",
-                    volume_id, file_id, chunk_index,
-                    &expected_sha256[..8.min(expected_sha256.len())],
-                    &actual[..8.min(actual.len())]);
-                mark_error(state, *chunk_id, backend_id);
-                failed += 1;
-                // Try to repair from peer
-                if repair_chunk_from_peer(state, *chunk_id, *file_id, *chunk_index, volume_id, backend_id, backend_path).await {
-                    repaired += 1;
-                    failed -= 1;
-                }
-                continue;
+        // Check 2: Does the integrity checksum match? (crc32 preferred, sha256 fallback;
+        // skip only if neither is stored.)
+        let has_checksum = !expected_crc32.is_empty() || !expected_sha256.is_empty();
+        if has_checksum && !chunk::verify_chunk(&data, expected_sha256, expected_crc32) {
+            tracing::warn!("Sanitize: chunk CORRUPT — {}/{}/idx{}", volume_id, file_id, chunk_index);
+            mark_error(state, *chunk_id, backend_id);
+            failed += 1;
+            // Try to repair from peer
+            if repair_chunk_from_peer(state, *chunk_id, *file_id, *chunk_index, volume_id, backend_id, backend_path).await {
+                repaired += 1;
+                failed -= 1;
             }
+            continue;
         }
 
         passed += 1;
