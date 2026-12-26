@@ -221,7 +221,7 @@ class IsoMetrics(unittest.TestCase):
                      san_enabled=True, san_node_id=f'11223344-1122-4334-8112-12345678901{i}',
                      last_heartbeat=f'2026-12-26 20:00:{second:02d}') for i in range(2)]
 
-    def serial_run(self, duplicate=False, reboot=False, boot_error=None, change=None, reboot_error=None, same_boot=False, reboot_ticks=(12, 13, 14)):
+    def serial_run(self, duplicate=False, reboot=False, boot_error=None, change=None, reboot_error=None, same_boot=False, reboot_ticks=(12, 13, 14), reboot_error_node=0):
         self.args.append('--diagnose-network')
         boot_ids = iter(['11223344-1122-4334-8112-123456789011', '11223344-1122-4334-8112-123456789012'])
         self.enterContext(patch.object(lab.time, 'sleep'))
@@ -261,9 +261,9 @@ class IsoMetrics(unittest.TestCase):
                 role = 'Cluster' if index == 2 else 'Server'
                 self.assertTrue(kwargs['probe'])
                 self.assertTrue(command.endswith(f'{role} {lab.NAMES[index]}'))
-                if index == 0 and reboot_error and seen_first_boot:
+                if index == reboot_error_node and reboot_error and seen_first_boot:
                     return reboot_error
-                if index == 0:
+                if index == 2:
                     seen_first_boot = True
                 if index == 0 and boot_error:
                     return boot_error
@@ -478,13 +478,31 @@ class IsoMetrics(unittest.TestCase):
         self.assertFalse(any(row.get('phase') == 'register' for row in self.records()))
 
     def test_missing_guest_identity(self):
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit) as failure:
             self.serial_run(boot_error='SAN-FAIL missing_id')
+        self.assertEqual(str(failure.exception), 'CoreSAN coresan_boot / node1 / san_node_id_missing. Check the phase log.')
         self.assert_diagnostic('san_node_id_missing', 'node1', 'coresan_boot')
 
+    def test_invalid_identity_after_reboot(self):
+        with self.assertRaises(SystemExit) as failure:
+            self.serial_run(reboot=True, reboot_error='SAN-FAIL node_id')
+        self.check_identity_summary(failure, 'coresan_reboot', 'node1', 'san_node_id_invalid', 4)
+
+    def test_stored_identity_recheck_on_controller(self):
+        with self.assertRaises(SystemExit) as failure:
+            self.serial_run(reboot=True, reboot_error='SAN-FAIL stored_id', reboot_error_node=2)
+        self.check_identity_summary(failure, 'coresan_recheck', 'controller', 'san_stored_id_mismatch', 3)
+
+    def check_identity_summary(self, failure, stage, node, code, preview):
+        label = f'CoreSAN {stage} / {node} / {code}'
+        self.assertEqual(str(failure.exception), label + '. Check the phase log.')
+        self.assertEqual(iso_metrics.registration_diagnostic(self.records()), label)
+        self.vms[preview].preview.finish.assert_called_once_with(False, label)
+
     def test_untrusted_probe_diagnostic_is_not_logged(self):
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit) as failure:
             self.serial_run(boot_error='SAN-FAIL unit secret-credential')
+        self.assertEqual(str(failure.exception), 'CoreSAN coresan_boot / node1 / san_boot_probe_failed. Check the phase log.')
         self.assert_diagnostic('san_boot_probe_failed', 'node1', 'coresan_boot')
 
     def test_controller_not_reporting_running_service(self):

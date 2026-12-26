@@ -757,7 +757,7 @@ def cli():
     try:
         main()
     except RegistrationError as exc:
-        raise SystemExit(f'CoreSAN {exc.node} / {exc.code}. Check the phase log.') from None
+        raise SystemExit(f'{exc.label()}. Check the phase log.') from None
     except FileExistsError:
         raise SystemExit('Output already exists. Choose a new metrics file.') from None
     except Exception as exc:

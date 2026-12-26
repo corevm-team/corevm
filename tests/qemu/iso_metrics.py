@@ -29,6 +29,10 @@ _current = ContextVar('iso_run', default=None)
 _active = ContextVar('iso_phase', default=None)
 
 
+REGISTRATION_PHASES = ('coresan_boot', 'coresan_reboot', 'coresan_recheck', 'heartbeats',
+                       'registered_before', 'registered_after')
+
+
 class RegistrationError(RuntimeError):
     """Only fixed diagnostic labels can enter the measurement stream."""
     def __init__(self, code, node):
@@ -41,7 +45,12 @@ class RegistrationError(RuntimeError):
                         'san_persistence_missing', 'san_marker_remaining'} or node not in ('node1', 'node2', 'controller'):
             raise ValueError('Invalid registration diagnostic')
         self.code, self.node = code, node
+        self.stage = None
         super().__init__(code, node)
+
+    def label(self):
+        stage = self.stage + ' / ' if self.stage in REGISTRATION_PHASES else ''
+        return f'CoreSAN {stage}{self.node} / {self.code}'
 
 
 def error_kind(exc):
@@ -289,6 +298,11 @@ def report_appliance_failure(run, fields):
     node = fields['node']
     preview = run.previews.get(node)
     label = labels.get(fields['phase'])
+    if fields['phase'] in REGISTRATION_PHASES and fields.get('error') in (
+            'san_node_id_missing', 'san_node_id_invalid', 'san_stored_id_mismatch'):
+        diagnostic = RegistrationError(fields['error'], node)
+        diagnostic.stage = fields['phase']
+        label = diagnostic.label()
     if fields.get('error') == 'san_status_timeout':
         label = 'CoreSAN aktiv · Zeitlimit der Statusabfrage erreicht'
     if preview and label:
@@ -333,6 +347,8 @@ def phase(name, node=None, *, peer=None):
     except BaseException as exc:
         if isinstance(exc, RegistrationError):
             fields['node'] = exc.node
+            if exc.stage is None and name in REGISTRATION_PHASES:
+                exc.stage = name
         error = 'busy' if name == 'lock' and isinstance(exc, SystemExit) else error_kind(exc)
         failed_check(error)
         raise
@@ -817,7 +833,7 @@ def registration_diagnostic(rows):
         return None
     failure = result['failure']
     stage = failure.get('phase')
-    if stage not in ('coresan_boot', 'coresan_reboot', 'coresan_recheck', 'heartbeats', 'registered_before', 'registered_after'):
+    if stage not in REGISTRATION_PHASES:
         return None
     try:
         diagnostic = RegistrationError(failure.get('error'), failure.get('node'))
@@ -827,7 +843,8 @@ def registration_diagnostic(rows):
            and row.get('run') == result.get('run') and row.get('schema') == result['schema']
            and all(row.get(key) == failure[key] for key in ('phase', 'node', 'error'))
            for row in rows[:-1]):
-        return f'CoreSAN {stage} / {diagnostic.node} / {diagnostic.code}'
+        diagnostic.stage = stage
+        return diagnostic.label()
     return None
 
 
