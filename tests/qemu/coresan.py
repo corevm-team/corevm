@@ -12,7 +12,7 @@ import time
 import uuid
 from contextlib import ExitStack
 
-from iso_metrics import phase, http_status, evidence
+from iso_metrics import phase, http_status, evidence, link_observed
 
 IPS = ('10.77.0.11', '10.77.0.12')
 BASE = tuple(f'http://{ip}:17443' for ip in IPS)
@@ -269,28 +269,42 @@ def interrupt_link(guests, command=set_link):
     """Network observation only, after both UDS sessions closed. No HA action."""
     a, b = guests
 
-    def reachable():
-        out = a.run("curl -q --noproxy '*' -sf --max-time 2 -o /dev/null "
-                    f"{BASE[1]}/api/status && echo UP || echo DOWN")
-        require(out.endswith(('UP', 'DOWN')), 'Invalid connection observation')
-        return out.endswith('UP')
+    def observe(up):
+        carrier = int(up)
+        # A failed HTTP request alone could be a service error. Wait for
+        # virtio carrier convergence and accept only transport failures.
+        script = ('dev=$(ls /sys/class/net | grep -vx lo) && '
+                  'for i in {1..30}; do state=$(cat "/sys/class/net/$dev/carrier") || exit 1; '
+                  f'test "$state" = {carrier} && break; sleep .1; done; '
+                  f'test "$state" = {carrier} || exit 1; '
+                  "curl -q --noproxy '*' -s --max-time 2 -o /dev/null "
+                  f"-w 'HTTP=%{{http_code}}' {BASE[1]}/api/status; echo RC=$?")
+        for _ in range(6 if up else 1):
+            out = a.run(script)
+            if up and out.endswith('HTTP=200RC=0'):
+                link_observed(carrier, 200)
+                return
+            if not up and out.endswith(('HTTP=000RC=7', 'HTTP=000RC=28')):
+                link_observed(carrier, 0)
+                return
+            if up:
+                time.sleep(.5)
+        raise RuntimeError('Unexpected peer connectivity')
 
     with phase('link_baseline', a.name, peer=b.name):
-        require(reachable(), 'No initial peer connection')
+        a.vm.preview.step('CoreSAN · Private Verbindung prüfen')
+        observe(True)
     try:
         with phase('link_down', a.name, peer=b.name):
+            a.vm.preview.step('CoreSAN · Private Verbindung kurz unterbrechen')
             command(a.vm, up=False)
-            require(not reachable(), 'Guest link still reachable')
+            observe(False)
     finally:
         with phase('link_restore', a.name, peer=b.name):
             command(a.vm, up=True)
-            for _ in range(6):
-                if reachable():
-                    break
-                time.sleep(.5)
-            else:
-                raise TimeoutError('Guest link did not recover')
+            observe(True)
             quorum(guests)
+            a.vm.preview.step('CoreSAN · Verbindung und Quorum wiederhergestellt')
 
 
 def pack(root, binary):

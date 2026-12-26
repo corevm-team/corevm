@@ -1,4 +1,4 @@
-"""One ISO run, monotonic phase timings and a credential-free JSONL event stream."""
+"""One ISO or CoreSAN run, monotonic phase timings and a credential-free JSONL event stream."""
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 import hashlib
@@ -85,6 +85,12 @@ def evidence(payload, manifest):
         run.meta.update(replication='verified', payload_sha256=payload, manifest_sha256=manifest)
 
 
+def link_observed(carrier, peer_http):
+    fields = _active.get()
+    if fields is not None:
+        fields.update(carrier=carrier, peer_http=peer_http)
+
+
 def http_status(code):
     fields = _active.get()
     if fields is not None and type(code) is int and 100 <= code <= 599:
@@ -145,13 +151,13 @@ def verify(rows):
     result = rows[-1]
     san = result['schema'] == 'corevm.coresan.v1'
     if result['schema'] not in ('corevm.iso.v2', 'corevm.coresan.v1') or result['status'] != 'passed' or result['failure'] is not None:
-        raise ValueError('ISO acceptance did not pass')
+        raise ValueError('Lab acceptance did not pass')
     keys = ('run', 'schema', 'accel', 'boot', 'slirp', 'started_unix_ms')
     if any(row[key] != result[key] for row in rows for key in keys):
         raise ValueError('Mixed runs or settings')
     digest = 'san_sha256' if san else 'iso_sha256'
     if len(bytes.fromhex(result[digest])) != 32:
-        raise ValueError('Missing ISO digest')
+        raise ValueError('Missing binary digest')
     phases = {}
     for row in rows[1:-1]:
         key = (row['phase'], row['node'], row.get('peer'))
@@ -178,13 +184,22 @@ def verify(rows):
         expected.extend([require('replication_confirm', a, b), require('replication_verify', b),
                          require('uds_close', a), require('uds_target', b)])
         if result['interrupt_link']:
-            expected.extend(require(name, a, b) for name in ('link_baseline', 'link_down', 'link_restore'))
+            for name in ('link_baseline', 'link_down', 'link_restore'):
+                row = require(name, a, b)
+                observation = (row.get('carrier'), row.get('peer_http'))
+                if (any(type(n) is not int for n in observation)
+                        or observation != ((0, 0) if name == 'link_down' else (1, 200))):
+                    raise ValueError('Missing carrier or peer HTTP observation')
+                expected.append(row)
         expected.extend([require('coresan_stop', b), require('coresan_stop', a), require('cleanup')])
         if expected != rows[1:-1]:
             raise ValueError('Invalid CoreSAN phase order')
         digests = ('payload_sha256', 'manifest_sha256')
         if any(not re.fullmatch('[a-f0-9]{64}', result[k]) for k in (digest, *digests)):
             raise ValueError('Invalid CoreSAN digest')
+        if (result['accel'] not in ('kvm', 'tcg') or not re.fullmatch('[a-f0-9]{24}', result['run'])
+                or type(result['duration_ms']) is not int or type(result['started_unix_ms']) is not int):
+            raise ValueError('Invalid CoreSAN run identity or timing')
         verified = False
         end = 0
         for row in rows:
@@ -198,15 +213,36 @@ def verify(rows):
                     or 'error' in row or row.get('failure') is not None):
                 raise ValueError('Invalid replication proof or migration permission')
             if name:
-                if row['offset_ms'] < end or (name not in ('lock', 'setup') and row.get(digest) != result[digest]):
+                if (type(row['offset_ms']) is not int or type(row['duration_ms']) is not int
+                        or row['offset_ms'] < end or (name not in ('lock', 'setup') and row.get(digest) != result[digest])):
                     raise ValueError('Overlapping phases or missing service digest')
                 end = row['offset_ms'] + row['duration_ms']
-        for name, node, count in [('open_proof', a, 1), ('replication_confirm', a, 1),
-                                  ('replication_verify', b, 2)]:
-            responses = require(name, node, b if name == 'replication_confirm' else None).get('http', {})
-            allowed = {'200', '409'} if name == 'replication_confirm' else {'200'}
-            if (responses.get('200') != count or responses.keys() - allowed
-                    or any(type(n) is not int or n <= 0 for n in responses.values())):
+        for row in expected:
+            name = row['phase']
+            responses = row.get('http', {})
+            if any(type(n) is not int or n <= 0 for n in responses.values()):
+                raise ValueError('Invalid HTTP counts')
+            if name in ('coresan_join', 'link_restore'):
+                # Each complete quorum observation queries status and peers on both nodes.
+                count = responses.get('200', 0)
+                required = {'200': count}
+                if name == 'coresan_join':
+                    required['201'] = 2
+                if count < 4 or count % 4:
+                    raise ValueError('Missing two-node quorum check')
+            elif name == 'coresan_volume':
+                required = {'200': 1, '201': 1}
+            elif name == 'replication_confirm':
+                required = {'200': 1}
+                if '409' in responses:
+                    required['409'] = responses['409']
+            elif name == 'replication_verify':
+                required = {'200': 2}
+            elif name in ('coresan_start', 'coresan_empty_source', 'open_proof'):
+                required = {'200': 1}
+            else:
+                required = {}
+            if responses != required:
                 raise ValueError('Missing successful proof responses')
         return result
 
@@ -244,6 +280,13 @@ def verify(rows):
     return result
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('Duplicate metric field')
+    return fields
+
+
 if __name__ == '__main__':
     import argparse
     from pathlib import Path
@@ -253,7 +296,7 @@ if __name__ == '__main__':
     try:
         lines = parser.parse_args().log.read_text().splitlines()
         events = [line.split(' ', 1)[1] for line in lines if line.startswith(('ISO_METRIC ', 'SAN_METRIC '))]
-        result = verify([json.loads(line) for line in events or lines])
+        result = verify([json.loads(line, object_pairs_hook=unique_fields) for line in events or lines])
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         parser.error('Failed or incomplete lab run. Inspect phase and result records.')
     if result['schema'] == 'corevm.coresan.v1':

@@ -38,7 +38,7 @@ class Replication(unittest.TestCase):
         self.a.api = self.source
         self.b.api = self.target
         self.a.release = Mock(side_effect=lambda: self.events.append('close'))
-        self.enterContext(patch.object(san.secrets, 'token_hex', return_value='a'*32))
+        self.enterContext(patch.object(san.secrets, 'token_hex', side_effect=lambda n: 'a' * (2*n)))
 
     def write(self, volume, data):
         self.assertEqual((volume, data), (self.volume, self.payload))
@@ -144,11 +144,22 @@ class Replication(unittest.TestCase):
     def test_qmp_restores_on_down_command_or_probe_failure(self):
         for responses in ([TimeoutError(), {}], [{}, {}]):
             send = Mock(side_effect=responses)
-            self.a.run.side_effect = ['UP', 'UP', 'UP']
+            self.a.run.side_effect = ['HTTP=200RC=0', 'HTTP=200RC=0', 'HTTP=200RC=0']
             with patch.object(san, 'quorum') as quorum, self.assertRaises((TimeoutError, RuntimeError)):
                 san.interrupt_link(self.guests, send)
             self.assertEqual([c.kwargs['up'] for c in send.call_args_list], [False, True])
             quorum.assert_called_once()
+
+    def test_http_failure_does_not_prove_disconnection(self):
+        def probe(script):
+            subprocess.run(['bash', '-n'], input=script, text=True, check=True)
+            return 'HTTP=503RC=0' if '= 0 && break' in script else 'HTTP=200RC=0'
+        self.a.run.side_effect = probe
+        command = Mock()
+        with patch.object(san, 'quorum') as quorum, self.assertRaises(RuntimeError):
+            san.interrupt_link(self.guests, command)
+        self.assertEqual([c.kwargs['up'] for c in command.call_args_list], [False, True])
+        quorum.assert_called_once()
 
     def test_exactly_one_private_link(self):
         for i in (0, 1):
@@ -188,13 +199,19 @@ class Replication(unittest.TestCase):
                 for name in ('launch', 'coresan_start', 'coresan_join', 'coresan_volume'):
                     for node in ([None] if name == 'coresan_join' else san.NODES):
                         with iso_metrics.phase(name, node):
-                            pass
+                            for code in {'coresan_start': [200], 'coresan_volume': [200, 201],
+                                         'coresan_join': [201, 201] + [200]*4}.get(name, []):
+                                iso_metrics.http_status(code)
                 with iso_metrics.phase('coresan_empty_source', 'node1'):
-                    pass
+                    iso_metrics.http_status(200)
                 try:
                     self.exercise()
                     if link:
-                        with patch.object(san, 'quorum'), patch.object(san.time, 'sleep'):
+                        def quorum(guests):
+                            for guest in guests:
+                                iso_metrics.http_status(200)
+                                iso_metrics.http_status(200)
+                        with patch.object(san, 'quorum', quorum), patch.object(san.time, 'sleep'):
                             san.interrupt_link(self.guests, Mock())
                 finally:
                     with iso_metrics.phase('coresan_stop', 'node2'):
@@ -248,7 +265,7 @@ class Replication(unittest.TestCase):
         self.rejected('coresan_stop', 'node2', stop_error=True)
 
     def test_link_recovery_failure_file(self):
-        self.a.run.side_effect = ['UP'] + ['DOWN'] * 7
+        self.a.run.side_effect = ['HTTP=200RC=0'] + ['HTTP=000RC=28'] * 7
         self.rejected('link_restore', 'node1', link=True)
 
     def test_qmp_late_response_and_event(self):
@@ -262,14 +279,30 @@ class Replication(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             san.set_link(stream, False)
 
+    def test_duplicate_json_keys_and_missing_confirm_response(self):
+        for parse in (san.unique, iso_metrics.unique_fields):
+            with self.assertRaises((RuntimeError, ValueError)):
+                json.loads('{"migration":"passed","migration":"blocked"}', object_pairs_hook=parse)
+        self.record()
+        rows = self.rows()
+        self.assertEqual(iso_metrics.verify(rows)['replication'], 'verified')
+        confirm = next(row for row in rows if row.get('phase') == 'replication_confirm')
+        for change in ({'409': 1}, {'200': True}, {'200': 1, '503': 1}):
+            with patch.dict(confirm, http=change), self.assertRaises(ValueError):
+                iso_metrics.verify(rows)
+
     def test_replication_never_authorizes_migration(self):
-        self.a.run.side_effect = ['UP', 'DOWN', 'UP']
+        self.a.run.side_effect = ['HTTP=200RC=0', 'HTTP=000RC=28', 'HTTP=200RC=0']
         self.record(link=True)
         rows = self.rows()
         self.assertEqual(iso_metrics.verify(rows)['replication'], 'verified')
         for change in (dict(migration='passed'), dict(ha='passed'), dict(replication='unverified'),
                        dict(interrupt_link=False), dict(payload_sha256='0'*64)):
             with patch.dict(rows[-1], change), self.assertRaises(ValueError):
+                iso_metrics.verify(rows)
+        down = next(r for r in rows if r.get('phase') == 'link_down')
+        for change in (dict(carrier=1), dict(peer_http=503), dict(carrier=False)):
+            with patch.dict(down, change), self.assertRaises(ValueError):
                 iso_metrics.verify(rows)
         for i in range(len(rows)):
             with self.subTest(index=i), self.assertRaises(ValueError):
