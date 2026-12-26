@@ -1,0 +1,13 @@
+[package]
+name = "vmm-vgpu"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone while the renderer is experimental. Keep appliance builds independent.
+[workspace]
+
+[dependencies]
+wgpu = { version = "0.19.4", default-features = false, features = ["wgsl"] }
+pollster = "0.3"
+libcorevm = { path = "../../libs/libcorevm", default-features = false, features = ["linux"] }

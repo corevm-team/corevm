@@ -26,6 +26,7 @@ pub mod storage_wizard;
 pub mod discovery;
 pub mod san;
 pub mod logs;
+pub mod gpu;
 
 pub fn router() -> Router<Arc<ClusterState>> {
     Router::new()
@@ -117,6 +118,8 @@ pub fn router() -> Router<Arc<ClusterState>> {
 
         // ── Host Logs ──────────────────────────────────
         .route("/api/hosts/{id}/logs", get(logs::host_logs))
+        .route("/api/hosts/{id}/gpus", get(gpu::list))
+        .route("/api/hosts/{id}/gpus/check", post(gpu::check))
         .route("/api/logs", get(logs::all_logs))
 
         // ── Events ──────────────────────────────────────

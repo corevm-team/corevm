@@ -56,3 +56,24 @@ A RAM-only restore or a successful QEMU transfer does not meet these criteria. N
 | Fault injection | Exercise lost acknowledgements, stale heartbeats, process restart, storage errors, a network partition and recovery. Confirm only one running writer. |
 
 Keep a record of the exact source revision and local changes in the tested ISO. A passing result from an earlier build cannot qualify a later one.
+
+## Consumer GPUs and CoreVM vGPU
+
+CoreVM vGPU targets hardware with a host Vulkan driver, including consumer cards. The guest sends work to a host renderer. The host keeps its display driver. The experimental [worker](../apps/vmm-vgpu/src/main.rs) accepts one fixed-length operation over standard input. The [Debian lab](../tests/qemu/vgpu.py) bridges a private VirtIO serial port to the worker. A request contains the four ASCII bytes `CVG1` followed by a 64 × 64 RGBA8 tile in row order. The worker inverts RGB on the selected GPU, preserves alpha and returns the raw tile. The guest cannot supply executable shader code. The lab checks every channel on the host and compares the SHA-256 digest computed inside Debian.
+
+Run from the root with the Debian nocloud image described in the QEMU lab. Use the exact Vulkan adapter name. Software adapters and ambiguous names are rejected.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path apps/vmm-vgpu/Cargo.toml -j 2
+python3 -B tests/qemu/vgpu.py --adapter 'NVIDIA GeForce RTX 5090'
+```
+
+The example registers a weight of 20 and a logical buffer budget of 4 GiB. The [scheduler](../libs/libcorevm/src/gpu/scheduler.rs) accounts for measured GPU time and explicit buffer bytes. A runnable client can use spare cycles. The single-request lab cannot demonstrate contention or enforce a hardware partition. Driver allocations, compilation and transfers fall outside these counters. The worker requires Vulkan timestamps. The next acceptance test needs a persistent pool shared by all sessions on a physical adapter, bounded work, per-session cleanup after a crash and contention measurements. A general guest graphics driver, native VM display acceleration and transparent CUDA compatibility are still open.
+
+Hardware assignment has a separate diagnostic path. Administrators can inspect `GET /api/system/gpus` on a standalone server or `GET /api/hosts/{id}/gpus` on the cluster. Append `/check` and POST a request to examine exclusive assignment or a mediated hardware profile. The following example asks about a provider profile.
+
+```json
+{"mode":"shared","bdf":"0000:01:00.0","profile":"","compute_percent":20,"vram_bytes":4294967296}
+```
+
+The response lists blockers and makes no reservation. Missing provider profiles have no bearing on the CoreVM renderer. Exclusive PCI assignment requires a viable isolated IOMMU group, ownership of all functions, DMA mappings, interrupts and device reset. The current diagnostics never rebind a driver. Block migration and RAM takeover for a bound GPU until device state, in-flight work and destination capacity can be transferred consistently.

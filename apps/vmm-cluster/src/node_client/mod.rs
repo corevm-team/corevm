@@ -2,6 +2,7 @@
 //!
 //! The cluster uses this to send commands to nodes and poll their status.
 
+mod gpu;
 pub mod types;
 
 use crate::node_client::types::*;

@@ -32,6 +32,7 @@ pub mod memory;
 pub mod interrupts;
 pub mod io;
 pub mod devices;
+pub mod gpu;
 pub mod backend;
 pub mod vm;
 pub mod ffi;

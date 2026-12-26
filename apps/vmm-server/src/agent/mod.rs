@@ -23,6 +23,8 @@ pub fn router() -> Router<Arc<AppState>> {
         // Status & monitoring (Cluster polls these)
         .route("/agent/status", get(handlers::status))
         .route("/agent/hardware", get(handlers::hardware))
+        .route("/agent/gpus", get(crate::api::gpu::agent_list))
+        .route("/agent/gpus/check", post(crate::api::gpu::agent_check))
         .route("/agent/vms", get(handlers::list_vms))
         .route("/agent/vms/{id}/screenshot", get(handlers::screenshot))
         .route("/agent/vms/{id}/migration/status", get(handlers::migration_status))

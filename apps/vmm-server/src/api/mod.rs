@@ -6,6 +6,7 @@ use crate::state::AppState;
 
 pub mod auth;
 pub mod system;
+pub mod gpu;
 pub mod users;
 pub mod vms;
 pub mod storage;
@@ -23,6 +24,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .merge(agent_routes)
         // System
         .route("/api/system/info", get(system::info))
+        .route("/api/system/gpus", get(gpu::list))
+        .route("/api/system/gpus/check", post(gpu::check))
         .route("/api/system/stats", get(system::stats))
         .route("/api/system/activity", get(system::activity))
         // Auth
