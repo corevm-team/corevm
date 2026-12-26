@@ -321,7 +321,10 @@ pub(crate) fn source_manifest(state: &CoreSanState, r: Request) -> Result<(Manif
     let s = snapshot(&tx, state, &r, true)?;
     // Leave the WAL snapshot to see commits made during the manifest walk.
     drop(tx);
-    if crate::db::content_tag(&db, r.file_id).map_err(failure)? != point.tag
+    let live:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM uds_sessions_v1 u JOIN file_map f ON f.id=u.file_id
+        WHERE u.file_id=?1 AND u.session_id=?2 AND u.epoch=f.ownership_epoch AND u.active=1 AND u.revoked=0
+        AND f.content_tag=?3 AND f.write_owner=u.node_id)",params![r.file_id,point.session.to_string(),point.tag],|r|r.get(0)).map_err(failure)?;
+    if !live
         || point.tag != s.tag
         || point.epoch != s.epoch
         || point.version != s.version
@@ -566,9 +569,11 @@ pub(crate) async fn open_disk(
             "SELECT f.rel_path,i.instance_id,f.content_tag,f.version,f.ownership_epoch
          FROM file_map f JOIN volumes v ON v.id=f.volume_id
          JOIN file_instances_v1 i ON i.file_id=f.id
+         JOIN uds_sessions_v1 u ON u.file_id=f.id AND u.instance_id=i.instance_id
          WHERE f.id=?1 AND f.volume_id=?2 AND f.write_owner=?3 AND v.status='online'
+         AND u.session_id=?4 AND u.epoch=f.ownership_epoch AND u.active=1 AND u.revoked=0
          AND EXISTS(SELECT 1 FROM node_settings WHERE key='node_id' AND value=?3)",
-            params![file, volume, state.node_id],
+            params![file, volume, state.node_id, point.session.to_string()],
             |row| {
                 Ok((
                     row.get(0)?,

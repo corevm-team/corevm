@@ -624,3 +624,292 @@ async fn open_disk_proof_is_read_only_and_distinguishes_reused_names() {
     task.await.unwrap().unwrap();
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_uds_flushes_during_peer_repair_survive_restart() {
+    use crate::engine::replication::process_stale_chunk_replicas;
+    use tokio::{
+        sync::{Barrier, Notify},
+        time::{timeout, Duration, Instant},
+    };
+    use SanCommand::*;
+    const WRITERS: usize = 4;
+    const ROUNDS: u64 = 24;
+    let mut p = Pair::new().await;
+    p.seed().await;
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let (arrived, release) = (entered.clone(), resume.clone());
+    // Delay the real CoreSAN GET response. The repair task must not be
+    // holding any DB locks while the four distinct UDS disks are flushed.
+    let router = crate::api::router()
+        .with_state(p.src.clone())
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let (arrived, release) = (arrived.clone(), release.clone());
+                async move {
+                    let response = next.run(req).await;
+                    arrived.notify_one();
+                    release.notified().await;
+                    response
+                }
+            },
+        ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = Server {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        task: tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+    };
+    p.dst.peers.get_mut("source").unwrap().address = peer.url.clone();
+    fs::write(p.path(0), b"bad data").unwrap();
+    p.dst
+        .db
+        .write()
+        .execute(
+            "UPDATE chunk_replicas SET state='stale' WHERE node_id='target'
+        AND chunk_id IN (SELECT id FROM file_chunks WHERE chunk_index=0)",
+            [],
+        )
+        .unwrap();
+    let dst = p.dst.clone();
+    let repair =
+        tokio::spawn(
+            async move { process_stale_chunk_replicas(&dst, &PeerClient::new(SECRET)).await },
+        );
+    timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+    let gate = Arc::new(Barrier::new(WRITERS));
+    let mut writers = tokio::task::JoinSet::new();
+    let start = Instant::now();
+    for index in 0..WRITERS {
+        let path = format!("load-{index}");
+        let file = chunk::deterministic_file_id("v", &path);
+        p.dst
+            .db
+            .write()
+            .execute(
+                "INSERT INTO file_map(id,volume_id,rel_path) VALUES (?1,'v',?2)",
+                params![file, path],
+            )
+            .unwrap();
+        let dst = p.dst.clone();
+        let gate = gate.clone();
+        writers.spawn(async move {
+            let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::spawn(handle_connection(dst, "v".into(), server));
+            request(&mut client, Open, 0, path.as_bytes(), SanStatus::Ok).await;
+            let mut timings = Vec::new();
+            for round in 1..=ROUNDS {
+                let bytes = ((index as u64) << 32 | round).to_le_bytes();
+                request(&mut client, Write, 0, &bytes, SanStatus::Ok).await;
+                gate.wait().await;
+                let t = Instant::now();
+                request(&mut client, Flush, 0, b"", SanStatus::Ok).await;
+                timings.push(t.elapsed());
+            }
+            request(&mut client, Close, 0, b"", SanStatus::Ok).await;
+            drop(client);
+            task.await.unwrap().unwrap();
+            timings
+        });
+    }
+    let mut timings = Vec::new();
+    timeout(Duration::from_secs(90), async {
+        while let Some(done) = writers.join_next().await {
+            timings.extend(done.unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    timings.sort();
+    let n = timings.len();
+    assert_eq!(n, WRITERS * ROUNDS as usize);
+    assert_eq!(p._events[1].len(), 64);
+    eprintln!(
+        "CoreSAN load {n} UDS FLUSH, elapsed {:?}, p50 {:?}, p95 {:?}, max {:?}, queue 64",
+        start.elapsed(),
+        timings[n / 2],
+        timings[n * 95 / 100],
+        timings[n - 1]
+    );
+    assert!(!repair.is_finished());
+    resume.notify_one();
+    repair.await.unwrap();
+    peer.stop().await;
+    p.target.stop().await;
+    drop(p.dst);
+    let (_temp, mut fresh, _rx) = fixture();
+    let state = Arc::get_mut(&mut fresh).unwrap();
+    state.db = crate::state::DbPool::new(&p.target_dir.0.join("test.sqlite")).unwrap();
+    crate::db::init(&state.db.write()).unwrap();
+    state.node_id = crate::load_or_create_node_id(&state.db.write());
+    assert_eq!(
+        crate::engine::sanitize::run_startup_sanitize(&fresh).await,
+        (6, 0, 0)
+    );
+    assert_eq!(
+        open(&fresh).read(&fresh, 0, 16).unwrap(),
+        b"abcdefghABCDEFGH"
+    );
+    for i in 0..WRITERS {
+        let mut disk = DiskSession::open(&fresh, "v", format!("load-{i}")).unwrap();
+        assert_eq!(
+            disk.read(&fresh, 0, 8).unwrap(),
+            ((i as u64) << 32 | ROUNDS).to_le_bytes()
+        );
+        assert_eq!(
+            fresh
+                .db
+                .read()
+                .query_row(
+                    "SELECT version FROM file_map WHERE id=?1",
+                    [disk.file_id],
+                    |r| r.get::<_, u64>(0)
+                )
+                .unwrap(),
+            ROUNDS
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_volume_slots_keep_independent_writers_and_receipts() {
+    use crate::engine::push_replicator::push_pending;
+    use SanCommand::*;
+    let p = Pair::new().await;
+    p.disk.release(&p.src);
+    drop(p.disk);
+    let first = chunk::deterministic_file_id("v", "disk");
+    let second = chunk::deterministic_file_id("v", "data");
+    p.src
+        .db
+        .write()
+        .execute(
+            "INSERT INTO file_map(id,volume_id,rel_path) VALUES (?1,'v','data')",
+            [second],
+        )
+        .unwrap();
+    let connect = || {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        (
+            client,
+            tokio::spawn(handle_connection(p.src.clone(), "v".into(), server)),
+        )
+    };
+    let (mut a, ta) = connect();
+    let (mut b, tb) = connect();
+    assert_eq!(
+        request(&mut a, Open, 0, b"disk", SanStatus::Ok).await,
+        first.to_le_bytes()
+    );
+    assert_eq!(
+        request(&mut b, Open, 0, b"data", SanStatus::Ok).await,
+        second.to_le_bytes()
+    );
+    request(&mut a, Write, 0, b"slot-one", SanStatus::Ok).await;
+    request(&mut b, Write, 0, b"slot-two", SanStatus::Ok).await;
+    async fn paired(
+        a: &mut tokio::net::UnixStream,
+        b: &mut tokio::net::UnixStream,
+        cmd: SanCommand,
+    ) {
+        let gate = tokio::sync::Barrier::new(2);
+        tokio::join!(
+            async {
+                gate.wait().await;
+                request(a, cmd, 0, b"", SanStatus::Ok).await
+            },
+            async {
+                gate.wait().await;
+                request(b, cmd, 0, b"", SanStatus::Ok).await
+            }
+        );
+    }
+    paired(&mut a, &mut b, Flush).await;
+    let proof = |id| {
+        let url = format!("{}/api/replication/v1/open-disks/v/{id}", p.source.url);
+        async move {
+            reqwest::Client::new()
+                .get(url)
+                .header(PEER_SECRET_HEADER, SECRET)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let (pa, pb) = tokio::join!(proof(first), proof(second));
+    for field in ["file_id", "session_id", "local_instance_id", "flush_id"] {
+        assert_ne!(pa[field], pb[field]);
+    }
+    let client = PeerClient::new(SECRET);
+    for id in [first, second] {
+        assert_eq!(
+            push_pending(&p.src, &client, id, "target", &p.target.url, None)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    let mut other = p.query.clone();
+    other["file_id"] = json!(second);
+    assert!(p.source.post("confirm", &other).await.is_err());
+    other["rel_path"] = json!("data");
+    let (ra, rb) = tokio::join!(
+        p.source.post("confirm", &p.query),
+        p.source.post("confirm", &other)
+    );
+    let (ra, rb) = (ra.unwrap(), rb.unwrap());
+    assert_ne!(ra["receipt_id"], rb["receipt_id"]);
+    assert_eq!(ra["manifest"]["flush_id"], pa["flush_id"]);
+    assert_eq!(rb["manifest"]["flush_id"], pb["flush_id"]);
+    let mut mixed = ra.clone();
+    mixed["manifest"] = rb["manifest"].clone();
+    assert!(p.target.post("verify", &mixed).await.is_err());
+
+    // Closing and reopening just one disk must not disturb the other slot.
+    request(&mut a, Close, 0, b"", SanStatus::Ok).await;
+    assert!(!p.src.disk_writers.contains_key(&first));
+    assert_eq!(proof(second).await, pb);
+    assert_eq!(p.source.post("confirm", &other).await.unwrap(), rb);
+    request(&mut a, Open, 0, b"disk", SanStatus::Ok).await;
+    request(&mut a, Flush, 0, b"", SanStatus::Ok).await;
+    assert_ne!(proof(first).await["session_id"], pa["session_id"]);
+    assert_eq!(proof(second).await, pb);
+    let replacement = p.source.post("confirm", &p.query).await.unwrap();
+    assert!(p.target.post("verify", &ra).await.is_err());
+    assert_eq!(p.target.post("verify", &rb).await.unwrap(), rb);
+    paired(&mut a, &mut b, Close).await;
+    drop((a, b));
+    ta.await.unwrap().unwrap();
+    tb.await.unwrap().unwrap();
+    assert!(p.src.disk_writers.is_empty());
+    assert_eq!(
+        p.src
+            .db
+            .read()
+            .query_row(
+                "SELECT count(*) FROM uds_sessions_v1 WHERE active=0 AND revoked=0",
+                [],
+                |row| row.get::<_, usize>(0)
+            )
+            .unwrap(),
+        2
+    );
+    assert!(p.source.post("confirm", &p.query).await.is_err());
+    assert!(p.source.post("confirm", &other).await.is_err());
+    for r in [replacement, rb] {
+        assert_eq!(p.target.post("verify", &r).await.unwrap(), r);
+    }
+    for (id, bytes) in [(first, b"slot-one"), (second, b"slot-two")] {
+        assert_eq!(
+            chunk::read_chunk_data(&p.dst.db.read(), id, 0, 8, "v", "target", 8).unwrap(),
+            bytes
+        );
+    }
+}

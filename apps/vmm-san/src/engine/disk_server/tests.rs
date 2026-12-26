@@ -790,3 +790,88 @@ fn closing_deleted_disk_cannot_release_recreated_writer() {
         "local"
     );
 }
+
+#[tokio::test]
+async fn superseded_uds_writer_stays_denied_after_reconnect_and_restart() {
+    use SanCommand::*;
+    let (dir, state, mut events) = fixture();
+    let socket = PathBuf::from(dir.0.file_name().unwrap()).join("v.sock");
+    let listener = bind_disk_socket(&socket).await.unwrap();
+    let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    let task = tokio::spawn(handle_connection(state.clone(), "v".into(), stream));
+    request(&mut client, Open, 0, b"disk", SanStatus::Ok).await;
+    request(&mut client, Write, 0, b"original", SanStatus::Ok).await;
+    request(&mut client, Flush, 0, b"", SanStatus::Ok).await;
+    assert_eq!(events.try_recv().unwrap().version, 1);
+    request(&mut client, Write, 0, b"dirty!!!", SanStatus::Ok).await;
+    *state.quorum_status.write().unwrap() = QuorumStatus::Fenced;
+    state
+        .db
+        .write()
+        .execute_batch(
+            "UPDATE file_map SET ownership_epoch=ownership_epoch+1,
+        write_owner='successor',write_lease_until='';",
+        )
+        .unwrap();
+    *state.quorum_status.write().unwrap() = QuorumStatus::Active;
+    request(&mut client, Write, 0, b"replayed", SanStatus::ErrIo).await;
+    request(&mut client, Flush, 0, b"", SanStatus::ErrIo).await;
+    request(&mut client, Close, 0, b"", SanStatus::ErrIo).await;
+    drop(client);
+    assert!(task.await.unwrap().is_err());
+    assert!(events.try_recv().is_err());
+    assert_eq!(
+        state
+            .db
+            .read()
+            .query_row("SELECT write_owner FROM file_map", [], |row| row
+                .get::<_, String>(0))
+            .unwrap(),
+        "successor"
+    );
+    let deny = |s: Arc<CoreSanState>| async {
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_connection(s, "v".into(), server));
+        request(&mut client, Open, 0, b"disk", SanStatus::ErrLeaseDenied).await;
+        request(&mut client, Write, 0, b"replayed", SanStatus::ErrNotFound).await;
+        request(&mut client, Flush, 0, b"", SanStatus::ErrNotFound).await;
+        drop(client);
+        task.await.unwrap().unwrap();
+    };
+    deny(state.clone()).await;
+    state
+        .db
+        .write()
+        .execute("UPDATE file_map SET write_owner=''", [])
+        .unwrap();
+    deny(state.clone()).await;
+    drop(state);
+    drop(listener);
+    let (_other, mut fresh, _rx) = fixture();
+    Arc::get_mut(&mut fresh).unwrap().db =
+        crate::state::DbPool::new(&dir.0.join("test.sqlite")).unwrap();
+    crate::db::init(&fresh.db.write()).unwrap();
+    deny(fresh.clone()).await;
+    assert_eq!(
+        fresh
+            .db
+            .read()
+            .query_row("SELECT version FROM file_map", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        chunk::read_chunk_data(
+            &fresh.db.read(),
+            chunk::deterministic_file_id("v", "disk"),
+            0,
+            8,
+            "v",
+            "local",
+            8
+        )
+        .unwrap(),
+        b"original"
+    );
+}

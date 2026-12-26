@@ -382,6 +382,22 @@ fn install_content_fences(db: &Connection) -> rusqlite::Result<()> {
             file_id INTEGER PRIMARY KEY REFERENCES file_map(id) ON DELETE CASCADE,
             instance_id BLOB NOT NULL UNIQUE CHECK(length(instance_id)=16)
         );
+        CREATE TABLE IF NOT EXISTS uds_sessions_v1 (
+            file_id INTEGER PRIMARY KEY REFERENCES file_map(id) ON DELETE CASCADE,
+            instance_id BLOB NOT NULL,
+            node_id TEXT NOT NULL,
+            epoch INTEGER NOT NULL,
+            session_id TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            revoked INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TRIGGER IF NOT EXISTS san_uds_revoke AFTER UPDATE OF ownership_epoch,write_owner ON file_map
+        WHEN NEW.ownership_epoch<>OLD.ownership_epoch OR NEW.write_owner<>OLD.write_owner
+        BEGIN
+            UPDATE uds_sessions_v1 SET revoked=1 WHERE file_id=NEW.id AND
+              (epoch<>NEW.ownership_epoch OR
+               (node_id<>NEW.write_owner AND (active=1 OR NEW.write_owner<>'')));
+        END;
         CREATE TRIGGER IF NOT EXISTS san_new_instance AFTER INSERT ON file_map BEGIN
             INSERT OR REPLACE INTO file_instances_v1 VALUES (NEW.id,randomblob(16));
         END;

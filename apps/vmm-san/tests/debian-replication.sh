@@ -16,7 +16,7 @@ sha256sum "${binary[0]}"
     tail -65 results
     exit 1
 }
-grep -E 'local flushes while remote PUT stalled|stalled_peer_bounded_backlog_recovers_latest_after_restart|test result:' results
+grep -E 'CoreSAN load|local flushes while remote PUT stalled|stalled_peer_bounded_backlog_recovers_latest_after_restart|test result:' results
 grep -q 'local flushes while remote PUT stalled' results
 test -z "$(find . -maxdepth 1 -name '.san-test-*' -print -quit)"
 ./ld-linux-x86-64.so.2 --library-path . "${binary[0]}" --ignored --exact engine::disk_server::tests::guest::guest_uds_flush_restart --nocapture >uds.log 2>&1 || {
@@ -24,5 +24,5 @@ test -z "$(find . -maxdepth 1 -name '.san-test-*' -print -quit)"
     exit 1
 }
 grep -E 'CoreSAN UDS boot|Sanitize done|test result:' uds.log
-grep -q 'CoreSAN UDS boot 2' uds.log
+grep -q 'CoreSAN UDS boot 4' uds.log
 test -z "$(find . -maxdepth 1 -name '.san-test-*' -print -quit)"

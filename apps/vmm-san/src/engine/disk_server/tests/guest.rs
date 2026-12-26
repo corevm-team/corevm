@@ -57,7 +57,26 @@ level="info"
     let socket = root.join("v.sock");
     const PAYLOAD: &[u8] = b"across-boundary";
     let mut previous: Option<serde_json::Value> = None;
-    for boot in 1..=2 {
+    let mut interrupted = String::new();
+    let http = reqwest::Client::new();
+    let identity = || {
+        http.get(format!(
+            "http://127.0.0.1:{port}/api/replication/v1/open-disks/v/{file}"
+        ))
+        .header(crate::auth::PEER_SECRET_HEADER, "guest-only")
+        .send()
+    };
+    let session_on_disk = || {
+        rusqlite::Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT session_id FROM uds_sessions_v1 WHERE file_id=?1",
+                [file],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    for boot in 1..=4 {
         let mut service = tokio::process::Command::new("./ld-linux-x86-64.so.2")
             .args(["--library-path", ".", "./vmm-san", "--config"])
             .arg(&config)
@@ -80,13 +99,24 @@ level="info"
         .await
         .unwrap();
         use SanCommand::*;
-        assert_eq!(
-            request(&mut stream, Open, 0, b"disk", SanStatus::Ok).await,
-            file.to_le_bytes()
-        );
-        if boot == 1 {
-            request(&mut stream, Write, 4093, PAYLOAD, SanStatus::Ok).await;
-            request(&mut stream, Flush, 0, b"", SanStatus::Ok).await;
+        assert_eq!(identity().await.unwrap().status(), 409);
+        if boot == 3 {
+            assert_eq!(session_on_disk(), interrupted);
+        }
+        if boot == 4 {
+            request(&mut stream, Open, 0, b"disk", SanStatus::ErrLeaseDenied).await;
+            request(&mut stream, Write, 4093, b"invalid", SanStatus::ErrNotFound).await;
+            request(&mut stream, Flush, 0, b"", SanStatus::ErrNotFound).await;
+            assert_eq!(identity().await.unwrap().status(), 409);
+        } else {
+            assert_eq!(
+                request(&mut stream, Open, 0, b"disk", SanStatus::Ok).await,
+                file.to_le_bytes()
+            );
+            if boot == 1 {
+                request(&mut stream, Write, 4093, PAYLOAD, SanStatus::Ok).await;
+                request(&mut stream, Flush, 0, b"", SanStatus::Ok).await;
+            }
         }
         // Check the persisted generation before CLOSE can flush a second time.
         let db = rusqlite::Connection::open_with_flags(
@@ -113,42 +143,64 @@ level="info"
             PAYLOAD
         );
         drop(db);
-        assert_eq!(
-            request(&mut stream, GetSize, 0, b"", SanStatus::Ok).await,
-            (4093 + PAYLOAD.len() as u64).to_le_bytes()
-        );
-        assert_eq!(
-            request(&mut stream, Read, 4093, &[0; PAYLOAD.len()], SanStatus::Ok).await,
-            PAYLOAD
-        );
-        if boot == 2 {
-            request(&mut stream, Flush, 0, b"", SanStatus::Ok).await;
+        if boot != 4 {
+            assert_eq!(
+                request(&mut stream, GetSize, 0, b"", SanStatus::Ok).await,
+                (4093 + PAYLOAD.len() as u64).to_le_bytes()
+            );
+            assert_eq!(
+                request(&mut stream, Read, 4093, &[0; PAYLOAD.len()], SanStatus::Ok).await,
+                PAYLOAD
+            );
+            if boot == 2 {
+                interrupted = session_on_disk();
+                request(&mut stream, Write, 4093, b"discard", SanStatus::Ok).await;
+                assert_eq!(identity().await.unwrap().status(), 409);
+                service.kill().await.unwrap();
+                eprintln!("CoreSAN UDS boot 2 killed before first FLUSH, no proof");
+                continue;
+            }
+            if boot == 3 {
+                assert_ne!(session_on_disk(), interrupted);
+                assert_eq!(identity().await.unwrap().status(), 409);
+                request(&mut stream, Flush, 0, b"", SanStatus::Ok).await;
+            }
+            let proof: serde_json::Value = identity()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(proof["client_pid"], std::process::id());
+            assert_eq!(proof["node_id"], node);
+            assert_eq!(proof["version"], 1);
+            assert_eq!(proof["file_id"], file.to_string());
+            assert!(proof["local_instance_id"].is_string());
+            if let Some(old) = previous {
+                assert_eq!(old["local_instance_id"], proof["local_instance_id"]);
+                assert_ne!(old["session_id"], proof["session_id"]);
+                assert_ne!(old["flush_id"], proof["flush_id"]);
+            }
+            assert_eq!(proof["session_id"], session_on_disk());
+            previous = Some(proof);
+            if boot == 3 {
+                request(&mut stream, Write, 4093, b"pending", SanStatus::Ok).await;
+                // Inject only the authority decision. Every I/O operation below
+                // goes through the running service's production Unix socket.
+                let db = rusqlite::Connection::open(&database).unwrap();
+                db.execute("UPDATE file_map SET ownership_epoch=ownership_epoch+1,write_owner='successor',write_lease_until='' WHERE id=?1",[file]).unwrap();
+                request(&mut stream, Write, 4093, b"expired", SanStatus::ErrIo).await;
+                request(&mut stream, Flush, 0, b"", SanStatus::ErrIo).await;
+                request(&mut stream, Close, 0, b"", SanStatus::ErrIo).await;
+                db.execute("UPDATE file_map SET write_owner='' WHERE id=?1", [file])
+                    .unwrap();
+                assert_eq!(identity().await.unwrap().status(), 409);
+            } else {
+                request(&mut stream, Close, 0, b"", SanStatus::Ok).await;
+            }
         }
-        let proof: serde_json::Value = reqwest::Client::new()
-            .get(format!(
-                "http://127.0.0.1:{port}/api/replication/v1/open-disks/v/{file}"
-            ))
-            .header(crate::auth::PEER_SECRET_HEADER, "guest-only")
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(proof["client_pid"], std::process::id());
-        assert_eq!(proof["node_id"], node);
-        assert_eq!(proof["version"], 1);
-        assert_eq!(proof["file_id"], file.to_string());
-        assert!(proof["local_instance_id"].is_string());
-        if let Some(old) = previous {
-            assert_eq!(old["local_instance_id"], proof["local_instance_id"]);
-            assert_ne!(old["session_id"], proof["session_id"]);
-            assert_ne!(old["flush_id"], proof["flush_id"]);
-        }
-        previous = Some(proof);
-        request(&mut stream, Close, 0, b"", SanStatus::Ok).await;
         drop(stream);
         let pid = service.id().unwrap();
         assert!(std::process::Command::new("/bin/bash")

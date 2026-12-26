@@ -382,30 +382,43 @@ impl DiskSession {
         if state.disk_writers.contains_key(&file_id) {
             return Err(SanStatus::ErrLeaseDenied);
         }
-        // A single statement binds the session to the epoch actually acquired.
+        // An expired lease is not a handoff. Rotate only a matching local
+        // binding. A revoked row survives reconnects, release and restart.
+        let tx = db.unchecked_transaction().map_err(|_| SanStatus::ErrIo)?;
+        let session = uuid::Uuid::new_v4();
+        tx.execute("DELETE FROM uds_sessions_v1 WHERE file_id=?1 AND instance_id=?2
+            AND node_id=?3 AND revoked=0 AND epoch=(SELECT ownership_epoch FROM file_map WHERE id=?1)",
+            params![file_id,instance,state.node_id]).map_err(|_|SanStatus::ErrIo)?;
         let now = chrono::Utc::now();
-        let epoch = db
+        let epoch = tx
             .query_row(
-                "UPDATE file_map SET ownership_epoch=ownership_epoch+(write_owner<>?1),
+                "UPDATE file_map SET ownership_epoch=ownership_epoch+1,
              write_owner=?1, write_lease_until=?2 WHERE id=?3 AND
-             (write_owner='' OR write_owner=?1 OR write_lease_until<?4) RETURNING ownership_epoch",
+             (write_owner='' OR write_owner=?1) AND ownership_epoch < 9223372036854775807
+             AND NOT EXISTS(SELECT 1 FROM uds_sessions_v1 WHERE file_id=?3) RETURNING ownership_epoch",
                 params![
                     state.node_id,
                     (now + chrono::Duration::seconds(30)).to_rfc3339(),
-                    file_id,
-                    now.to_rfc3339()
+                    file_id
                 ],
                 |r| r.get(0),
             )
             .optional()
             .map_err(|_| SanStatus::ErrIo)?
             .ok_or(SanStatus::ErrLeaseDenied)?;
-        let tag = crate::db::content_tag(&db, file_id).map_err(|_| SanStatus::ErrIo)?;
+        tx.execute(
+            "INSERT INTO uds_sessions_v1(file_id,instance_id,node_id,epoch,session_id)
+            VALUES (?1,?2,?3,?4,?5)",
+            params![file_id, instance, state.node_id, epoch, session.to_string()],
+        )
+        .map_err(|_| SanStatus::ErrIo)?;
+        let tag = crate::db::content_tag(&tx, file_id).map_err(|_| SanStatus::ErrIo)?;
+        tx.commit().map_err(|_| SanStatus::ErrIo)?;
         state.disk_writers.insert(file_id, None);
         Ok(Self {
             tag,
             instance,
-            session: uuid::Uuid::new_v4(),
+            session,
             client_pid: None,
             writers: state.disk_writers.clone(),
             volume_id: volume.into(),
@@ -419,10 +432,30 @@ impl DiskSession {
     }
 
     fn release(&self, state: &CoreSanState) {
-        log_err!(state.db.write().execute(
-            "UPDATE file_map SET write_owner='',write_lease_until='' WHERE id=?1 AND write_owner=?2 AND ownership_epoch=?3
-             AND EXISTS (SELECT 1 FROM file_instances_v1 WHERE file_id=?1 AND instance_id=?4)",
-            params![self.file_id,state.node_id,self.epoch,self.instance]), "release disk lease");
+        let result = (|| -> rusqlite::Result<()> {
+            let db = state.db.write();
+            let tx = db.unchecked_transaction()?;
+            if tx.execute(
+                "UPDATE uds_sessions_v1 SET active=0 WHERE file_id=?1 AND instance_id=?2
+                AND node_id=?3 AND epoch=?4 AND session_id=?5 AND active=1 AND revoked=0",
+                params![
+                    self.file_id,
+                    self.instance,
+                    state.node_id,
+                    self.epoch,
+                    self.session.to_string()
+                ],
+            )? == 1
+            {
+                tx.execute(
+                    "UPDATE file_map SET write_owner='',write_lease_until=''
+                    WHERE id=?1 AND write_owner=?2 AND ownership_epoch=?3",
+                    params![self.file_id, state.node_id, self.epoch],
+                )?;
+            }
+            tx.commit()
+        })();
+        log_err!(result, "release disk lease");
     }
 
     fn check_owner(&self, state: &CoreSanState, db: &rusqlite::Connection) -> Result<(), String> {
@@ -430,7 +463,9 @@ impl DiskSession {
         db.query_row(
             "SELECT 1 FROM file_map f JOIN volumes v ON f.volume_id=v.id
             WHERE f.id=?1 AND f.write_owner=?2 AND f.ownership_epoch=?3 AND v.status='online'
-            AND v.id=?4 AND f.rel_path=?5 AND v.chunk_size_bytes=?6 AND f.content_tag=?7",
+            AND v.id=?4 AND f.rel_path=?5 AND v.chunk_size_bytes=?6 AND f.content_tag=?7
+            AND EXISTS (SELECT 1 FROM uds_sessions_v1 WHERE file_id=f.id AND session_id=?8
+                AND epoch=f.ownership_epoch AND active=1 AND revoked=0)",
             params![
                 self.file_id,
                 state.node_id,
@@ -438,7 +473,8 @@ impl DiskSession {
                 self.volume_id,
                 self.rel_path,
                 self.chunk_size,
-                self.tag
+                self.tag,
+                self.session.to_string()
             ],
             |_| Ok(()),
         )
