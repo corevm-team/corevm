@@ -71,6 +71,8 @@ pub struct Scheduler {
     pool: usize,
     clients: BTreeMap<u64, Client>,
     capacity: u64,
+    available_bytes: u64,
+    available_weight: u8,
     reserved: u64,
     used: u64,
     weight: u8,
@@ -91,6 +93,8 @@ impl Scheduler {
             pool,
             clients: BTreeMap::new(),
             capacity: capacity_bytes,
+            available_bytes: capacity_bytes,
+            available_weight: 100,
             reserved: 0,
             used: 0,
             weight: 0,
@@ -111,6 +115,21 @@ impl Scheduler {
         self.capacity = 0;
     }
 
+    /// Update the total admission ceilings, including existing reservations.
+    /// A reduction never revokes live tickets or allocations. Zero temporarily
+    /// blocks growth. The original pool size remains the hard upper bound.
+    pub fn set_available(&mut self, weight: u8, bytes: u64) -> Result<(), Error> {
+        if self.capacity == 0 {
+            return Err(Error::Closed);
+        }
+        if weight > 100 || bytes > self.capacity {
+            return Err(Error::InvalidBudget);
+        }
+        self.available_weight = weight;
+        self.available_bytes = bytes;
+        Ok(())
+    }
+
     pub fn register(&mut self, vm: u64, weight: u8, limit_bytes: u64) -> Result<(), Error> {
         if self.capacity == 0 {
             return Err(Error::Closed);
@@ -121,14 +140,14 @@ impl Scheduler {
         if !(1..=100).contains(&weight) || limit_bytes == 0 {
             return Err(Error::InvalidBudget);
         }
-        if self.weight + weight > 100 {
+        if self.weight + weight > self.available_weight {
             return Err(Error::WeightExceeded);
         }
         let reserved = self
             .reserved
             .checked_add(limit_bytes)
             .ok_or(Error::Overflow)?;
-        if reserved > self.capacity {
+        if reserved > self.available_bytes {
             return Err(Error::PoolExceeded);
         }
         self.clients.insert(
@@ -147,6 +166,36 @@ impl Scheduler {
         );
         self.weight += weight;
         self.reserved = reserved;
+        Ok(())
+    }
+
+    /// Atomically change the budget for future dispatches. Keep all existing
+    /// allocations, measured service and accumulated virtual time intact.
+    pub fn reconfigure(&mut self, vm: u64, weight: u8, limit_bytes: u64) -> Result<(), Error> {
+        let c = self.clients.get_mut(&vm).ok_or(Error::UnknownVm)?;
+        if self.running.is_some_and(|t| t.vm == vm) {
+            return Err(Error::Busy);
+        }
+        if !(1..=100).contains(&weight) || limit_bytes == 0 {
+            return Err(Error::InvalidBudget);
+        }
+        if limit_bytes < c.usage.used_bytes {
+            return Err(Error::LimitExceeded);
+        }
+        let total_weight = self.weight - c.usage.weight + weight;
+        if total_weight > self.available_weight && total_weight > self.weight {
+            return Err(Error::WeightExceeded);
+        }
+        let reserved = (self.reserved - c.usage.limit_bytes)
+            .checked_add(limit_bytes)
+            .ok_or(Error::Overflow)?;
+        if reserved > self.available_bytes && reserved > self.reserved {
+            return Err(Error::PoolExceeded);
+        }
+        self.weight = total_weight;
+        self.reserved = reserved;
+        c.usage.weight = weight;
+        c.usage.limit_bytes = limit_bytes;
         Ok(())
     }
 
@@ -213,7 +262,7 @@ impl Scheduler {
             return Err(Error::LimitExceeded);
         }
         let total = self.used.checked_add(bytes).ok_or(Error::Overflow)?;
-        if total > self.capacity {
+        if total > self.available_bytes {
             return Err(Error::PoolExceeded);
         }
         let id = Allocation(
@@ -320,5 +369,55 @@ impl Scheduler {
         self.running = None;
         self.advance_floor();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::{Error::*, Scheduler};
+
+    #[test]
+    fn shrinking_capacity_preserves_allocations_and_rejects_growth_atomically() {
+        let mut pool = Scheduler::new(800).unwrap();
+        pool.register(1, 20, 400).unwrap();
+        pool.register(2, 60, 300).unwrap();
+        let a = pool.allocate(1, 250).unwrap();
+        let b = pool.allocate(2, 200).unwrap();
+        pool.set_ready(1, true).unwrap();
+        let ticket = pool.dispatch().unwrap().unwrap();
+        pool.set_available(65, 400).unwrap();
+        assert_eq!((pool.reserved_bytes(), pool.used_bytes()), (700, 450));
+        assert_eq!(pool.allocate(2, 1), Err(PoolExceeded));
+        pool.complete(ticket, 77).unwrap();
+        pool.set_ready(1, false).unwrap();
+        let before = pool.usage(1).unwrap();
+        assert_eq!(pool.reconfigure(1, 10, 401), Err(PoolExceeded));
+        assert_eq!(pool.reconfigure(1, 21, 250), Err(WeightExceeded));
+        assert_eq!(pool.reconfigure(1, 10, 249), Err(LimitExceeded));
+        assert_eq!(pool.usage(1).unwrap(), before);
+        // Gradual reductions must work even while totals exceed both limits.
+        pool.reconfigure(1, 10, 250).unwrap();
+        pool.reconfigure(2, 55, 200).unwrap();
+        assert_eq!(pool.usage(1).unwrap().gpu_ns, 77);
+        assert_eq!(pool.register(3, 1, 1), Err(WeightExceeded));
+        pool.set_available(66, 400).unwrap();
+        assert_eq!(pool.register(3, 1, 1), Err(PoolExceeded));
+        pool.free(2, b).unwrap();
+        pool.reconfigure(2, 55, 149).unwrap();
+        assert_eq!(pool.set_available(100, 801), Err(InvalidBudget));
+        assert_eq!(pool.register(3, 2, 1), Err(WeightExceeded));
+        assert_eq!(pool.register(3, 1, 2), Err(PoolExceeded));
+        pool.register(3, 1, 1).unwrap();
+        pool.set_available(0, 0).unwrap();
+        assert_eq!(pool.allocate(3, 1), Err(PoolExceeded));
+        pool.free(1, a).unwrap();
+        for vm in 1..=3 {
+            pool.unregister(vm).unwrap();
+        }
+        assert_eq!(pool.register(4, 1, 1), Err(WeightExceeded));
+        pool.set_available(100, 800).unwrap();
+        pool.register(4, 100, 800).unwrap();
+        pool.close();
+        assert_eq!(pool.set_available(100, 800), Err(Closed));
     }
 }

@@ -1,5 +1,6 @@
 //! Persistent Vulkan worker and single-request compatibility mode. The guest supplies pixels, never shader code,
 //! device handles, quota settings, file descriptors or host addresses.
+mod adapter;
 mod worker;
 use std::io::{self, Read, Write};
 use wgpu::{BufferUsages as U, *};
@@ -183,32 +184,28 @@ fn schedule<T>(r: Result<T, libcorevm::gpu::scheduler::Error>) -> Result<T, Stri
     r.map_err(|e| format!("vGPU budget: {e:?}"))
 }
 
-fn hardware(name: &str) -> Result<Vulkan, String> {
+fn hardware(selector: &str) -> Result<Vulkan, String> {
+    let target = adapter::Target::parse(selector)?;
     let instance = Instance::new(InstanceDescriptor {
         backends: Backends::VULKAN,
         ..Default::default()
     });
-    let mut cards = instance
-        .enumerate_adapters(Backends::VULKAN)
-        .into_iter()
-        .filter(|a| {
+    let cards = instance.enumerate_adapters(Backends::VULKAN);
+    Vulkan::new(target.select(
+        cards,
+        |a| {
             let info = a.get_info();
-            info.name == name
-                && matches!(
-                    info.device_type,
-                    DeviceType::DiscreteGpu | DeviceType::IntegratedGpu
-                )
-        });
-    let adapter = cards.next().ok_or("Hardware adapter unavailable")?;
-    if cards.next().is_some() {
-        return Err("Ambiguous adapter name".into());
-    }
-    Vulkan::new(adapter)
+            (info.device_type, info.name)
+        },
+        adapter::pci_address,
+    )?)
 }
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let name = args.next().ok_or("Specify exact Vulkan adapter name")?;
+    let name = args
+        .next()
+        .ok_or("Specify PCI BDF or exact Vulkan adapter name")?;
     if name == "--worker" {
         return worker::start(args);
     }

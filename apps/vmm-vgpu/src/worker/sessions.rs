@@ -1,4 +1,6 @@
 use super::*;
+mod control;
+pub(super) use control::Control;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Condvar, Mutex, Weak,
@@ -10,13 +12,23 @@ pub(super) struct Metrics {
     pub generation: u32,
     pub vm_generation: u64,
     pub frames: u64,
+    pub delivered: u64,
     pub gpu_ns: u128,
     pub throttled: u64,
     pub high_water: usize,
     pub discarded: u64,
     pub reason: &'static str,
+    pub percent: u8,
+    pub limit_bytes: u64,
     pub pool_used: u64,
     pub pool_reserved: u64,
+}
+
+impl std::fmt::Display for Metrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "vgpu_release vm={} generation={} frames={} gpu_ns={} throttled={} queue_peak={} discarded={} reason={} pool_used_bytes={} pool_reserved_bytes={} vm_generation={} percent={} limit_bytes={} delivered={}",
+                self.vm,self.generation,self.frames,self.gpu_ns,self.throttled,self.high_water,self.discarded,self.reason,self.pool_used,self.pool_reserved,self.vm_generation,self.percent,self.limit_bytes,self.delivered)
+    }
 }
 
 struct Session<B> {
@@ -27,13 +39,15 @@ struct Session<B> {
     allocation: Allocation,
     buffers: B,
     metrics: Metrics,
-    released: Option<SyncSender<()>>,
+    released: Option<SyncSender<Metrics>>,
 }
 
 enum Event {
     Open(Config, u32, SyncSender<Reply>, Arc<AtomicBool>),
     Frame(u64, Frame),
-    End(u64, &'static str, SyncSender<()>),
+    End(u64, &'static str, SyncSender<Metrics>),
+    Finished(Metrics),
+    NeverOpened(u64, Option<u64>),
 }
 
 // Keep only weak references. A completed generation must not leave a
@@ -73,7 +87,7 @@ fn connection(
     channel: Channel,
     input: &SyncSender<Event>,
     stop: Arc<Stop>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let vm = c.vm;
     let depth = if c.mode == Mode::Cap { 1 } else { DEPTH };
     let (credits, available) = mpsc::sync_channel(depth);
@@ -161,24 +175,36 @@ fn connection(
             input
                 .send(Event::End(vm, reason, ack))
                 .map_err(|_| "Worker stopped")?;
-            done.recv().map_err(|_| "Worker stopped")?;
+            return Ok((reason, Some(done.recv().map_err(|_| "Worker stopped")?)));
         }
-        Ok(reason)
+        Ok((reason, None))
     })();
     drop(output);
     let delivered = writer.join().map_err(|_| "Writer failed")?;
-    let reason = result?;
+    let (reason, metrics) = result?;
     let reason = if failed.load(Ordering::Acquire) {
         "write_error"
     } else {
         reason
     };
-    eprintln!("vgpu_delivery vm={vm} generation={generation} delivered={delivered} credit_waits={backpressure} reason={reason}");
-    Ok(())
+    let epoch = c.epoch.unwrap_or_default();
+    eprintln!("vgpu_delivery vm={vm} generation={generation} delivered={delivered} credit_waits={backpressure} reason={reason} vm_generation={epoch}");
+    let unused = metrics.is_none() && reason == "eof";
+    if let Some(mut metrics) = metrics {
+        // EOF may arrive before the last queued reply reaches the socket.
+        // Finalize only after the writer exits, before the next connection.
+        metrics.reason = reason;
+        metrics.delivered = delivered;
+        input
+            .send(Event::Finished(metrics))
+            .map_err(|_| "Worker stopped")?;
+    }
+    Ok(unused)
 }
 
 pub(super) fn serve<B>(
     pool: &mut Scheduler,
+    control: Option<Control>,
     configs: Vec<Config>,
     streams: Vec<Channel>,
     reconnects: u16,
@@ -206,22 +232,38 @@ pub(super) fn serve<B>(
                     thread::Builder::new()
                         .name(format!("vgpu-in-{}", c.vm))
                         .spawn(move || {
-                            connection(&c, 1, first, &input, stop.clone())?;
+                            let mut result = Ok(());
+                            let mut unused = connection(&c, 1, first, &input, stop.clone())?;
                             for generation in 2..=u32::from(reconnects) + 1 {
                                 if stop.state.lock().unwrap().0 {
-                                    break;
+                                    return Ok(());
                                 }
-                                let stream = reopen(&c)
-                                    .map_err(|e| format!("vm={} reconnect: {e}", c.vm))?;
-                                connection(&c, generation, stream, &input, stop.clone())?;
+                                let stream = match reopen(&c) {
+                                    Ok(stream) => stream,
+                                    Err(e) => {
+                                        // No new reader exists. Preserve the broker error.
+                                        result = Err(format!("vm={} reconnect: {e}", c.vm));
+                                        break;
+                                    }
+                                };
+                                let empty =
+                                    connection(&c, generation, stream, &input, stop.clone())?;
+                                unused &= empty;
                             }
-                            Ok::<_, String>(())
+                            // No active session or release record exists. Only clean EOF
+                            // on every authorized connection proves this slot is unused.
+                            if unused {
+                                input
+                                    .send(Event::NeverOpened(c.vm, c.epoch))
+                                    .map_err(|_| "Worker stopped")?;
+                            }
+                            result
                         })
                         .map_err(|e| e.to_string())?,
                 );
             }
             drop(input);
-            process(pool, events, allocate, render, report)
+            process(pool, control, events, allocate, render, report)
         }));
     // Drop queues and buffers before waking blocked readers and writers.
     // Always join every connection, preserving the original backend error.
@@ -244,6 +286,7 @@ pub(super) fn serve<B>(
 
 fn process<B>(
     pool: &mut Scheduler,
+    mut control: Option<Control>,
     events: mpsc::Receiver<Event>,
     mut allocate: impl FnMut(u64) -> Result<B, String>,
     mut render: impl FnMut(u64, &B, &[u8; PIXELS]) -> Result<(Vec<u8>, u64), String>,
@@ -251,21 +294,40 @@ fn process<B>(
 ) -> Result<(), String> {
     let mut sessions: BTreeMap<u64, Session<B>> = BTreeMap::new();
     let mut detached = BTreeMap::new();
+    if let Some(controller) = control.as_mut() {
+        controller.log_booking(format_args!("start"))?;
+    }
     loop {
+        if let Some(controller) = control.as_mut() {
+            controller.poll(pool, &mut sessions)?;
+        }
         let first = if sessions
             .values()
             .all(|s| s.pending.is_empty() && s.released.is_none())
         {
-            match events.recv() {
-                Ok(event) => Some(event),
-                Err(_) => break,
+            if control.is_some() {
+                match events.recv_timeout(Duration::from_millis(10)) {
+                    Ok(event) => Some(event),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            } else {
+                match events.recv() {
+                    Ok(event) => Some(event),
+                    Err(_) => break,
+                }
             }
         } else {
             None
         };
         for event in first.into_iter().chain(events.try_iter()) {
             match event {
-                Event::Open(config, generation, output, failed) => {
+                Event::Open(mut config, generation, output, failed) => {
+                    if let Some(controller) = &control {
+                        let current = schedule(controller.policy.usage(config.vm))?;
+                        config.percent = current.weight;
+                        config.limit = current.limit_bytes;
+                    }
                     let vm = config.vm;
                     let vm_generation = config.epoch.unwrap_or_default();
                     if let Some(prior) = detached.remove(&vm) {
@@ -293,11 +355,35 @@ fn process<B>(
                             },
                         },
                     );
+                    if let Some(controller) = control.as_mut() {
+                        controller.log_booking(format_args!(
+                            "open vm={vm} vm_generation={vm_generation} generation={generation}"
+                        ))?;
+                    }
                 }
                 Event::Frame(vm, frame) => {
                     let s = sessions.get_mut(&vm).ok_or("Stale frame")?;
                     s.pending.push_back(frame);
                     s.metrics.high_water = s.metrics.high_water.max(s.pending.len());
+                }
+                Event::NeverOpened(vm, epoch) => {
+                    if sessions.contains_key(&vm) || detached.contains_key(&vm) {
+                        return Err("Unexpected unused session".into());
+                    }
+                    if let Some(controller) = control.as_mut() {
+                        controller.release_unused(vm, epoch.ok_or("Missing VM generation")?)?;
+                    }
+                }
+                Event::Finished(metrics) => {
+                    if let Some(controller) = control.as_mut() {
+                        // This marker orders snapshots. It never confirms delivery.
+                        controller.log_booking(format_args!(
+                            "finish vm={} vm_generation={} generation={}",
+                            metrics.vm, metrics.vm_generation, metrics.generation
+                        ))?;
+                    }
+                    eprintln!("{metrics}");
+                    report(metrics);
                 }
                 Event::End(vm, reason, ack) => {
                     let s = sessions.get_mut(&vm).ok_or("Stale EOF")?;
@@ -328,16 +414,20 @@ fn process<B>(
             } = sessions.remove(&vm).unwrap();
             // The synchronous backend has already waited for readback. The
             // writer owns only CPU bytes, never the resources reclaimed here.
+            let usage = schedule(pool.usage(vm))?;
+            metrics.percent = usage.weight;
+            metrics.limit_bytes = usage.limit_bytes;
             drop(buffers);
             schedule(pool.free(vm, allocation))?;
             detached.insert(vm, schedule(pool.detach(vm))?);
             metrics.pool_used = pool.used_bytes();
             metrics.pool_reserved = pool.reserved_bytes();
-            eprintln!("vgpu_release vm={} generation={} frames={} gpu_ns={} throttled={} queue_peak={} discarded={} reason={} pool_used_bytes={} pool_reserved_bytes={} vm_generation={}",
-                metrics.vm,metrics.generation,metrics.frames,metrics.gpu_ns,metrics.throttled,metrics.high_water,metrics.discarded,metrics.reason,metrics.pool_used,metrics.pool_reserved,metrics.vm_generation);
-            report(metrics);
+            // The pool is available immediately, even for slow writers.
             drop(output);
-            let _ = released.unwrap().send(());
+            released
+                .unwrap()
+                .send(metrics)
+                .map_err(|_| "Session reader lost")?;
         }
         let Some(ticket) = schedule(pool.dispatch())? else {
             continue;
@@ -429,7 +519,8 @@ mod tests {
                 panic!("missing EOF")
             };
             drop(output);
-            released.send(()).unwrap();
+            released.send(Metrics::default()).unwrap();
+            assert!(matches!(next(), Event::Finished(_)));
             reader.join().unwrap();
         }
     }

@@ -10,6 +10,7 @@ fn run(
     let mut pool = Scheduler::new(policy.reserved_bytes()).unwrap();
     serve(
         &mut pool,
+        None,
         configs,
         streams,
         0,
@@ -327,6 +328,7 @@ fn partial_abort_relogin_and_resource_return_while_peer_is_busy() {
     let mut reports = Vec::new();
     serve(
         &mut pool,
+        None,
         vec![a, b],
         vec![sa, sb],
         1,
@@ -345,7 +347,10 @@ fn partial_abort_relogin_and_resource_return_while_peer_is_busy() {
     clients.join().unwrap();
     assert!(live.lock().unwrap().is_empty());
     assert_eq!((pool.reserved_bytes(), pool.used_bytes()), (0, 0));
-    let first = &reports[0];
+    let first = reports
+        .iter()
+        .find(|m| m.vm == 7 && m.generation == 1)
+        .unwrap();
     assert_eq!(
         (first.vm, first.generation, first.reason),
         (7, 1, "truncated")
@@ -381,6 +386,7 @@ fn aborted_capped_reply_cannot_bypass_cooldown() {
     let mut reports = Vec::new();
     serve(
         &mut pool,
+        None,
         vec![config(3, Mode::Cap)],
         vec![stream],
         1,
@@ -435,6 +441,7 @@ fn overloaded_nonreader_does_not_block_peer() {
     let mut reports = Vec::new();
     serve(
         &mut pool,
+        None,
         vec![config(1, Mode::Weighted), config(2, Mode::Cap)],
         vec![sa, sb],
         0,
@@ -510,6 +517,7 @@ fn same_private_listener_three_generations_and_replacement_rejected() {
     let mut releases = Vec::new();
     serve(
         &mut pool,
+        None,
         vec![c.clone()],
         vec![first],
         2,
@@ -534,5 +542,9 @@ fn same_private_listener_three_generations_and_replacement_rejected() {
     assert!(pinned(&c, pin).is_err());
 }
 
+mod booking;
 mod budgets;
+mod cvb1;
 mod lifecycle;
+mod prestart;
+mod settlement;

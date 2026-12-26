@@ -42,6 +42,7 @@ fn fatal_boundaries_close_idle_and_active_peers_and_retire_ledger() {
         let resource = Arc::new(());
         let err = serve(
             &mut pool,
+            None,
             vec![cfg, config(2, Mode::Weighted)],
             vec![stream, other],
             0,
@@ -89,6 +90,7 @@ fn abandoned_broker_and_failed_reopen_return_every_descriptor() {
         let mut releases = 0;
         let error = serve(
             &mut pool,
+            None,
             vec![config(1, Mode::Weighted)],
             vec![stream],
             1,
@@ -159,6 +161,7 @@ fn backend_unwind_interrupts_prior_cooldown_without_reuse() {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         serve(
             &mut pool,
+            None,
             vec![config(1, Mode::Cap), config(2, Mode::Weighted)],
             vec![stream, peer],
             0,
@@ -183,4 +186,177 @@ fn backend_unwind_interrupts_prior_cooldown_without_reuse() {
     assert_eq!((pool.reserved_bytes(), pool.used_bytes()), (0, 0));
     assert!(pool.register(1, 1, PAYLOAD).is_err());
     released(&ids);
+}
+
+#[test]
+fn lost_control_mid_record_closes_active_session() {
+    let (mut client, stream) = socket_pair();
+    let id = identity(&stream);
+    let mut cfg = config(1, Mode::Cap);
+    cfg.epoch = Some(41);
+    let (mut broker, controller) = UnixStream::pair().unwrap();
+    let control =
+        sessions::Control::new(controller, cfg.limit, std::slice::from_ref(&cfg)).unwrap();
+    let mut pool = Scheduler::new(cfg.limit).unwrap();
+    let peer = thread::spawn(move || {
+        send(&mut client, 7);
+        receive(&mut client, 7);
+        broker.write_all(b"CVB1").unwrap();
+        // An incomplete control request does not stall the data path.
+        send(&mut client, 8);
+        receive(&mut client, 8);
+        drop(broker);
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    });
+    let outcome = serve(
+        &mut pool,
+        Some(control),
+        vec![cfg],
+        vec![stream],
+        0,
+        |_| unreachable!(),
+        |_| Ok(()),
+        |_, _, frame| Ok((invert(frame), 100_000)),
+        |_| unreachable!(),
+    );
+    peer.join().unwrap();
+    assert_eq!(outcome.unwrap_err(), "Broker control disconnected");
+    assert_eq!((pool.reserved_bytes(), pool.used_bytes()), (0, 0));
+    assert!(pool.register(1, 1, PAYLOAD).is_err());
+    released(&[id]);
+}
+
+#[test]
+fn weighted_eof_before_last_write_still_reports_lost_reply() {
+    // Force the last write to fail only after the reader has seen EOF and
+    // the engine has retired its buffers. No scheduling assumptions.
+    struct Buffers(mpsc::Sender<()>);
+    impl Drop for Buffers {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    struct LateFailure(mpsc::Receiver<()>);
+    impl Write for LateFailure {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0.recv_timeout(Duration::from_secs(3)).unwrap();
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (release, retired) = mpsc::channel();
+    let mut wire = b"CVG1".to_vec();
+    wire.extend_from_slice(&[9; PIXELS]);
+    let channel = Channel {
+        reader: Box::new(std::io::Cursor::new(wire)),
+        writer: Box::new(LateFailure(retired)),
+        shutdown: None,
+    };
+    let mut pool = Scheduler::new(4 << 30).unwrap();
+    let mut reports = Vec::new();
+    serve(
+        &mut pool,
+        None,
+        vec![config(9, Mode::Weighted)],
+        vec![channel],
+        0,
+        |_| unreachable!(),
+        |_| Ok(Buffers(release.clone())),
+        |_, _, f| Ok((invert(f), 500)),
+        |m| reports.push(m),
+    )
+    .unwrap();
+    assert_eq!(reports.len(), 1);
+    let m = &reports[0];
+    assert_eq!(
+        (m.reason, m.frames, m.delivered, m.gpu_ns),
+        ("write_error", 1, 0, 500)
+    );
+    assert_eq!((pool.reserved_bytes(), pool.used_bytes()), (0, 0));
+}
+
+#[test]
+fn exhausted_output_credits_during_policy_update_and_close() {
+    // All credits remain held until the broker commits the budget change.
+    struct Blocked(mpsc::Receiver<()>);
+    impl Write for Blocked {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0.recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut cfg = config(8, Mode::Weighted);
+    cfg.epoch = Some(51);
+    let capacity = cfg.limit;
+    let (mut client, mut channel) = socket_pair();
+    let (fail, gate) = mpsc::channel();
+    channel.writer = Box::new(Blocked(gate));
+    let (ready, full) = mpsc::channel();
+    let (mut broker, stream) = UnixStream::pair().unwrap();
+    broker
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let control = sessions::Control::new(stream, capacity, std::slice::from_ref(&cfg)).unwrap();
+    let task = thread::spawn(move || {
+        let mut pool = Scheduler::new(capacity).unwrap();
+        let mut reports = Vec::new();
+        let mut count = 0;
+        serve(
+            &mut pool,
+            Some(control),
+            vec![cfg],
+            vec![channel],
+            0,
+            |_| unreachable!(),
+            |_| Ok(()),
+            |_, _, f| {
+                count += 1;
+                if count == DEPTH {
+                    ready.send(()).unwrap();
+                }
+                Ok((invert(f), 100))
+            },
+            |m| reports.push(m),
+        )
+        .unwrap();
+        assert_eq!((pool.reserved_bytes(), pool.used_bytes()), (0, 0));
+        // Reuse every byte and every percentage point in the same ledger.
+        pool.register(9, 100, capacity).unwrap();
+        let id = pool.allocate(9, capacity).unwrap();
+        pool.free(9, id).unwrap();
+        pool.unregister(9).unwrap();
+        reports
+    });
+    for i in 0..DEPTH {
+        send(&mut client, i as u8);
+    }
+    full.recv_timeout(Duration::from_secs(5)).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut request = b"CVB1".to_vec();
+    request.extend(8u64.to_le_bytes());
+    request.extend(51u64.to_le_bytes());
+    request.extend(1u32.to_le_bytes());
+    request.extend(35u32.to_le_bytes());
+    request.extend((2u64 << 30).to_le_bytes());
+    broker.write_all(&request).unwrap();
+    let mut ack = [0; 3];
+    broker.read_exact(&mut ack).unwrap();
+    assert_eq!(&ack, b"OK\n");
+    fail.send(()).unwrap();
+    let reports = task.join().unwrap();
+    assert_eq!(reports.len(), 1);
+    let report = release::Release::parse(10, &format!("{}\n", reports[0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.reason, release::Reason::WriteError);
+    assert_eq!(
+        (report.frames, report.delivered, report.gpu_ns),
+        (DEPTH as u64, 0, 100 * DEPTH as u128)
+    );
+    assert_eq!((report.percent, report.limit_bytes), (35, 2 << 30));
 }

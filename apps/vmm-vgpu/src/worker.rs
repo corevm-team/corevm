@@ -86,20 +86,31 @@ impl Config {
 }
 
 fn reserve(capacity: u64, configs: &[Config]) -> Result<Scheduler, String> {
+    reserve_plan(capacity, configs).map(|(pool, _)| pool)
+}
+
+fn reserve_plan(
+    capacity: u64,
+    configs: &[Config],
+) -> Result<(Scheduler, BTreeMap<u64, Allocation>), String> {
     if !(1..=MAX_SESSIONS).contains(&configs.len()) {
         return Err("Expected 1..32 sessions".into());
     }
     let mut pool = schedule(Scheduler::new(capacity))?;
+    let mut allocations = BTreeMap::new();
     for c in configs {
         let outcome = pool
             .register(c.vm, c.percent, c.limit)
             .and_then(|_| pool.allocate(c.vm, PAYLOAD));
-        if let Err(reason) = outcome {
-            let rejection=format!("vgpu_reject vm={} generation=0 percent={} limit_bytes={} pool_bytes={capacity} required_bytes={PAYLOAD} violations=1 reason={reason:?}",c.vm,c.percent,c.limit);
-            return Err(rejection);
-        }
+        let id = outcome.map_err(|reason| {
+            format!(
+                "vgpu_reject vm={} generation=0 percent={} limit_bytes={} pool_bytes={capacity} required_bytes={PAYLOAD} violations=1 reason={reason:?}",
+                c.vm, c.percent, c.limit
+            )
+        })?;
+        allocations.insert(c.vm, id);
     }
-    Ok(pool)
+    Ok((pool, allocations))
 }
 
 pub fn start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
@@ -119,6 +130,16 @@ pub fn start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     } else {
         0
     };
+    let control_path = if args.peek().is_some_and(|s| s == "--control") {
+        args.next();
+        let path = PathBuf::from(args.next().ok_or("Missing control socket")?);
+        if !path.is_absolute() {
+            return Err("Require absolute control path".into());
+        }
+        Some(path)
+    } else {
+        None
+    };
     let configs = args
         .map(|s| Config::parse(&s))
         .collect::<Result<Vec<_>, _>>()?;
@@ -133,6 +154,22 @@ pub fn start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         }
         pins.insert(c.vm, pin);
     }
+    let control = if let Some(path) = control_path {
+        if configs.iter().any(|c| c.epoch.is_none()) {
+            return Err("Control requires VM generations".into());
+        }
+        let pin = socket_identity(&path)?;
+        if !endpoints.insert(pin) {
+            return Err("Duplicate control socket".into());
+        }
+        let socket = connect_broker(&path).map_err(|e| e.to_string())?;
+        if socket_identity(&path)? != pin {
+            return Err("Control socket changed".into());
+        }
+        Some(sessions::Control::new(socket, capacity, &configs)?)
+    } else {
+        None
+    };
     let gpu = hardware(&name)?;
     let streams = configs
         .iter()
@@ -145,6 +182,7 @@ pub fn start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut pool = schedule(Scheduler::new(capacity))?;
     serve(
         &mut pool,
+        control,
         configs,
         streams,
         reconnects,
@@ -158,10 +196,13 @@ pub fn start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 // The broker is trusted. Reconnection is restricted to the same private
 // listener, never a new endpoint that happens to reuse the pathname.
 fn endpoint(c: &Config) -> Result<(u64, u64), String> {
+    socket_identity(&c.path)
+}
+fn socket_identity(path: &std::path::Path) -> Result<(u64, u64), String> {
     let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
-    let dir = fs::symlink_metadata(c.path.parent().ok_or("Missing parent")?)
-        .map_err(|e| e.to_string())?;
-    let socket = fs::symlink_metadata(&c.path).map_err(|e| e.to_string())?;
+    let dir =
+        fs::symlink_metadata(path.parent().ok_or("Missing parent")?).map_err(|e| e.to_string())?;
+    let socket = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !dir.is_dir()
         || dir.uid() != uid
         || dir.mode() & 0o077 != 0
@@ -263,6 +304,8 @@ pub(super) fn interval(ns: u64, percent: u8) -> Result<Duration, String> {
     ))
 }
 
+#[cfg(test)]
+mod release;
 mod sessions;
 use sessions::serve;
 

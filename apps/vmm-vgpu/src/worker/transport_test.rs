@@ -7,7 +7,22 @@ use libcorevm::{
 
 #[test]
 fn native_control_queue_to_worker_and_back() {
+    exercise(false, Mode::Cap);
+}
+
+#[test]
+fn lost_worker_after_submit_reports_failure_and_releases_budget() {
+    exercise(true, Mode::Cap);
+}
+
+#[test]
+fn weighted_partial_reply_signals_one_native_config_interrupt() {
+    exercise(true, Mode::Weighted);
+}
+
+fn exercise(lose_second: bool, mode: Mode) {
     let (host, worker) = UnixStream::pair().unwrap();
+    let fault = worker.try_clone().unwrap();
     let channel = Channel {
         reader: Box::new(worker.try_clone().unwrap()),
         writer: Box::new(worker.try_clone().unwrap()),
@@ -16,16 +31,17 @@ fn native_control_queue_to_worker_and_back() {
     let task = thread::spawn(move || {
         let c = Config {
             vm: 101,
-            epoch: None,
+            epoch: Some(701),
             percent: 37,
             limit: 2 << 30,
-            mode: Mode::Cap,
+            mode,
             path: PathBuf::new(),
         };
         let mut pool = Scheduler::new(3 << 30).unwrap();
         let mut frames = 0;
         serve(
             &mut pool,
+            None,
             vec![c],
             vec![channel],
             0,
@@ -33,6 +49,15 @@ fn native_control_queue_to_worker_and_back() {
             |_| Ok(()),
             |vm, _, frame| {
                 assert_eq!(vm, 101);
+                if lose_second && frame[0] == 2 {
+                    // Dispatch proves that the complete request reached the
+                    // worker. Lose only the reply, after booking the buffers.
+                    if mode == Mode::Weighted {
+                        // Lose the stream after a real, incomplete pixel payload.
+                        (&fault).write_all(&[0x11; 512]).unwrap();
+                    }
+                    fault.shutdown(Shutdown::Both).unwrap();
+                }
                 let mut out = frame.to_vec();
                 for pixel in out.chunks_exact_mut(4) {
                     for component in &mut pixel[..3] {
@@ -41,12 +66,24 @@ fn native_control_queue_to_worker_and_back() {
                 }
                 Ok((out, 370_000))
             },
-            |m| frames = m.frames,
+            |m| {
+                frames = m.frames;
+                assert_eq!(
+                    (m.vm_generation, m.percent, m.limit_bytes),
+                    (701, 37, 2 << 30)
+                );
+                assert_eq!((m.pool_used, m.pool_reserved), (0, 0));
+                assert_eq!(m.delivered, if lose_second { 1 } else { 3 });
+                if lose_second {
+                    assert_eq!(m.reason, "write_error");
+                    assert_eq!(m.gpu_ns, 740_000);
+                }
+            },
         )
         .unwrap();
         assert_eq!(
             (pool.reserved_bytes(), pool.used_bytes(), frames),
-            (0, 0, 3)
+            (0, 0, if lose_second { 2 } else { 3 })
         );
     });
 
@@ -90,6 +127,7 @@ fn native_control_queue_to_worker_and_back() {
     }
     ram[IN..IN + 4].copy_from_slice(&cvg1::SUBMIT.to_le_bytes());
     ram[IN + HEADER..IN + HEADER + 4].copy_from_slice(b"CVG1");
+    let initial_generation = device.read(0x15, 1).unwrap();
     for seq in 1..=3u8 {
         ram[IN + HEADER + 4..IN + HEADER + cvg1::REQUEST_BYTES].fill(seq);
         ram[OUT..].fill(0xa5);
@@ -103,6 +141,26 @@ fn native_control_queue_to_worker_and_back() {
             assert!(Instant::now() < deadline, "VirtIO request did not complete");
             thread::sleep(Duration::from_micros(100));
         }
+        let isr = device.read(0x2000, 1).unwrap();
+        if lose_second && seq == 2 {
+            assert_eq!(isr & 3, 3, "queue and configuration interrupts");
+            assert_eq!(device.read(0x15, 1).unwrap(), initial_generation + 1);
+            device.process();
+            assert_eq!(device.read(0x2000, 1).unwrap(), 0);
+            assert_eq!(ram[USED + 2], seq);
+            assert_eq!(device.read(0x15, 1).unwrap(), initial_generation + 1);
+            assert_eq!(&ram[OUT..OUT + 4], &0x1200u32.to_le_bytes());
+            assert_eq!(&ram[USED + 16..USED + 20], &(HEADER as u32).to_le_bytes());
+            assert!(ram[OUT + HEADER..].iter().all(|b| *b == 0xa5));
+            assert_eq!(
+                device.cvg1_checkpoint_blocker(),
+                Some(cvg1::CheckpointBlocker::CompletionUnknown)
+            );
+            assert!(!device.abort_cvg1());
+            task.join().unwrap();
+            return;
+        }
+        assert_eq!(isr & 3, 1);
         assert_eq!(&ram[OUT..OUT + 4], &cvg1::OK.to_le_bytes());
         assert!(ram[OUT + HEADER..OUT + HEADER + PIXELS]
             .chunks_exact(4)
