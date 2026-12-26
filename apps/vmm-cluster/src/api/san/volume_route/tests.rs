@@ -83,7 +83,15 @@ async fn fixture(status: Value, change: bool) -> (Arc<ClusterState>, Arc<Mutex<V
                     move |Path(id): Path<String>, Json(body): Json<Value>| async move {
                         assert_eq!(body["expected_volume_name"], "demo");
                         log.lock().unwrap().push(format!("{host}/{id}"));
-                        Json(json!({"ok":true}))
+                        use axum::response::IntoResponse;
+                        match body["path"].as_str().unwrap() {
+                            "existing.raw" => (StatusCode::CONFLICT,"Disk already exists").into_response(),
+                            "renamed.raw" => (StatusCode::CONFLICT,"Volume name changed").into_response(),
+                            "partial.raw" => Json(json!({"success":true})).into_response(),
+                            "wrong.raw" => Json(json!({"success":true, "path":format!("/vmm/san/{id}/other.raw"),"size_bytes":1073741824})).into_response(),
+                            "missing.raw" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                            _ => Json(json!({"success":true, "path":format!("/vmm/san/{id}/new.raw"),"size_bytes":1073741824})).into_response(),
+                        }
                     },
                 ),
             );
@@ -102,7 +110,7 @@ async fn allocate(
         user(),
         Query(q),
         Path(id.into()),
-        Json(json!({"size_gb":1})),
+        Json(json!({"size_gb":1,"path":"new.raw"})),
     )
     .await
 }
@@ -227,4 +235,34 @@ async fn registered_subdirectory_reaches_the_selected_volume_unchanged() {
     .ok()
     .unwrap();
     assert_eq!(result.0, json!(["b", ID, path]));
+}
+
+#[tokio::test]
+async fn allocation_preserves_conflicts_and_never_retries_uncertain_responses() {
+    let (state, events) = fixture(report("c", ID), false).await;
+    for (path, message) in [
+        ("existing.raw", Some("Disk already exists")),
+        ("renamed.raw", Some("Volume name changed")),
+        ("partial.raw", None),
+        ("wrong.raw", None),
+        ("missing.raw", None),
+    ] {
+        let response = san::allocate_disk(
+            State(state.clone()),
+            user(),
+            Query(scope()),
+            Path(ID.into()),
+            Json(json!({"size_gb":1,"path":path,"expected_volume_name":"stale"})),
+        )
+        .await;
+        let AppError(status, text) = response.unwrap_err();
+        if let Some(message) = message {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(text, message);
+        } else {
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert!(text.contains("unconfirmed"));
+        }
+    }
+    assert_eq!(events.lock().unwrap().len(), 5);
 }

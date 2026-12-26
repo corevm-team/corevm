@@ -36,6 +36,8 @@ Both registration paths call [the same CoreSAN service](../apps/vmm-cluster/src/
 
 The [volume proxy](../apps/vmm-cluster/src/api/san/volume_route.rs) takes `cluster_id` for volume administration. With multiple clusters the caller must select one, even if only one is online. For registered disk selection send both `cluster_id` and `volume_name` on browse and allocate-disk. Allocation requires operator access and both parameters. The controller checks the UUID, name, mounted members and the selected node’s live report, then rereads the registration before dispatch. It passes the verified name as `expected_volume_name` to the disk allocator. Unregistered volumes remain accessible for administration by UUID.
 
+Disk creation checks the expected name and reserves the relative path in the same CoreSAN transaction as the quota check. An existing path returns HTTP 409 and keeps its data. A commit must precede the replication notification. A lost response or a mismatched path or size leaves the result unconfirmed (HTTP 502). Inspect the directory before retrying.
+
 The agent rejects local, mixed, duplicate and invalid image paths before starting a managed guest. A failed CoreSAN socket open aborts startup and releases previously attached images. Standalone local images retain the normal file-backed path.
 
 An inventory match does not establish writer authority. At the [CoreSAN service](../apps/vmm-san/src/api/receipts.rs), check the actual open connection, local file instance, session and flush generation. Recreating a file under the same name can reuse a numeric file ID. Bind each observation to a VM slot at the runtime boundary before using it for migration or failover.

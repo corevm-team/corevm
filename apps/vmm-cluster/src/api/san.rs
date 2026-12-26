@@ -471,7 +471,7 @@ pub async fn disk_smart_detail(
     client.disk_smart(&device_name).await.map(Json).map_err(san_err)
 }
 
-/// POST /api/san/volumes/{id}/allocate-disk — create a pre-allocated disk image on the SAN.
+/// POST /api/san/volumes/{id}/allocate-disk — create a thin-provisioned CoreSAN disk.
 pub async fn allocate_disk(
     State(state): State<Arc<ClusterState>>,
     user: AuthUser,
@@ -485,7 +485,8 @@ pub async fn allocate_disk(
         AppError(StatusCode::BAD_REQUEST, "Expected a disk allocation request".into()))?;
     request.insert("expected_volume_name".into(), Value::String(name.into()));
     let (client, _) = scope.client(&state, Some(&id), None).await?;
-    client.allocate_disk(&id, &body).await.map(Json).map_err(san_err)
+    client.allocate_disk(&id, &body).await.map(Json)
+        .map_err(|(status, message)| AppError(status, message))
 }
 
 /// GET /api/san/volumes/{id}/chunk-map — aggregate chunk maps within the selected cluster.

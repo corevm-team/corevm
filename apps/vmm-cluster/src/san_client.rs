@@ -137,8 +137,41 @@ impl SanClient {
         self.post("/api/disks/create-file", body).await
     }
 
-    pub async fn allocate_disk(&self, volume_id: &str, body: &Value) -> Result<Value, String> {
-        self.post(&format!("/api/volumes/{}/allocate-disk", volume_id), body).await
+    /// Never retry an allocation after an uncertain reply. The original request
+    /// might have committed even if the response was lost.
+    pub async fn allocate_disk(
+        &self,
+        volume_id: &str,
+        body: &Value,
+    ) -> Result<Value, (reqwest::StatusCode, String)> {
+        use reqwest::StatusCode;
+        let unconfirmed = || (
+            StatusCode::BAD_GATEWAY,
+            "CoreSAN disk creation unconfirmed. Check the directory before retrying.".to_string(),
+        );
+        let url = format!("{}/api/volumes/{}/allocate-disk", self.base_url, volume_id);
+        let response = self.http.post(url).json(body).send().await.map_err(|_| unconfirmed())?;
+        let status = response.status();
+        if !status.is_success() {
+            return match status {
+                StatusCode::CONFLICT | StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND |
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    let message = response.text().await.map_err(|_| unconfirmed())?;
+                    Err((status, message))
+                }
+                _ => Err(unconfirmed()),
+            };
+        }
+        let reply: Value = response.json().await.map_err(|_| unconfirmed())?;
+        let path = body["path"].as_str().ok_or_else(unconfirmed)?;
+        let bytes = body["size_gb"].as_u64().and_then(|n| n.checked_mul(1 << 30));
+        if reply["success"] != true
+            || reply["path"] != format!("/vmm/san/{volume_id}/{path}")
+            || bytes.is_none() || reply["size_bytes"].as_u64() != bytes
+        {
+            return Err(unconfirmed());
+        }
+        Ok(reply)
     }
 
     pub async fn disk_smart(&self, device_name: &str) -> Result<Value, String> {
