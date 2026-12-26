@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation, useNavigationType } from 'react-router-dom'
 import axios from 'axios'
 import api from '../api/client'
 import { drsCloseConflict } from '../api/stopEvidence'
@@ -13,6 +13,14 @@ import Card from './Card'
 import SectionLabel from './SectionLabel'
 
 type Check = ReturnType<typeof drsStatus>
+
+// Only keep the last origin in memory. A name or row index can refer to
+// another VM after the controller refreshes the pending list.
+let returnFocus: { entry: string, identity: string } | undefined
+
+function identity(rec: DrsRecommendation) {
+  return JSON.stringify([rec.id, rec.cluster_id, rec.vm_id, rec.source_host_id, rec.target_host_id])
+}
 
 function validId(id: string) {
   return typeof id === 'string' && id.length > 0 && id.trim() === id && id !== '.' && id !== '..'
@@ -32,6 +40,12 @@ async function readStatus(vm: string, signal: AbortSignal) {
 function Recommendation({ rec, status, admin, operator }: {
   rec: DrsRecommendation, status?: Check, admin: boolean, operator: boolean
 }) {
+  const { key } = useLocation()
+  function remember(event: React.MouseEvent<HTMLAnchorElement>) {
+    if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      returnFocus = { entry: key, identity: identity(rec) }
+    }
+  }
   const vm = rec.vm_id
   const href = '/vms/' + encodeURIComponent(vm)
   const holds = useVmStore(state => state.haHolds.get(vm))
@@ -92,7 +106,7 @@ function Recommendation({ rec, status, admin, operator }: {
   }
 
   return <Card className="space-y-3 text-sm wrap-anywhere">
-    <article aria-label={'Recommendation ' + rec.id} className="space-y-2">
+    <article tabIndex={-1} data-recommendation={identity(rec)} aria-label={'Recommendation ' + rec.id} className="space-y-2">
       <h3 className="font-semibold">Move {rec.vm_name} · {vm}</h3>
       <p className="text-vmm-text-dim">Source · {rec.source_host_name} ({rec.source_host_id})</p>
       <p className="text-vmm-text-dim">Destination · {rec.target_host_name} ({rec.target_host_id})</p>
@@ -102,7 +116,7 @@ function Recommendation({ rec, status, admin, operator }: {
           : !status.complete && <p role="alert">Cannot verify the HA response for this VM. Refresh recommendations.</p>}
       {historyBlocked && <p role="alert" tabIndex={-1} ref={warning} className="text-vmm-warning">
         Apply blocked for VM {vm}. CoreSAN CLOSE history is unresolved or unreadable. Check earlier tasks before any further operation.{' '}
-        <Link className="text-vmm-accent" to={href + '?tab=migration'}>Migration diagnosis</Link>
+        <Link className="text-vmm-accent" onClick={remember} to={href + '?tab=migration'}>Migration diagnosis</Link>
       </p>}
       {!historyBlocked && remembered && <p role="status">A previous warning remains. Open Review HA to verify the latest status for this VM.</p>}
       {review && <p role="alert" className="text-vmm-warning">HA review required. Write ownership or activation is uncertain. Verify both hosts before migration.</p>}
@@ -110,8 +124,8 @@ function Recommendation({ rec, status, admin, operator }: {
       {writer && <p role="alert" className="text-vmm-warning">CoreSAN writer handoff unverified. Review migration diagnosis.</p>}
       {notice && <p role="alert">{notice}</p>}
       {operator && <div className="flex flex-wrap gap-x-4 gap-y-2 text-vmm-accent">
-        <Link to={href + '?tab=ha'}>{admin ? 'Review HA' : 'HA information'}</Link>
-        {!historyBlocked && <Link to={href + '?tab=migration'}>Migration diagnosis</Link>}
+        <Link onClick={remember} to={href + '?tab=ha'}>{admin ? 'Review HA' : 'HA information'}</Link>
+        {!historyBlocked && <Link onClick={remember} to={href + '?tab=migration'}>Migration diagnosis</Link>}
       </div>}
       {admin && <div className="flex flex-wrap gap-2">
         <Button size="sm" disabled={busy || disabled} onClick={() => act(true)}>Apply</Button>
@@ -124,6 +138,9 @@ function Recommendation({ rec, status, admin, operator }: {
 export default function DrsRecommendations() {
   const { admin, operator } = useAccess()
   const { drsRecommendations, fetchDrsRecommendations, placementRevision } = useClusterStore()
+  const { key } = useLocation()
+  const navigation = useNavigationType()
+  const section = useRef<HTMLElement>(null)
   const [revision, setRevision] = useState(0)
   const [loaded, setLoaded] = useState<number>()
   const [failed, setFailed] = useState(false)
@@ -134,7 +151,18 @@ export default function DrsRecommendations() {
     }).catch(() => { if (active) setFailed(true) })
     return () => { active = false }
   }, [fetchDrsRecommendations, revision])
-  return <section className="space-y-3">
+  useEffect(() => {
+    if (navigation !== 'POP' || returnFocus?.entry !== key || (!failed && loaded !== revision)) return
+    const origin = returnFocus.identity
+    returnFocus = undefined
+    const area = section.current
+    if (!area || document.activeElement !== document.body) return
+    const row = Array.from(area.querySelectorAll<HTMLElement>('[data-recommendation]'))
+      .find(item => item.dataset.recommendation === origin)
+    const target = row ?? area
+    target.focus()
+  }, [key, navigation, failed, loaded, revision])
+  return <section ref={section} tabIndex={-1} aria-label="Pending recommendations" className="space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <SectionLabel>Pending recommendations</SectionLabel>
       <Button variant="outline" size="sm" onClick={() => { setFailed(false); setRevision(n => n + 1) }}>Refresh recommendations</Button>
@@ -172,6 +200,6 @@ function Pending({ rows, admin, operator }: { rows: DrsRecommendation[], admin: 
   }, [admin, ids])
   if (!valid) return <p role="alert">Cannot identify pending recommendations. Refresh the list.</p>
   if (!pending.length) return <p>No pending recommendations.</p>
-  return pending.map(rec => <Recommendation key={JSON.stringify([rec.id, rec.vm_id, rec.source_host_id, rec.target_host_id])}
+  return pending.map(rec => <Recommendation key={identity(rec)}
     rec={rec} status={checks.get(rec.vm_id)} admin={admin} operator={operator} />)
 }

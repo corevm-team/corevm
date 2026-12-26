@@ -210,7 +210,7 @@ async function exercise(page, mode) {
     console.log(width, 'VM search, disconnected host, exact diagnosis and no power request')
     return
   }
-  if (cluster && process.argv.includes('--drs-close')) {
+  if (cluster && (process.argv.includes('--drs-close') || process.argv.includes('--drs-return'))) {
     const main = page.locator('main')
     const row = i => main.getByRole('article', { name: 'Recommendation ' + i, exact: true })
     const apply = i => row(i).getByRole('button', { name: 'Apply' })
@@ -226,6 +226,34 @@ async function exercise(page, mode) {
     overrides.set('vms/vm0/migration/status', [{ ...latest, migration_blocked: true,
       recovery: { cluster_start_blocked: true, ha_blocked: false, target_start: null,
         close_blocker: error, next_checks: [{ code, host_id: null }] } }])
+    const focused = locator => page.waitForFunction(selector => document.activeElement?.matches(selector), locator)
+    if (process.argv.includes('--drs-return')) {
+      const area = 'section[aria-label="Pending recommendations"]'
+      const original = 'article[aria-label="Recommendation 1"]'
+      await visit('/cluster/drs')
+      for (const [next, expected] of [
+        [[rows[1], rows[0]], original],
+        [[{ ...rows[1], id: 1 }], area],
+        [[], area],
+      ]) {
+        await row(1).getByRole('link', { name: 'Migration diagnosis' }).press('Enter')
+        await page.waitForURL(origin + '/vms/vm0?tab=migration')
+        await main.getByText(/Review earlier CoreSAN CLOSE/).waitFor()
+        overrides.set('drs/recommendations', [next])
+        await page.goBack()
+        await focused(expected)
+        await checkWidth(page)
+        if (next.length === 1) {
+          overrides.set('drs/recommendations', [rows])
+          await button('Refresh recommendations').press('Enter')
+          await row(1).getByText(/Move billing-db · vm0/).waitFor()
+        }
+      }
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'DRS back focus, reordered, reused ID and removed, read only')
+      return
+    }
     for (const body of [{ error, code, vm_id: 'vm1' }, { error, vm_id: 'vm0' }, { error, code, vm_id: 'vm0' }]) {
       overrides.set('drs/1/apply:write', [body, 409])
       await visit('/cluster/drs')
@@ -257,6 +285,7 @@ async function exercise(page, mode) {
         await checkWidth(page)
         await page.goBack()
         await row(1).getByText(/CoreSAN CLOSE unresolved/).waitFor()
+        await focused('article[aria-label="Recommendation 1"]')
         assert(await apply(1).isDisabled())
       } else {
         await row(1).getByText(/Controller rejected the request/).waitFor()
@@ -2765,7 +2794,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = focused || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
