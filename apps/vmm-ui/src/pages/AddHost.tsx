@@ -1,5 +1,7 @@
+import axios from 'axios'
+import useAccess from '../hooks/useAccess'
 import { useState, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams, useLocation } from 'react-router-dom'
 import { ArrowLeft, Server, Plus, Loader, Wifi, Boxes, Workflow } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import api from '../api/client'
@@ -7,10 +9,13 @@ import type { DiscoveredNode } from '../api/types'
 import Card from '../components/Card'
 
 export default function AddHost() {
+  const { admin } = useAccess()
   const navigate = useNavigate()
+  const [params] = useSearchParams()
+  const { state } = useLocation()
   const { registerHost, clusters, fetchClusters } = useClusterStore()
   const [address, setAddress] = useState('')
-  const [clusterId, setClusterId] = useState('')
+  const [clusterId, setClusterId] = useState(params.get('cluster') || '')
   const [adminUser, setAdminUser] = useState('admin')
   const [adminPass, setAdminPass] = useState('')
   const [error, setError] = useState('')
@@ -26,7 +31,8 @@ export default function AddHost() {
   const [discovered, setDiscovered] = useState<DiscoveredNode[]>([])
 
   useEffect(() => {
-    fetchClusters()
+    if (!admin) return
+    fetchClusters().catch(() => setError('Cannot load clusters. Check your permissions and reload.'))
     // Poll for discovered nodes
     const load = () => {
       api.get<DiscoveredNode[]>('/api/discovery/servers')
@@ -36,11 +42,11 @@ export default function AddHost() {
     load()
     const timer = setInterval(load, 5000)
     return () => clearInterval(timer)
-  }, [])
+  }, [admin, fetchClusters])
 
-  useEffect(() => {
-    if (clusters.length > 0 && !clusterId) setClusterId(clusters[0].id)
-  }, [clusters])
+  const selectedCluster = clusterId || clusters[0]?.id || ''
+  const validCluster = clusters.some(cluster => cluster.id === selectedCluster)
+  if (!admin) return <p>Registering a host requires a cluster administrator.</p>
 
   const resolveAddress = async (input: string): Promise<string> => {
     if (input.startsWith('http://') || input.startsWith('https://')) {
@@ -93,10 +99,10 @@ export default function AddHost() {
       try {
         const resolvedAddress = await resolveAddress(addr)
         setProbeStatus(`Registering ${addr}...${progress}`)
-        await registerHost(resolvedAddress, clusterId, adminUser, adminPass)
+        await registerHost(resolvedAddress, selectedCluster, adminUser, adminPass)
         registerResults.push({ address: addr, ok: true })
-      } catch (err: any) {
-        const msg = err.response?.data?.error || err.message || 'Registration failed'
+      } catch (err) {
+        const msg = axios.isAxiosError(err) ? err.response?.data?.error || err.message : err instanceof Error ? err.message : 'Registration failed'
         registerResults.push({ address: addr, ok: false, error: msg })
       }
     }
@@ -136,6 +142,7 @@ export default function AddHost() {
         <h1 className="text-2xl font-bold text-vmm-text">Add Host to Cluster</h1>
       </div>
 
+      {state?.registrationFailed && <p role="alert" className="text-vmm-warning">Cluster created. Host registration could not be confirmed. Check Hosts before retrying.</p>}
       {/* Auto-discovered nodes */}
       {discovered.length > 0 && (
         <Card>
@@ -179,7 +186,7 @@ export default function AddHost() {
       )}
 
       <Card>
-        <form onSubmit={handleSubmit} className="p-6 space-y-5">
+        <form onSubmit={handleSubmit} className="space-y-5">
           <p className="text-sm text-vmm-text-muted">
             Register a vmm-server instance as a managed host.
             {discovered.length > 0
@@ -232,10 +239,11 @@ export default function AddHost() {
               <label className="block text-sm font-medium text-vmm-text mb-1">Cluster</label>
               {clusters.length > 0 ? (
                 <select
-                  value={clusterId} onChange={e => setClusterId(e.target.value)}
+                  value={validCluster ? selectedCluster : ''} onChange={e => setClusterId(e.target.value)}
                   className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
                   required
                 >
+                  {!validCluster && <option value="">Select an available cluster</option>}
                   {clusters.map(c => (
                     <option key={c.id} value={c.id}>{c.name}</option>
                   ))}
@@ -252,7 +260,7 @@ export default function AddHost() {
                     <input
                       type="text" value={newClusterName} onChange={e => setNewClusterName(e.target.value)}
                       placeholder="Cluster name"
-                      className="flex-1 px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
+                      className="min-w-0 flex-1 px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
                     />
                     <button
                       type="button"
@@ -262,9 +270,9 @@ export default function AddHost() {
                         try {
                           const { data } = await api.post('/api/clusters', { name: newClusterName })
                           setClusterId(data.id)
-                          fetchClusters()
-                        } catch (err: any) {
-                          setError(err.response?.data?.error || 'Failed to create cluster')
+                          await fetchClusters()
+                        } catch (err) {
+                          setError(axios.isAxiosError(err) ? err.response?.data?.error || err.message : 'Failed to create cluster')
                         } finally {
                           setCreatingCluster(false)
                         }
@@ -287,7 +295,7 @@ export default function AddHost() {
                 Used once to verify access and register the host. Not stored.
               </p>
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-sm font-medium text-vmm-text mb-1">Username</label>
                   <input
@@ -310,7 +318,7 @@ export default function AddHost() {
 
           <div className="flex justify-end pt-2">
             <button
-              type="submit" disabled={loading || !clusterId}
+              type="submit" disabled={loading || !validCluster}
               className="flex items-center gap-2 px-6 py-2.5 bg-vmm-accent hover:bg-vmm-accent-hover text-white
                 rounded-lg text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer"
             >

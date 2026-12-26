@@ -1,12 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { Network, Globe, AlertCircle, CheckCircle, Activity } from 'lucide-react'
 import api from '../api/client'
 import type { NetworkStats } from '../api/types'
-import Card from '../components/Card'
-import SectionLabel from '../components/SectionLabel'
-import SpecRow from '../components/SpecRow'
-import { formatBytes } from '../utils/format'
 
 export default function Networks() {
   const [stats, setStats] = useState<NetworkStats | null>(null)

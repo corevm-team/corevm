@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Folder, File, HardDrive, Boxes, ArrowLeft } from 'lucide-react'
+import { Folder, File, ArrowLeft } from 'lucide-react'
 import api from '../api/client'
 import type { StoragePool, PoolFile, CoreSanVolume } from '../api/types'
 import Dialog from './Dialog'

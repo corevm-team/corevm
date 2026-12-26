@@ -8,7 +8,7 @@ interface Props {
 
 export default function Card({ children, className = '', padding = true }: Props) {
   return (
-    <div className={`bg-vmm-surface border border-vmm-border rounded-xl ${padding ? 'p-5' : ''} ${className}`}>
+    <div className={`bg-vmm-surface border border-vmm-border rounded-lg ${padding ? 'p-5' : ''} ${className}`}>
       {children}
     </div>
   )

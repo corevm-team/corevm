@@ -2,7 +2,8 @@ import type { VmState } from '../api/types'
 
 const styles: Record<VmState, string> = {
   running: 'bg-vmm-success/20 text-vmm-success border-vmm-success/30',
-  stopped: 'bg-vmm-danger/20 text-vmm-danger border-vmm-danger/30',
+  stopped: 'bg-vmm-bg-alt text-vmm-text-dim border-vmm-border-light',
+  starting: 'bg-vmm-accent/10 text-vmm-accent border-vmm-accent/30',
   paused: 'bg-vmm-warning/20 text-vmm-warning border-vmm-warning/30',
   stopping: 'bg-vmm-warning/20 text-vmm-warning border-vmm-warning/30',
 }
@@ -10,6 +11,7 @@ const styles: Record<VmState, string> = {
 const labels: Record<VmState, string> = {
   running: 'RUNNING',
   stopped: 'POWERED OFF',
+  starting: 'STARTING',
   paused: 'PAUSED',
   stopping: 'STOPPING',
 }
@@ -25,7 +27,7 @@ export default function StatusBadge({ state, size = 'md' }: Props) {
     : 'px-2.5 py-1 text-xs'
   return (
     <span className={`inline-flex items-center rounded font-bold border tracking-wider ${styles[state]} ${cls}`}>
-      {labels[state]}
+      {labels[state] || state}
     </span>
   )
 }

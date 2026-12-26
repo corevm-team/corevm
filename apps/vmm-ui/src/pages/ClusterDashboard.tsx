@@ -1,40 +1,36 @@
-import { useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { Server, Monitor, HardDrive, Shield, Activity, AlertTriangle, Circle, Workflow, Bell } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import { Server, Monitor, HardDrive, Activity, AlertTriangle, Circle } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
-import { useVmStore } from '../stores/vmStore'
 import { useUiStore } from '../stores/uiStore'
+import useAccess from '../hooks/useAccess'
 import MetricCard from '../components/MetricCard'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
 import { formatBytes, formatRam } from '../utils/format'
-import EventFeed from '../components/EventFeed'
 
 export default function ClusterDashboard() {
+  const { admin } = useAccess()
+  const [unavailable, setUnavailable] = useState(false)
   const navigate = useNavigate()
   const { dashboardRefreshSecs } = useUiStore()
   const {
     clusterStats, fetchClusterStats,
     hosts, fetchHosts,
-    clusters, fetchClusters,
     datastores, fetchDatastores,
     events, fetchEvents,
     alarms, fetchAlarms,
     drsRecommendations, fetchDrsRecommendations,
   } = useClusterStore()
-  const { vms, fetchVms } = useVmStore()
-
-  const refresh = () => {
-    fetchClusterStats(); fetchHosts(); fetchClusters()
-    fetchDatastores(); fetchVms(); fetchEvents()
-    fetchAlarms(); fetchDrsRecommendations()
-  }
 
   useEffect(() => {
+    const refresh = () => Promise.allSettled([
+      fetchClusterStats(), fetchHosts(), fetchDatastores(), fetchEvents(), fetchAlarms(), fetchDrsRecommendations(),
+    ]).then(results => setUnavailable(results.some(result => result.status === 'rejected')))
     refresh()
     const interval = setInterval(refresh, dashboardRefreshSecs * 1000)
     return () => clearInterval(interval)
-  }, [])
+  }, [dashboardRefreshSecs, fetchClusterStats, fetchHosts, fetchDatastores, fetchEvents, fetchAlarms, fetchDrsRecommendations])
 
   const s = clusterStats
   const totalRam = s?.total_ram_mb || 0
@@ -53,36 +49,45 @@ export default function ClusterDashboard() {
 
   return (
     <div className="space-y-5">
-      <div>
+      <div className="flex flex-wrap gap-3 justify-between items-center">
         <h1 className="text-2xl font-bold text-vmm-text">Cluster Overview</h1>
-        <p className="text-sm text-vmm-text-muted mt-1">{clusters.length} clusters &bull; {totalHosts} hosts &bull; {totalVms} VMs</p>
+        {admin && <Link className="text-sm text-vmm-accent" to="/cluster/setup">Guided setup →</Link>}
       </div>
+      {unavailable && <p role="alert" className="text-vmm-warning">Some cluster data is unavailable. Displayed values may be out of date. Retrying…</p>}
+      {!s && !unavailable && <p role="status">Loading cluster inventory…</p>}
+      {s && !s.total_hosts && <Card>
+        <h2 className="font-semibold">No hosts registered</h2>
+        <p className="text-sm text-vmm-text-dim mt-1">Virtual machines need an online host in a cluster.</p>
+        {admin ? <div className="flex flex-wrap gap-4 mt-4 text-sm text-vmm-accent">
+          <Link to="/cluster/setup">Set up a cluster</Link><Link to="/cluster/hosts/add">Add a host directly</Link>
+        </div> : <p className="text-sm mt-2">Ask an administrator to connect a host.</p>}
+      </Card>}
 
       {/* Top metrics */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      {s && <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <MetricCard label="Hosts" value={`${onlineHosts}/${totalHosts} Online`}
           subtitle={`${s?.maintenance_hosts || 0} maintenance, ${s?.offline_hosts || 0} offline`}
-          icon={<Server size={18} />} percent={totalHosts > 0 ? Math.round((onlineHosts / totalHosts) * 100) : 100}
+          icon={<Server size={18} />} progress={totalHosts > 0 ? Math.round((onlineHosts / totalHosts) * 100) : 0}
           color={onlineHosts === totalHosts ? 'accent' : 'warning'} />
         <MetricCard label="Virtual Machines" value={`${runningVms} Running`}
           subtitle={`${totalVms} total, ${s?.stopped_vms || 0} stopped`}
-          icon={<Monitor size={18} />} percent={totalVms > 0 ? Math.round((runningVms / totalVms) * 100) : 100}
+          icon={<Monitor size={18} />} progress={totalVms > 0 ? Math.round((runningVms / totalVms) * 100) : 0}
           color="accent" />
-        <MetricCard label="Memory" value={`${ramPct}% Used`}
+        <MetricCard label="Memory" value={totalRam ? `${ramPct}% Used` : '—'}
           subtitle={`${formatRam(usedRam)} / ${formatRam(totalRam)}`}
-          icon={<Activity size={18} />} percent={ramPct}
+          icon={<Activity size={18} />} progress={ramPct}
           color={ramPct > 90 ? 'danger' : ramPct > 70 ? 'warning' : 'accent'} />
-        <MetricCard label="Storage" value={`${diskPct}% Used`}
+        <MetricCard label="Storage" value={totalDisk ? `${diskPct}% Used` : '—'}
           subtitle={`${formatBytes(usedDisk)} / ${formatBytes(totalDisk)}`}
-          icon={<HardDrive size={18} />} percent={diskPct}
+          icon={<HardDrive size={18} />} progress={diskPct}
           color={diskPct > 90 ? 'danger' : diskPct > 70 ? 'warning' : 'accent'} />
-      </div>
+      </div>}
 
       {/* Warnings / Alerts */}
       {(triggeredAlarms.length > 0 || pendingDrs > 0) && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {triggeredAlarms.length > 0 && (
-            <Card>
+            <Card padding={false}>
               <div onClick={() => navigate('/operations/alarms')} className="p-4 cursor-pointer hover:bg-vmm-surface-hover rounded-lg">
                 <div className="flex items-center gap-2 text-vmm-danger mb-2">
                   <AlertTriangle size={16} />
@@ -95,7 +100,7 @@ export default function ClusterDashboard() {
             </Card>
           )}
           {pendingDrs > 0 && (
-            <Card>
+            <Card padding={false}>
               <div onClick={() => navigate('/cluster/drs')} className="p-4 cursor-pointer hover:bg-vmm-surface-hover rounded-lg">
                 <div className="flex items-center gap-2 text-vmm-accent mb-2">
                   <Activity size={16} />
@@ -108,17 +113,18 @@ export default function ClusterDashboard() {
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-5">
+      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)] gap-5">
         {/* Hosts overview */}
         <div>
-          <SectionLabel>Hosts</SectionLabel>
+          <SectionLabel className="mb-2"><Link className="hover:text-vmm-accent" to="/cluster/hosts">Hosts →</Link></SectionLabel>
           <div className="space-y-2 mt-2">
+            {!hosts.length && <p className="text-sm text-vmm-text-muted">No hosts to display.</p>}
             {hosts.map(host => {
               const hostRamPct = host.total_ram_mb > 0
                 ? Math.round(((host.total_ram_mb - host.free_ram_mb) / host.total_ram_mb) * 100) : 0
               return (
-                <Card key={host.id}>
-                  <div onClick={() => navigate(`/cluster/hosts/${host.id}`)}
+                <Card key={host.id} padding={false}>
+                  <Link to={`/cluster/hosts/${host.id}`}
                     className="p-3 flex items-center gap-3 cursor-pointer hover:bg-vmm-surface-hover rounded-lg">
                     <Circle size={6} className={
                       host.status === 'online' ? 'fill-vmm-success text-vmm-success' :
@@ -127,16 +133,16 @@ export default function ClusterDashboard() {
                     } />
                     <div className="flex-1 min-w-0">
                       <div className="text-sm font-medium text-vmm-text">{host.hostname}</div>
-                      <div className="text-[10px] text-vmm-text-muted">{host.vm_count} VMs &bull; CPU {host.cpu_usage_pct.toFixed(0)}%</div>
+                      <div className="text-xs text-vmm-text-muted">{host.vm_count} VMs &bull; CPU {host.cpu_usage_pct.toFixed(0)}%</div>
                     </div>
                     <div className="w-24">
-                      <div className="text-[10px] text-vmm-text-muted text-right mb-0.5">RAM {hostRamPct}%</div>
+                      <div className="text-xs text-vmm-text-muted text-right mb-0.5">RAM {hostRamPct}%</div>
                       <div className="w-full bg-vmm-bg rounded-full h-1.5">
                         <div className={`h-1.5 rounded-full ${hostRamPct > 90 ? 'bg-vmm-danger' : 'bg-vmm-accent'}`}
                           style={{ width: `${hostRamPct}%` }} />
                       </div>
                     </div>
-                  </div>
+                  </Link>
                 </Card>
               )
             })}
@@ -145,7 +151,7 @@ export default function ClusterDashboard() {
 
         {/* Recent events */}
         <div>
-          <SectionLabel>Recent Events</SectionLabel>
+          <SectionLabel className="mb-2"><Link className="hover:text-vmm-accent" to="/operations/events">Recent Events →</Link></SectionLabel>
           <Card>
             <div className="divide-y divide-vmm-border">
               {recentEvents.length === 0 ? (
@@ -160,7 +166,7 @@ export default function ClusterDashboard() {
                     }`} />
                     <div className="min-w-0">
                       <div className="text-xs text-vmm-text leading-relaxed">{event.message}</div>
-                      <div className="text-[10px] text-vmm-text-muted mt-0.5">
+                      <div className="text-xs text-vmm-text-muted mt-0.5">
                         {new Date(event.created_at).toLocaleTimeString()}
                       </div>
                     </div>
@@ -171,22 +177,23 @@ export default function ClusterDashboard() {
           </Card>
 
           <div className="mt-4">
-            <SectionLabel>Datastores</SectionLabel>
+            <SectionLabel className="mb-2"><Link className="hover:text-vmm-accent" to="/cluster/datastores">Datastores →</Link></SectionLabel>
             <div className="space-y-2 mt-2">
+              {!datastores.length && <p className="text-sm text-vmm-text-muted">No datastores to display.</p>}
               {datastores.map(ds => {
                 const dsPct = ds.total_bytes > 0 ? Math.round(((ds.total_bytes - ds.free_bytes) / ds.total_bytes) * 100) : 0
                 return (
-                  <Card key={ds.id}>
+                  <Card key={ds.id} padding={false}>
                     <div className="p-3">
                       <div className="flex items-center justify-between mb-1">
-                        <span className="text-xs font-medium text-vmm-text">{ds.name}</span>
-                        <span className="text-[10px] text-vmm-text-muted">{ds.store_type}</span>
+                        <Link to={`/cluster/datastores?id=${encodeURIComponent(ds.id)}`} className="text-sm font-medium hover:text-vmm-accent">{ds.name}</Link>
+                        <span className="text-xs text-vmm-text-muted">{ds.store_type}</span>
                       </div>
                       <div className="w-full bg-vmm-bg rounded-full h-1.5">
                         <div className={`h-1.5 rounded-full ${dsPct > 90 ? 'bg-vmm-danger' : 'bg-vmm-accent'}`}
                           style={{ width: `${dsPct}%` }} />
                       </div>
-                      <div className="text-[10px] text-vmm-text-muted mt-1">
+                      <div className="text-xs text-vmm-text-muted mt-1">
                         {formatBytes(ds.total_bytes - ds.free_bytes)} / {formatBytes(ds.total_bytes)}
                       </div>
                     </div>
@@ -198,8 +205,6 @@ export default function ClusterDashboard() {
         </div>
       </div>
 
-      {/* Recent cluster events */}
-      <EventFeed limit={20} title="Recent Cluster Events" />
     </div>
   )
 }

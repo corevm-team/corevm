@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
-import { Network, ArrowLeft, Wifi, Globe, Server, HardDrive, Plus, Trash2, Disc, Save } from 'lucide-react'
+import { Network, ArrowLeft, Wifi, Globe, Server, Plus, Trash2, Disc } from 'lucide-react'
 import api from '../api/client'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'

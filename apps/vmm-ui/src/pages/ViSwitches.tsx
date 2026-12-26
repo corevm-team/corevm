@@ -13,12 +13,6 @@ const policyLabels: Record<string, string> = {
   rulebased: 'Rule-Based',
 }
 
-const policyDescriptions: Record<string, string> = {
-  roundrobin: 'Load balance across all uplinks',
-  failover: 'Active / standby uplinks',
-  rulebased: 'Route by IP / subnet (coming soon)',
-}
-
 export default function ViSwitches() {
   const navigate = useNavigate()
   const { clusters, fetchClusters } = useClusterStore()

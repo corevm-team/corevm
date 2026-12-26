@@ -1,67 +1,37 @@
-import { useNavigate } from 'react-router-dom'
-import { Search, MonitorPlay, Plus, Bell, Settings, HelpCircle, Menu } from 'lucide-react'
+import useAccess from '../hooks/useAccess'
+import { Link, useNavigate } from 'react-router-dom'
+import { Boxes, MonitorPlay, Plus, Bell, LogOut, Menu } from 'lucide-react'
 import Button from './Button'
 import { useAuthStore } from '../stores/authStore'
 import { useUiStore } from '../stores/uiStore'
+import { useClusterStore } from '../stores/clusterStore'
 
-interface Props {
-  onMenuToggle?: () => void
-}
-
-export default function Header({ onMenuToggle }: Props) {
+export default function Header({ onMenuToggle, opener }: { onMenuToggle: () => void; opener?: React.Ref<HTMLButtonElement> }) {
+  const { operator } = useAccess()
   const navigate = useNavigate()
   const { user, logout } = useAuthStore()
-  const { brandName } = useUiStore()
+  const { brandName, brandSubtitle } = useUiStore()
+  const { backendMode, clusterName } = useClusterStore()
+  const cluster = backendMode === 'cluster'
 
   return (
-    <header className="h-14 bg-vmm-sidebar border-b border-vmm-border flex items-center justify-between px-3 sm:px-5 gap-2 sm:gap-4">
-      {/* Mobile menu + Logo */}
-      <div className="flex items-center gap-2">
-        <button onClick={onMenuToggle} className="lg:hidden p-1.5 text-vmm-text-muted hover:text-vmm-text cursor-pointer">
-          <Menu size={20} />
-        </button>
-        <div className="text-lg font-bold text-vmm-text tracking-tight hidden sm:block">
-          {brandName}
-        </div>
-      </div>
-
-      {/* Search — hidden on very small screens */}
-      <div className="flex-1 max-w-md hidden md:block">
-        <div className="relative">
-          <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-vmm-text-muted" />
-          <input
-            type="text"
-            placeholder="Search cluster resources..."
-            className="w-full bg-vmm-surface border border-vmm-border rounded-lg pl-9 pr-4 py-2
-              text-sm text-vmm-text placeholder-vmm-text-muted
-              focus:outline-none focus:border-vmm-accent/50"
-          />
-        </div>
-      </div>
-
-      {/* Actions */}
-      <div className="flex items-center gap-1 sm:gap-2">
-        <Button variant="outline" size="sm" icon={<MonitorPlay size={14} />} className="hidden md:inline-flex" onClick={() => navigate('/terminal')}>Terminal</Button>
-        <Button variant="primary" size="sm" icon={<Plus size={14} />} onClick={() => navigate('/vms/create')}>
-          <span className="hidden sm:inline">Create VM</span>
-          <span className="sm:hidden">New</span>
+    <header className="h-14 shrink-0 bg-vmm-sidebar border-b border-vmm-border flex items-center px-2 sm:px-5 gap-1 sm:gap-4">
+      <button ref={opener} aria-haspopup="dialog" aria-label="Open navigation" onClick={onMenuToggle} className="lg:hidden p-2"><Menu size={20} /></button>
+      <Link to="/" className="flex items-center gap-2 min-w-0" title={brandSubtitle}>
+        <Boxes className="text-vmm-accent shrink-0" size={25} />
+        <span className="text-lg font-semibold tracking-tight truncate">{brandName}</span>
+      </Link>
+      <span className="hidden md:block text-sm border-l border-vmm-border-light pl-4 text-vmm-text-dim truncate">
+        {cluster ? clusterName || 'Cluster' : 'Standalone'}
+      </span>
+      <div className="ml-auto flex items-center gap-1 sm:gap-3 shrink-0">
+        <Button variant="ghost" size="sm" title="Terminal" icon={<MonitorPlay size={16} />} onClick={() => navigate('/terminal')}>
+          <span className="hidden sm:inline">Terminal</span>
         </Button>
-
-        <div className="w-px h-6 bg-vmm-border mx-1 sm:mx-2 hidden sm:block" />
-
-        <Button variant="ghost" size="icon" className="hidden sm:inline-flex"><Bell size={16} /></Button>
-        <Button variant="ghost" size="icon" className="hidden md:inline-flex"><Settings size={16} /></Button>
-        <Button variant="ghost" size="icon" className="hidden md:inline-flex"><HelpCircle size={16} /></Button>
-
-        {/* Avatar */}
-        <button
-          onClick={logout}
-          title={`${user?.username} — Click to logout`}
-          className="w-8 h-8 rounded-full bg-vmm-accent/30 flex items-center justify-center
-            text-xs font-bold text-vmm-accent hover:bg-vmm-accent/50 transition-colors ml-1 cursor-pointer flex-shrink-0"
-        >
-          {user?.username?.charAt(0).toUpperCase() || '?'}
-        </button>
+        {operator && <Button size="sm" icon={<Plus size={15} />} onClick={() => navigate('/vms/create')}>Create VM</Button>}
+        {cluster && <Link title="Notifications" to="/operations/notifications" className="hidden sm:flex p-2"><Bell size={16} /></Link>}
+        <span className="hidden sm:block text-sm border-l pl-4 border-vmm-border-light">{user?.username}</span>
+        <button onClick={logout} title="Sign out" className="p-2 cursor-pointer text-vmm-text-muted hover:text-vmm-text"><LogOut size={16} /></button>
       </div>
     </header>
   )

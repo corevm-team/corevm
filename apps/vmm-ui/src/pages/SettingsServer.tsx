@@ -1,6 +1,6 @@
 /** Server/Cluster Settings — server info, SMTP, LDAP/AD. */
 import { useEffect, useState } from 'react'
-import { Server, Clock, Shield, Activity, Mail, Save, Key, FolderTree, CheckCircle, XCircle, Send, Trash2, Plus, ToggleLeft, ToggleRight } from 'lucide-react'
+import { Server, Clock, Shield, Activity, Mail, Save, Key, FolderTree, Send, Trash2, Plus, ToggleLeft, ToggleRight } from 'lucide-react'
 import api from '../api/client'
 import { useClusterStore } from '../stores/clusterStore'
 import type { ServerSettings, SecuritySettings } from '../api/types'

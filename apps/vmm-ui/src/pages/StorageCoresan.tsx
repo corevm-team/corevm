@@ -66,7 +66,6 @@ export default function StorageCoresan() {
   const [healthLoading, setHealthLoading] = useState(false)
 
   // Remove host from volume
-  const [removeHostNode, setRemoveHostNode] = useState<string>('')
 
   // SMART detail dialog
   const [smartDisk, setSmartDisk] = useState<DiscoveredDisk | null>(null)

@@ -3,7 +3,7 @@
  * Use on Host detail pages, VM detail, Cluster overview, CoreSAN pages, etc.
  */
 import { useEffect, useState } from 'react'
-import { AlertTriangle, Info, AlertCircle, XOctagon } from 'lucide-react'
+import { AlertTriangle, Info, XOctagon } from 'lucide-react'
 import api from '../api/client'
 import Card from './Card'
 

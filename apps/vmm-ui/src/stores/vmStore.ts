@@ -1,9 +1,9 @@
 import { create } from 'zustand'
 import api from '../api/client'
-import type { VmSummary, VmDetail } from '../api/types'
+import type { ClusterVmSummary } from '../api/types'
 
 interface VmState {
-  vms: VmSummary[]
+  vms: ClusterVmSummary[]
   loading: boolean
   fetchVms: () => Promise<void>
   startVm: (id: string) => Promise<void>
@@ -19,7 +19,7 @@ export const useVmStore = create<VmState>((set, get) => ({
   fetchVms: async () => {
     set({ loading: true })
     try {
-      const { data } = await api.get<VmSummary[]>('/api/vms')
+      const { data } = await api.get<ClusterVmSummary[]>('/api/vms')
       set({ vms: data })
     } finally {
       set({ loading: false })

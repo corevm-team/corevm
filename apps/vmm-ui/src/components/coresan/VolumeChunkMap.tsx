@@ -1,7 +1,7 @@
 import { useEffect, useState, useMemo, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { ArrowLeft, RefreshCw, Pause, Play } from 'lucide-react'
-import type { ChunkMapResponse, ChunkMapEntry } from '../../api/types'
+import type { ChunkMapResponse } from '../../api/types'
 import { useClusterStore } from '../../stores/clusterStore'
 import Button from '../Button'
 import Card from '../Card'

@@ -1,8 +1,7 @@
 import { useEffect, useState, useRef } from 'react'
 import { RefreshCw, FileText, AlertCircle, Server } from 'lucide-react'
 import api from '../api/client'
-import Card from '../components/Card'
-import type { AllHostLogsResponse, HostLogsResponse, ServiceLogEntry } from '../api/types'
+import type { AllHostLogsResponse, ServiceLogEntry } from '../api/types'
 
 const SERVICE_LABELS: Record<string, string> = {
   'vmm-server': 'VMM Server',

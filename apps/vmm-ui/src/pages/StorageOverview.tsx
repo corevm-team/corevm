@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { HardDrive, Plus, Settings, CheckCircle, AlertTriangle, Trash2, Link, Workflow, Boxes, ArrowRight } from 'lucide-react'
+import useAccess from '../hooks/useAccess'
+import { useEffect, useState, useCallback, useRef } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import { HardDrive, Plus, AlertTriangle, Trash2, Pencil, Workflow, Boxes, ArrowRight } from 'lucide-react'
 import api from '../api/client'
 import type { StoragePool, StorageStats, DiskImage, Iso, Cluster, CoreSanStatus } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
@@ -8,17 +9,18 @@ import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
 import SpecRow from '../components/SpecRow'
 import Button from '../components/Button'
-import Select from '../components/Select'
-import StoragePoolRow from '../components/StoragePoolRow'
+import InventoryTable, { StateLabel } from '../components/InventoryTable'
 import AddPoolDialog from '../components/AddPoolDialog'
 import ConfirmDialog from '../components/ConfirmDialog'
-import ContextMenu from '../components/ContextMenu'
+import axios from 'axios'
 import { formatBytes } from '../utils/format'
 
 export default function Storage() {
+  const { admin, operator } = useAccess()
   const navigate = useNavigate()
   const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
+  const managePools = isCluster ? operator : admin
   const [pools, setPools] = useState<StoragePool[]>([])
   const [stats, setStats] = useState<StorageStats | null>(null)
   const [images, setImages] = useState<DiskImage[]>([])
@@ -26,11 +28,11 @@ export default function Storage() {
   const [addPoolOpen, setAddPoolOpen] = useState(false)
   const [deletePool, setDeletePool] = useState<StoragePool | null>(null)
   const [deleteImage, setDeleteImage] = useState<DiskImage | null>(null)
-  const [orphanedOpen, setOrphanedOpen] = useState(false)
-  const [filter, setFilter] = useState<'all' | 'orphaned'>('all')
+  const [poolError, setPoolError] = useState(false)
   const [sanStatus, setSanStatus] = useState<CoreSanStatus | null>(null)
 
   // Cluster-mode: cluster selector
+  const poolRequest = useRef(0)
   const [clusters, setClusters] = useState<Cluster[]>([])
   const [selectedClusterId, setSelectedClusterId] = useState('')
 
@@ -38,16 +40,22 @@ export default function Storage() {
     if (isCluster) {
       api.get<Cluster[]>('/api/clusters').then(({ data }) => {
         setClusters(data)
-        if (data.length > 0 && !selectedClusterId) setSelectedClusterId(data[0].id)
-      })
+        setSelectedClusterId(current => current || data[0]?.id || '')
+      }).catch(() => setPoolError(true))
     }
   }, [isCluster])
 
-  const refresh = () => {
+  const refresh = useCallback(() => {
+    const request = ++poolRequest.current
     const clusterParam = isCluster && selectedClusterId ? `?cluster_id=${encodeURIComponent(selectedClusterId)}` : ''
     api.get<StoragePool[]>(`/api/storage/pools${clusterParam}`)
-      .then(({ data }) => { setPools(data) })
-      .catch(() => setPools([]))
+      .then(({ data }) => {
+        if (request === poolRequest.current) {
+          setPools(data)
+          setPoolError(false)
+        }
+      })
+      .catch(() => { if (request === poolRequest.current) setPoolError(true) })
     api.get<StorageStats>('/api/storage/stats').then(({ data }) => setStats(data)).catch(() => {})
     api.get<DiskImage[]>('/api/storage/images').then(({ data }) => setImages(data)).catch(() => {})
     api.get<Iso[]>('/api/storage/isos').then(({ data }) => setIsos(data)).catch(() => {})
@@ -56,50 +64,29 @@ export default function Storage() {
     const sanHeaders: HeadersInit = isCluster ? { Authorization: `Bearer ${localStorage.getItem('vmm_token') || ''}` } : {}
     fetch(sanUrl, { headers: sanHeaders })
       .then(r => r.json())
-      .then(d => {
-        // Cluster mode returns array of statuses — pick first or merge
-        if (Array.isArray(d) && d.length > 0) {
-          const merged = d[0]
-          // Aggregate peer count and volumes from all hosts
-          if (d.length > 1) {
-            merged.peer_count = Math.max(...d.map((s: any) => s.peer_count || 0))
-            merged.claimed_disks = d.reduce((sum: number, s: any) => sum + (s.claimed_disks || 0), 0)
-          }
-          setSanStatus(merged)
-        } else if (d && d.running !== undefined) {
-          setSanStatus(d)
-        } else {
-          setSanStatus(null)
-        }
+      .then((data: CoreSanStatus | CoreSanStatus[]) => {
+        // A node reports its own view. Combining peer counts would misstate quorum.
+        const node = Array.isArray(data) ? data.find(status => status.running) : data
+        setSanStatus(node?.running && Array.isArray(node.volumes) ? node : null)
       })
       .catch(() => setSanStatus(null))
-  }
-  // Refresh when cluster selection changes, or on mount in standalone mode
-  useEffect(() => {
-    // In cluster mode, wait until a cluster is selected before loading
-    if (isCluster && !selectedClusterId && clusters.length === 0) return
-    refresh()
   }, [selectedClusterId, isCluster])
 
+  useEffect(() => { refresh() }, [refresh])
+
   // CoreSAN capacity from volume summaries
-  const sanTotalBytes = sanStatus?.volumes?.reduce((s: number, v: any) => s + (v.total_bytes || 0), 0) || 0
-  const sanFreeBytes = sanStatus?.volumes?.reduce((s: number, v: any) => s + (v.free_bytes || 0), 0) || 0
+  const sanTotalBytes = sanStatus?.volumes?.reduce((s, v) => s + (v.total_bytes || 0), 0) || 0
+  const sanFreeBytes = sanStatus?.volumes?.reduce((s, v) => s + (v.free_bytes || 0), 0) || 0
   const sanUsedBytes = sanTotalBytes - sanFreeBytes
-  const sanDedupSavedBytes = sanStatus?.volumes?.reduce((s: number, v: any) =>
+  const sanDedupSavedBytes = sanStatus?.volumes?.reduce((s, v) =>
     s + (v.dedup_stats?.saved_bytes || 0), 0) || 0
 
-  // Aggregate: local pools + CoreSAN
-  const poolUsedBytes = stats?.used_bytes || 0
-  const poolTotalBytes = stats?.total_bytes || 0
-  const poolFreeBytes = stats?.free_bytes || 0
-  const usedBytes = poolUsedBytes + sanUsedBytes
-  const totalBytes = (poolTotalBytes + sanTotalBytes) || 1
-  const freeBytes = poolFreeBytes + sanFreeBytes
+  // Keep CoreSAN separate. Its volumes can already back a datastore.
+  const usedBytes = stats?.used_bytes || 0
+  const totalBytes = stats?.total_bytes || 0
+  const freeBytes = stats?.free_bytes || 0
   const vmDiskBytes = stats?.vm_disk_bytes || 0
-  const usagePercent = Math.round((usedBytes / totalBytes) * 100)
   const orphanedCount = stats?.orphaned_images || 0
-
-  const filteredImages = filter === 'orphaned' ? images.filter((i) => !i.vm_id) : images
 
   const handleDeletePool = async () => {
     if (!deletePool) return
@@ -107,8 +94,8 @@ export default function Storage() {
       await api.delete(`/api/storage/pools/${deletePool.id}`)
       setDeletePool(null)
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to delete pool')
+    } catch (err) {
+      alert(axios.isAxiosError(err) ? err.response?.data?.error || err.message : 'Failed to delete pool')
     }
   }
 
@@ -118,49 +105,49 @@ export default function Storage() {
       await api.delete(`/api/storage/images/${deleteImage.id}`)
       setDeleteImage(null)
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to delete image')
+    } catch (err) {
+      alert(axios.isAxiosError(err) ? err.response?.data?.error || err.message : 'Failed to delete image')
     }
   }
 
   return (
     <div className="space-y-6">
       {/* ── Header ────────────────────────────────────────────────── */}
-      <div className="flex items-start justify-between">
+      <div className="flex flex-wrap gap-3 items-center justify-between">
         <div>
-          <h1 className="text-2xl font-bold text-vmm-text">Storage Management</h1>
+          <h1 className="text-2xl font-bold text-vmm-text">Storage</h1>
           <p className="text-sm text-vmm-text-muted mt-1">
             {isCluster ? 'Cluster-wide datastores and disk images' : 'Manage storage pools, disk images and ISO files'}
           </p>
         </div>
-        <div className="flex items-center gap-3">
-          {isCluster && (
+        {managePools && <div className="flex flex-wrap items-center gap-3">
+          {isCluster && admin && (
             <Button variant="outline" icon={<HardDrive size={14} />} onClick={() => navigate('/storage/wizard')}>
               Create Cluster Storage
             </Button>
           )}
-          <Button variant="primary" icon={<Plus size={14} />} onClick={() => setAddPoolOpen(true)}>
+          <Button disabled={isCluster && !selectedClusterId} variant="primary" icon={<Plus size={14} />} onClick={() => setAddPoolOpen(true)}>
             {isCluster ? 'Add Datastore' : 'Add Storage Pool'}
           </Button>
-        </div>
+        </div>}
       </div>
 
       {/* Cluster selector — only in cluster mode */}
       {isCluster && clusters.length > 0 && (
-        <div className="flex items-center gap-3 bg-vmm-surface border border-vmm-border rounded-xl px-4 py-3">
+        <div className="flex flex-wrap items-center gap-3 bg-vmm-surface border border-vmm-border rounded-xl px-4 py-3">
           <Workflow size={16} className="text-vmm-accent flex-shrink-0" />
           <span className="text-sm text-vmm-text-muted flex-shrink-0">Cluster:</span>
           <select
             value={selectedClusterId}
-            onChange={(e) => setSelectedClusterId(e.target.value)}
-            className="bg-vmm-bg border border-vmm-border rounded-lg px-3 py-1.5 text-sm text-vmm-text flex-1 max-w-xs"
+            onChange={(e) => { setPools([]); setSelectedClusterId(e.target.value) }}
+            className="bg-vmm-bg border border-vmm-border rounded-lg px-3 py-1.5 text-sm text-vmm-text min-w-0 flex-1 max-w-xs"
           >
             {clusters.map(c => (
               <option key={c.id} value={c.id}>{c.name} ({c.host_count} hosts)</option>
             ))}
           </select>
           <span className="text-xs text-vmm-text-muted">
-            Showing only datastores accessible by all hosts in this cluster
+            Filters the pool list. Capacity and images cover all clusters.
           </span>
         </div>
       )}
@@ -168,90 +155,47 @@ export default function Storage() {
       {/* ── Aggregate Capacity + Health ────────────────────────────── */}
       <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-5">
         <Card>
-          <SectionLabel className="mb-4">Aggregate Capacity</SectionLabel>
-          <div className="flex items-baseline gap-2 mb-4">
-            <span className="text-4xl font-bold text-vmm-text">{formatBytes(usedBytes)}</span>
-            <span className="text-lg text-vmm-text-muted">Used</span>
-            <span className="text-lg text-vmm-text-muted mx-1">/</span>
-            <span className="text-lg text-vmm-text-muted">{formatBytes(totalBytes)} Total</span>
-          </div>
-          <div className="w-full h-4 bg-vmm-border rounded-full overflow-hidden flex mb-3">
-            <div className="bg-vmm-accent-dim h-full" style={{ width: `${Math.round((vmDiskBytes / totalBytes) * 100)}%` }} />
-            <div className="bg-vmm-accent h-full" style={{ width: `${Math.max(0, Math.round((poolUsedBytes / totalBytes) * 100) - Math.round((vmDiskBytes / totalBytes) * 100))}%` }} />
-            {sanUsedBytes > 0 && (
-              <div className="h-full" style={{ width: `${Math.round((sanUsedBytes / totalBytes) * 100)}%`, background: '#8b5cf6' }} />
-            )}
-            {sanDedupSavedBytes > 0 && (
-              <div className="h-full" style={{ width: `${Math.round((sanDedupSavedBytes / totalBytes) * 100)}%`, background: '#a855f7', opacity: 0.3 }} />
-            )}
-          </div>
-          <div className="flex items-center gap-5 text-xs text-vmm-text-muted flex-wrap">
-            <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-vmm-accent-dim" /> VM Disks ({formatBytes(vmDiskBytes)})
-            </span>
-            {poolUsedBytes > 0 && (
-              <span className="flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-vmm-accent" /> Local Pools ({formatBytes(poolUsedBytes)})
-              </span>
-            )}
-            {sanUsedBytes > 0 && (
-              <span className="flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full" style={{ background: '#8b5cf6' }} /> CoreSAN ({formatBytes(sanUsedBytes)})
-              </span>
-            )}
-            {sanDedupSavedBytes > 0 && (
-              <span className="flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full" style={{ background: '#a855f7', opacity: 0.3 }} /> Dedup Saved ({formatBytes(sanDedupSavedBytes)})
-              </span>
-            )}
-            <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-vmm-border" /> Available ({formatBytes(freeBytes)})
-            </span>
-          </div>
+          <SectionLabel className="mb-3">{isCluster ? 'Datastore capacity · all clusters' : 'Pool capacity'}</SectionLabel>
+          {stats && totalBytes > 0 ? <>
+            <div className="flex flex-wrap items-baseline gap-2">
+              <strong className="text-2xl">{formatBytes(usedBytes)}</strong>
+              <span className="text-sm text-vmm-text-dim">used of {formatBytes(totalBytes)}</span>
+            </div>
+            <progress className="block h-4 w-full my-3 accent-vmm-accent" value={usedBytes} max={totalBytes} />
+            <div className="text-xs text-vmm-text-dim">
+              {formatBytes(freeBytes)} available
+              {!isCluster && ` · ${formatBytes(vmDiskBytes)} in VM disks`}
+            </div>
+          </> : <p className="text-sm text-vmm-text-muted">Capacity unavailable</p>}
+          {sanDedupSavedBytes > 0 && <p className="mt-2 text-xs">CoreSAN deduplication saved {formatBytes(sanDedupSavedBytes)}</p>}
         </Card>
 
         <Card>
-          <SectionLabel className="mb-4">Health Status</SectionLabel>
-          <SpecRow icon={<CheckCircle size={16} className="text-vmm-success" />}
-            label="Storage Pools" value={`${stats?.online_pools || 0} / ${stats?.total_pools || 0}`} />
-          <SpecRow icon={<CheckCircle size={16} className="text-vmm-success" />}
-            label="Disk Images" value={`${stats?.total_images || 0} Active`} />
+          <SectionLabel className="mb-4">Inventory</SectionLabel>
+          <SpecRow icon={<HardDrive size={16} className="text-vmm-text-muted" />}
+            label="Pools online" value={stats ? `${stats.online_pools} / ${stats.total_pools}` : '—'} />
+          <SpecRow icon={<HardDrive size={16} className="text-vmm-text-muted" />}
+            label="Disk Images" value={stats ? String(stats.total_images) : '—'} />
           {sanStatus?.running && (
             <>
-              <SpecRow
-                icon={<Boxes size={16} className={
-                  sanStatus.quorum_status === 'active' || sanStatus.quorum_status === 'solo' ? 'text-vmm-success' :
-                  sanStatus.quorum_status === 'degraded' ? 'text-vmm-warning' : 'text-vmm-danger'
-                } />}
-                label="CoreSAN"
-                value={`${sanStatus.quorum_status} — ${sanStatus.volumes?.length || 0} vol${(sanStatus.volumes?.length || 0) !== 1 ? 's' : ''}, ${(sanStatus.peer_count || 0) + 1} nodes`}
-              />
               {sanTotalBytes > 0 && (
                 <SpecRow
                   icon={<HardDrive size={16} className="text-vmm-accent" />}
-                  label="SAN Capacity"
+                  label={`CoreSAN · ${sanStatus.hostname || sanStatus.node_id}`}
                   value={`${formatBytes(sanUsedBytes)} / ${formatBytes(sanTotalBytes)} (${Math.round(sanUsedBytes / sanTotalBytes * 100)}%)`}
                 />
               )}
             </>
           )}
-          <div
-            className={`mt-1 cursor-pointer ${orphanedCount > 0 ? 'hover:bg-vmm-surface-hover/30' : ''} rounded-lg transition-colors`}
-            onClick={() => { if (orphanedCount > 0) setFilter(filter === 'orphaned' ? 'all' : 'orphaned') }}
-          >
-            <SpecRow
-              icon={<AlertTriangle size={16} className={orphanedCount > 0 ? 'text-vmm-warning' : 'text-vmm-success'} />}
-              label="Orphaned Images"
-              value={orphanedCount > 0 ? `${orphanedCount} Detected — Click to view` : 'None'}
-            />
-          </div>
+          <SpecRow icon={<AlertTriangle size={16} className={orphanedCount ? 'text-vmm-warning' : 'text-vmm-text-muted'} />}
+            label="Orphaned images" value={stats ? String(orphanedCount) : '—'} />
         </Card>
       </div>
 
       {/* ── CoreSAN Status ────────────────────────────────────────── */}
       {sanStatus && sanStatus.running && (
         <Card>
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex flex-wrap gap-2 items-center justify-between mb-3">
             <div className="flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-lg bg-vmm-accent/10 flex items-center justify-center">
                 <Boxes size={16} className="text-vmm-accent" />
@@ -312,128 +256,57 @@ export default function Storage() {
         </Card>
       )}
 
-      {/* ── Storage Pools ─────────────────────────────────────────── */}
       <div>
-        <h2 className="text-lg font-bold text-vmm-text mb-3">Storage Pools</h2>
-        {pools.length === 0 ? (
-          <Card>
-            <div className="text-vmm-text-muted text-sm py-8 text-center">
-              No storage pools configured. Click "Add Storage Pool" to get started.
-            </div>
-          </Card>
-        ) : (
-          <div className="space-y-3">
-            {pools.map((pool) => (
-              <StoragePoolRow
-                key={pool.id}
-                pool={pool}
-                onEdit={() => {
-                  const name = prompt('Pool name:', pool.name)
-                  if (name === null) return
-                  api.put(`/api/storage/pools/${pool.id}`, { name })
-                    .then(refresh)
+        <h2 className="text-lg font-semibold mb-3">Storage Pools</h2>
+        {poolError ? <p role="alert">Cannot load storage pools. <button className="text-vmm-accent" onClick={refresh}>Retry</button></p>
+          : <InventoryTable label="storage pools" items={pools}
+            search={pool => [pool.name, pool.shared ? 'shared' : 'local', pool.pool_type, pool.mount_source, pool.path].join(' ')}
+            columns={[
+              ['Pool', pool => pool.name],
+              ['Access', pool => pool.shared ? 'Shared' : 'Local'],
+              ['Type', pool => pool.pool_type.toUpperCase()],
+              ['Path', pool => pool.mount_source || pool.path],
+              ['Capacity used', pool => pool.total_bytes > 0 ? <div>
+                {formatBytes(pool.total_bytes - pool.free_bytes)} / {formatBytes(pool.total_bytes)}
+                <progress className="block h-2 w-full accent-vmm-accent" max={pool.total_bytes} value={pool.total_bytes - pool.free_bytes} />
+              </div> : 'Unavailable'],
+              managePools && ['Actions', pool => <div className="flex gap-1">
+                {isCluster && <button title="Rename pool" onClick={() => {
+                  const name = prompt('Pool name:', pool.name)?.trim()
+                  if (!name || name === pool.name) return
+                  api.put(`/api/storage/pools/${pool.id}`, { name }).then(refresh)
                     .catch(e => alert(e.response?.data?.error || 'Failed to update'))
-                }}
-                onDelete={() => setDeletePool(pool)}
-              />
-            ))}
-          </div>
-        )}
+                }}><Pencil size={15} /></button>}
+                <button title="Delete pool" onClick={() => setDeletePool(pool)}><Trash2 size={15} /></button>
+              </div>],
+            ]} />}
       </div>
-
-      {/* ── Disk Images ───────────────────────────────────────────── */}
       <div>
-        <div className="flex items-center justify-between mb-3">
-          <div className="flex items-center gap-3">
-            <h2 className="text-lg font-bold text-vmm-text">Disk Images</h2>
-            {filter === 'orphaned' && (
-              <span className="px-2 py-0.5 text-[10px] font-bold tracking-wider rounded bg-vmm-warning/20 text-vmm-warning border border-vmm-warning/30">
-                SHOWING ORPHANED ONLY
-              </span>
-            )}
-          </div>
-          {filter === 'orphaned' && (
-            <Button variant="ghost" size="sm" onClick={() => setFilter('all')}>Show All</Button>
-          )}
-        </div>
-        {filteredImages.length === 0 ? (
-          <Card>
-            <div className="text-vmm-text-muted text-sm py-6 text-center">
-              {filter === 'orphaned' ? 'No orphaned images found.' : 'No disk images yet.'}
-            </div>
-          </Card>
-        ) : (
-          <Card padding={false}>
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-vmm-border text-xs text-vmm-text-muted uppercase tracking-wider">
-                  <th className="text-left px-5 py-3">Name</th>
-                  <th className="text-left px-5 py-3">Size</th>
-                  <th className="text-left px-5 py-3">Format</th>
-                  <th className="text-left px-5 py-3">VM</th>
-                  <th className="text-right px-5 py-3 w-12"></th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredImages.map((img) => (
-                  <tr key={img.id} className="border-b border-vmm-border last:border-b-0 hover:bg-vmm-surface-hover/50">
-                    <td className="px-5 py-3 text-vmm-text font-medium">{img.name}</td>
-                    <td className="px-5 py-3 text-vmm-text-dim">{formatBytes(img.size_bytes)}</td>
-                    <td className="px-5 py-3 text-vmm-text-dim uppercase">{img.format}</td>
-                    <td className="px-5 py-3">
-                      {img.vm_name ? (
-                        <span
-                          className="text-vmm-accent hover:underline cursor-pointer flex items-center gap-1"
-                          onClick={() => navigate(`/vms/${img.vm_id}`)}
-                        >
-                          <Link size={11} /> {img.vm_name}
-                        </span>
-                      ) : (
-                        <span className="text-vmm-warning text-xs">Orphaned</span>
-                      )}
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      <ContextMenu items={[
-                        { label: 'Delete Image', icon: <Trash2 size={14} />, danger: true, onClick: () => setDeleteImage(img) },
-                      ]} />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </Card>
-        )}
+        <h2 className="text-lg font-semibold mb-3">Disk Images</h2>
+        <InventoryTable label="disk images" items={images}
+          status={img => img.vm_id ? 'attached' : 'orphaned'}
+          search={img => [img.name, img.vm_name, img.format, img.path].join(' ')}
+          columns={[
+            ['Image', img => img.name],
+            ['Status', img => <StateLabel value={img.vm_id ? 'attached' : 'orphaned'} />],
+            ['Format', img => img.format.toUpperCase()],
+            ['Size', img => formatBytes(img.size_bytes)],
+            ['Virtual machine', img => img.vm_id ? <Link to={`/vms/${img.vm_id}`}>{img.vm_name || img.vm_id}</Link> : '—'],
+            !isCluster && operator && ['Actions', img => <button title="Delete image" onClick={() => setDeleteImage(img)}><Trash2 size={15} /></button>],
+          ]} />
       </div>
-
-      {/* ── ISOs ──────────────────────────────────────────────────── */}
-      {isos.length > 0 && (
-        <div>
-          <h2 className="text-lg font-bold text-vmm-text mb-3">ISO Library</h2>
-          <Card padding={false}>
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-vmm-border text-xs text-vmm-text-muted uppercase tracking-wider">
-                  <th className="text-left px-5 py-3">Name</th>
-                  <th className="text-left px-5 py-3">Size</th>
-                  <th className="text-left px-5 py-3">Uploaded</th>
-                </tr>
-              </thead>
-              <tbody>
-                {isos.map((iso) => (
-                  <tr key={iso.id} className="border-b border-vmm-border last:border-b-0 hover:bg-vmm-surface-hover/50">
-                    <td className="px-5 py-3 text-vmm-text font-medium">{iso.name}</td>
-                    <td className="px-5 py-3 text-vmm-text-dim">{formatBytes(iso.size_bytes)}</td>
-                    <td className="px-5 py-3 text-vmm-text-muted">{iso.uploaded_at}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </Card>
-        </div>
-      )}
+      {isos.length > 0 && <div>
+        <h2 className="text-lg font-semibold mb-3">ISO Library</h2>
+        <InventoryTable label="ISO files" items={isos} search={iso => iso.name}
+          columns={[
+            ['ISO', iso => iso.name],
+            ['Size', iso => formatBytes(iso.size_bytes)],
+            ['Uploaded', iso => iso.uploaded_at],
+          ]} />
+      </div>}
 
       {/* Dialogs */}
-      <AddPoolDialog open={addPoolOpen} onClose={() => setAddPoolOpen(false)} onCreated={refresh}
+      <AddPoolDialog key={selectedClusterId} open={addPoolOpen} onClose={() => setAddPoolOpen(false)} onCreated={refresh}
         clusterId={isCluster ? selectedClusterId : undefined} />
 
       <ConfirmDialog

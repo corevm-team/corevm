@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Bell, Plus, Trash2, ToggleLeft, ToggleRight, Mail, Globe, FileText, Send, Clock } from 'lucide-react'
+import { Plus, Trash2, ToggleLeft, ToggleRight, Mail, Globe, FileText, Send, Clock } from 'lucide-react'
 import api from '../api/client'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'

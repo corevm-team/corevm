@@ -66,13 +66,13 @@ function adjustBrightness(hex: string, amount: number): string {
   return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`
 }
 
-export const useUiStore = create<UiState>((set, get) => ({
+export const useUiStore = create<UiState>((set) => ({
   theme: 'dark',
   accentColor: '#38bdf8',
   brandName: 'CoreVM',
-  brandSubtitle: 'V2.4.0-ENTERPRISE',
+  brandSubtitle: 'Management',
   dashboardRefreshSecs: 10,
-  sidebarMode: 'modules',
+  sidebarMode: 'inventory',
 
   setTheme: (t) => {
     applyTheme(t)
@@ -108,7 +108,7 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   loadFromStorage: () => {
     const stored = getStored()
-    const theme = (stored.theme as any) || 'dark'
+    const theme = stored.theme || 'dark'
     const accent = stored.accentColor || '#38bdf8'
     applyTheme(theme)
     applyAccent(accent)
@@ -116,9 +116,9 @@ export const useUiStore = create<UiState>((set, get) => ({
       theme,
       accentColor: accent,
       brandName: stored.brandName || 'CoreVM',
-      brandSubtitle: stored.brandSubtitle || 'V2.4.0-ENTERPRISE',
+      brandSubtitle: stored.brandSubtitle || 'Management',
       dashboardRefreshSecs: stored.dashboardRefreshSecs || 10,
-      sidebarMode: (stored.sidebarMode as SidebarMode) || 'modules',
+      sidebarMode: (stored.sidebarMode as SidebarMode) || 'inventory',
     })
   },
 }))

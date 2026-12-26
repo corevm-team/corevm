@@ -3,11 +3,11 @@
 /* ── VMManager Dark Theme ─────────────────────────────────────────────── */
 
 @theme {
-  --color-vmm-bg: #0B1120;
+  --color-vmm-bg: #0c1421;
   --color-vmm-bg-alt: #0F172A;
-  --color-vmm-surface: #111827;
+  --color-vmm-surface: #131f30;
   --color-vmm-surface-hover: #1E293B;
-  --color-vmm-border: #1F2937;
+  --color-vmm-border: #253548;
   --color-vmm-border-light: #374151;
   --color-vmm-accent: #06B6D4;
   --color-vmm-accent-hover: #22D3EE;
@@ -18,9 +18,9 @@
   --color-vmm-danger-hover: #DC2626;
   --color-vmm-text: #E5E7EB;
   --color-vmm-text-dim: #9CA3AF;
-  --color-vmm-text-muted: #6B7280;
-  --color-vmm-sidebar: #0D1526;
-  --color-vmm-sidebar-active: #1E3A5F;
+  --color-vmm-text-muted: #94A3B8;
+  --color-vmm-sidebar: #101b2a;
+  --color-vmm-sidebar-active: #18344c;
   --color-vmm-console-bg: #0A0E17;
 }
 
@@ -38,7 +38,7 @@
   --color-vmm-danger-hover: #B91C1C;
   --color-vmm-text: #1E293B;
   --color-vmm-text-dim: #475569;
-  --color-vmm-text-muted: #94A3B8;
+  --color-vmm-text-muted: #5d7087;
   --color-vmm-sidebar: #F1F5F9;
   --color-vmm-sidebar-active: #DBEAFE;
   --color-vmm-console-bg: #1E293B;
@@ -79,3 +79,72 @@ body {
 @supports (padding: env(safe-area-inset-bottom)) {
   footer { padding-bottom: env(safe-area-inset-bottom); }
 }
+
+/* Resource collections share a compact desktop grid and labelled mobile rows. */
+.inventory {
+  container-type: inline-size;
+  background: var(--color-vmm-surface);
+  border: 1px solid var(--color-vmm-border);
+  border-radius: 8px;
+  overflow: hidden;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.inventory :is(input, select) {
+  max-width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 5px;
+  background: var(--color-vmm-bg-alt);
+  border: 1px solid var(--color-vmm-border-light);
+}
+.inventory input { width: 100%; padding-left: 35px; }
+.inventory table { width: 100%; text-align: left; }
+.inventory th, .inventory td { padding: 11px 16px; border-top: 1px solid var(--color-vmm-border); overflow-wrap: anywhere; }
+.inventory th { background: var(--color-vmm-bg-alt); font-size: 12px; font-weight: 600; }
+.inventory td, .inventory th { color: var(--color-vmm-text-dim); }
+.inventory td:first-child { color: var(--color-vmm-text); font-weight: 600; }
+.inventory tbody tr:hover { background: var(--color-vmm-surface-hover); }
+.inventory a { display: inline-flex; gap: 9px; align-items: center; }
+.inventory svg { flex: none; }
+.inventory a:hover, .inventory td:first-child svg { color: var(--color-vmm-accent); }
+.inventory [data-label="Actions"] :is(button,a) {
+  display: grid; place-items: center; width: 32px; height: 32px; border-radius: 5px; cursor: pointer;
+}
+.inventory [data-label="Actions"] :is(button,a):hover { background: var(--color-vmm-bg); }
+.inventory [data-label="Actions"] button:disabled { opacity: .5; cursor: wait; }
+@container (max-width: 740px) {
+  .inventory table, .inventory tbody { display: block; }
+  .inventory thead { display: none; }
+  .inventory tr { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 8px; padding: 14px; border-top: 1px solid var(--color-vmm-border); }
+  .inventory td { padding: 0; border: 0; display: flex; align-items: center; }
+  .inventory td:nth-child(n+3) { grid-column: 1/-1; justify-content: space-between; gap: 12px; text-align: right; }
+  .inventory td:nth-child(n+3)::before { content: attr(data-label); color: var(--color-vmm-text-muted); flex-shrink: 0; }
+}
+[data-theme="light"] :is(main, header, aside) { --color-vmm-accent: color-mix(in srgb, rgb(var(--vmm-accent-r),var(--vmm-accent-g),var(--vmm-accent-b)) 58%, #002543); }
+:is(button,a).bg-vmm-accent.text-white { background-color: color-mix(in srgb, var(--color-vmm-accent) 60%, #003357); }
+:is(button,a).bg-vmm-accent.text-white:hover { filter: brightness(1.12); }
+:focus-visible { outline: 2px solid var(--color-vmm-accent); outline-offset: 2px; }
+main h1 { font-weight: 600; letter-spacing: -.025em; overflow-wrap: anywhere; }
+.inventory td > * { min-width: 0; }
+.inventory [data-label="Actions"] { width: 140px; }
+@container (max-width: 740px) {
+  .inventory [data-label="Actions"] { width: auto; }
+  .inventory [data-label="Actions"] :is(button,a) { width: 42px; height: 42px; }
+}
+
+/* Keep native progress semantics with the same track as dashboard metrics. */
+main progress {
+  appearance: none;
+  border: none;
+  background: var(--color-vmm-border);
+  color: var(--color-vmm-accent);
+  border-radius: 6px;
+  overflow: hidden;
+  max-width: 100%;
+}
+main progress::-webkit-progress-bar { background: var(--color-vmm-border); }
+main progress::-webkit-progress-value { background: var(--color-vmm-accent); }
+main progress::-moz-progress-bar { background: var(--color-vmm-accent); }
+.inventory td a, .inventory td span { overflow-wrap: anywhere; }
+.inventory [data-label="Actions"] :is(button,a) { flex-shrink: 0; }

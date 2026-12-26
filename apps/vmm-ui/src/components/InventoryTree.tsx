@@ -28,20 +28,21 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
   const isCluster = backendMode === 'cluster'
 
   useEffect(() => {
-    fetchVms()
+    fetchVms().catch(() => {})
     if (isCluster) {
-      fetchHosts()
-      fetchClusters()
-      fetchDatastores()
+      Promise.allSettled([fetchHosts(), fetchClusters(), fetchDatastores()])
     }
-  }, [isCluster])
+  }, [isCluster, fetchVms, fetchHosts, fetchClusters, fetchDatastores])
+
+  const hostIds = new Set(hosts.map(host => host.id))
+  const clusterIds = new Set(clusters.map(cluster => cluster.id))
 
   // Group VMs by host
   const vmsByHost = new Map<string, VmSummary[]>()
   const unassignedVms: VmSummary[] = []
   for (const vm of vms) {
-    const hostId = (vm as any).host_id
-    if (hostId) {
+    const hostId = vm.host_id
+    if (hostId && hostIds.has(hostId)) {
       if (!vmsByHost.has(hostId)) vmsByHost.set(hostId, [])
       vmsByHost.get(hostId)!.push(vm)
     } else {
@@ -53,7 +54,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
   const hostsByCluster = new Map<string, Host[]>()
   const unassignedHosts: Host[] = []
   for (const host of hosts) {
-    if (host.cluster_id) {
+    if (host.cluster_id && clusterIds.has(host.cluster_id)) {
       if (!hostsByCluster.has(host.cluster_id)) hostsByCluster.set(host.cluster_id, [])
       hostsByCluster.get(host.cluster_id)!.push(host)
     } else {
@@ -96,12 +97,12 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
         {/* Clusters → Hosts → VMs */}
         {clusters.map(cluster => {
           const clusterHosts = hostsByCluster.get(cluster.id) || []
-          const clusterVmCount = clusterHosts.reduce((sum, h) => sum + (vmsByHost.get(h.id)?.length || 0), 0)
           return (
             <TreeNode
               key={cluster.id}
               icon={Boxes}
               label={cluster.name}
+              to={`/cluster/detail/${cluster.id}`}
               defaultExpanded
               onNavigate={onNavigate}
               depth={1}
@@ -114,7 +115,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
                     key={host.id}
                     icon={Server}
                     label={host.hostname}
-                    to={`/cluster/hosts`}
+                    to={`/cluster/hosts/${host.id}`}
                     statusDot={hostStatus(host)}
                     defaultExpanded
                     onNavigate={onNavigate}
@@ -147,7 +148,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
                 key={host.id}
                 icon={Server}
                 label={host.hostname}
-                to={`/cluster/hosts`}
+                to={`/cluster/hosts/${host.id}`}
                 statusDot={hostStatus(host)}
                 onNavigate={onNavigate}
                 depth={2}
@@ -186,14 +187,14 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
         )}
 
         {/* Datastores */}
-        <TreeNode icon={HardDrive} label="Datastores" onNavigate={onNavigate} depth={1} count={datastores.length}>
+        <TreeNode icon={HardDrive} label="Datastores" to="/cluster/datastores" onNavigate={onNavigate} depth={1} count={datastores.length}>
           {datastores.map(ds => (
             <TreeNode
               key={ds.id}
               icon={Database}
               label={ds.name}
-              to="/storage/overview"
-              statusDot={ds.status === 'mounted' ? 'green' : ds.status === 'error' ? 'red' : 'yellow'}
+              to={`/cluster/datastores?id=${encodeURIComponent(ds.id)}`}
+              statusDot={ds.status === 'mounted' || ds.status === 'online' ? 'green' : ds.status === 'error' ? 'red' : 'yellow'}
               onNavigate={onNavigate}
               depth={2}
             />

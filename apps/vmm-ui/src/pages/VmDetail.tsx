@@ -1,8 +1,13 @@
-import { useEffect, useState, useCallback } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import useAccess from '../hooks/useAccess'
+import ColdMigration from '../components/ColdMigration'
+import VmHaPolicy from '../components/VmHaPolicy'
+import useInventoryRefresh from '../hooks/useInventoryRefresh'
+import { useCallback, useState } from 'react'
+import { Link, useParams, useNavigate } from 'react-router-dom'
 import { Power, RefreshCw, Square, Cpu, MemoryStick, HardDrive, Camera, Clock, FileText, Minimize2, Keyboard, Trash2, ArrowRightLeft } from 'lucide-react'
 import { useMobileLandscape } from '../hooks/useMobileLandscape'
 import api from '../api/client'
+import axios from 'axios'
 import type { VmDetail as VmDetailType, AuditEntry } from '../api/types'
 import StatusBadge from '../components/StatusBadge'
 import Button from '../components/Button'
@@ -14,7 +19,6 @@ import TabBar from '../components/TabBar'
 import ConsoleCanvas from '../components/ConsoleCanvas'
 import ConsolePreview from '../components/ConsolePreview'
 import ActivityCard from '../components/ActivityCard'
-import QuickAction from '../components/QuickAction'
 import OsIcon from '../components/OsIcon'
 import { guestOsLabel, formatRam, formatBytes } from '../utils/format'
 import { getActionLabel, getActionSeverity } from '../utils/auditLabels'
@@ -25,18 +29,18 @@ const tabs = [
   { id: 'general', label: 'General' },
   { id: 'storage', label: 'Storage' },
   { id: 'network', label: 'Network' },
-  { id: 'snapshots', label: 'Snapshots' },
   { id: 'logs', label: 'Logs' },
 ]
 
 export default function VmDetail() {
+  const { operator, admin } = useAccess()
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const [vm, setVm] = useState<VmDetailType | null>(null)
   const [activeTab, setActiveTab] = useState('general')
   const [activities, setActivities] = useState<AuditEntry[]>([])
   const { startVm, stopVm, forceStopVm, deleteVm } = useVmStore()
-  const { backendMode, hosts, fetchHosts, migrateVm } = useClusterStore()
+  const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
   const isMobileLandscape = useMobileLandscape()
   const [landscapeExitOverride, setLandscapeExitOverride] = useState(false)
@@ -44,108 +48,83 @@ export default function VmDetail() {
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [showMigrateDialog, setShowMigrateDialog] = useState(false)
-  const [migrateTargetId, setMigrateTargetId] = useState<string>('')
-  const [migrating, setMigrating] = useState(false)
-  const [migrateError, setMigrateError] = useState<string | null>(null)
-  const [migrateSuccess, setMigrateSuccess] = useState(false)
-  const showLandscapeConsole = isMobileLandscape && !landscapeExitOverride
-
-  // Reset exit override when going back to portrait
-  useEffect(() => {
-    if (!isMobileLandscape) setLandscapeExitOverride(false)
-  }, [isMobileLandscape])
-
-  useEffect(() => {
-    if (!id) return
-    const load = () => {
-      api.get(`/api/vms/${id}`).then(({ data }) => {
-        // Cluster mode returns { vm: {...}, config: {...} }, standalone returns flat object
-        if (data.vm) {
-          setVm({ ...data.vm, config: data.config || data.vm.config, disks: data.disks || [] })
-        } else {
-          setVm(data)
-        }
-      })
-      api.get<AuditEntry[]>(`/api/system/activity?limit=5&target_id=${id}`).then(({ data }) => setActivities(data)).catch(() => {})
-    }
-    load()
-    const interval = setInterval(load, 3000)
-    return () => clearInterval(interval)
+  const [powerError, setPowerError] = useState('')
+  const [switching, setSwitching] = useState(false)
+  const showLandscapeConsole = isMobileLandscape && !landscapeExitOverride && !showMigrateDialog && !showDeleteConfirm
+  const load = useCallback(async () => {
+    const { data } = await api.get(`/api/vms/${id}`)
+    const detail = data.vm ? { ...data.vm, config: data.config || data.vm.config } : data
+    if (!detail.config || detail.id !== id) throw new Error('Invalid machine response')
+    setVm({ ...detail, disks: data.disks || [] })
+    api.get<AuditEntry[]>(`/api/system/activity?limit=50&target_id=${id}`)
+      .then(({ data }) => setActivities(data.filter(entry => entry.target_id === id)))
+      .catch(() => setActivities([]))
   }, [id])
-
-  if (!vm) return <div className="text-vmm-text-muted">Loading...</div>
+  const state = useInventoryRefresh(load, 3000)
+  if (!vm) return state === 'error'
+    ? <p role="alert">Cannot load this VM. Retrying… <Link className="text-vmm-accent" to="/machines/list">Return to machines</Link></p>
+    : <p role="status">Loading machine…</p>
 
   const isRunning = vm.state === 'running'
   const isStopped = vm.state === 'stopped'
-
-  const handleStart = async () => { await startVm(vm.id); setVm({ ...vm, state: 'running' }) }
-  const handleStop = async () => { await stopVm(vm.id); setVm({ ...vm, state: 'stopping' }) }
-  const handleForceStop = async () => { await forceStopVm(vm.id); setVm({ ...vm, state: 'stopped' }) }
+  const pending = switching || state === 'error' || vm.state === 'starting' || vm.state === 'stopping'
+  const power = async (action: (id: string) => Promise<void>) => {
+    if (!id || switching) return
+    setSwitching(true)
+    setPowerError('')
+    try {
+      await action(id)
+      await load()
+    } catch (e) {
+      setPowerError(axios.isAxiosError(e) && e.response?.data?.error || 'Power operation could not be confirmed. Check permissions and machine state.')
+    } finally { setSwitching(false) }
+  }
+  const handleStart = () => power(startVm)
+  const handleStop = () => power(stopVm)
+  const handleForceStop = () => power(forceStopVm)
 
   const handleDelete = async () => {
     setDeleting(true)
     setDeleteError(null)
     try {
       await deleteVm(vm.id)
-      navigate('/machines')
-    } catch (err: any) {
-      setDeleteError(err?.response?.data?.error || err?.message || 'Failed to delete VM')
+      navigate('/machines/list')
+    } catch (err) {
+      setDeleteError(axios.isAxiosError(err) ? err.response?.data?.error || err.message : 'Failed to delete VM')
       setDeleting(false)
     }
   }
 
-  const handleOpenMigrate = async () => {
-    setMigrateError(null)
-    setMigrateSuccess(false)
-    setMigrateTargetId('')
-    setShowMigrateDialog(true)
-    try { await fetchHosts() } catch { /* ignore */ }
-  }
-
-  const handleMigrate = async () => {
-    if (!migrateTargetId) return
-    setMigrating(true)
-    setMigrateError(null)
-    try {
-      await migrateVm(vm.id, migrateTargetId)
-      setMigrateSuccess(true)
-      setTimeout(() => { setShowMigrateDialog(false); setMigrateSuccess(false) }, 2000)
-    } catch (err: any) {
-      setMigrateError(err?.response?.data?.error || err?.message || 'Migration failed')
-    } finally {
-      setMigrating(false)
-    }
-  }
-
   // Compute total disk size and usage from real data
-  const totalDiskBytes = (vm.disks || []).reduce((sum: number, d: any) => sum + (d.size_bytes || 0), 0)
-  const usedDiskBytes = (vm.disks || []).reduce((sum: number, d: any) => sum + (d.used_bytes || 0), 0)
+  const totalDiskBytes = (vm.disks || []).reduce((sum, d) => sum + (d.size_bytes || 0), 0)
+  const usedDiskBytes = (vm.disks || []).reduce((sum, d) => sum + (d.used_bytes || 0), 0)
   const diskPercent = totalDiskBytes > 0 ? Math.round((usedDiskBytes / totalDiskBytes) * 100) : 0
 
   // ── Mobile Landscape: Fullscreen Console Mode ──────────────────────────
   if (showLandscapeConsole && vm) {
     return (
       <div className="fixed inset-0 z-[100] bg-black flex">
+        {powerError && <p role="alert" className="absolute left-14 bg-vmm-surface text-vmm-danger p-2">{powerError}</p>}
         {/* Left action bar */}
         <div className="w-12 bg-vmm-sidebar/90 flex flex-col items-center py-2 gap-2 border-r border-vmm-border/50 flex-shrink-0">
           {/* VM status dot */}
           <div className={`w-3 h-3 rounded-full mb-1 ${isRunning ? 'bg-vmm-success animate-pulse' : 'bg-vmm-danger'}`} />
 
           {/* Power controls */}
-          {isStopped ? (
-            <button onClick={handleStart} className="w-9 h-9 rounded-lg bg-vmm-success/20 flex items-center justify-center text-vmm-success active:bg-vmm-success/40">
+          {operator && (isStopped ? (
+            <button disabled={pending} onClick={handleStart} className="w-9 h-9 rounded-lg bg-vmm-success/20 flex items-center justify-center text-vmm-success active:bg-vmm-success/40">
               <Power size={16} />
             </button>
           ) : (
-            <button onClick={handleStop} className="w-9 h-9 rounded-lg bg-vmm-warning/20 flex items-center justify-center text-vmm-warning active:bg-vmm-warning/40">
+            <button disabled={pending} onClick={handleStop} className="w-9 h-9 rounded-lg bg-vmm-warning/20 flex items-center justify-center text-vmm-warning active:bg-vmm-warning/40">
               <Power size={16} />
             </button>
-          )}
+          ))}
 
-          <button onClick={handleForceStop} disabled={isStopped}
+          {operator && <button onClick={handleForceStop} disabled={isStopped || switching}
             className="w-9 h-9 rounded-lg bg-vmm-danger/20 flex items-center justify-center text-vmm-danger active:bg-vmm-danger/40 disabled:opacity-30">
             <Square size={14} />
-          </button>
+          </button>}
 
           <div className="flex-1" />
 
@@ -182,8 +161,10 @@ export default function VmDetail() {
 
   return (
     <div className="space-y-6">
+      {state === 'error' && <p role="alert">Machine data may be out of date. Retrying…</p>}
+      {powerError && <p role="alert" className="text-vmm-danger">{powerError}</p>}
       {/* ── VM Header ─────────────────────────────────────────────── */}
-      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+      <div className="flex flex-col xl:flex-row xl:items-start xl:justify-between gap-3">
         <div className="flex items-center gap-3 sm:gap-4 min-w-0">
           <OsIcon guestOs={vm.config.guest_os} size={44} className="flex-shrink-0 sm:w-14 sm:h-14" />
           <div className="min-w-0">
@@ -198,33 +179,31 @@ export default function VmDetail() {
         </div>
 
         {/* Power controls */}
-        <div className="flex items-center gap-2 flex-shrink-0">
+        {operator && <div className="flex items-center gap-2 flex-wrap">
           {isStopped ? (
-            <Button variant="primary" size="sm" icon={<Power size={14} />} onClick={handleStart}>Power On</Button>
+            <Button variant="primary" size="sm" icon={<Power size={14} />} disabled={pending} onClick={handleStart}>Power On</Button>
           ) : (
-            <Button variant="outline" size="sm" icon={<Power size={14} />} onClick={handleStop}>Shutdown</Button>
+            <Button variant="outline" size="sm" icon={<Power size={14} />} disabled={pending} onClick={handleStop}>Shutdown</Button>
           )}
-          <Button variant="ghost" size="icon" onClick={() => {}} title="Reset">
-            <RefreshCw size={14} />
-          </Button>
-          <Button variant="danger" size="icon" onClick={handleForceStop} title="Force Stop" disabled={isStopped}>
+          <Button variant="danger" size="icon" onClick={handleForceStop} title="Force Stop" disabled={isStopped || switching}>
             <Square size={12} />
           </Button>
+          {isStopped && <Button variant="outline" size="sm" onClick={() => navigate(`/vms/${vm.id}/settings`)}>Edit Settings</Button>}
           {isCluster && (
-            <Button variant="outline" size="sm" icon={<ArrowRightLeft size={14} />} onClick={handleOpenMigrate}>
-              Migrate
+            <Button variant="outline" size="sm" icon={<ArrowRightLeft size={14} />} disabled={pending || !vm.host_id} onClick={() => setShowMigrateDialog(true)}>
+              Cold migrate
             </Button>
           )}
           {isStopped && (
-            <Button variant="danger" size="sm" icon={<Trash2 size={14} />} onClick={() => setShowDeleteConfirm(true)}>
+            <Button variant="danger" size="sm" icon={<Trash2 size={14} />} disabled={pending} onClick={() => setShowDeleteConfirm(true)}>
               Delete
             </Button>
           )}
-        </div>
+        </div>}
       </div>
 
       {/* ── Tabs ──────────────────────────────────────────────────── */}
-      <TabBar tabs={tabs} active={activeTab} onChange={setActiveTab} />
+      <TabBar tabs={isCluster && admin ? [...tabs, { id: 'ha', label: 'HA policy' }] : tabs} active={activeTab} onChange={setActiveTab} />
 
       {/* ── General Tab ────────────────────────────────────────────── */}
       {activeTab === 'general' && (
@@ -234,7 +213,7 @@ export default function VmDetail() {
             {isRunning ? (
               <ConsoleCanvas vmId={vm.id} />
             ) : (
-              <ConsolePreview state="off" />
+              isStopped ? <ConsolePreview state="off" /> : <p className="text-sm text-vmm-text-dim">Console unavailable while the VM is {vm.state}.</p>
             )}
 
             {/* Recent Activity */}
@@ -267,25 +246,14 @@ export default function VmDetail() {
               <SpecRow icon={<Cpu size={16} />} label="Processors" value={`${vm.config.cpu_cores} vCPUs`} />
               <SpecRow icon={<MemoryStick size={16} />} label="Memory" value={formatRam(vm.config.ram_mb)} />
               <div className="border-t border-vmm-border pt-3 mt-3">
-                <ProgressBar
+                {totalDiskBytes > 0 ? <ProgressBar
                   label="Disk Usage"
                   detail={`${formatBytes(usedDiskBytes)} / ${formatBytes(totalDiskBytes)}`}
                   value={diskPercent}
-                />
+                /> : <p className="text-sm text-vmm-text-muted">Disk usage unavailable</p>}
               </div>
             </Card>
 
-            <Card padding={false}>
-              <div className="px-5 py-3">
-                <SectionLabel>Quick Actions</SectionLabel>
-              </div>
-              <QuickAction label="Take Snapshot" onClick={() => setActiveTab('snapshots')} />
-              <QuickAction label="Edit Settings" onClick={() => {
-                if (isStopped) navigate(`/vms/${vm.id}/settings`)
-                else alert('VM must be stopped to edit settings.')
-              }} />
-              <QuickAction label="Clone Machine" onClick={() => {}} />
-            </Card>
           </div>
         </div>
       )}
@@ -296,7 +264,10 @@ export default function VmDetail() {
           <Card>
             <SectionLabel className="mb-4">Attached Disks</SectionLabel>
             {vm.disks.length === 0 ? (
-              <div className="text-vmm-text-muted text-sm">No disks attached</div>
+              vm.config.disk_images?.length ? <div className="space-y-2 text-sm wrap-anywhere">
+                {vm.config.disk_images.map((path, i) => <p key={i}>{path}</p>)}
+                <p className="text-vmm-text-muted">Disk sizes unavailable</p>
+              </div> : <div className="text-vmm-text-muted text-sm">No disks attached</div>
             ) : (
               <div className="space-y-3">
                 {vm.disks.map((disk, i) => {
@@ -352,20 +323,7 @@ export default function VmDetail() {
         </Card>
       )}
 
-      {/* ── Snapshots Tab ──────────────────────────────────────────── */}
-      {activeTab === 'snapshots' && (
-        <Card>
-          <div className="flex items-center justify-between mb-4">
-            <SectionLabel>Snapshots</SectionLabel>
-            <Button variant="primary" size="sm" icon={<Camera size={14} />} onClick={() => {}}>
-              Take Snapshot
-            </Button>
-          </div>
-          <div className="text-vmm-text-muted text-sm py-8 text-center">
-            No snapshots yet. Take a snapshot to save the current VM state.
-          </div>
-        </Card>
-      )}
+      {admin && isCluster && activeTab === 'ha' && <VmHaPolicy id={vm.id} />}
 
       {/* ── Logs Tab ───────────────────────────────────────────────── */}
       {activeTab === 'logs' && (
@@ -397,7 +355,7 @@ export default function VmDetail() {
           <div className="bg-vmm-surface border border-vmm-border rounded-xl p-6 w-full max-w-sm mx-4 space-y-4">
             <h3 className="text-lg font-semibold text-vmm-text">Delete Virtual Machine</h3>
             <p className="text-sm text-vmm-text-muted">
-              Are you sure you want to permanently delete <span className="font-semibold text-vmm-text">{vm.name}</span>? This action cannot be undone and all associated disks will be removed.
+              Are you sure you want to permanently delete <span className="font-semibold text-vmm-text">{vm.name}</span>? This action cannot be undone. Check disk backups before continuing.
             </p>
             {deleteError && (
               <div className="text-sm text-vmm-danger bg-vmm-danger/10 rounded-lg px-3 py-2">{deleteError}</div>
@@ -414,47 +372,8 @@ export default function VmDetail() {
         </div>
       )}
 
-      {/* ── Migrate Dialog ─────────────────────────────────────────── */}
-      {showMigrateDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div className="bg-vmm-surface border border-vmm-border rounded-xl p-6 w-full max-w-md mx-4 space-y-4">
-            <h3 className="text-lg font-semibold text-vmm-text">Migrate VM</h3>
-            <p className="text-sm text-vmm-text-muted">
-              Select a target host to migrate <span className="font-semibold text-vmm-text">{vm.name}</span> to.
-              {isRunning && ' The VM will be stopped before migration and restarted on the target host.'}
-            </p>
-            <div>
-              <label className="block text-xs font-medium text-vmm-text-muted mb-1.5">Target Host</label>
-              <select
-                value={migrateTargetId}
-                onChange={(e) => setMigrateTargetId(e.target.value)}
-                className="w-full bg-vmm-bg border border-vmm-border rounded-lg px-3 py-2 text-sm text-vmm-text focus:outline-none focus:border-vmm-accent"
-              >
-                <option value="">Select a host...</option>
-                {hosts.filter(h => h.status === 'online' && !h.maintenance_mode).map(h => (
-                  <option key={h.id} value={h.id}>
-                    {h.hostname} ({h.address}) - {h.free_ram_mb} MB free
-                  </option>
-                ))}
-              </select>
-            </div>
-            {migrateError && (
-              <div className="text-sm text-vmm-danger bg-vmm-danger/10 rounded-lg px-3 py-2">{migrateError}</div>
-            )}
-            {migrateSuccess && (
-              <div className="text-sm text-vmm-success bg-vmm-success/10 rounded-lg px-3 py-2">Migration initiated successfully.</div>
-            )}
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" size="sm" onClick={() => setShowMigrateDialog(false)} disabled={migrating}>
-                Cancel
-              </Button>
-              <Button variant="primary" size="sm" icon={<ArrowRightLeft size={14} />} onClick={handleMigrate} disabled={migrating || !migrateTargetId}>
-                {migrating ? 'Migrating...' : 'Migrate'}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      {showMigrateDialog && operator && isCluster && <ColdMigration
+        vm={vm} onClose={() => setShowMigrateDialog(false)} />}
     </div>
   )
 }

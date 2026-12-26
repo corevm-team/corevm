@@ -1,0 +1,107 @@
+import { useEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
+import axios from 'axios'
+import type { VmDetail } from '../api/types'
+import { useClusterStore } from '../stores/clusterStore'
+import useInventoryRefresh from '../hooks/useInventoryRefresh'
+import { formatRam } from '../utils/format'
+import { Review, StepHeading } from './Guide'
+import Button from './Button'
+
+export default function ColdMigration({ vm, onClose }: { vm: VmDetail; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const { hosts, fetchHosts, migrateVm } = useClusterStore()
+  const state = useInventoryRefresh(fetchHosts, 10000)
+  const [targetId, setTargetId] = useState('')
+  const [expert, setExpert] = useState(false)
+  const [review, setReview] = useState(false)
+  const [approval, setApproval] = useState('')
+  const fingerprint = JSON.stringify([vm.id, vm.state, vm.host_id, vm.cluster_id, targetId])
+  const confirmed = approval === fingerprint
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [task, setTask] = useState('')
+  const source = hosts.find(host => host.id === vm.host_id)
+  const candidates = hosts.filter(h => h.id !== vm.host_id && h.cluster_id === vm.cluster_id &&
+    h.status === 'online' && !h.maintenance_mode && h.free_ram_mb >= vm.config.ram_mb && h.cpu_cores >= vm.config.cpu_cores)
+  const target = candidates.find(host => host.id === targetId)
+  const valid = state === 'ready' && source && ['online', 'maintenance'].includes(source.status) &&
+    source.cluster_id === vm.cluster_id && ['running', 'stopped'].includes(vm.state)
+  const summary = review || expert
+
+  useEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => element.close()
+  }, [])
+
+  async function submit() {
+    if (!valid || busy || task) return
+    if (!target) return setError('Select an eligible destination host.')
+    if (!summary) {
+      setError('')
+      setReview(true)
+      return
+    }
+    if (!confirmed) return
+    setBusy(true)
+    setError('')
+    try {
+      const id = await migrateVm(vm.id, target.id)
+      setTask(id ? `/operations/tasks?id=${encodeURIComponent(id)}` : '/operations/tasks')
+    } catch (e) {
+      setError(axios.isAxiosError(e) && e.response?.data?.error || 'Request could not be confirmed. Check Tasks before retrying.')
+      setApproval('')
+    } finally { setBusy(false) }
+  }
+
+  return <dialog ref={dialog} aria-labelledby="migration-title" onCancel={event => {
+    event.preventDefault()
+    if (!busy) onClose()
+  }} className="m-auto w-lg max-w-[94vw] max-h-[92dvh] rounded-xl bg-vmm-surface text-vmm-text border border-vmm-border p-5 space-y-4 backdrop:bg-black/65">
+    <div className="flex items-center justify-between flex-wrap gap-2">
+      <h2 id="migration-title" className="text-lg font-semibold">Cold migration</h2>
+      {!task && <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
+        setExpert(!expert); setReview(false); setApproval(''); setError('')
+      }}>{expert ? 'Guided setup' : 'Expert mode'}</Button>}
+    </div>
+    {task ? <>
+      <p role="status">Request accepted. Follow the task to verify completion.</p>
+      <div className="flex gap-4 items-center justify-end">
+        <Button variant="outline" onClick={onClose}>Close</Button>
+        <Link className="text-vmm-accent" to={task}>View task</Link>
+      </div>
+    </> : <>
+      {!expert && <StepHeading steps={['Choose destination', 'Review migration']} index={review ? 1 : 0}>
+        {review ? 'Verify both hosts and plan for downtime.' : 'Only online hosts in this cluster with enough reported CPU and free memory are listed.'}
+      </StepHeading>}
+      <p className="text-sm text-vmm-warning">A running VM must stop. In-memory state is lost. The server checks shared storage and host availability before migration.</p>
+      {state === 'loading' ? <p role="status">Loading hosts…</p>
+        : !valid ? <p role="alert">Cannot verify the source host or VM state. Check host connectivity and wait for pending operations.</p>
+        : !candidates.length ? <p role="status">No eligible target. Check host capacity, maintenance mode and cluster membership.</p>
+        : !review && <label className="block text-sm">Destination host
+          <select className="block w-full mt-2 rounded-md p-2 bg-vmm-bg border border-vmm-border" disabled={busy}
+            value={target?.id || ''} onChange={e => { setTargetId(e.target.value); setApproval(''); setError('') }}>
+            <option value="">Select a host…</option>
+            {candidates.map(h => <option key={h.id} value={h.id}>{h.hostname} · {formatRam(h.free_ram_mb)} free</option>)}
+          </select>
+        </label>}
+      {summary && <Review rows={[
+        ['Machine', vm.name], ['Current state', vm.state], ['Source', source?.hostname || 'Unavailable'],
+        ['Destination', target?.hostname || 'Select a destination'], ['Resources', `${vm.config.cpu_cores} vCPU · ${formatRam(vm.config.ram_mb)}`],
+      ]} />}
+      {summary && target && valid && <label className="flex gap-2 items-center text-sm">
+        <input type="checkbox" checked={confirmed} disabled={busy} onChange={e => setApproval(e.target.checked ? fingerprint : '')} />
+        I accept downtime and loss of in-memory state.
+      </label>}
+      {error && <p role="alert" className="text-sm text-vmm-danger wrap-anywhere">{error}</p>}
+      <div className="flex flex-wrap gap-2 justify-end">
+        <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
+        {review && <Button variant="outline" disabled={busy} onClick={() => { setReview(false); setApproval(''); setError('') }}>Back</Button>}
+        <Button disabled={busy || !valid || !candidates.length || (summary && (!confirmed || !target))} onClick={submit}>
+          {busy ? 'Starting…' : summary ? 'Start cold migration' : 'Next'}
+        </Button>
+      </div>
+    </>}
+  </dialog>
+}

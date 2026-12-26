@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Wrench, ArrowRightLeft, Power, AlertTriangle, Server, Monitor } from 'lucide-react'
 import { useVmStore } from '../stores/vmStore'
 import Dialog from './Dialog'
 import Button from './Button'
-import type { Host, VmSummary } from '../api/types'
+import type { Host } from '../api/types'
 
 interface Props {
   open: boolean
@@ -18,7 +18,7 @@ export default function MaintenanceDialog({ open, onClose, host, onConfirm }: Pr
 
   if (!host) return null
 
-  const hostVms = vms.filter((v: any) => v.host_id === host.id)
+  const hostVms = vms.filter(v => v.host_id === host.id)
   const runningVms = hostVms.filter(v => v.state === 'running')
   const stoppedVms = hostVms.filter(v => v.state === 'stopped')
 
@@ -102,7 +102,7 @@ export default function MaintenanceDialog({ open, onClose, host, onConfirm }: Pr
         )}
 
         {/* Actions */}
-        <div className="flex justify-end gap-3 pt-2">
+        <div className="flex flex-wrap justify-end gap-3 pt-2">
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button
             variant="primary"

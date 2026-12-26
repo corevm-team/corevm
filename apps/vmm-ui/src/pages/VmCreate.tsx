@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
-import { Info, Monitor, Zap, SlidersHorizontal, HardDrive, Cpu, MemoryStick, Clock, Search, Plus, Server, Workflow, Boxes } from 'lucide-react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Info, Monitor, SlidersHorizontal, HardDrive, Cpu, MemoryStick, Search, Plus, Workflow, Boxes } from 'lucide-react'
 import api from '../api/client'
 import type { VmConfig, VmDetail, Cluster, Host } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
@@ -8,11 +8,14 @@ import TabBar from '../components/TabBar'
 import SectionCard from '../components/SectionCard'
 import FormField from '../components/FormField'
 import TextInput from '../components/TextInput'
-import TextArea from '../components/TextArea'
 import Select from '../components/Select'
 import Toggle from '../components/Toggle'
 import Button from '../components/Button'
-import Card from '../components/Card'
+import { StepHeading, Review } from '../components/Guide'
+import useAccess from '../hooks/useAccess'
+import { useVmStore } from '../stores/vmStore'
+import { guestOsLabel, formatRam } from '../utils/format'
+import axios from 'axios'
 import PoolBrowser from '../components/PoolBrowser'
 import CreateDiskDialog from '../components/CreateDiskDialog'
 import CoreSanFilePicker from '../components/CoreSanFilePicker'
@@ -22,7 +25,6 @@ const tabs = [
   { id: 'hardware', label: 'Hardware' },
   { id: 'network', label: 'Network' },
   { id: 'storage', label: 'Storage' },
-  { id: 'snapshots', label: 'Snapshots' },
 ]
 
 const guestOsOptions = [
@@ -80,6 +82,12 @@ export default function VmCreate() {
   const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
   const [activeTab, setActiveTab] = useState('general')
+  const { operator } = useAccess()
+  const [guided, setGuided] = useState(!isEdit)
+  const [placement, setPlacement] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [configFailed, setConfigFailed] = useState(false)
+  const steps = [...tabs, { id: 'review', label: 'Review configuration' }]
+  const step = steps.findIndex(tab => tab.id === activeTab)
   const [saving, setSaving] = useState(false)
   const [loading, setLoading] = useState(isEdit)
   const [error, setError] = useState('')
@@ -123,23 +131,24 @@ export default function VmCreate() {
         setForm(data.config)
         setLoading(false)
       }).catch(() => {
-        setError('Failed to load VM config')
+        setConfigFailed(true)
         setLoading(false)
       })
     }
-  }, [id])
+  }, [id, isEdit])
 
   // Load clusters and hosts in cluster mode
   useEffect(() => {
-    if (isCluster) {
-      api.get<Cluster[]>('/api/clusters').then(({ data }) => {
-        setClusters(data)
-        if (data.length > 0 && !selectedClusterId) setSelectedClusterId(data[0].id)
-      })
-      api.get<Host[]>('/api/hosts').then(({ data }) => setHosts(data))
-      api.get<SdnNetwork[]>('/api/networks').then(({ data }) => setSdnNetworks(data))
-      api.get('/api/viswitches').then(({ data }) => setViSwitches(data)).catch(() => {})
-    }
+    if (!isCluster) return
+    Promise.all([api.get<Cluster[]>('/api/clusters'), api.get<Host[]>('/api/hosts')])
+      .then(([groups, nodes]) => {
+        setClusters(groups.data)
+        setSelectedClusterId(current => current || groups.data[0]?.id || '')
+        setHosts(nodes.data)
+        setPlacement('ready')
+      }).catch(() => setPlacement('error'))
+    api.get<SdnNetwork[]>('/api/networks').then(({ data }) => setSdnNetworks(data)).catch(() => {})
+    api.get('/api/viswitches').then(({ data }) => setViSwitches(data)).catch(() => {})
   }, [isCluster])
 
   // Filter hosts by selected cluster
@@ -148,9 +157,55 @@ export default function VmCreate() {
   const set = <K extends keyof VmConfig>(key: K, val: VmConfig[K]) =>
     setForm((f) => ({ ...f, [key]: val }))
 
+  const selectedHost = clusterHosts.find(h => h.id === selectedHostId)
+  const network = selectedNetworkId ? sdnNetworks.find(n => n.id === selectedNetworkId)?.name
+    : selectedViSwitchId ? viSwitches.find(v => v.id === selectedViSwitchId)?.name
+    : netModeOptions.find(n => n.value === form.net_mode)?.label
+
+  function validate(tab: string) {
+    if (tab === 'general') {
+      if (!form.name.trim()) return 'Enter a machine name.'
+      if (isCluster && !isEdit && (!selectedClusterId || !clusterHosts.length)) return 'Select a cluster with an online host.'
+      if (isCluster && selectedHostId && !selectedHost) return 'Choose an available host.'
+    }
+    if (tab === 'hardware') {
+      if (!Number.isInteger(form.cpu_cores) || form.cpu_cores < 1 || form.cpu_cores > 32) return 'Choose 1 to 32 CPU cores.'
+      if (!Number.isInteger(form.ram_mb) || form.ram_mb < 64) return 'Enter at least 64 MB of memory.'
+      if (!Number.isInteger(form.vram_mb) || form.vram_mb < 8 || form.vram_mb > 256) return 'Choose 8 to 256 MB of video memory.'
+      if (selectedHost && (selectedHost.free_ram_mb < form.ram_mb || selectedHost.cpu_cores < form.cpu_cores)) return 'The selected host has insufficient CPU or free memory. Reduce the allocation or change hosts.'
+    }
+    if (tab === 'network' && form.net_enabled) {
+      if (isCluster && netConnectionType === 'viswitch' && !selectedViSwitchId) return 'Choose a viSwitch or change the connection type.'
+      if (form.mac_mode === 'static' && !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(form.mac_address)) return 'Enter six hexadecimal pairs for the MAC address.'
+    }
+    if (tab === 'storage') {
+      if (!Number.isInteger(form.disk_cache_mb) || form.disk_cache_mb < 0) return 'Disk cache must be zero or a positive whole number.'
+      if (new Set(form.disk_images).size !== form.disk_images.length) return 'Remove duplicate disk attachments.'
+    }
+    return ''
+  }
+
+  function go(tab: string) {
+    setError('')
+    setActiveTab(tab)
+  }
+
+  function advance() {
+    const problem = validate(activeTab)
+    if (problem) return setError(problem)
+    go(steps[step + 1].id)
+  }
+
   const handleSave = async () => {
-    if (!form.name.trim()) { setError('Machine name is required'); return }
-    if (isCluster && !selectedClusterId) { setError('Please select a cluster'); return }
+    if (saving || !operator) return
+    for (const tab of tabs) {
+      const problem = validate(tab.id)
+      if (problem) {
+        setActiveTab(tab.id)
+        setError(problem)
+        return
+      }
+    }
     setSaving(true)
     setError('')
     try {
@@ -165,35 +220,47 @@ export default function VmCreate() {
           cluster_id: selectedClusterId,
           host_id: selectedHostId || undefined,
           config: { ...form, uuid: '' },
-          network_id: netConnectionType === 'network' ? (selectedNetworkId || undefined) : undefined,
-          viswitch_id: netConnectionType === 'viswitch' ? (selectedViSwitchId || undefined) : undefined,
+          network_id: form.net_enabled && netConnectionType === 'network' ? (selectedNetworkId || undefined) : undefined,
+          viswitch_id: form.net_enabled && netConnectionType === 'viswitch' ? (selectedViSwitchId || undefined) : undefined,
         })
         navigate(`/vms/${data.id}`)
       } else {
         const { data } = await api.post('/api/vms', { ...form, uuid: '' })
         navigate(`/vms/${data.id}`)
       }
-    } catch (e: any) {
-      setError(e.response?.data?.error || 'Failed to save VM')
+      useVmStore.getState().fetchVms().catch(() => {})
+    } catch (e) {
+      setError(axios.isAxiosError(e) ? e.response?.data?.error || e.message : 'Failed to save VM')
     } finally {
       setSaving(false)
     }
   }
 
+  if (!operator) return <p>VM configuration requires an operator or administrator.</p>
+  if (configFailed) return <p role="alert">Cannot load this configuration. <Link className="text-vmm-accent" to="/machines/list">Return to machines</Link></p>
   if (loading) return <div className="text-vmm-text-muted py-12 text-center">Loading configuration...</div>
 
   return (
     <div className="space-y-5">
-      {/* Page header */}
-      <div>
-        <h1 className="text-2xl font-bold text-vmm-text">{isEdit ? 'VM Settings' : 'Create VM'}</h1>
-        <div className="flex items-center gap-2 mt-1">
-          <span className={`w-2 h-2 rounded-full ${isEdit ? 'bg-vmm-accent' : 'bg-vmm-warning'}`} />
-          <span className="text-sm text-vmm-text-muted">{form.name || 'New VM'}</span>
-        </div>
+      <div className="flex items-center justify-between flex-wrap gap-3">
+        <h1 className="text-2xl">{isEdit ? 'VM Settings' : 'Create VM'}</h1>
+        {!isEdit && <Button variant="outline" size="sm" disabled={saving} onClick={() => {
+          if (activeTab === 'review') go('general')
+          setGuided(!guided)
+        }}>{guided ? 'Expert mode' : 'Guided setup'}</Button>}
       </div>
-
-      <TabBar tabs={tabs} active={activeTab} onChange={setActiveTab} />
+      {guided ? <StepHeading steps={steps.map(tab => tab.label)} index={step}>
+        {[
+          'Name the machine, choose its operating system and select installation media if needed.',
+          'Allocate CPU and memory. Leave enough capacity for the host and other machines.',
+          'Use NAT for outbound access or choose the network your guest should join.',
+          'Attach existing disks or create one. New disks are allocated immediately and remain if you cancel.',
+          'Check placement, resources and boot media. The VM is created only when you confirm.',
+        ][step]}
+      </StepHeading> : <TabBar tabs={tabs} active={activeTab} onChange={go} />}
+      {isCluster && !isEdit && placement === 'loading' && <p role="status">Loading placement options…</p>}
+      {isCluster && !isEdit && placement === 'error' && <p role="alert">Cannot load placement options. Check the cluster connection and reload.</p>}
+      {isCluster && !isEdit && placement === 'ready' && !clusters.length && <p>No clusters available. <Link className="text-vmm-accent" to="/">Open cluster overview</Link></p>}
 
       {/* ── General ───────────────────────────────────────────────── */}
       {activeTab === 'general' && (
@@ -203,14 +270,16 @@ export default function VmCreate() {
             <SectionCard icon={<Workflow size={18} />} title="Placement">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
                 <FormField label="Cluster">
-                  <Select
+                  <Select aria-label="Cluster"
                     options={clusters.map(c => ({ value: c.id, label: `${c.name} (${c.host_count} hosts, ${c.vm_count} VMs)` }))}
                     value={selectedClusterId}
-                    onChange={(e) => { setSelectedClusterId(e.target.value); setSelectedHostId('') }}
+                    onChange={(e) => { setSelectedClusterId(e.target.value); setSelectedHostId('')
+                      if (selectedNetworkId || selectedViSwitchId) set('net_mode', 'usermode')
+                      setSelectedNetworkId(null); setSelectedViSwitchId(null) }}
                   />
                 </FormField>
                 <FormField label="Target Host">
-                  <Select
+                  <Select aria-label="Target Host"
                     options={[
                       { value: '', label: 'Auto (Best Fit)' },
                       ...clusterHosts.map(h => ({
@@ -222,7 +291,7 @@ export default function VmCreate() {
                     onChange={(e) => setSelectedHostId(e.target.value)}
                   />
                   <p className="text-xs text-vmm-text-muted mt-1">
-                    {selectedHostId ? 'VM will be placed on the selected host' : 'Scheduler will choose the host with the most free resources'}
+                    {selectedHostId ? 'VM will be placed on the selected host' : 'The scheduler selects an eligible host.'}
                   </p>
                 </FormField>
               </div>
@@ -238,20 +307,20 @@ export default function VmCreate() {
             <SectionCard icon={<Info size={18} />} title="Basic Information">
               <div className="space-y-5">
                 <FormField label="Machine Name">
-                  <TextInput value={form.name} onChange={(e) => set('name', e.target.value)} placeholder="ubuntu-prod-01" />
+                  <TextInput aria-label="Machine Name" value={form.name} onChange={(e) => set('name', e.target.value)} placeholder="ubuntu-prod-01" />
                 </FormField>
                 <FormField label="Guest OS">
-                  <Select options={guestOsOptions} value={form.guest_os} onChange={(e) => set('guest_os', e.target.value)} />
+                  <Select aria-label="Guest OS" options={guestOsOptions} value={form.guest_os} onChange={(e) => set('guest_os', e.target.value)} />
                 </FormField>
                 <FormField label="Architecture">
-                  <Select options={[{ value: 'x64', label: '64-bit (x86_64)' }, { value: 'x86', label: '32-bit (x86)' }]}
+                  <Select aria-label="Architecture" options={[{ value: 'x64', label: '64-bit (x86_64)' }, { value: 'x86', label: '32-bit (x86)' }]}
                     value={form.guest_arch} onChange={(e) => set('guest_arch', e.target.value)} />
                 </FormField>
               </div>
             </SectionCard>
             <SectionCard icon={<Monitor size={18} />} title="Firmware">
               <FormField label="BIOS Type">
-                <Select options={biosOptions} value={form.bios_type} onChange={(e) => set('bios_type', e.target.value)} />
+                <Select aria-label="BIOS Type" options={biosOptions} value={form.bios_type} onChange={(e) => set('bios_type', e.target.value)} />
               </FormField>
               <p className="text-xs text-vmm-text-muted mt-3 leading-relaxed">
                 {form.bios_type === 'uefi'
@@ -267,22 +336,22 @@ export default function VmCreate() {
               <FormField label="Boot Order">
                 <div className="space-y-2">
                   {bootOptions.map((opt) => (
-                    <div key={opt.value} onClick={() => set('boot_order', opt.value)}
-                      className={`flex items-center gap-3 px-4 py-3 rounded-lg border cursor-pointer transition-colors
+                    <button type="button" aria-pressed={form.boot_order === opt.value} key={opt.value} onClick={() => set('boot_order', opt.value)}
+                      className={`flex w-full items-center gap-3 px-4 py-3 rounded-lg border cursor-pointer transition-colors
                         ${form.boot_order === opt.value ? 'border-vmm-accent/50 bg-vmm-accent/5' : 'border-vmm-border bg-vmm-bg-alt hover:border-vmm-border-light'}`}>
                       <HardDrive size={14} className="text-vmm-text-muted" />
                       <span className="text-sm text-vmm-text">{opt.label}</span>
                       {form.boot_order === opt.value && (
                         <span className="ml-auto px-2 py-0.5 bg-vmm-accent/20 text-vmm-accent text-[10px] font-bold rounded">1ST</span>
                       )}
-                    </div>
+                    </button>
                   ))}
                 </div>
               </FormField>
               <FormField label="ISO Image">
-                <div className="flex gap-2">
-                  <TextInput value={form.iso_image} onChange={(e) => set('iso_image', e.target.value)}
-                    placeholder="/path/to/image.iso" className="flex-1" />
+                <div className="flex flex-wrap gap-2">
+                  <TextInput aria-label="ISO Image" value={form.iso_image} onChange={(e) => set('iso_image', e.target.value)}
+                    placeholder="/path/to/image.iso" className="min-w-0 flex-1" />
                   <Button variant="outline" size="md" icon={<Search size={14} />}
                     onClick={() => setIsoBrowserOpen(true)}>Browse</Button>
                 </div>
@@ -298,20 +367,20 @@ export default function VmCreate() {
           <SectionCard icon={<Cpu size={18} />} title="Compute Resources">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
               <FormField label="CPU Cores">
-                <TextInput type="number" min={1} max={32} value={form.cpu_cores} onChange={(e) => set('cpu_cores', parseInt(e.target.value) || 1)} />
+                <TextInput aria-label="CPU Cores" type="number" min={1} max={32} value={form.cpu_cores} onChange={(e) => set('cpu_cores', Number(e.target.value))} />
               </FormField>
               <FormField label="Memory (MB)">
-                <TextInput type="number" min={64} step={256} value={form.ram_mb} onChange={(e) => set('ram_mb', parseInt(e.target.value) || 256)} />
+                <TextInput aria-label="Memory (MB)" type="number" min={64} step={1} value={form.ram_mb} onChange={(e) => set('ram_mb', Number(e.target.value))} />
               </FormField>
             </div>
           </SectionCard>
           <SectionCard icon={<Monitor size={18} />} title="Display">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
               <FormField label="GPU Model">
-                <Select options={gpuOptions} value={form.gpu_model} onChange={(e) => set('gpu_model', e.target.value)} />
+                <Select aria-label="GPU Model" options={gpuOptions} value={form.gpu_model} onChange={(e) => set('gpu_model', e.target.value)} />
               </FormField>
               <FormField label="Video RAM (MB)">
-                <TextInput type="number" min={8} max={256} value={form.vram_mb} onChange={(e) => set('vram_mb', parseInt(e.target.value) || 16)} />
+                <TextInput aria-label="Video RAM (MB)" type="number" min={8} max={256} value={form.vram_mb} onChange={(e) => set('vram_mb', Number(e.target.value))} />
               </FormField>
             </div>
           </SectionCard>
@@ -334,7 +403,7 @@ export default function VmCreate() {
                 {isCluster && (
                   <>
                     <FormField label="Connection Type">
-                      <Select
+                      <Select aria-label="Connection Type"
                         options={[
                           { value: 'network', label: 'Virtual Network (direct bridge)' },
                           { value: 'viswitch', label: 'viSwitch (managed switch with uplink teaming)' },
@@ -343,6 +412,7 @@ export default function VmCreate() {
                         onChange={(e) => {
                           const t = e.target.value as 'network' | 'viswitch'
                           setNetConnectionType(t)
+                          if (selectedNetworkId || selectedViSwitchId) set('net_mode', 'usermode')
                           if (t === 'viswitch') { setSelectedNetworkId(null) }
                           else { setSelectedViSwitchId(null) }
                         }}
@@ -351,7 +421,7 @@ export default function VmCreate() {
 
                     {netConnectionType === 'network' && (
                       <FormField label="Virtual Network (SDN)">
-                        <Select
+                        <Select aria-label="Virtual Network (SDN)"
                           options={[
                             { value: '', label: 'Default (NAT/SLIRP — 10.0.2.0/24)' },
                             ...sdnNetworks
@@ -362,6 +432,7 @@ export default function VmCreate() {
                           onChange={(e) => {
                             const id = e.target.value ? parseInt(e.target.value) : null
                             setSelectedNetworkId(id)
+                            if (!id) set('net_mode', 'usermode')
                             if (id) {
                               set('net_mode', 'bridge')
                               set('net_enabled', true)
@@ -378,7 +449,7 @@ export default function VmCreate() {
 
                     {netConnectionType === 'viswitch' && (
                       <FormField label="viSwitch">
-                        <Select
+                        <Select aria-label="viSwitch"
                           options={[
                             { value: '', label: 'Select a viSwitch...' },
                             ...viSwitches
@@ -392,6 +463,7 @@ export default function VmCreate() {
                           onChange={(e) => {
                             const id = e.target.value ? parseInt(e.target.value) : null
                             setSelectedViSwitchId(id)
+                            if (!id) set('net_mode', 'usermode')
                             if (id) {
                               set('net_mode', 'bridge')
                               set('net_enabled', true)
@@ -410,26 +482,26 @@ export default function VmCreate() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
                   <FormField label="NIC Model">
-                    <Select options={nicOptions} value={form.nic_model} onChange={(e) => set('nic_model', e.target.value)} />
+                    <Select aria-label="NIC Model" options={nicOptions} value={form.nic_model} onChange={(e) => set('nic_model', e.target.value)} />
                   </FormField>
                   {/* Hide network mode in cluster mode when SDN or viSwitch is selected */}
                   {(!isCluster || (!selectedNetworkId && !selectedViSwitchId)) && (
                     <FormField label="Network Mode">
-                      <Select options={netModeOptions} value={form.net_mode} onChange={(e) => set('net_mode', e.target.value)} />
+                      <Select aria-label="Network Mode" options={netModeOptions} value={form.net_mode} onChange={(e) => set('net_mode', e.target.value)} />
                     </FormField>
                   )}
                 </div>
                 {form.net_mode === 'bridge' && !selectedNetworkId && !selectedViSwitchId && (
                   <FormField label="Host Bridge Interface">
-                    <TextInput value={form.net_host_nic} onChange={(e) => set('net_host_nic', e.target.value)} placeholder="br0" />
+                    <TextInput aria-label="Host Bridge Interface" value={form.net_host_nic} onChange={(e) => set('net_host_nic', e.target.value)} placeholder="br0" />
                   </FormField>
                 )}
                 <FormField label="MAC Address">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <Select options={[{ value: 'dynamic', label: 'Dynamic (auto)' }, { value: 'static', label: 'Static' }]}
+                    <Select aria-label="MAC mode" options={[{ value: 'dynamic', label: 'Dynamic (auto)' }, { value: 'static', label: 'Static' }]}
                       value={form.mac_mode} onChange={(e) => set('mac_mode', e.target.value)} />
                     {form.mac_mode === 'static' && (
-                      <TextInput value={form.mac_address} onChange={(e) => set('mac_address', e.target.value)} placeholder="52:54:00:XX:XX:XX" />
+                      <TextInput aria-label="MAC address" value={form.mac_address} onChange={(e) => set('mac_address', e.target.value)} placeholder="52:54:00:XX:XX:XX" />
                     )}
                   </div>
                 </FormField>
@@ -453,17 +525,17 @@ export default function VmCreate() {
                 <span className="text-sm text-vmm-text font-mono flex-1 truncate">{disk}</span>
                 <Button variant="danger" size="sm" onClick={() => {
                   set('disk_images', form.disk_images.filter((_, j) => j !== i))
-                }}>Remove</Button>
+                }}>Detach</Button>
               </div>
             ))}
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button variant="primary" size="sm" icon={<Plus size={14} />}
-                onClick={() => setCreateDiskOpen(true)}>
-                Create New Disk
+                disabled={isCluster && !selectedClusterId} onClick={() => setCreateDiskOpen(true)}>
+                {isCluster ? 'Create SAN Disk' : 'Create New Disk'}
               </Button>
               <Button variant="outline" size="sm" icon={<Search size={14} />}
                 onClick={() => setDiskBrowserOpen(true)}>
-                Browse Local
+                {isCluster ? 'Browse datastores' : 'Browse local'}
               </Button>
               <Button variant="outline" size="sm" icon={<Boxes size={14} />}
                 onClick={() => setSanDiskBrowserOpen(true)}>
@@ -473,37 +545,35 @@ export default function VmCreate() {
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mt-5 pt-5 border-t border-vmm-border">
             <FormField label="Disk Cache (MB)">
-              <TextInput type="number" min={0} value={form.disk_cache_mb} onChange={(e) => set('disk_cache_mb', parseInt(e.target.value) || 0)} />
+              <TextInput aria-label="Disk Cache (MB)" type="number" min={0} value={form.disk_cache_mb} onChange={(e) => set('disk_cache_mb', parseInt(e.target.value) || 0)} />
             </FormField>
             <FormField label="Cache Mode">
-              <Select options={cacheOptions} value={form.disk_cache_mode} onChange={(e) => set('disk_cache_mode', e.target.value)} />
+              <Select aria-label="Cache Mode" options={cacheOptions} value={form.disk_cache_mode} onChange={(e) => set('disk_cache_mode', e.target.value)} />
             </FormField>
           </div>
         </SectionCard>
       )}
 
-      {/* ── Snapshots ─────────────────────────────────────────────── */}
-      {activeTab === 'snapshots' && (
-        <Card>
-          <div className="text-vmm-text-muted text-sm py-8 text-center">
-            Snapshot management — available after VM is created and has disk images
-          </div>
-        </Card>
-      )}
+      {guided && activeTab === 'review' && <>
+        <Review rows={[
+          ['Name', form.name],
+          ['Placement', isCluster ? `${clusters.find(c => c.id === selectedClusterId)?.name} · ${selectedHost?.hostname || 'Automatic'}` : 'Local server'],
+          ['Guest', `${guestOsLabel(form.guest_os)} · ${form.guest_arch} · ${form.bios_type}`],
+          ['Resources', `${form.cpu_cores} vCPU · ${formatRam(form.ram_mb)}`],
+          ['Network', form.net_enabled ? network : 'Disabled'],
+          ['Boot first', bootOptions.find(item => item.value === form.boot_order)?.label],
+          ['ISO', form.iso_image || 'None'],
+          ['Disks', form.disk_images.join(', ') || 'None'],
+        ]} />
+        {!form.disk_images.length && <p className="text-vmm-warning text-sm">No disk attached. The guest has no persistent system disk.</p>}
+      </>}
 
-      {/* ── Footer ────────────────────────────────────────────────── */}
-      <div className="flex items-center justify-between bg-vmm-surface border border-vmm-border rounded-xl px-6 py-4">
-        <div className="flex items-center gap-2 text-xs text-vmm-text-muted">
-          <Clock size={13} />
-          <span className="italic">{isEdit ? `Editing ${form.name}` : 'New configuration — not yet saved'}</span>
-        </div>
-        <div className="flex items-center gap-3">
-          {error && <span className="text-xs text-vmm-danger">{error}</span>}
-          <Button variant="ghost" onClick={() => navigate(-1)}>Discard Changes</Button>
-          <Button variant="primary" onClick={handleSave} disabled={saving}>
-            {saving ? 'Saving...' : 'Save Configuration'}
-          </Button>
-        </div>
+      {error && <p role="alert" className="text-sm text-vmm-danger wrap-anywhere">{error}</p>}
+      <div className="flex flex-wrap items-center justify-end gap-3 border-t border-vmm-border py-4">
+        <Button variant="ghost" disabled={saving} onClick={() => navigate(isEdit ? `/vms/${id}` : '/machines/list')}>Cancel</Button>
+        {guided && step > 0 && <Button variant="outline" disabled={saving} onClick={() => go(steps[step - 1].id)}>Back</Button>}
+        {guided && activeTab !== 'review' ? <Button onClick={advance}>Next</Button>
+          : <Button onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : isEdit ? 'Save Configuration' : 'Create machine'}</Button>}
       </div>
 
       {/* ── Dialogs ───────────────────────────────────────────────── */}

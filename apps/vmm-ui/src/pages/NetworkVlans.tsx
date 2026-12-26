@@ -1,6 +1,5 @@
 /** VLAN Configuration — manage VLAN tags and trunk ports. */
 import Card from '../components/Card'
-import SectionLabel from '../components/SectionLabel'
 import Button from '../components/Button'
 import { Plus, Layers } from 'lucide-react'
 

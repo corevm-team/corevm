@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react'
+import useAccess from '../hooks/useAccess'
+import useInventoryRefresh from '../hooks/useInventoryRefresh'
+import { useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
-import { Server, Cpu, MemoryStick, HardDrive, Circle, Wrench, ArrowLeft, Trash2, Boxes, Check, X, Pencil, FileText } from 'lucide-react'
+import { Server, Cpu, Circle, Wrench, ArrowLeft, Trash2, Boxes, Check, X, Pencil } from 'lucide-react'
 import HostEditDialog from '../components/HostEditDialog'
 import HostLogs from '../components/HostLogs'
 import EventFeed from '../components/EventFeed'
@@ -10,33 +12,43 @@ import api from '../api/client'
 import Card from '../components/Card'
 import SpecRow from '../components/SpecRow'
 import TabBar from '../components/TabBar'
-import VmPriorityCard from '../components/VmPriorityCard'
+import VmTable from '../components/VmTable'
 import MaintenanceDialog from '../components/MaintenanceDialog'
-import { formatRam, formatBytes } from '../utils/format'
-import type { Host } from '../api/types'
+import { formatRam } from '../utils/format'
 
 export default function HostDetail() {
+  const { admin } = useAccess()
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const { hosts, fetchHosts, setMaintenance, deregisterHost } = useClusterStore()
   const [maintenanceOpen, setMaintenanceOpen] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
   const [activeTab, setActiveTab] = useState('overview')
-  const { vms, fetchVms, startVm, stopVm } = useVmStore()
-  const [host, setHost] = useState<Host | null>(null)
+  const { vms, fetchVms } = useVmStore()
+  const host = hosts.find(item => item.id === id)
 
-  useEffect(() => { fetchHosts(); fetchVms() }, [])
-  useEffect(() => { setHost(hosts.find(h => h.id === id) || null) }, [hosts, id])
+  const hostState = useInventoryRefresh(fetchHosts, 15000)
+  const vmState = useInventoryRefresh(fetchVms, 15000)
+  const [actionError, setActionError] = useState('')
+  async function runAction(action: () => Promise<void>) {
+    setActionError('')
+    try {
+      await action()
+    } catch {
+      setActionError('Host action failed. Check host status and permissions.')
+    }
+  }
 
-  if (!host) return <div className="text-vmm-text-muted p-8">Loading...</div>
+  if (hostState === 'error') return <p role="alert">Cannot load host. Retrying…</p>
+  if (!host) return <p role="status">{hostState === 'loading' ? 'Loading host…' : 'Host not found.'}</p>
 
-  const hostVms = vms.filter((v: any) => v.host_id === id)
+  const hostVms = vms.filter(v => v.host_id === id)
   const ramPct = host.total_ram_mb > 0
     ? Math.round(((host.total_ram_mb - host.free_ram_mb) / host.total_ram_mb) * 100) : 0
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         <button onClick={() => navigate('/cluster/hosts')} className="text-vmm-text-muted hover:text-vmm-text">
           <ArrowLeft size={20} />
         </button>
@@ -44,17 +56,17 @@ export default function HostDetail() {
           <h1 className="text-2xl font-bold text-vmm-text">{host.hostname}</h1>
           <p className="text-sm text-vmm-text-muted">{host.address}</p>
         </div>
-        <div className="flex gap-2">
+        {admin && <div className="flex flex-wrap gap-2">
           <button
             onClick={() => setEditOpen(true)}
             className="flex items-center gap-2 px-4 py-2 bg-vmm-surface hover:bg-vmm-surface-hover border border-vmm-border rounded-lg text-sm font-medium text-vmm-text transition-colors cursor-pointer"
           >
             <Pencil size={14} /> Edit
           </button>
-          <button
+          <button disabled={!host.maintenance_mode && vmState !== 'ready'}
             onClick={() => {
               if (host.maintenance_mode) {
-                setMaintenance(host.id, false)
+                runAction(() => setMaintenance(host.id, false))
               } else {
                 setMaintenanceOpen(true)
               }
@@ -69,14 +81,16 @@ export default function HostDetail() {
             {host.maintenance_mode ? 'Exit Maintenance' : 'Enter Maintenance'}
           </button>
           <button
-            onClick={async () => { if (confirm('Remove this host from the cluster?')) { await deregisterHost(host.id); navigate('/cluster/hosts') } }}
+            onClick={async () => { if (confirm('Remove this host from the cluster?')) { await runAction(async () => { await deregisterHost(host.id); navigate('/cluster/hosts') }) } }}
             className="flex items-center gap-2 px-4 py-2 bg-vmm-danger/10 text-vmm-danger hover:bg-vmm-danger/20 rounded-lg text-sm font-medium transition-colors"
           >
             <Trash2 size={14} /> Remove
           </button>
-        </div>
+        </div>}
       </div>
 
+      {actionError && <p role="alert" className="text-vmm-danger">{actionError}</p>}
+      {vmState === 'error' && <p role="alert">Cannot load host VMs. Retrying…</p>}
       <TabBar
         tabs={[
           { id: 'overview', label: 'Overview' },
@@ -90,7 +104,7 @@ export default function HostDetail() {
 
       {activeTab === 'overview' && <>
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <Card>
+        <Card padding={false}>
           <div className="p-4">
             <h3 className="text-sm font-semibold text-vmm-text mb-3">Status</h3>
             <div className="space-y-2">
@@ -103,7 +117,7 @@ export default function HostDetail() {
           </div>
         </Card>
 
-        <Card>
+        <Card padding={false}>
           <div className="p-4">
             <h3 className="text-sm font-semibold text-vmm-text mb-3">Memory</h3>
             <div className="text-2xl font-bold text-vmm-text mb-1">{ramPct}%</div>
@@ -119,7 +133,7 @@ export default function HostDetail() {
           </div>
         </Card>
 
-        <Card>
+        <Card padding={false}>
           <div className="p-4">
             <h3 className="text-sm font-semibold text-vmm-text mb-3">Virtual Machines</h3>
             <div className="text-2xl font-bold text-vmm-text mb-1">{hostVms.length}</div>
@@ -132,7 +146,7 @@ export default function HostDetail() {
       </div>
 
       {/* CoreSAN Status */}
-      <Card>
+      <Card padding={false}>
         <div className="p-4">
           <div className="flex items-center gap-2 mb-3">
             <Boxes size={16} className={host.san_enabled ? 'text-vmm-accent' : 'text-vmm-text-muted'} />
@@ -148,7 +162,7 @@ export default function HostDetail() {
             )}
           </div>
           {host.san_enabled ? (
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
               <SpecRow label="Node ID" value={host.san_node_id?.slice(0, 12) + '...'} />
               <SpecRow label="API Address" value={host.san_address || 'N/A'} />
               <SpecRow label="Volumes" value={`${host.san_volumes}`} />
@@ -165,21 +179,7 @@ export default function HostDetail() {
       {hostVms.length > 0 && (
         <div>
           <h3 className="text-sm font-semibold text-vmm-text mb-3">VMs on this Host</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {hostVms.map(vm => (
-              <VmPriorityCard key={vm.id}
-                name={vm.name}
-                guestOs={vm.guest_os}
-                state={vm.state}
-                tag={vm.id.slice(0, 8)}
-                cpuPercent={0}
-                ramPercent={vm.ram_mb > 0 && host.total_ram_mb > 0 ? Math.round(vm.ram_mb / host.total_ram_mb * 100) : 0}
-                onClick={() => navigate(`/vms/${vm.id}`)}
-                onPower={() => vm.state === 'running' ? stopVm(vm.id) : startVm(vm.id)}
-                onConsole={vm.state === 'running' ? () => navigate(`/vms/${vm.id}/console`) : undefined}
-              />
-            ))}
-          </div>
+          <VmTable items={hostVms} />
         </div>
       )}
 
@@ -190,10 +190,10 @@ export default function HostDetail() {
         open={maintenanceOpen}
         onClose={() => setMaintenanceOpen(false)}
         host={host}
-        onConfirm={async (mode) => {
+        onConfirm={mode => runAction(async () => {
           await api.post(`/api/hosts/${host.id}/maintenance`, { mode })
-          fetchHosts()
-        }}
+          await fetchHosts()
+        })}
       />
 
       {/* Recent events for this host */}

@@ -1,10 +1,9 @@
 import { useEffect, useState } from 'react'
-import { Activity, ArrowRight, Check, X, Plus, Settings, Trash2, Power, ToggleLeft, ToggleRight } from 'lucide-react'
+import { Activity, ArrowRight, Check, X, Plus, Trash2, ToggleLeft, ToggleRight } from 'lucide-react'
 import api from '../api/client'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
-import type { Cluster } from '../api/types'
 
 interface DrsRule {
   id: number
@@ -77,7 +76,7 @@ export default function DrsPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold text-vmm-text">DRS — Distributed Resource Scheduler</h1>
-        <p className="text-sm text-vmm-text-muted mt-1">Configure rules and review migration recommendations</p>
+        <p className="text-sm text-vmm-text-muted mt-1">Configure rules and review cold migration recommendations (requires downtime)</p>
       </div>
 
       {/* ── Rules Section ──────────────────────────────────────────── */}

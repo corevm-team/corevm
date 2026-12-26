@@ -1,7 +1,7 @@
 /** Network Overview — topology map + summary stats. */
 import { useEffect, useState, useRef } from 'react'
-import { useOutletContext, useNavigate } from 'react-router-dom'
-import { Plus, CheckCircle, AlertTriangle, Globe, Cable, Wifi, Network as NetworkIcon } from 'lucide-react'
+import { useOutletContext } from 'react-router-dom'
+import { Plus, CheckCircle, AlertTriangle } from 'lucide-react'
 import api from '../api/client'
 import type { NetworkInterface, NetworkStats, VmSummary } from '../api/types'
 import Card from '../components/Card'
@@ -30,7 +30,6 @@ export default function NetworkOverview() {
   const [interfaces, setInterfaces] = useState<NetworkInterface[]>([])
   const [vms, setVms] = useState<VmSummary[]>([])
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const navigate = useNavigate()
 
   useEffect(() => {
     api.get<NetworkInterface[]>('/api/network/interfaces').then(({ data }) => setInterfaces(data))
@@ -73,7 +72,6 @@ export default function NetworkOverview() {
     links.push({ from: 'switch', to: 'wan' })
 
     // VMs distributed above and below the switch
-    const runningVms = vms.filter(v => v.state === 'running')
     const allVmNodes = vms.slice(0, 6) // Max 6 VMs in topology
     allVmNodes.forEach((vm, i) => {
       const col = i % 3

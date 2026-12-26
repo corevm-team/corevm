@@ -1,5 +1,5 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useAuthStore } from './stores/authStore'
 import { useUiStore } from './stores/uiStore'
 import { useClusterStore } from './stores/clusterStore'
@@ -38,6 +38,7 @@ import TerminalPage from './pages/TerminalPage'
 import ManagedModePage from './pages/ManagedModePage'
 // Cluster-mode pages
 import ClusterDashboard from './pages/ClusterDashboard'
+import ClusterSetup from './pages/ClusterSetup'
 import ClusterDetail from './pages/ClusterDetail'
 import HostsList from './pages/HostsList'
 import HostDetail from './pages/HostDetail'
@@ -58,12 +59,14 @@ import SdnNetworkDetail from './pages/SdnNetworkDetail'
 import LogsPage from './pages/LogsPage'
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
-  const { isAuthenticated } = useAuthStore()
+  const { isAuthenticated, user } = useAuthStore()
   if (!isAuthenticated) return <Navigate to="/login" replace />
+  if (!user) return <p role="status">Loading account…</p>
   return <>{children}</>
 }
 
 export default function App() {
+  const [detected, setDetected] = useState(false)
   const { loadFromStorage } = useAuthStore()
   const { loadFromStorage: loadUi } = useUiStore()
   const { backendMode, detectBackend } = useClusterStore()
@@ -71,8 +74,10 @@ export default function App() {
   useEffect(() => {
     loadFromStorage()
     loadUi()
-    detectBackend()
-  }, [])
+    detectBackend().then(() => setDetected(true))
+  }, [loadFromStorage, loadUi, detectBackend])
+
+  if (!detected) return <p role="status">Connecting to CoreVM…</p>
 
   // If this node is managed by a cluster, show full-screen notice
   if (backendMode === 'managed') {
@@ -136,6 +141,7 @@ export default function App() {
             <Route path="server" element={<SettingsServer />} />
           </Route>
           {/* ── Cluster-mode routes (only functional when mode === 'cluster') ── */}
+          <Route path="cluster/setup" element={<ClusterSetup />} />
           <Route path="cluster/hosts" element={<HostsList />} />
           <Route path="cluster/hosts/add" element={<AddHost />} />
           <Route path="cluster/hosts/:id" element={<HostDetail />} />

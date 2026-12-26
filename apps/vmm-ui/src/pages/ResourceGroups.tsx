@@ -1,6 +1,6 @@
 /** Resource Groups — manage VM groupings with granular per-group permissions. */
 import { useEffect, useState } from 'react'
-import { Plus, Trash2, Shield, FolderOpen, Users, Settings, ChevronDown, ChevronRight, Check } from 'lucide-react'
+import { Plus, Trash2, FolderOpen, Users, Settings, ChevronDown, ChevronRight } from 'lucide-react'
 import api from '../api/client'
 import type { ResourceGroup, Group, PermissionsList } from '../api/types'
 import Card from '../components/Card'

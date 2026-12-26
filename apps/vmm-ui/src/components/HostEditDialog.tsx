@@ -5,7 +5,6 @@ import api from '../api/client'
 import Dialog from './Dialog'
 import FormField from './FormField'
 import TextInput from './TextInput'
-import Select from './Select'
 import Button from './Button'
 
 interface Props {

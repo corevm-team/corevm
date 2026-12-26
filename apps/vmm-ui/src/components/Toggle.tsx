@@ -18,8 +18,9 @@ export default function Toggle({ enabled, onChange, label, description, icon }: 
       </div>
       <button
         type="button"
+        role="switch" aria-checked={enabled} aria-label={label}
         onClick={() => onChange(!enabled)}
-        className={`relative w-11 h-6 rounded-full transition-colors cursor-pointer
+        className={`relative shrink-0 w-11 h-6 min-h-0 rounded-full transition-colors cursor-pointer
           ${enabled ? 'bg-vmm-accent' : 'bg-vmm-border-light'}`}
       >
         <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white transition-transform

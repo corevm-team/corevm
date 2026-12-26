@@ -114,7 +114,7 @@ export default function StorageShared() {
             </div>
             <h3 className="text-lg font-semibold text-vmm-text mb-2">No Shared Storage</h3>
             <p className="text-sm text-vmm-text-muted max-w-md mb-4">
-              Connect NFS exports, GlusterFS volumes, or Ceph pools to enable live migration
+              Connect NFS exports, GlusterFS volumes, or Ceph pools for shared VM storage
               and high availability across cluster nodes.
             </p>
             <Button variant="primary" icon={<Plus size={14} />} onClick={() => setAddOpen(true)}>

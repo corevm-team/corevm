@@ -3,7 +3,7 @@ import { NavLink, useLocation } from 'react-router-dom'
 import { useUiStore } from '../stores/uiStore'
 import { useClusterStore } from '../stores/clusterStore'
 import InventoryTree from './InventoryTree'
-import { Monitor, HardDrive, Network, Settings, Zap, LifeBuoy, FileText, ChevronDown, Cable, Layers, Globe, Unplug, Database, Share2, Gauge, Disc, Palette, Users, Clock, Server, Shield, LayoutDashboard, List, FolderOpen, Activity, Bell, CheckSquare, Workflow, Boxes, TreePine, LayoutList } from 'lucide-react'
+import { Monitor, HardDrive, Network, Settings, Zap, FileText, ChevronDown, Cable, Layers, Globe, Unplug, Database, Share2, Gauge, Disc, Palette, Users, Clock, Server, Shield, LayoutDashboard, FolderOpen, Activity, Bell, CheckSquare, Workflow, Boxes, ListTree, LayoutList } from 'lucide-react'
 
 interface NavItem {
   to: string
@@ -15,17 +15,14 @@ interface NavItem {
 /** Navigation items for standalone vmm-server mode */
 const standaloneNavItems: NavItem[] = [
   {
-    to: '/machines', icon: Monitor, label: 'Machines',
+    to: '/machines', icon: Monitor, label: 'VM Resources',
     children: [
-      { to: '/machines/overview', icon: LayoutDashboard, label: 'Dashboard' },
-      { to: '/machines/list', icon: List, label: 'All Machines' },
       { to: '/machines/resource-groups', icon: FolderOpen, label: 'Resource Groups' },
     ],
   },
   {
-    to: '/storage', icon: HardDrive, label: 'Storage',
+    to: '/storage', icon: HardDrive, label: 'Storage Services',
     children: [
-      { to: '/storage/overview', icon: HardDrive, label: 'Overview' },
       { to: '/storage/local', icon: Database, label: 'Local Storage' },
       { to: '/storage/shared', icon: Share2, label: 'Shared Storage' },
       { to: '/storage/coresan', icon: Boxes, label: 'CoreSAN' },
@@ -59,20 +56,17 @@ const standaloneNavItems: NavItem[] = [
 
 /** Additional navigation items when connected to vmm-cluster */
 const clusterNavItems: NavItem[] = [
-  { to: '/', icon: LayoutDashboard, label: 'Overview' },
   {
     to: '/cluster', icon: Workflow, label: 'Cluster',
     children: [
-      { to: '/cluster/hosts', icon: Server, label: 'Hosts' },
       { to: '/cluster/settings', icon: Settings, label: 'Clusters' },
       { to: '/cluster/drs', icon: Activity, label: 'DRS' },
     ],
   },
   {
-    to: '/machines', icon: Monitor, label: 'Machines',
+    to: '/machines', icon: Monitor, label: 'VM Resources',
     children: [
-      { to: '/machines/overview', icon: LayoutDashboard, label: 'Dashboard' },
-      { to: '/machines/list', icon: List, label: 'All Machines' },
+      { to: '/machines/overview', icon: LayoutDashboard, label: 'VM Overview' },
       { to: '/machines/resource-groups', icon: FolderOpen, label: 'Resource Groups' },
     ],
   },
@@ -85,9 +79,8 @@ const clusterNavItems: NavItem[] = [
     ],
   },
   {
-    to: '/storage', icon: HardDrive, label: 'Storage',
+    to: '/storage', icon: HardDrive, label: 'Storage Services',
     children: [
-      { to: '/storage/overview', icon: HardDrive, label: 'Overview' },
       { to: '/storage/coresan', icon: Boxes, label: 'CoreSAN' },
       { to: '/storage/object-storage', icon: Globe, label: 'Object Storage' },
       { to: '/storage/block-storage', icon: Server, label: 'Block Storage' },
@@ -98,7 +91,6 @@ const clusterNavItems: NavItem[] = [
     to: '/operations', icon: Activity, label: 'Operations',
     children: [
       { to: '/operations/logs', icon: FileText, label: 'Logs' },
-      { to: '/operations/tasks', icon: CheckSquare, label: 'Tasks' },
       { to: '/operations/events', icon: Bell, label: 'Events' },
       { to: '/operations/alarms', icon: Bell, label: 'Alarms' },
       { to: '/operations/notifications', icon: Bell, label: 'Notifications' },
@@ -122,11 +114,22 @@ interface SidebarProps {
 
 export default function Sidebar({ onNavigate }: SidebarProps) {
   const location = useLocation()
-  const { brandName, brandSubtitle, sidebarMode, setSidebarMode } = useUiStore()
+  const { sidebarMode, setSidebarMode } = useUiStore()
   const { backendMode } = useClusterStore()
 
   const isClusterMode = backendMode === 'cluster'
   const navItems = isClusterMode ? clusterNavItems : standaloneNavItems
+
+  const shortcuts: NavItem[] = [
+    { to: '/', icon: LayoutDashboard, label: 'Overview' },
+    ...(isClusterMode ? [{ to: '/cluster/hosts', icon: Server, label: 'Hosts' }] : []),
+    { to: '/machines/list', icon: Monitor, label: 'Virtual Machines' },
+    { to: '/storage/overview', icon: HardDrive, label: 'Storage' },
+    ...(isClusterMode ? [
+      { to: '/cluster/datastores', icon: Database, label: 'Datastores' },
+      { to: '/operations/tasks', icon: CheckSquare, label: 'Tasks' },
+    ] : []),
+  ]
 
   const [expandedSections, setExpandedSections] = useState<Set<string>>(
     () => new Set(navItems.filter(i => i.children && (location.pathname.startsWith(i.to + '/') || location.pathname === i.to)).map(i => i.to))
@@ -151,45 +154,38 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
   }
 
   return (
-    <aside className="w-56 bg-vmm-sidebar border-r border-vmm-border flex flex-col h-full">
-      {/* Branding */}
-      <div className="px-5 pt-5 pb-2">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-vmm-accent/20 flex items-center justify-center">
-            {isClusterMode ? <Workflow size={16} className="text-vmm-accent" /> : <Monitor size={16} className="text-vmm-accent" />}
-          </div>
-          <div>
-            <div className="text-sm font-bold text-vmm-text">{brandName}</div>
-            <div className="text-[10px] text-vmm-text-muted font-mono tracking-wider">
-              {isClusterMode ? 'CLUSTER' : brandSubtitle}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* View mode toggle */}
-      <div className="px-3 pb-2">
+    <aside className="w-64 max-w-[88vw] bg-vmm-sidebar border-r border-vmm-border flex flex-col h-full overflow-y-auto">
+      <nav aria-label="Workspace" className="p-3 space-y-0.5 border-b border-vmm-border">
+        {shortcuts.map(({ to, icon: Icon, label }) => (
+          <NavLink key={to} to={to} onClick={onNavigate}
+            className={({ isActive }) => `flex items-center gap-3 px-3 py-2 text-sm rounded-md font-medium ${isActive || (to === '/machines/list' && location.pathname.startsWith('/vms/'))
+              ? 'bg-vmm-sidebar-active text-vmm-accent' : 'text-vmm-text-dim hover:bg-vmm-surface-hover'}`}>
+            <Icon size={16} />{label}
+          </NavLink>
+        ))}
+      </nav>
+      <div className="p-3">
         <div className="flex rounded-lg bg-vmm-bg/50 p-0.5 border border-vmm-border/50">
           <button
-            onClick={() => setSidebarMode('modules')}
-            className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-[11px] font-medium transition-all duration-200 cursor-pointer
+            aria-pressed={sidebarMode === 'modules'} onClick={() => setSidebarMode('modules')}
+            className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium transition-all duration-200 cursor-pointer
               ${sidebarMode === 'modules'
                 ? 'bg-vmm-accent/15 text-vmm-accent shadow-sm'
                 : 'text-vmm-text-muted hover:text-vmm-text'
               }`}
           >
             <LayoutList size={12} />
-            Modules
+            Manage
           </button>
           <button
-            onClick={() => setSidebarMode('inventory')}
-            className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-[11px] font-medium transition-all duration-200 cursor-pointer
+            aria-pressed={sidebarMode === 'inventory'} onClick={() => setSidebarMode('inventory')}
+            className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium transition-all duration-200 cursor-pointer
               ${sidebarMode === 'inventory'
                 ? 'bg-vmm-accent/15 text-vmm-accent shadow-sm'
                 : 'text-vmm-text-muted hover:text-vmm-text'
               }`}
           >
-            <TreePine size={12} />
+            <ListTree size={12} />
             Inventory
           </button>
         </div>
@@ -197,17 +193,18 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
 
       {/* Navigation content */}
       {sidebarMode === 'modules' ? (
-        <nav className="flex-1 px-3 space-y-0.5 overflow-y-auto">
+        <nav className="flex-1 px-3 space-y-0.5 pb-3">
           {navItems.map((item) => {
             const Icon = item.icon
             const hasChildren = !!item.children
             const isExpanded = expandedSections.has(item.to)
-            const isParentActive = hasChildren && location.pathname.startsWith(item.to)
+            const isParentActive = item.children?.some(child => location.pathname.startsWith(child.to))
 
             if (hasChildren) {
               return (
                 <div key={item.to}>
                   <button
+                    aria-expanded={isExpanded}
                     onClick={() => toggleSection(item.to)}
                     className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer
                       ${isParentActive
@@ -274,7 +271,7 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
           })}
         </nav>
       ) : (
-        <div className="flex-1 px-2 overflow-y-auto">
+        <div className="flex-1 px-2 pb-3">
           <InventoryTree onNavigate={onNavigate} />
         </div>
       )}
@@ -289,20 +286,11 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
               rounded-lg text-sm font-medium text-vmm-accent transition-colors cursor-pointer"
           >
             <Zap size={14} />
-            Upgrade Cluster
+            Open Cluster Portal
           </button>
         </div>
       )}
 
-      {/* Footer links */}
-      <div className="border-t border-vmm-border px-4 py-3 space-y-1">
-        <a href="#" className="flex items-center gap-2 text-xs text-vmm-text-muted hover:text-vmm-text-dim">
-          <LifeBuoy size={13} /> Support
-        </a>
-        <a href="#" className="flex items-center gap-2 text-xs text-vmm-text-muted hover:text-vmm-text-dim">
-          <FileText size={13} /> Logs
-        </a>
-      </div>
     </aside>
   )
 }

@@ -1,0 +1,58 @@
+import useAccess from '../hooks/useAccess'
+import { useState, type ReactNode } from 'react'
+import { Link } from 'react-router-dom'
+import { Monitor, MonitorPlay, Power, Trash2 } from 'lucide-react'
+import type { ClusterVmSummary } from '../api/types'
+import { useVmStore } from '../stores/vmStore'
+import { useClusterStore } from '../stores/clusterStore'
+import { formatRam, guestOsLabel } from '../utils/format'
+import InventoryTable, { StateLabel } from './InventoryTable'
+
+interface Props {
+  items: ClusterVmSummary[]
+  filters?: ReactNode
+  onDelete?: (vm: ClusterVmSummary) => void
+}
+
+export default function VmTable({ items, filters, onDelete }: Props) {
+  const { operator } = useAccess()
+  const { startVm, stopVm } = useVmStore()
+  const { backendMode, hosts } = useClusterStore()
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState('')
+  const names = new Map(hosts.map(host => [host.id, host.hostname]))
+  const hostName = (vm: ClusterVmSummary) => vm.host_name || (vm.host_id && (names.get(vm.host_id) || vm.host_id))
+
+  async function power(vm: ClusterVmSummary) {
+    setBusy(vm.id)
+    setError('')
+    try {
+      await (vm.state === 'stopped' ? startVm(vm.id) : stopVm(vm.id))
+    } catch {
+      setError(`Power operation failed for ${vm.name}. Check permissions and VM status.`)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  return <>
+    {error && <p role="alert" className="text-sm text-vmm-danger">{error}</p>}
+    <InventoryTable label="virtual machines" items={items} filters={filters}
+      status={vm => vm.state} search={vm => [vm.name, vm.id, vm.guest_os, guestOsLabel(vm.guest_os), hostName(vm)].join(' ')}
+      columns={[
+        ['Virtual machine', vm => <Link to={`/vms/${vm.id}`}><Monitor size={16} />{vm.name}</Link>],
+        ['Status', vm => <StateLabel value={vm.state} />],
+        ['Guest OS', vm => guestOsLabel(vm.guest_os) || '—'],
+        backendMode === 'cluster' && ['Host', vm => vm.host_id
+          ? <Link to={`/cluster/hosts/${vm.host_id}`}>{hostName(vm)}</Link> : hostName(vm) || '—'],
+        ['vCPU', vm => vm.cpu_cores],
+        ['Memory', vm => formatRam(vm.ram_mb)],
+        ['Actions', vm => <div className="flex gap-1">
+          <Link title="Open console" aria-label={`Console for ${vm.name}`} to={`/vms/${vm.id}/console`}><MonitorPlay size={16} /></Link>
+          {operator && <button title={vm.state === 'stopped' ? 'Power on' : 'Shut down'} disabled={!!busy || !['stopped', 'paused', 'running'].includes(vm.state)}
+            onClick={() => power(vm)}><Power size={16} /></button>}
+          {operator && onDelete && vm.state === 'stopped' && <button title="Delete VM" className="hover:text-vmm-danger" onClick={() => onDelete(vm)}><Trash2 size={15} /></button>}
+        </div>],
+      ]} />
+  </>
+}

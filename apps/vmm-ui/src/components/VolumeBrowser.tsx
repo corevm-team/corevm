@@ -1,9 +1,8 @@
 import { useEffect, useState } from 'react'
-import { Folder, File, ArrowLeft, Plus, Trash2, Upload, FolderPlus } from 'lucide-react'
+import { Folder, File, ArrowLeft, Trash2, Upload, FolderPlus } from 'lucide-react'
 import Dialog from './Dialog'
 import Button from './Button'
 import TextInput from './TextInput'
-import FormField from './FormField'
 import { formatBytes } from '../utils/format'
 
 interface BrowseEntry {

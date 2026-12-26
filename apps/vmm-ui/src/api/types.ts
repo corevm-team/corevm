@@ -12,7 +12,7 @@ export interface LoginResponse {
   user: User
 }
 
-export type VmState = 'stopped' | 'running' | 'paused' | 'stopping'
+export type VmState = 'stopped' | 'running' | 'paused' | 'starting' | 'stopping'
 
 export interface VmSummary {
   id: string
@@ -59,6 +59,8 @@ export interface DiskInfoApi {
 }
 
 export interface VmDetail {
+  host_id?: string | null
+  cluster_id?: string
   id: string
   name: string
   state: VmState
@@ -317,8 +319,8 @@ export interface DatastoreHostMount {
 }
 
 export interface ClusterVmSummary extends VmSummary {
-  host_id?: string
-  host_name?: string
+  host_id?: string | null
+  host_name?: string | null
   cluster_id?: string
   ha_protected?: boolean
   ha_restart_priority?: string
@@ -459,6 +461,7 @@ export interface CoreSanStatus {
 }
 
 export interface CoreSanVolumeStatus {
+  dedup_stats?: DedupStats | null
   volume_id: string
   volume_name: string
   ftt: number

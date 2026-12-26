@@ -3,7 +3,6 @@ import { useEffect, useState } from 'react'
 import api from '../api/client'
 import type { NetworkInterface } from '../api/types'
 import Card from '../components/Card'
-import SectionLabel from '../components/SectionLabel'
 import NetworkInterfaceRow from '../components/NetworkInterfaceRow'
 import { formatBytes } from '../utils/format'
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Circle, Server, Clock, Workflow, Shield } from 'lucide-react'
+import { Circle, Server, Clock, Workflow } from 'lucide-react'
 import api from '../api/client'
 import { useClusterStore } from '../stores/clusterStore'
 import type { SystemInfoExtended } from '../api/types'
@@ -40,12 +40,6 @@ export default function StatusBar() {
             <span className="items-center gap-1.5 hidden md:flex flex-shrink-0">
               <Server size={11} />
               {info.platform}/{info.arch} &bull; {info.cpu_count} cores
-            </span>
-          )}
-          {isCluster && (
-            <span className="items-center gap-1.5 hidden md:flex flex-shrink-0">
-              <Shield size={11} />
-              HA Active
             </span>
           )}
           <span className="flex items-center gap-1.5 ml-auto flex-shrink-0">

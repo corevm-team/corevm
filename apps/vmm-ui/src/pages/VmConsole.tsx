@@ -23,7 +23,7 @@ export default function VmConsole() {
   if (!id) return null
 
   return (
-    <div ref={containerRef} className="flex flex-col h-full -m-6 bg-black">
+    <div ref={containerRef} className="flex flex-col h-full -m-3 sm:-m-4 lg:-m-6 bg-black">
       {/* Toolbar */}
       <div className="flex items-center justify-between px-4 py-2 bg-vmm-sidebar border-b border-vmm-border flex-shrink-0">
         <div className="flex items-center gap-3">

@@ -1,12 +1,11 @@
 /** NAT Bridges — shows host interfaces configured as NAT bridges. */
 import { useEffect, useState } from 'react'
 import { useOutletContext } from 'react-router-dom'
-import { Plus, CheckCircle, AlertTriangle, Activity } from 'lucide-react'
+import { Plus, CheckCircle, AlertTriangle } from 'lucide-react'
 import api from '../api/client'
 import type { NetworkInterface, NetworkStats } from '../api/types'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
-import SpecRow from '../components/SpecRow'
 import Button from '../components/Button'
 import NetworkInterfaceRow from '../components/NetworkInterfaceRow'
 import { formatBytes } from '../utils/format'

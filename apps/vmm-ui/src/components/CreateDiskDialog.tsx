@@ -1,3 +1,4 @@
+import axios from 'axios'
 import { useEffect, useState } from 'react'
 import { Boxes, HardDrive } from 'lucide-react'
 import api from '../api/client'
@@ -32,9 +33,12 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
 
   useEffect(() => {
     if (!open) return
+    let active = true
     const results: StorageTarget[] = []
 
     const fetchPools = async () => {
+      // The local disk creation endpoint exists only on vmm-server.
+      if (clusterId) return
       try {
         const params = clusterId ? `?cluster_id=${encodeURIComponent(clusterId)}` : ''
         const { data } = await api.get<StoragePool[]>(`/api/storage/pools${params}`)
@@ -47,10 +51,9 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
     const fetchSanVolumes = async () => {
       try {
         const sanBase = clusterId ? '/api/san' : `${window.location.protocol}//${window.location.hostname}:7443/api`
-        const resp = await (clusterId
-          ? api.get<CoreSanVolume[]>(`${sanBase}/volumes`)
-          : fetch(`${sanBase}/volumes`).then(r => r.json()))
-        const vols: CoreSanVolume[] = Array.isArray(resp) ? resp : (resp as any).data || []
+        const vols: CoreSanVolume[] = clusterId
+          ? (await api.get<CoreSanVolume[]>(`${sanBase}/volumes`)).data
+          : await fetch(`${sanBase}/volumes`).then(r => r.json())
         for (const v of vols.filter(v => v.status === 'online')) {
           results.push({ type: 'san', volume: v })
         }
@@ -58,9 +61,11 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
     }
 
     Promise.all([fetchPools(), fetchSanVolumes()]).then(() => {
+      if (!active) return
       setTargets(results)
-      if (results.length > 0 && selectedIdx >= results.length) setSelectedIdx(0)
+      setSelectedIdx(index => index < results.length ? index : 0)
     })
+    return () => { active = false }
   }, [open, clusterId])
 
   const selected = targets[selectedIdx]
@@ -80,7 +85,7 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
 
   const handleCreate = async () => {
     if (!selected) { setError('Select a storage target'); return }
-    if (sizeGb < 1) { setError('Size must be at least 1 GB'); return }
+    if (sizeGb < 1 || sizeGb > 2048) { setError('Choose a size between 1 and 2048 GB'); return }
     setSaving(true)
     setError('')
 
@@ -101,17 +106,18 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
         if (clusterId) {
           await api.post(allocUrl, { path: diskPath, size_gb: sizeGb })
         } else {
-          await fetch(allocUrl, {
+          const response = await fetch(allocUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path: diskPath, size_gb: sizeGb }),
           })
+          if (!response.ok) throw new Error('Disk allocation failed')
         }
         onCreated(`/vmm/san/${selected.volume.name}/${diskPath}`)
       }
       onClose()
-    } catch (e: any) {
-      setError(e.response?.data?.error || e.message || 'Failed to create disk')
+    } catch (e) {
+      setError(axios.isAxiosError(e) ? e.response?.data?.error || e.message : 'Failed to create disk')
     } finally {
       setSaving(false)
     }

@@ -25,7 +25,7 @@ export default function Terminal({ className = '' }: TerminalProps) {
   const [history, setHistory] = useState<string[]>([])
   const [historyIdx, setHistoryIdx] = useState(-1)
   const [connected, setConnected] = useState(false)
-  const [completions, setCompletions] = useState<string[]>([])
+  const [, setCompletions] = useState<string[]>([])
 
   const wsRef = useRef<WebSocket | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
