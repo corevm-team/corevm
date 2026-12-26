@@ -22,6 +22,16 @@ Record the source revision, service SHA-256, run ID and metrics path. Check the 
 4. Close the source before opening the target. Independently compare file ID, size, payload and the preceding unwritten byte.
 5. Stop both daemons and remove both test guests and overlays.
 
-To check loss and return of the private network, add `--interrupt-link` to a separate run. This disconnects the test NIC **after both disk sessions close**. It checks reachability before the interruption, loss of connectivity, restoration and peer state. It cannot show that a pending write survives a partition.
+## Controlled fault scenarios
+
+Choose **one** option per separate run, always using a fresh metrics filename. Pass the corresponding scenario to the verifier, for example `python3 -B tests/qemu/iso_metrics.py --require-accel kvm --require-scenario before_put "$run"`.
+
+| Option | Scenario | Evidence |
+|---|---|---|
+| `--interrupt-link` | `after_close` | The private NIC goes down after both disk sessions close. Check carrier loss, HTTP unavailability, restoration and peer state. |
+| `--interrupt-before-put` | `before_put` | Disconnect before WRITE. The source must retain both pending chunks and refuse confirmation during the outage. After reconnection verify the same FLUSH, both synced chunks and an independent read on the target. |
+| `--restart-target` | `restart_target` | Replace a receipt, close the source and restart the target daemon using its existing data. The process ID must change while the node ID stays the same. Only the current receipt should verify. Reject the old receipt and a different volume. |
+
+These checks cover transport interruption and a controlled service restart. Physical power loss and a partition while a VM holds the writer lease need separate evidence.
 
 A successful replication report keeps migration and high availability blocked. Those require runtime evidence for each VM slot, a verified target generation and exclusive writer handoff. RAM takeover also needs the complete paused VM state, quorum and fencing. See the [architecture and acceptance criteria](../../docs/architecture.md).

@@ -436,7 +436,12 @@ def main():
     group.add_argument('--bin-dir', type=Path)
     group.add_argument('--coresan', type=Path, metavar='VMM_SAN',
                        help='Two Debian overlays, native CoreSAN binary, UDS and peer replication only')
-    parser.add_argument('--interrupt-link', action='store_true',
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument('--interrupt-before-put', action='store_true',
+                          help='CoreSAN: isolate before the first WRITE and verify deferred replication')
+    scenario.add_argument('--restart-target', action='store_true',
+                          help='CoreSAN: restart the target service after verification and recheck the receipt')
+    scenario.add_argument('--interrupt-link', action='store_true',
                         help='CoreSAN: briefly disconnect the private link after both UDS sessions close')
     parser.add_argument('--diagnose-network', action='store_true',
                         help='ISO: verify actual addresses, routes, ARP and inter-guest HTTP over serial')
@@ -444,8 +449,8 @@ def main():
                         help='ISO: enable network diagnostics and use only guest-to-guest networking')
     parser.add_argument('--metrics', type=Path, help='ISO or CoreSAN: new private JSONL file')
     args = parser.parse_args()
-    if args.interrupt_link and not args.coresan:
-        parser.error('--interrupt-link requires --coresan')
+    if (args.interrupt_link or args.interrupt_before_put or args.restart_target) and not args.coresan:
+        parser.error('CoreSAN scenarios require --coresan')
     if args.metrics and not (args.iso or args.coresan):
         parser.error('--metrics requires --iso or --coresan')
     if not args.iso and (args.diagnose_network or args.no_slirp):

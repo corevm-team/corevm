@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
     int source = !strcmp(argv[1], "source");
     char payload[48] = "across-boundary";
     if (source && (scanf("%32[0-9a-f]", payload+15) != 1 || strlen(payload) != 47)) return 2;
-    alarm(100);
+    alarm(180);
     struct sockaddr_un addr = {.sun_family=AF_UNIX};
     if (strlen(argv[2]) >= sizeof(addr.sun_path)) return 3;
     strcpy(addr.sun_path, argv[2]);

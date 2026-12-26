@@ -41,6 +41,10 @@ class Run:
             self.meta.update(schema='corevm.coresan.v1', boot='debian_overlay', slirp=False,
                              interrupt_link=args.interrupt_link, migration='blocked', ha='blocked',
                              replication='unverified')
+            if getattr(args, 'interrupt_before_put', False):
+                self.meta['scenario'] = 'before_put'
+            elif getattr(args, 'restart_target', False):
+                self.meta['scenario'] = 'restart_target'
 
     def emit(self, fields):
         line = json.dumps({**self.meta, **fields}, separators=(',', ':'))
@@ -83,6 +87,12 @@ def evidence(payload, manifest):
     run = _current.get()
     if run:
         run.meta.update(replication='verified', payload_sha256=payload, manifest_sha256=manifest)
+
+
+def transfer_observed(state, count):
+    fields = _active.get()
+    if fields is not None:
+        fields.update(replica_state=state, chunks=count)
 
 
 def link_observed(carrier, peer_http):
@@ -144,7 +154,13 @@ class GuestStack(ExitStack):
             return super().__exit__(*exc)
 
 
-def verify(rows):
+def scenario_name(result):
+    if result['schema'] != 'corevm.coresan.v1':
+        return 'iso'
+    return 'after_close' if result['interrupt_link'] else result.get('scenario', 'baseline')
+
+
+def verify(rows, *, require_scenario=None, require_accel=None):
     """Check one completed acceptance stream without trusting a lone result line."""
     if len(rows) < 3 or rows[0]['event'] != 'start' or rows[-1]['event'] != 'result':
         raise ValueError('Missing start or result')
@@ -152,6 +168,10 @@ def verify(rows):
     san = result['schema'] == 'corevm.coresan.v1'
     if result['schema'] not in ('corevm.iso.v2', 'corevm.coresan.v1') or result['status'] != 'passed' or result['failure'] is not None:
         raise ValueError('Lab acceptance did not pass')
+    if require_scenario and scenario_name(result) != require_scenario:
+        raise ValueError('Wrong acceptance scenario')
+    if require_accel and result['accel'] != require_accel:
+        raise ValueError('Wrong accelerator')
     keys = ('run', 'schema', 'accel', 'boot', 'slirp', 'started_unix_ms')
     if any(row[key] != result[key] for row in rows for key in keys):
         raise ValueError('Mixed runs or settings')
@@ -180,17 +200,43 @@ def verify(rows):
             expected.extend(require(name, node) for node in (a, b))
         expected.append(require('coresan_join'))
         expected.extend(require('coresan_volume', node) for node in (a, b))
-        expected.extend(require(name, a) for name in ('coresan_empty_source', 'uds_source', 'open_proof'))
-        expected.extend([require('replication_confirm', a, b), require('replication_verify', b),
-                         require('uds_close', a), require('uds_target', b)])
+        scenario = result.get('scenario', 'baseline')
+        if scenario not in ('baseline', 'before_put', 'restart_target') or (
+                scenario != 'baseline' and result['interrupt_link']):
+            raise ValueError('Invalid CoreSAN scenario')
+
+        def link(name):
+            row = require(name, a, b)
+            observation = (row.get('carrier'), row.get('peer_http'))
+            if (any(type(n) is not int for n in observation)
+                    or observation != ((0, 0) if name == 'link_down' else (1, 200))):
+                raise ValueError('Missing carrier or peer HTTP observation')
+            expected.append(row)
+
+        expected.append(require('coresan_empty_source', a))
+        if scenario == 'before_put':
+            link('link_baseline')
+            link('link_down')
+        expected.extend([require('uds_source', a), require('open_proof', a)])
+        if scenario == 'before_put':
+            expected.extend(require(name, a, b) for name in
+                            ('pending_before', 'peer_offline', 'confirm_rejected', 'pending_after'))
+            link('link_restore')
+            expected.append(require('recovered_flush', a))
+        expected.extend([require('replication_confirm', a, b), require('replication_verify', b)])
+        if scenario == 'restart_target':
+            expected.append(require('new_checkpoint', a, b))
+        expected.append(require('uds_close', a))
+        if scenario == 'before_put':
+            expected.append(require('transfer_synced', a, b))
+        if scenario == 'restart_target':
+            expected.extend(require(name, b) for name in
+                            ('target_shutdown', 'target_restart', 'restart_quorum',
+                             'reject_superseded', 'reject_other_volume', 'restart_verify'))
+        expected.append(require('uds_target', b))
         if result['interrupt_link']:
             for name in ('link_baseline', 'link_down', 'link_restore'):
-                row = require(name, a, b)
-                observation = (row.get('carrier'), row.get('peer_http'))
-                if (any(type(n) is not int for n in observation)
-                        or observation != ((0, 0) if name == 'link_down' else (1, 200))):
-                    raise ValueError('Missing carrier or peer HTTP observation')
-                expected.append(row)
+                link(name)
         expected.extend([require('coresan_stop', b), require('coresan_stop', a), require('cleanup')])
         if expected != rows[1:-1]:
             raise ValueError('Invalid CoreSAN phase order')
@@ -208,6 +254,7 @@ def verify(rows):
             if (row['migration'] != 'blocked' or row['ha'] != 'blocked' or row['slirp'] is not False
                     or row['boot'] != 'debian_overlay' or type(row['interrupt_link']) is not bool
                     or row['interrupt_link'] is not result['interrupt_link']
+                    or row.get('scenario', 'baseline') != scenario
                     or row['replication'] != ('verified' if verified else 'unverified')
                     or any((row.get(k) != result[k]) if verified else k in row for k in digests)
                     or 'error' in row or row.get('failure') is not None):
@@ -222,7 +269,7 @@ def verify(rows):
             responses = row.get('http', {})
             if any(type(n) is not int or n <= 0 for n in responses.values()):
                 raise ValueError('Invalid HTTP counts')
-            if name in ('coresan_join', 'link_restore'):
+            if name in ('coresan_join', 'link_restore', 'restart_quorum'):
                 # Each complete quorum observation queries status and peers on both nodes.
                 count = responses.get('200', 0)
                 required = {'200': count}
@@ -230,6 +277,19 @@ def verify(rows):
                     required['201'] = 2
                 if count < 4 or count % 4:
                     raise ValueError('Missing two-node quorum check')
+            elif name in ('pending_before', 'pending_after', 'transfer_synced'):
+                state = 'synced' if name == 'transfer_synced' else 'stale'
+                if row.get('replica_state') != state or row.get('chunks') != 2 or type(row['chunks']) is not int:
+                    raise ValueError('Missing durable transfer observation')
+                required = {'200': 1}
+            elif name == 'peer_offline':
+                if '200' not in responses:
+                    raise ValueError('Missing offline observation')
+                required = {'200': responses['200']}
+            elif name == 'new_checkpoint':
+                required = {'200': 3}
+            elif name in ('confirm_rejected', 'reject_superseded', 'reject_other_volume'):
+                required = {'409': 1}
             elif name == 'coresan_volume':
                 required = {'200': 1, '201': 1}
             elif name == 'replication_confirm':
@@ -238,7 +298,8 @@ def verify(rows):
                     required['409'] = responses['409']
             elif name == 'replication_verify':
                 required = {'200': 2}
-            elif name in ('coresan_start', 'coresan_empty_source', 'open_proof'):
+            elif name in ('coresan_start', 'coresan_empty_source', 'open_proof',
+                          'recovered_flush', 'target_restart', 'restart_verify'):
                 required = {'200': 1}
             else:
                 required = {}
@@ -293,13 +354,18 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description='Verify one ISO or CoreSAN JSONL file or one lab log with ISO_METRIC lines.')
     parser.add_argument('log', type=Path)
+    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'iso'))
+    parser.add_argument('--require-accel', choices=('kvm', 'tcg'))
+    args = parser.parse_args()
     try:
-        lines = parser.parse_args().log.read_text().splitlines()
+        lines = args.log.read_text().splitlines()
         events = [line.split(' ', 1)[1] for line in lines if line.startswith(('ISO_METRIC ', 'SAN_METRIC '))]
-        result = verify([json.loads(line, object_pairs_hook=unique_fields) for line in events or lines])
+        result = verify([json.loads(line, object_pairs_hook=unique_fields) for line in events or lines],
+                        require_scenario=args.require_scenario, require_accel=args.require_accel)
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         parser.error('Failed or incomplete lab run. Inspect phase and result records.')
     if result['schema'] == 'corevm.coresan.v1':
-        print('CoreSAN replication verified, migration and HA blocked', result['duration_ms'], 'ms')
+        print('CoreSAN replication verified, migration and HA blocked', scenario_name(result),
+              result['accel'], result['duration_ms'], 'ms')
     else:
         print('ISO acceptance passed', result['iso_sha256'], result['duration_ms'], 'ms')

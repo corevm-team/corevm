@@ -1,4 +1,6 @@
 """Two disposable Debian nodes. UDS replication evidence never authorizes VM movement."""
+import base64
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -10,9 +12,9 @@ import subprocess
 import tarfile
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 
-from iso_metrics import phase, http_status, evidence, link_observed
+from iso_metrics import phase, http_status, evidence, link_observed, transfer_observed
 
 IPS = ('10.77.0.11', '10.77.0.12')
 BASE = tuple(f'http://{ip}:17443' for ip in IPS)
@@ -43,14 +45,18 @@ def file_id(volume):
     return int.from_bytes(digest[:8], 'little') & ((1 << 63) - 1)
 
 
+def chunk_hashes(data):
+    image = (bytes(OFFSET) + data).ljust(2 * CHUNK, b'\0')
+    return [hashlib.sha256(image[i*CHUNK:(i+1)*CHUNK]).hexdigest() for i in range(2)]
+
+
 def manifest_hash(fid, version, data):
     size = OFFSET + len(data)
-    image = (bytes(OFFSET) + data).ljust(2 * CHUNK, b'\0')
     h = hashlib.sha256(b'CoreSAN-manifest-v1')
     h.update(struct.pack('<qqQQI', fid, version, size, CHUNK, 2))
-    for i in range(2):
+    for i, digest in enumerate(chunk_hashes(data)):
         h.update(struct.pack('<IB', i, 1))
-        h.update(hashlib.sha256(image[i*CHUNK:(i+1)*CHUNK]).hexdigest().encode())
+        h.update(digest.encode())
     return h.hexdigest()
 
 
@@ -110,23 +116,41 @@ class Guest:
         escaped = shlex.quote(config.replace('\n', r'\n'))
         self.run(f"umask 077; mkdir data sock chunks mounts && printf %b {escaped} >san.toml && "
                  f"printf 'X-CoreSAN-Secret: %s' {key} >header")
+        self.running = False
+        cleanup.callback(self.stop)
+        self.launch()
+
+    def launch(self):
         self.run('export VMM_SAN_SOCK_DIR="$PWD/sock"; '
                  '( /lab/ld-linux-x86-64.so.2 --library-path /lab /lab/vmm-san --config san.toml & '
                  'pid=$!; echo "$pid" >pid; wait "$pid"; echo $? >exit ) </dev/null >service.log 2>&1 & '
                  'for i in {1..50}; do test -s pid && exit 0; sleep .1; done; exit 1')
-        cleanup.callback(self.stop)
+        self.running = True
         self.run(f"curl -q --noproxy '*' -sf --retry-connrefused --retry 8 --retry-delay 1 "
                  f"--max-time 2 {BASE[self.index]}/api/status >/dev/null", 25)
         status = self.api('status')
         self.node = identifier(status['node_id'])
         require(status['running'] is True and status['hostname'] == self.name, 'Incorrect CoreSAN instance')
 
-    def stop(self):
-        with phase('coresan_stop', self.name):
+    def stop(self, label='coresan_stop'):
+        if not self.running:
+            return
+        with phase(label, self.name):
             self.run('kill -INT "$(cat pid)" && for i in {1..80}; do '
                      'if test -s exit; then test "$(cat exit)" = 0; exit $?; fi; sleep .1; done; exit 1')
 
-    def api(self, path, body=None, expected=200, retry=False):
+            self.running = False
+
+    def restart(self):
+        self.stop('target_shutdown')
+        with phase('target_restart', self.name):
+            previous = self.node
+            self.run('mv pid previous.pid && mv exit previous.exit')
+            self.launch()
+            self.run('test "$(cat pid)" != "$(cat previous.pid)"')
+            require(previous == self.node, 'Target identity changed after restart')
+
+    def api(self, path, body=None, expected=200, retry=False, reasons=()):
         post = '' if body is None else " -H 'Content-Type: application/json' --data " + shlex.quote(canonical(body))
         cmd = ("curl -q --noproxy '*' -sS --max-time 5 -H @header -o response -w 'CODE=%{http_code}'"
                + post + f' {BASE[self.index]}/api/{path} && printf " DATA=" && base64 -w0 response')
@@ -135,12 +159,15 @@ class Guest:
         require(match, 'Missing CoreSAN response')
         status = int(match[1])
         http_status(status)
+        if expected == 409:
+            require(status == 409 and base64.b64decode(match[2], validate=True) in reasons,
+                    'Missing explicit CoreSAN rejection')
+            return None
         if retry and status == 409:
             return None
         require(status == expected, 'Unexpected CoreSAN response status')
         if not match[2]:
             return {}
-        import base64
         return json.loads(base64.b64decode(match[2], validate=True), object_pairs_hook=unique)
 
     def io(self, volume, data=None):
@@ -202,7 +229,50 @@ def provision(guests, key, volume):
                                      chunk_count=0, chunk_size_bytes=CHUNK))
 
 
-def replicate(guests, volume):
+def check_transfers(guests, volume, data, state):
+    """The read-only map exposes SQLite chunk_replicas joined to file_chunks."""
+    a, b = guests
+    snapshot = a.api(f'volumes/{volume}/chunk-map')
+    require(snapshot['volume_id'] == volume and snapshot['chunk_size_bytes'] == CHUNK
+            and snapshot['used_bytes'] == OFFSET + len(data), 'Wrong chunk map')
+    expected = {(node, index): (digest, status)
+                for node, status in ((a.node, 'synced'), (b.node, state))
+                for index, digest in enumerate(chunk_hashes(data))}
+    for row in snapshot['chunks']:
+        index = row['chunk_index']
+        require(type(index) is int and type(row['file_id']) is int
+                and row['file_id'] == file_id(volume) and row['rel_path'] == DISK
+                and expected.pop((row['node_id'], index), None) == (row['sha256'], row['state']),
+                'Incorrect replica state or checksum')
+    require(not expected, 'Missing replica rows')
+    transfer_observed(state, 2)
+
+
+def outage_rejection(guests, request, data):
+    a, b = guests
+    volume = request['volume_id']
+    with phase('pending_before', a.name, peer=b.name):
+        check_transfers(guests, volume, data, 'stale')
+    with phase('peer_offline', a.name, peer=b.name):
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            peers = a.api('peers')
+            require(len(peers) == 1 and peers[0]['node_id'] == b.node
+                    and peers[0]['address'] == BASE[b.index], 'Unexpected peer')
+            if peers[0]['status'] == 'offline':
+                break
+            time.sleep(1)
+        else:
+            raise TimeoutError('CoreSAN did not observe the peer outage')
+    with phase('confirm_rejected', a.name, peer=b.name):
+        reasons = (b'peer offline or address changed', b'cluster quorum unavailable')
+        require(a.api(API+'confirm', request, expected=409, reasons=reasons) is None,
+                'Unexpected receipt during outage')
+    with phase('pending_after', a.name, peer=b.name):
+        check_transfers(guests, volume, data, 'stale')
+
+
+def replicate(guests, volume, before_put=False, restart=False):
     a, b = guests
     data = b'across-boundary' + secrets.token_hex(16).encode()
     request = dict(checkpoint_id=str(uuid.uuid4()), source_node=a.node, target_node=b.node,
@@ -211,13 +281,19 @@ def replicate(guests, volume):
     a.vm.preview.step('CoreSAN UDS · OPEN, WRITE, FLUSH, READ')
     opened = False
     try:
-        with phase('uds_source', a.name):
-            pid, readback = a.io(volume, data)
-            opened = True
-            require(readback == data, 'Source readback mismatch')
-        with phase('open_proof', a.name):
-            proof = a.api(path)
-            validate_open(proof, request, pid)
+        with link_outage(guests) if before_put else nullcontext():
+            with phase('uds_source', a.name):
+                pid, readback = a.io(volume, data)
+                opened = True
+                require(readback == data, 'Source readback mismatch')
+            with phase('open_proof', a.name):
+                proof = a.api(path)
+                validate_open(proof, request, pid)
+            if before_put:
+                outage_rejection(guests, request, data)
+        if before_put:
+            with phase('recovered_flush', a.name):
+                require(canonical(a.api(path)) == canonical(proof), 'Changed FLUSH after outage')
         with phase('replication_confirm', a.name, peer=b.name):
             deadline = time.monotonic() + 60
             while time.monotonic() + 5 <= deadline:
@@ -233,10 +309,42 @@ def replicate(guests, volume):
             verified = b.api(API+'verify', receipt)
             require(canonical(verified) == canonical(receipt), 'Target receipt changed')
             require(canonical(a.api(path)) == canonical(proof), 'Source FLUSH changed')
+        if restart:
+            # Supersede a genuine receipt without changing the open writer or bytes.
+            with phase('new_checkpoint', a.name, peer=b.name):
+                old = receipt
+                request = dict(request, checkpoint_id=str(uuid.uuid4()))
+                receipt = a.api(API+'confirm', request)
+                validate_receipt(receipt, request, proof, data)
+                require(old['receipt_id'] != receipt['receipt_id']
+                        and old['manifest']['request']['checkpoint_id'] != request['checkpoint_id'],
+                        'Checkpoint did not replace receipt')
+                require(canonical(b.api(API+'verify', receipt)) == canonical(receipt),
+                        'Replacement receipt mismatch')
+                require(canonical(a.api(path)) == canonical(proof), 'Source FLUSH changed')
     finally:
         if opened:
             with phase('uds_close', a.name):
                 a.release()
+    if before_put:
+        with phase('transfer_synced', a.name, peer=b.name):
+            check_transfers(guests, volume, data, 'synced')
+    if restart:
+        b.vm.preview.step('CoreSAN · Zieldienst neu starten und Beleg erneut prüfen')
+        b.restart()
+        with phase('restart_quorum', b.name):
+            quorum(guests)
+        with phase('reject_superseded', b.name):
+            require(b.api(API+'verify', old, expected=409, reasons=(b'missing or superseded receipt',))
+                    is None, 'Superseded receipt accepted')
+        with phase('reject_other_volume', b.name):
+            foreign = copy.deepcopy(receipt)
+            foreign['manifest']['request']['volume_id'] = str(uuid.uuid4())
+            require(b.api(API+'verify', foreign, expected=409, reasons=(b'invalid disk or node binding',))
+                    is None, 'Incorrect volume accepted')
+        with phase('restart_verify', b.name):
+            require(canonical(b.api(API+'verify', receipt)) == canonical(receipt),
+                    'Target receipt changed after restart')
     with phase('uds_target', b.name):
         _, readback = b.io(volume)
         require(readback == data, 'Target readback mismatch')
@@ -267,6 +375,14 @@ def set_link(stream, up):
 
 def interrupt_link(guests, command=set_link):
     """Network observation only, after both UDS sessions closed. No HA action."""
+    with link_outage(guests, command):
+        pass
+
+
+@contextmanager
+def link_outage(guests, command=None):
+    if command is None:
+        command = set_link
     a, b = guests
 
     def observe(up):
@@ -299,6 +415,7 @@ def interrupt_link(guests, command=set_link):
             a.vm.preview.step('CoreSAN · Private Verbindung kurz unterbrechen')
             command(a.vm, up=False)
             observe(False)
+        yield
     finally:
         with phase('link_restore', a.name, peer=b.name):
             command(a.vm, up=True)
@@ -349,7 +466,7 @@ def run(root, stack, args, qemu, shell):
                 qemu['expect'](console, rb'SHELL-\d+', 15)
                 guest.start(key, cleanup)
         provision(guests, key, volume)
-        replicate(guests, volume)
+        replicate(guests, volume, args.interrupt_before_put, args.restart_target)
         if args.interrupt_link:
             interrupt_link(guests)
     for guest in guests:

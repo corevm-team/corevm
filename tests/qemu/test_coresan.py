@@ -1,11 +1,13 @@
 """Contract checks only. No replacement storage, network or VM."""
 from contextlib import ExitStack, redirect_stdout
+import base64
 import copy
 import hashlib
 import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -57,7 +59,10 @@ class Replication(unittest.TestCase):
             self.events.append('open-proof')
             return copy.deepcopy(self.proof)
         self.assertEqual(path, san.API + 'confirm')
-        self.assertTrue(retry)
+        if not retry:
+            self.assertNotEqual(body['checkpoint_id'], self.request['checkpoint_id'])
+            self.assertEqual(body, dict(self.request, checkpoint_id=body['checkpoint_id']))
+            self.request = body.copy()
         self.events.append('confirm')
         if self.events.count('confirm') == 1:
             iso_metrics.http_status(409)
@@ -184,10 +189,10 @@ class Replication(unittest.TestCase):
             self.assertEqual(guest.io(self.volume, self.payload), (123, self.payload))
             guest.release()
 
-    def record(self, link=False, stop_error=False):
+    def record(self, link=False, stop_error=False, before_put=False, restart=False):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = root / 'simulated.jsonl'
-        args = SimpleNamespace(coresan=True, accel='kvm', interrupt_link=link, metrics=self.path,
+        args = SimpleNamespace(coresan=True, interrupt_before_put=before_put, restart_target=restart, accel='kvm', interrupt_link=link, metrics=self.path,
                                no_slirp=False, diagnose_network=False)
         with iso_metrics.measurements(args):
             for name in ('lock', 'setup'):
@@ -204,14 +209,14 @@ class Replication(unittest.TestCase):
                                 iso_metrics.http_status(code)
                 with iso_metrics.phase('coresan_empty_source', 'node1'):
                     iso_metrics.http_status(200)
+                def quorum(guests):
+                    for guest in guests:
+                        iso_metrics.http_status(200)
+                        iso_metrics.http_status(200)
                 try:
-                    self.exercise()
-                    if link:
-                        def quorum(guests):
-                            for guest in guests:
-                                iso_metrics.http_status(200)
-                                iso_metrics.http_status(200)
-                        with patch.object(san, 'quorum', quorum), patch.object(san.time, 'sleep'):
+                    with patch.object(san, 'quorum', quorum), patch.object(san.time, 'sleep'):
+                        san.replicate(self.guests, self.volume, before_put, restart)
+                        if link:
                             san.interrupt_link(self.guests, Mock())
                 finally:
                     with iso_metrics.phase('coresan_stop', 'node2'):
@@ -314,3 +319,185 @@ class Replication(unittest.TestCase):
             changed[i], changed[i+1] = changed[i+1], changed[i]
             with self.assertRaises(ValueError):
                 iso_metrics.verify(changed)
+
+
+    def setup_outage(self, change=lambda rows: None, premature=False):
+        self.a.run.side_effect = ['HTTP=200RC=0', 'HTTP=000RC=7', 'HTTP=200RC=0']
+
+        def send(stream, up):
+            self.assertIs(stream, self.a.vm)
+            self.events.append('up' if up else 'down')
+        self.enterContext(patch.object(san, 'set_link', send))
+
+        def api(path, body=None, retry=False, expected=200, reasons=()):
+            if path == 'peers':
+                iso_metrics.http_status(200)
+                return [dict(node_id=self.b.node, address=san.BASE[1], status='offline')]
+            if path == f'volumes/{self.volume}/chunk-map':
+                iso_metrics.http_status(200)
+                state = 'synced' if 'up' in self.events else 'stale'
+                self.events.append(state)
+                rows = [dict(node_id=node, chunk_index=i, sha256=digest, rel_path=san.DISK,
+                             file_id=san.file_id(self.volume), state=status)
+                        for node, status in [(self.a.node, 'synced'), (self.b.node, state)]
+                        for i, digest in enumerate(san.chunk_hashes(self.payload))]
+                change(rows)
+                return dict(volume_id=self.volume, used_bytes=4140, chunk_size_bytes=4096, chunks=rows)
+            if expected == 409:
+                self.assertEqual(path, san.API + 'confirm')
+                self.events.append('outage-confirm')
+                self.denied = body.copy()
+                iso_metrics.http_status(200 if premature else 409)
+                return {'receipt_id': 'unexpected'} if premature else None
+            if body is not None:
+                self.assertEqual(body, self.denied)
+            return self.source(path, body, retry)
+        self.a.api = api
+
+    def test_before_put_requires_same_checkpoint_and_stale_then_synced(self):
+        self.setup_outage()
+        self.record(before_put=True)
+        self.assertEqual(self.events, ['down', 'write', 'open-proof', 'stale', 'outage-confirm',
+                         'stale', 'up', 'open-proof', 'confirm', 'confirm', 'verify', 'open-proof',
+                         'close', 'synced', 'read'])
+        rows = self.rows()
+        self.assertEqual(iso_metrics.verify(rows)['scenario'], 'before_put')
+        for name, change in [('pending_before', dict(chunks=1)), ('pending_after', dict(replica_state='synced')),
+                             ('transfer_synced', dict(replica_state='stale')),
+                             ('confirm_rejected', dict(http={'200': 1})), ('peer_offline', dict(http={})),
+                             ('recovered_flush', dict(scenario='baseline'))]:
+            row = next(r for r in rows if r.get('phase') == name)
+            with self.subTest(name=name), patch.dict(row, change), self.assertRaises(ValueError):
+                iso_metrics.verify(rows)
+
+    def test_premature_receipt_restores_link_and_closes_without_read(self):
+        self.setup_outage(premature=True)
+        self.rejected('confirm_rejected', 'node1', before_put=True)
+        self.assertEqual(self.events[-2:], ['up', 'close'])
+        self.b.io.assert_not_called()
+
+    def test_pending_replica_must_survive_rejection(self):
+        def lose(rows):
+            if 'outage-confirm' in self.events:
+                rows.pop()
+        self.setup_outage(lose)
+        self.rejected('pending_after', 'node1', before_put=True)
+        self.assertEqual(self.events[-2:], ['up', 'close'])
+
+    def test_wrong_pending_checksum_rejected(self):
+        self.setup_outage(lambda rows: rows[-1].update(sha256='0'*64))
+        self.rejected('pending_before', 'node1', before_put=True)
+        self.assertEqual(self.events[-2:], ['up', 'close'])
+
+    def test_recovery_requires_original_flush(self):
+        def replace(rows):
+            if 'outage-confirm' in self.events:
+                self.proof['flush_id'] = str(uuid.uuid4())
+        self.setup_outage(replace)
+        self.rejected('recovered_flush', 'node1', before_put=True)
+        self.b.io.assert_not_called()
+
+    def test_outage_http_requires_explicit_offline_reason(self):
+        guest = san.Guest(0, Mock(), Mock(), Mock())
+        for status, msg, ok in [(409, 'peer offline or address changed', True),
+                                (409, 'cluster quorum unavailable', True),
+                                (409, 'invalid disk or node binding', False),
+                                (503, 'generation verification unavailable', False),
+                                (200, '{}', False)]:
+            guest.run = Mock(return_value=f'CODE={status} DATA=' + base64.b64encode(msg.encode()).decode())
+            with self.subTest(status=status, msg=msg):
+                if ok:
+                    self.assertIsNone(guest.api('confirm', {}, expected=409, reasons=(b'peer offline or address changed', b'cluster quorum unavailable')))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        guest.api('confirm', {}, expected=409, reasons=(b'peer offline or address changed', b'cluster quorum unavailable'))
+
+    def setup_restart(self, accept=None):
+        receipts = []
+        def verify(path, receipt, expected=200, reasons=()):
+            if expected == 200:
+                receipts.append(copy.deepcopy(receipt))
+                if 'restart' in self.events:
+                    self.assertEqual(receipt, receipts[1])
+                return self.target(path, receipt)
+            self.assertIn('restart', self.events)
+            self.assertEqual(path, san.API+'verify')
+            if receipt == receipts[0]:
+                case = 'superseded'
+                self.assertEqual(reasons, (b'missing or superseded receipt',))
+            else:
+                case = 'other_volume'
+                self.assertEqual(reasons, (b'invalid disk or node binding',))
+                clone = copy.deepcopy(receipt)
+                request = clone['manifest']['request']
+                self.assertNotEqual(request['volume_id'], self.volume)
+                request['volume_id'] = self.volume
+                self.assertEqual(clone, receipts[1])
+            self.events.append(case)
+            iso_metrics.http_status(200 if case == accept else 409)
+            return receipt if case == accept else None
+        self.b.api = verify
+        daemon = san.Guest(1, Mock(), Mock(), Mock())
+        daemon.node, daemon.running = self.b.node, True
+        daemon.run = Mock()
+        def status(path):
+            self.assertEqual(path, 'status')
+            self.events.append('restart')
+            iso_metrics.http_status(200)
+            return dict(running=True, hostname='node2', node_id=self.b.node)
+        daemon.api = status
+        self.b.restart = daemon.restart
+        return daemon
+
+    def test_restart_rechecks_original_receipt_before_target_open(self):
+        daemon = self.setup_restart()
+        self.record(restart=True)
+        self.assertEqual(iso_metrics.verify(self.rows())['scenario'], 'restart_target')
+        self.assertEqual(self.events[-6:], ['close', 'restart', 'superseded', 'other_volume', 'verify', 'read'])
+        self.assertIn('kill -INT', daemon.run.call_args_list[0].args[0])
+        self.assertIn('previous.pid', daemon.run.call_args_list[-1].args[0])
+        with self.assertRaises(ValueError):
+            iso_metrics.verify([r for r in self.rows() if r.get('phase') != 'restart_verify'])
+
+    def test_restart_rejects_replaced_node(self):
+        daemon = self.setup_restart()
+        daemon.api = Mock(return_value=dict(running=True, hostname='node2', node_id=str(uuid.uuid4())))
+        self.rejected('target_restart', 'node2', restart=True)
+        self.b.io.assert_not_called()
+
+    def test_restart_rejects_reissued_receipt(self):
+        self.setup_restart()
+        def replace(receipt):
+            if 'restart' in self.events:
+                receipt['receipt_id'] = str(uuid.uuid4())
+        self.verified_change = replace
+        self.rejected('restart_verify', 'node2', restart=True)
+        self.b.io.assert_not_called()
+
+    def test_restart_blocks_success_when_old_receipt_accepted(self):
+        self.setup_restart('superseded')
+        self.rejected('reject_superseded', 'node2', restart=True)
+        self.b.io.assert_not_called()
+
+    def test_restart_blocks_success_when_foreign_receipt_accepted(self):
+        self.setup_restart('other_volume')
+        self.rejected('reject_other_volume', 'node2', restart=True)
+        self.b.io.assert_not_called()
+
+    def test_verifier_cli_cannot_substitute_another_scenario_or_accelerator(self):
+        self.setup_outage()
+        self.record(before_put=True)
+        for scenario, accel, valid in [('before_put', 'kvm', True), ('before_put', 'tcg', False),
+                                       ('after_close', 'kvm', False), ('restart_target', 'kvm', False)]:
+            check = subprocess.run([sys.executable, '-B', iso_metrics.__file__, '--require-scenario',
+                                    scenario, '--require-accel', accel, self.path], capture_output=True)
+            self.assertEqual(check.returncode == 0, valid)
+            self.assertEqual(b'replication verified' in check.stdout, valid)
+
+    def test_scenario_switches_are_exclusive(self):
+        lab = Path(__file__).with_name('lab.py')
+        for other in ('--interrupt-link', '--restart-target'):
+            check = subprocess.run([sys.executable, '-B', lab, '--coresan', 'unused', '--interrupt-before-put',
+                                    other, '--help'], capture_output=True)
+            self.assertNotEqual(check.returncode, 0)
+            self.assertIn(b'not allowed', check.stderr)
