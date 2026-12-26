@@ -37,8 +37,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/agent/vms/{id}/destroy", post(handlers::destroy_vm))
         .route("/agent/vms/{id}/config", put(handlers::update_vm_config))
         // Storage commands (Cluster sends these)
-        .route("/agent/storage/mount", post(handlers::mount_datastore))
-        .route("/agent/storage/unmount", post(handlers::unmount_datastore))
+        .route("/agent/storage/mount", post(handlers::legacy_storage_mount))
+        .route("/agent/storage/unmount", post(handlers::legacy_storage_mount))
         .route("/agent/storage/create-disk", post(handlers::create_disk))
         .route("/agent/storage/delete-disk", delete(handlers::delete_disk))
         // Direct host-to-host migration

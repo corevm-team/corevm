@@ -306,14 +306,339 @@ pub fn check_cold_firmware(bios: &crate::config::BiosType, uuid: &str) -> Result
         || uuid.chars().any(char::is_control)
         || matches!(uuid, "." | "..")
     {
-        return Err("UEFI NVRAM: missing or invalid configuration UUID for the OVMF variable store");
+        return Err(
+            "UEFI NVRAM: missing or invalid configuration UUID for the OVMF variable store",
+        );
     }
     Err("UEFI NVRAM: latest persistent OVMF variables are not verified on the target. A host-local copy may be stale")
 }
 
-/// One entry per occupied disk slot, then the optional ISO. Order on the
-/// wire is [mount point, mount source, datastore type].
+/// The disk index is the configuration slot, before omitting empty slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColdImageSlot {
+    Disk(usize),
+    Iso,
+}
+
+/// Captured from the actual backend, never deserialized from a migration
+/// command or VM configuration. The socket belongs to the opened volume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ColdSanIdentity {
+    pub slot: ColdImageSlot,
+    pub volume_id: String,
+    pub rel_path: String,
+    pub file_id: i64,
+    pub size_bytes: u64,
+    pub uds_socket: Option<String>,
+}
+
+/// CoreSAN GET /api/replication/v1/open-disks/{volume_id}/{file_id}.
+/// Only an authenticated response from the pinned source may supply this.
+/// Local instances, sessions and process IDs are never compared across hosts.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColdSanOpen {
+    format: u32,
+    transport: String,
+    node_id: String,
+    volume_id: String,
+    file_id: String,
+    rel_path: String,
+    local_instance_id: String,
+    session_id: String,
+    client_pid: u32,
+    version: i64,
+    writer_epoch: i64,
+    flush_id: String,
+}
+
+impl ColdSanOpen {
+    /// Pin only alongside the server's actual in-process slot -> OPEN binding.
+    /// No new UDS OPEN is allowed to obtain this evidence.
+    pub fn check_source(
+        &self,
+        binding: &ColdSanIdentity,
+        node: &str,
+        pid: u32,
+    ) -> Result<(), &'static str> {
+        if self.format != 1
+            || self.transport != "coresan-uds"
+            || node.trim().is_empty()
+            || self.node_id != node
+            || pid == 0
+            || self.client_pid != pid
+            || self.volume_id != binding.volume_id
+            || self.rel_path != binding.rel_path
+            || binding.file_id < 0
+            || self.file_id != binding.file_id.to_string()
+            || self.version < 0
+            || self.writer_epoch < 0
+            || [&self.local_instance_id, &self.session_id, &self.flush_id]
+                .iter()
+                .any(|id| !uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil()))
+        {
+            return Err("Invalid CoreSAN source OPEN or FLUSH binding");
+        }
+        binding.check_backend()
+    }
+
+    pub fn recheck(&self, latest: &Self) -> Result<(), &'static str> {
+        if self != latest {
+            return Err("CoreSAN source OPEN or FLUSH changed");
+        }
+        Ok(())
+    }
+}
+
+impl ColdSanIdentity {
+    fn check_backend(&self) -> Result<(), &'static str> {
+        let valid = |part: &str| {
+            !matches!(part, "" | "." | "..")
+                && !part.contains('/')
+                && !part.chars().any(char::is_control)
+        };
+        if !valid(&self.volume_id)
+            || self.rel_path.len() > 4096
+            || !self.rel_path.split('/').all(valid)
+            || self.file_id < 0
+            || self.size_bytes == 0
+            || matches!(self.slot, ColdImageSlot::Disk(slot) if slot >= 5)
+        {
+            return Err("Invalid CoreSAN slot or image identity");
+        }
+        let socket = format!("/run/vmm-san/{}.sock", self.volume_id);
+        if self.uds_socket.as_deref() != Some(socket.as_str()) {
+            return Err("Invalid CoreSAN UDS backend");
+        }
+        Ok(())
+    }
+}
+
+impl ColdImageSlot {
+    pub fn uses_coresan(image: &str) -> bool {
+        image.starts_with("/vmm/san/")
+    }
+
+    /// Check the two independently obtained bindings against the pinned
+    /// identity. Equality alone says nothing about FLUSH, generation or leases.
+    pub fn compare_coresan(
+        self,
+        image: &str,
+        pinned: &ColdSanIdentity,
+        source: &ColdSanIdentity,
+        target: &ColdSanIdentity,
+    ) -> Result<(), &'static str> {
+        let (volume, rel) = image
+            .strip_prefix("/vmm/san/")
+            .and_then(|path| path.split_once('/'))
+            .ok_or("Invalid CoreSAN path")?;
+        // A volume display name can change. Both resolvers must still bind
+        // the intended slot to the same immutable volume and relative path.
+        pinned.check_backend()?;
+        if matches!(volume, "" | "." | "..")
+            || volume.chars().any(char::is_control)
+            || pinned.slot != self
+            || pinned.rel_path != rel
+        {
+            return Err("Invalid CoreSAN slot or image identity");
+        }
+        if source != pinned {
+            return Err("CoreSAN source binding changed");
+        }
+        if target != pinned {
+            return Err("CoreSAN target binding differs");
+        }
+        Ok(())
+    }
+
+    pub fn split(self, image: &str) -> Result<(&str, &str), String> {
+        let invalid = || format!("CoreSAN {self:?}: expected /vmm/san/<volume>/<file>");
+        let (name, rel) = image
+            .strip_prefix("/vmm/san/")
+            .and_then(|s| s.split_once('/'))
+            .ok_or_else(invalid)?;
+        if matches!(self,Self::Disk(i) if i>=5)
+            || rel.len() > 4096
+            || std::iter::once(name).chain(rel.split('/')).any(|part| {
+                matches!(part, "" | "." | "..")
+                    || part.trim() != part
+                    || part.chars().any(char::is_control)
+            })
+        {
+            return Err(invalid());
+        }
+        Ok((name, rel))
+    }
+}
+
+/// Keep the tuple wire shape. It describes inventory, never an authorization.
 pub type ColdMount = (String, String, String);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColdSanImage {
+    pub slot: ColdImageSlot,
+    pub path: String,
+    pub volume_id: String,
+}
+
+pub fn cold_images(config: &serde_json::Value) -> Result<Vec<(ColdImageSlot, &str)>, String> {
+    if let Some(bios) = config.get("bios_type") {
+        let bios = serde_json::from_value(bios.clone()).map_err(|_| "Invalid VM firmware type")?;
+        check_cold_firmware(&bios, config["uuid"].as_str().unwrap_or_default())?;
+    }
+    if config["net_enabled"] == true && config["net_mode"] == "bridge" {
+        return Err("Bridge NIC: host TAP attachment cannot be verified on the target".into());
+    }
+    let mut list = Vec::new();
+    for (i, disk) in config["disk_images"]
+        .as_array()
+        .ok_or("Missing disk list")?
+        .iter()
+        .enumerate()
+    {
+        let path = disk
+            .as_str()
+            .ok_or_else(|| format!("Invalid disk slot {i}"))?;
+        if !path.is_empty() {
+            list.push((ColdImageSlot::Disk(i), path));
+        }
+    }
+    if list.is_empty() {
+        return Err("No CoreSAN VM disks".into());
+    }
+    if let Some(iso) = config.get("iso_image") {
+        let path = iso.as_str().ok_or("Invalid ISO path")?;
+        if !path.is_empty() {
+            list.push((ColdImageSlot::Iso, path));
+        }
+    }
+    for (slot, path) in &list {
+        slot.split(path)?;
+    }
+    Ok(list)
+}
+
+pub fn cold_inventory(
+    config: &serde_json::Value,
+    roots: &[ColdMount],
+) -> Result<Vec<ColdSanImage>, String> {
+    let images = cold_images(config)?;
+    if images.len() != roots.len() {
+        return Err("Incomplete CoreSAN slot inventory".into());
+    }
+    images
+        .into_iter()
+        .zip(roots)
+        .map(|((slot, path), (root, source, kind))| {
+            let (name, _) = slot.split(path)?;
+            let id = source.strip_prefix("coresan://").unwrap_or_default();
+            if kind != "coresan"
+                || root != &format!("/vmm/san/{name}")
+                || !uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == id)
+            {
+                return Err(format!(
+                    "CoreSAN {slot:?}: invalid volume UUID, backend or inventory path"
+                ));
+            }
+            Ok(ColdSanImage {
+                slot,
+                path: path.to_owned(),
+                volume_id: id.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Only a trusted local provider may supply these bindings after checking
+/// the pinned generation, writer exclusion and target receipt. No Deserialize.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ColdSanProof {
+    /// Source-side binding captured while the UDS handle was still open.
+    pub source_open: ColdSanOpen,
+    pub source_pid: u32,
+    /// ID pinned by the provider after exact confirm/verify comparison.
+    pub target_receipt_id: String,
+    pub pinned: ColdSanIdentity,
+    pub source: ColdSanIdentity,
+    pub target: ColdSanIdentity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ColdSanGrant {
+    pub task: String,
+    pub vm: String,
+    pub source: String,
+    pub target: String,
+    pub san_nodes: (String, String),
+    pub slots: Vec<ColdSanProof>,
+}
+
+impl ColdSanGrant {
+    pub fn verify(
+        &self,
+        task: &str,
+        vm: &str,
+        source: &str,
+        target: &str,
+        images: &[ColdSanImage],
+    ) -> Result<(), String> {
+        if [
+            task,
+            vm,
+            source,
+            target,
+            &self.san_nodes.0,
+            &self.san_nodes.1,
+        ]
+        .iter()
+        .any(|id| id.trim().is_empty() || id.trim() != *id || id.chars().any(char::is_control))
+            || source == target
+            || self.san_nodes.0 == self.san_nodes.1
+            || self.task != task
+            || self.vm != vm
+            || self.source != source
+            || self.target != target
+            || self.slots.len() != images.len()
+            || images.is_empty()
+        {
+            return Err("Missing or mismatched CoreSAN handoff binding".into());
+        }
+        let mut files = std::collections::BTreeSet::new();
+        let mut receipts = std::collections::BTreeSet::new();
+        for (binding, image) in self.slots.iter().zip(images) {
+            binding.source_open.check_source(
+                &binding.source,
+                &self.san_nodes.0,
+                binding.source_pid,
+            )?;
+            let receipt = uuid::Uuid::parse_str(&binding.target_receipt_id)
+                .map_err(|_| format!("CoreSAN {:?}: invalid target receipt", image.slot))?;
+            if receipt.is_nil() || !receipts.insert(receipt) {
+                return Err(format!(
+                    "CoreSAN {:?}: missing or reused target receipt",
+                    image.slot
+                ));
+            }
+            if !files.insert((&image.volume_id, binding.pinned.file_id)) {
+                return Err(format!("CoreSAN {:?}: duplicate disk identity", image.slot));
+            }
+            if binding.pinned.volume_id != image.volume_id {
+                return Err(format!("CoreSAN {:?}: volume ID changed", image.slot));
+            }
+            image
+                .slot
+                .compare_coresan(
+                    &image.path,
+                    &binding.pinned,
+                    &binding.source,
+                    &binding.target,
+                )
+                .map_err(|e| format!("{e} for {:?}", image.slot))?;
+        }
+        Ok(())
+    }
+}
 
 /// The controller forwards the original config including extension fields.
 /// The receiving agent decodes it as VmConfig before performing any action.
@@ -330,6 +655,30 @@ pub struct ColdCommand<C = crate::config::VmConfig> {
     pub vm: String,
     pub config: C,
     pub roots: Vec<ColdMount>,
+}
+
+impl<C: Serialize> ColdCommand<C> {
+    pub fn storage_inventory(&self) -> Result<Vec<ColdSanImage>, String> {
+        self.validate_identity()?;
+        let config =
+            serde_json::to_value(&self.config).map_err(|_| "Invalid cold_v1 configuration")?;
+        cold_inventory(&config, &self.roots)
+    }
+
+    pub fn verify_storage(&self, grant: Option<&ColdSanGrant>) -> Result<(), String> {
+        let images = self.storage_inventory()?;
+        let grant = grant
+            .ok_or("CoreSAN UDS proof and verified target receipt are required for every slot")?;
+        let source = matches!(
+            self.action,
+            ColdAction::CheckSource | ColdAction::Fence | ColdAction::Retire
+        );
+        let expected = if source { &grant.source } else { &grant.target };
+        if &self.node != expected {
+            return Err("CoreSAN action sent to the wrong host".into());
+        }
+        grant.verify(&self.task, &self.vm, &grant.source, &grant.target, &images)
+    }
 }
 
 /// The original receiver returns the action directly under cold_v1.
@@ -539,6 +888,117 @@ mod cold_v1_tests {
     use super::*;
     use serde_json::{from_value, json, to_value, Value};
 
+    #[test]
+    fn cold_coresan_requires_pinned_slot_path_uds_and_exact_ids_on_both_hosts() {
+        for slot in [ColdImageSlot::Disk(2), ColdImageSlot::Iso] {
+            let path = "/vmm/san/demo/images/system.raw";
+            let id = ColdSanIdentity {
+                slot,
+                volume_id: "vol-1".into(),
+                rel_path: "images/system.raw".into(),
+                file_id: 9_007_199_254_740_992,
+                size_bytes: 4096,
+                uds_socket: Some("/run/vmm-san/vol-1.sock".into()),
+            };
+            assert!(slot.compare_coresan(path, &id, &id, &id).is_ok());
+
+            for wrong in [
+                ColdSanIdentity {
+                    slot: ColdImageSlot::Disk(0),
+                    ..id.clone()
+                },
+                ColdSanIdentity {
+                    volume_id: "vol-2".into(),
+                    uds_socket: Some("/run/vmm-san/vol-2.sock".into()),
+                    ..id.clone()
+                },
+                ColdSanIdentity {
+                    rel_path: "images/renamed.raw".into(),
+                    ..id.clone()
+                },
+                ColdSanIdentity {
+                    size_bytes: 8192,
+                    ..id.clone()
+                },
+                ColdSanIdentity {
+                    file_id: id.file_id + 1,
+                    ..id.clone()
+                },
+                ColdSanIdentity {
+                    uds_socket: None,
+                    ..id.clone()
+                },
+                ColdSanIdentity {
+                    uds_socket: Some("/run/vmm-san/vol-2.sock".into()),
+                    ..id.clone()
+                },
+            ] {
+                assert!(slot.compare_coresan(path, &id, &wrong, &id).is_err());
+                assert!(slot.compare_coresan(path, &id, &id, &wrong).is_err());
+                assert!(slot.compare_coresan(path, &id, &wrong, &wrong).is_err());
+            }
+            assert!(slot
+                .compare_coresan("/vmm/san/renamed/images/system.raw", &id, &id, &id)
+                .is_ok());
+            for renamed in [
+                "/vmm/san/demo/images/../system.raw",
+                "/vmm/san/demo/images/copy.raw",
+            ] {
+                assert!(slot.compare_coresan(renamed, &id, &id, &id).is_err());
+            }
+            let fallback = ColdSanIdentity {
+                uds_socket: None,
+                ..id.clone()
+            };
+            assert!(slot
+                .compare_coresan(path, &fallback, &fallback, &fallback)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn cold_open_proof_rejects_recreated_file_or_changed_session() {
+        let binding = ColdSanIdentity {
+            slot: ColdImageSlot::Disk(2),
+            volume_id: "vol".into(),
+            rel_path: "disk".into(),
+            file_id: 9_007_199_254_740_993,
+            size_bytes: 4096,
+            uds_socket: Some("/run/vmm-san/vol.sock".into()),
+        };
+        let uuid = || uuid::Uuid::new_v4().to_string();
+        let data = json!({"format":1,"transport":"coresan-uds","node_id":"source","volume_id":"vol",
+            "file_id":"9007199254740993","rel_path":"disk","local_instance_id":uuid(),
+            "session_id":uuid(),"client_pid":42,"version":3,"writer_epoch":4,"flush_id":uuid()});
+        let pinned: ColdSanOpen = from_value(data.clone()).unwrap();
+        assert!(pinned.check_source(&binding, "source", 42).is_ok());
+        assert!(pinned.check_source(&binding, "other", 42).is_err());
+        assert!(pinned.check_source(&binding, "source", 43).is_err());
+        assert!(pinned.recheck(&pinned).is_ok());
+        for (field, wrong) in [
+            ("transport", json!("fuse")),
+            ("file_id", json!("9007199254740992")),
+            ("volume_id", json!("other")),
+            ("rel_path", json!("renamed")),
+            ("session_id", json!(uuid())),
+            ("local_instance_id", json!(uuid())),
+            ("writer_epoch", json!(5)),
+            ("flush_id", json!(uuid())),
+            ("version", json!(4)),
+        ] {
+            let mut changed = data.clone();
+            changed[field] = wrong;
+            let latest: ColdSanOpen = from_value(changed).unwrap();
+            assert!(pinned.recheck(&latest).is_err(), "{field}");
+            if matches!(field, "transport" | "file_id" | "volume_id" | "rel_path") {
+                assert!(latest.check_source(&binding, "source", 42).is_err());
+            }
+        }
+        let mut numeric = data;
+        numeric["file_id"] = json!(9007199254740993_i64);
+        assert!(from_value::<ColdSanOpen>(numeric).is_err());
+    }
+
     fn request() -> ColdRequest {
         ColdRequest {
             cold_v1: ColdCommand {
@@ -546,10 +1006,44 @@ mod cold_v1_tests {
                 task: "t".into(),
                 node: "n".into(),
                 vm: "v".into(),
-                config: crate::config::VmConfig::default(),
-                roots: vec![("/shared".into(), "server:/export".into(), "nfs".into())],
+                config: crate::config::VmConfig {
+                    disk_images: vec!["/vmm/san/demo/system".into()],
+                    ..Default::default()
+                },
+                roots: vec![(
+                    "/vmm/san/demo".into(),
+                    "coresan://11223344-1122-4334-8112-123456789012".into(),
+                    "coresan".into(),
+                )],
             },
         }
+    }
+
+    #[test]
+    fn cold_command_requires_independent_proof_and_rejects_mixed_roots_and_bridge() {
+        let mut cmd = request().cold_v1;
+        assert!(cmd.storage_inventory().is_ok());
+        assert!(cmd.verify_storage(None).is_err());
+        cmd.config.net_enabled = true;
+        cmd.config.net_mode = crate::config::NetMode::Bridge;
+        assert!(cmd.storage_inventory().unwrap_err().contains("Bridge NIC"));
+        cmd.config.net_enabled = false;
+        assert!(cmd.storage_inventory().is_ok());
+        cmd.config.iso_image = "/vmm/san/demo/setup.iso".into();
+        cmd.roots.push(cmd.roots[0].clone());
+        assert!(cmd.storage_inventory().is_ok());
+        for kind in ["local", "nfs", "cephfs", "glusterfs", "vsan"] {
+            cmd.roots[1].2 = kind.into();
+            assert!(cmd.storage_inventory().unwrap_err().contains("Iso"));
+        }
+        cmd.roots[1] = cmd.roots[0].clone();
+        cmd.roots[1].0 = "/vmm/san/other".into();
+        assert!(cmd.storage_inventory().is_err());
+        cmd.roots[1] = cmd.roots[0].clone();
+        cmd.roots[1].1 = "coresan://localhost:7443".into();
+        assert!(cmd.storage_inventory().is_err());
+        cmd.config.iso_image = "/tmp/local.iso".into();
+        assert!(cmd.storage_inventory().unwrap_err().contains("Iso"));
     }
 
     #[test]
@@ -565,7 +1059,7 @@ mod cold_v1_tests {
             req.cold_v1.action = action;
             let wire = json!({"cold_v1": {
                 "action":name,"task":"t","node":"n","vm":"v",
-                "config":req.cold_v1.config,"roots":[["/shared","server:/export","nfs"]]
+                "config":req.cold_v1.config,"roots":[["/vmm/san/demo","coresan://11223344-1122-4334-8112-123456789012","coresan"]]
             }});
             assert_eq!(to_value(&req).unwrap(), wire);
             let decoded: ColdRequest = from_value(wire).unwrap();

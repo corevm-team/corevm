@@ -145,6 +145,13 @@ fn validate<'a>(
         if slot != replica.slot
             || slot != *index
             || !permit.covers(slot, &disk.volume, &disk.file)
+            || !permit.matches_flush(
+                slot,
+                disk.size_bytes,
+                disk.file_version,
+                disk.local_epoch,
+                &disk.flush_id,
+            )
             || disk.volume != replica.volume
             || disk.file != replica.file
             || disk.chunk_manifest != replica.digest
@@ -194,6 +201,9 @@ async fn resume_once(
     Err("Atomic fenced resume unavailable".into())
 }
 
+// HTTPS receipt verification alone provides no authority over writers.
+impl fencing::readback::Authority for receipts::Target {}
+
 pub(super) async fn takeover(
     request: &Attempt<'_>,
     reserve: impl FnOnce(&Permit<'_>) -> Result<(), String>,
@@ -205,11 +215,14 @@ pub(super) async fn takeover(
     let (permit, restore) = verify_takeover(request, proof, &target, reserve).await?;
     permit.require_checkpoint(&restore.paused().checkpoint())?;
     let pending = permit.pending();
+    pending.revalidate(&target).await?;
     recheck(&pending)?;
     permit.check_live(Instant::now())?;
     *sent = true;
     let receipt = resume_once(permit, restore).await?;
-    pending.confirm(receipt, Instant::now())
+    let pending = pending.confirm(receipt, Instant::now())?;
+    pending.revalidate(&target).await?;
+    Ok(pending)
 }
 
 #[cfg(test)]
@@ -219,6 +232,8 @@ mod tests {
 
     fn request(config: &Value) -> Attempt<'_> {
         Attempt {
+            source_san: "a",
+            target_san: "b",
             cluster: "c",
             vm: "vm",
             source: "src",
@@ -266,7 +281,8 @@ mod tests {
 
     #[test]
     fn exact_checkpoint_and_every_disk_are_required() {
-        let config = serde_json::json!({"disk_images":["one","","two"]});
+        let config =
+            serde_json::json!({"disk_images":["/vmm/san/demo/disk-0","","/vmm/san/demo/disk-2"]});
         let request = request(&config);
         let now = Instant::now();
         let valid = fixture(&request, now);
@@ -376,7 +392,8 @@ mod tests {
 
     #[tokio::test]
     async fn confirmation_requires_reserved_checkpoint_and_all_file_generations() {
-        let config = serde_json::json!({"disk_images":["one","","two"]});
+        let config =
+            serde_json::json!({"disk_images":["/vmm/san/demo/disk-0","","/vmm/san/demo/disk-2"]});
         let request = request(&config);
         let db = rusqlite::Connection::open_in_memory().unwrap();
         let proof = fixture(&request, Instant::now());
@@ -407,13 +424,14 @@ mod tests {
             .pending()
             .confirm(permit.pending().simulated_reply(), Instant::now())
             .unwrap();
-        db.execute("UPDATE ha_generation_history SET generation=generation+1 WHERE volume='vol' AND object_id=?1",[fencing::test_file_id(2).to_string()]).unwrap();
+        db.execute("UPDATE ha_generation_history SET generation=generation+1 WHERE volume='11223344-1122-4334-8112-123456789012' AND object_id=?1",[fencing::test_file_id(2).to_string()]).unwrap();
         assert!(pending.check_current(&db).is_err());
     }
 
     #[tokio::test]
     async fn only_exact_fresh_verify_for_every_pinned_disk_passes() {
-        let config = serde_json::json!({"disk_images":["one","","two"]});
+        let config =
+            serde_json::json!({"disk_images":["/vmm/san/demo/disk-0","","/vmm/san/demo/disk-2"]});
         let request = request(&config);
         for fault in [
             "",
@@ -441,7 +459,8 @@ mod tests {
 
     #[tokio::test]
     async fn disk_receipts_cannot_replace_fencing_or_atomic_resume() {
-        let config = serde_json::json!({"disk_images":["one","","two"]});
+        let config =
+            serde_json::json!({"disk_images":["/vmm/san/demo/disk-0","","/vmm/san/demo/disk-2"]});
         let request = request(&config);
         let mut stale = request.clone();
         stale.operation = "old";
@@ -469,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_pins_or_missing_native_state_block_before_any_target_request() {
         use serde_json::json;
-        let config = json!({"disk_images":["one","","two"]});
+        let config = json!({"disk_images":["/vmm/san/demo/disk-0","","/vmm/san/demo/disk-2"]});
         let request = request(&config);
         for (field, invalid) in [
             ("/manifest/request/checkpoint_id", json!("old")),
@@ -479,7 +498,10 @@ mod tests {
                 "/manifest/request/file_id",
                 json!(fencing::test_file_id(2) - 1),
             ),
-            ("/manifest/request/file_id", json!("6111195053846939903")),
+            (
+                "/manifest/request/file_id",
+                json!(fencing::test_file_id(2).to_string()),
+            ),
             ("/manifest/request/volume_id", json!("other")),
             ("/manifest/request/rel_path", json!("disk-0")),
             ("/manifest/format", json!(2)),

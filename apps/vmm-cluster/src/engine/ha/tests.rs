@@ -1,4 +1,5 @@
 use super::*;
+mod sequence;
 
 pub(crate) fn fixture() -> (ClusterState, ClusterVm) {
     let db = Connection::open_in_memory().unwrap();
@@ -10,12 +11,13 @@ pub(crate) fn fixture() -> (ClusterState, ClusterVm) {
                ('b','b','b','c','t','online','connected',datetime('now'),1024,8000),
                ('c','c','c','c','t','online','connected',datetime('now'),2048,8000),
                ('d','d','d','d','t','online','connected',datetime('now'),4096,8000);
+        UPDATE hosts SET san_enabled=1,san_node_id=CASE id WHEN 'b' THEN 'c' WHEN 'c' THEN 'b' ELSE id END;
+        INSERT INTO datastores(id,name,store_type,mount_source,mount_path,cluster_id,status)
+        VALUES ('ds','demo','coresan','coresan://11223344-1122-4334-8112-123456789012','/vmm/san/demo','c','online');
+        INSERT INTO datastore_hosts(datastore_id,host_id,san_node_id,mounted,mount_status)
+        SELECT 'ds',id,san_node_id,1,'mounted' FROM hosts WHERE cluster_id='c';
         INSERT INTO vms(id,name,cluster_id,host_id,state,config_json)
-        VALUES ('vm','guest','c','a','running','{"ram_mb":1024,"disk_images":["/shared/1","/shared/2"]}');
-        INSERT INTO datastores(id,name,store_type,mount_path,cluster_id,status)
-        VALUES ('ds','shared','nfs','/shared','c','online');
-        INSERT INTO datastore_hosts(datastore_id,host_id,mounted,mount_status)
-        SELECT 'ds',id,1,'mounted' FROM hosts;
+        VALUES ('vm','guest','c','a','running','{"ram_mb":1024,"disk_images":["/vmm/san/demo/disk-0","/vmm/san/demo/disk-1"]}');
     "#).unwrap();
     let vm = VmService::get(&db, "vm").unwrap();
     let state = ClusterState {
@@ -60,12 +62,15 @@ fn selects_connected_same_cluster_host_with_all_images() {
     assert_eq!(target().as_deref(), Some("c"));
     for change in [
         "UPDATE hosts SET maintenance_mode=1 WHERE id='c'",
+        "UPDATE hosts SET san_enabled=0 WHERE id='c'",
+        "UPDATE datastore_hosts SET san_node_id='previous' WHERE host_id='c'",
+        "UPDATE datastore_hosts SET mounted=0 WHERE host_id='c'",
+        "UPDATE hosts SET san_node_id='a' WHERE id='c'",
         "UPDATE hosts SET free_ram_mb=1023 WHERE id='c'",
         "UPDATE hosts SET status='offline' WHERE id='c'",
         "UPDATE hosts SET last_heartbeat=datetime('now','-31 seconds') WHERE id='c'",
         "UPDATE hosts SET last_heartbeat=NULL WHERE id='c'",
         "UPDATE hosts SET agent_token='changed' WHERE id='c'",
-        "UPDATE datastore_hosts SET mounted=0 WHERE host_id='c'",
     ] {
         db.execute_batch("SAVEPOINT change").unwrap();
         db.execute_batch(change).unwrap();
@@ -94,6 +99,8 @@ fn rechecks_source_policy_storage_and_active_task() {
         "UPDATE clusters SET ha_host_monitoring=0",
         "UPDATE hosts SET maintenance_mode=1 WHERE id='a'",
         "UPDATE hosts SET status='online' WHERE id='a'",
+        "UPDATE hosts SET san_node_id='other' WHERE id='a'",
+        "UPDATE hosts SET san_node_id='other' WHERE id='c'",
         "UPDATE hosts SET last_heartbeat=NULL WHERE id='a'",
         "UPDATE hosts SET last_heartbeat=datetime('now') WHERE id='a'",
         "INSERT INTO vm_ha_policy(vm_id,mode) VALUES('vm','ram_mirror')",
@@ -102,7 +109,7 @@ fn rechecks_source_policy_storage_and_active_task() {
         "UPDATE vms SET state='stopped'",
         "UPDATE vms SET ha_protected=0",
         "UPDATE vms SET config_json=json_set(config_json,'$.ram_mb',512)",
-        "UPDATE datastore_hosts SET mounted=0 WHERE host_id='a'",
+        "UPDATE vms SET config_json=json_set(config_json,'$.disk_images[0]','/local/disk')",
         "UPDATE tasks SET status='needs_review'",
     ] {
         db.execute_batch("SAVEPOINT change").unwrap();
@@ -151,7 +158,7 @@ async fn busy_or_migrating_vm_never_creates_ha_task() {
 #[tokio::test]
 async fn flags_and_coresan_mount_never_authorize_or_downgrade_mirror() {
     let (state, vm) = fixture();
-    state.db.lock().unwrap().execute_batch("UPDATE datastores SET store_type='coresan';
+    state.db.lock().unwrap().execute_batch("
         UPDATE hosts SET san_enabled=1;
         UPDATE vms SET config_json=json_set(config_json,'$.ha_mode','ram_mirror','$.quorum',1,'$.fenced',1,'$.synced',1)").unwrap();
     assert!(recover(&state, &vm, "a")
@@ -170,7 +177,7 @@ async fn flags_and_coresan_mount_never_authorize_or_downgrade_mirror() {
     );
     assert!(snapshot
         .contains(&json!({"code":"coresan_identity","role":"source","host_id":"a","slot":0})));
-    assert!(!details.to_string().contains("/shared/"));
+    assert!(!details.to_string().contains("/vmm/san/"));
     assert!(Policy::load(&db, "vm")
         .unwrap()
         .unwrap()
@@ -195,6 +202,21 @@ struct MockAgent<'a> {
     state: &'a ClusterState,
     phase: std::cell::Cell<u8>,
     fault: &'a str,
+}
+
+impl fencing::readback::Authority for &MockAgent<'_> {
+    async fn observe(
+        &self,
+        challenge: &fencing::readback::Challenge<'_>,
+    ) -> Result<fencing::readback::Observation, String> {
+        let lost = matches!(
+            (self.fault, self.phase.get()),
+            ("lost_before_provision", 0)
+                | ("lost_before_start", 1)
+                | ("lost_after_start" | "fresh_lost_after_start", 2)
+        );
+        Ok(challenge.simulated(if lost { &["b"] } else { &["b", "c"] }))
+    }
 }
 
 impl RestartAgent for &MockAgent<'_> {
@@ -254,7 +276,7 @@ impl RestartAgent for &MockAgent<'_> {
         serde_json::from_value(json!({"node_id":reported_node,"hostname":"c","version":"1","uptime_secs":uptime,
             "hardware":{"cpu_model":"test","cpu_cores":2,"cpu_threads":2,"total_ram_mb":4096,"hw_virtualization":true},
             "free_ram_mb":2048,"cpu_usage_pct":0,"vms":vms,
-            "datastores":[{"datastore_id":"ds","mount_path":"/shared","mounted":self.fault!="unmounted","total_bytes":100,"free_bytes":50}]}))
+            "datastores":[]}))
             .map_err(|e|e.to_string())
     }
     async fn provision_vm(&self, req: &ProvisionVmRequest) -> Result<ProvisionVmResponse, String> {
@@ -276,7 +298,14 @@ impl RestartAgent for &MockAgent<'_> {
         if self.fault == "replay" {
             original.operation = "another-task"
         }
-        Ok(fencing::fixture(&original, std::time::Instant::now()))
+        let proof = fencing::fixture(&original, std::time::Instant::now());
+        Ok(
+            if matches!(self.fault, "fresh" | "fresh_lost_after_start") {
+                fencing::after_new_fence(proof)
+            } else {
+                proof
+            },
+        )
     }
 
     async fn start_once(&self, permit: fencing::Permit<'_>) -> Result<fencing::Receipt, String> {
@@ -328,6 +357,9 @@ async fn restart_requires_running_confirmation_and_reserves_uncertain_start() {
         ("", 2, "completed"),
         ("unconfirmed", 2, "needs_review"),
         ("timeout", 2, "needs_review"),
+        ("lost_before_provision", 0, "failed"),
+        ("lost_before_start", 1, "failed"),
+        ("lost_after_start", 2, "needs_review"),
         ("superseded", 2, "needs_review"),
         ("weak_commit", 2, "needs_review"),
         ("future", 2, "needs_review"),
@@ -347,7 +379,6 @@ async fn restart_requires_running_confirmation_and_reserves_uncertain_start() {
         ("reconnected", 1, "failed"),
         ("replay", 0, "failed"),
         ("duplicate", 0, "failed"),
-        ("unmounted", 0, "failed"),
     ] {
         let (state, vm) = fixture();
         if fault == "partition" {
@@ -522,7 +553,7 @@ async fn editing_a_mirrored_guest_then_losing_and_reconnecting_its_agent_never_r
         username: "admin".into(),
         role: "admin".into(),
     };
-    let body = json!({"name":"edited","ram_mb":1536,"disk_images":["/shared/changed"]});
+    let body = json!({"name":"edited","ram_mb":1536,"disk_images":["/vmm/san/demo/changed"]});
     let _ = api::vms::update(
         State(state.clone()),
         admin.clone(),
@@ -570,7 +601,12 @@ fn legacy_policy_is_frozen_before_config_replacement() {
     db.execute_batch("UPDATE vms SET config_json=json_set(config_json,'$.ha_mode','ram_mirror')")
         .unwrap();
     policy::preserve_legacy(&db, "vm").unwrap();
-    VmService::update_config(&db, "vm", r#"{"ram_mb":512,"disk_images":["/shared/1"]}"#).unwrap();
+    VmService::update_config(
+        &db,
+        "vm",
+        r#"{"ram_mb":512,"disk_images":["/vmm/san/demo/disk-0"]}"#,
+    )
+    .unwrap();
     policy::preserve_legacy(&db, "vm").unwrap();
     assert_eq!(
         Policy::load(&db, "vm").unwrap().unwrap().mode,
@@ -579,11 +615,11 @@ fn legacy_policy_is_frozen_before_config_replacement() {
 }
 
 #[tokio::test]
-async fn heartbeat_loss_with_shared_storage_and_local_fence_never_grants_write_access() {
+async fn heartbeat_loss_with_coresan_path_and_local_fence_never_grants_write_access() {
     let (state, vm) = fixture();
     {
         let db = state.db.lock().unwrap();
-        db.execute_batch("UPDATE datastores SET store_type='coresan';
+        db.execute_batch("
             UPDATE hosts SET san_enabled=1;
             INSERT INTO vm_ha_policy(vm_id,mode) VALUES('vm','restart');
             UPDATE vms SET config_json=json_set(config_json,'$.fenced',1,'$.writer_epoch',9,'$.quorum',1);
@@ -612,12 +648,12 @@ async fn restarted_controller_rejects_reissued_epoch_even_after_task_cleanup() {
     let agent = MockAgent {
         state: &state,
         phase: 0.into(),
-        fault: "unmounted",
+        fault: "duplicate",
     };
     assert!(recover_with(&state, &vm, "a", |_| Ok(&agent))
         .await
         .unwrap_err()
-        .contains("mount"));
+        .contains("Unexpected target"));
     state
         .db
         .lock()
@@ -685,4 +721,119 @@ async fn unsafe_journaling_blocks_before_requesting_a_writer() {
             .iter()
             .any(|e| e == policy::DURABILITY_REQUIRED));
     }
+}
+
+#[tokio::test]
+async fn stopped_mirror_edits_invalidate_old_proofs_and_explain_each_disk() {
+    use crate::{api, auth::middleware::AuthUser};
+    use axum::{
+        extract::{Path, State},
+        Json,
+    };
+    let (state, vm) = fixture();
+    let state = Arc::new(state);
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "
+        INSERT INTO vm_ha_policy(vm_id,mode) VALUES('vm','ram_mirror');
+        UPDATE vms SET state='stopped' WHERE id='vm'",
+        )
+        .unwrap();
+    let admin = AuthUser {
+        id: 1,
+        username: "admin".into(),
+        role: "admin".into(),
+    };
+    let old_config = Policy::load(&state.db.lock().unwrap(), "vm")
+        .unwrap()
+        .unwrap()
+        .config;
+    let original = fencing::Attempt {
+        cluster: "c",
+        vm: "vm",
+        source: "a",
+        target: "c",
+        source_san: "a",
+        target_san: "b",
+        operation: "prior",
+        config: &old_config,
+        mode: Mode::RamMirror,
+    };
+    let san = "/vmm/san/demo/disk-0";
+    for (images, invalid) in [
+        (json!(["/local/a", "/local/b"]), vec![0, 1]),
+        (json!([san, "", "/local/b"]), vec![2]),
+        (json!([san, "/vmm/san/unregistered/disk-1"]), vec![1]),
+        (json!([san, "/vmm/san/demo/../foreign"]), vec![1]),
+    ] {
+        let config = json!({"ram_mb":1024,"disk_images":images,"verified":true,"writer_epoch":9,"ha_mode":"restart"});
+        let _ = api::vms::update(
+            State(state.clone()),
+            admin.clone(),
+            Path("vm".into()),
+            Json(config.clone()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.1));
+        let Json(status) = api::ha::get(State(state.clone()), admin.clone(), Path("vm".into()))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.1));
+        assert_eq!(status["mode"], "ram_mirror");
+        assert_eq!(status["ram_mirror"]["available"], false);
+        let gaps = status["missing_evidence"].as_array().unwrap();
+        let blocked: Vec<_> = gaps
+            .iter()
+            .filter(|g| g["code"] == "disk_inventory" && g["host_id"] == "a")
+            .map(|g| g["slot"].as_u64().unwrap())
+            .collect();
+        assert_eq!(blocked, invalid);
+        for slot in invalid {
+            assert!(status["blockers"]
+                .to_string()
+                .contains(&format!("Disk slot {slot}: CoreSAN")));
+        }
+        let current = fencing::Attempt {
+            config: &config,
+            ..original.clone()
+        };
+        let now = std::time::Instant::now();
+        assert!(fencing::authorize(&current, fencing::fixture(&original, now), now).is_err());
+        let db = state.db.lock().unwrap();
+        db.execute_batch("UPDATE vms SET state='running'").unwrap();
+        assert!(plan(&state, &db, &vm, "a", Stage::Select).is_err());
+        db.execute_batch("UPDATE vms SET state='stopped'").unwrap();
+        assert!(TaskService::list(&db, 10).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn volume_replacement_with_same_display_name_rejects_the_original_grant() {
+    let (state, vm) = fixture();
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE datastores SET mount_source='coresan://aaaaaaaa-1111-4111-8111-111111111111'",
+        )
+        .unwrap();
+    let agent = MockAgent {
+        state: &state,
+        phase: 0.into(),
+        fault: "",
+    };
+    let reason = recover_with(&state, &vm, "a", |_| Ok(&agent))
+        .await
+        .unwrap_err();
+    assert!(reason.contains("authorized UDS binding"), "{reason}");
+    assert_eq!(agent.phase.get(), 0);
+    let db = state.db.lock().unwrap();
+    assert_eq!(TaskService::list(&db, 10).unwrap()[0].status, "failed");
+    assert_eq!(
+        VmService::get(&db, "vm").unwrap().host_id.as_deref(),
+        Some("a")
+    );
 }

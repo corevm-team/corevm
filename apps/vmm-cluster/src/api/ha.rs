@@ -524,7 +524,7 @@ mod tests {
         let state = Arc::new(fixture().0);
         state.db.lock().unwrap().execute_batch(r#"
             INSERT INTO vm_ha_policy(vm_id,mode) VALUES('vm','ram_mirror');
-            UPDATE vms SET config_json='{"ram_mb":1024,"disk_images":["/secret/a","/secret/a",null,"","/secret/b","/secret/c"]}';
+            UPDATE vms SET config_json='{"ram_mb":1024,"disk_images":["/secret/a","/secret/a",null,"","/vmm/san/demo/secret-b","/secret/c"]}';
         "#).unwrap();
         let status = read_status(&state).await;
         assert_eq!(status["ram_mirror"]["available"], false);

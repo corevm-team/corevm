@@ -127,7 +127,7 @@ In cluster mode, VMs can be assigned to SDN networks for automatic DHCP/DNS prov
 
 ### VM Migration
 
-Move a VM from one node to another using shared storage:
+Cluster moves require CoreSAN on both nodes. Plan for downtime. The controller checks each disk separately. A volume listed in the inventory does not establish that the VM is using it.
 
 ```bash
 curl -X POST http://cluster:9443/api/vms/{id}/migrate \
@@ -136,7 +136,7 @@ curl -X POST http://cluster:9443/api/vms/{id}/migrate \
   -d '{"target_host_id":"<host-id>"}'
 ```
 
-The response includes a task ID. Check `GET /api/tasks/{id}` until completion. The cluster verifies shared storage and stops the source before handing over the VM. A previously running VM must restart on the target. A stopped VM stays stopped. Local disk transfer and live migration are unavailable. If a handover needs review, check both agents and the storage writer before retrying.
+If accepted, the response includes a task ID. Check `GET /api/tasks/{id}` until completion. A cold handover requires proof of the open CoreSAN images and a verified target replica before ownership changes. An unavailable proof provider blocks the move. A previously running VM must restart on the target. A stopped VM stays stopped. Local disk transfer and live migration are unavailable. If a handover needs review, check both agents and the storage writer before retrying.
 
 ## Distributed Resource Scheduler (DRS)
 
@@ -238,42 +238,29 @@ All network configuration is validated:
 
 ## Storage Wizard
 
-Guided setup for cluster-wide shared filesystems. Accessible via **Storage** → **Setup Wizard** in the UI.
+CoreSAN is the only supported datastore for clustered VMs. Registering an existing volume leaves its files intact. The cluster never installs packages, formats disks or mounts a filesystem during registration.
 
-### Supported Filesystems
+1. Open `/storage/coresan` and choose an existing volume or provision one on prepared CoreSAN nodes. Check the volume name and UUID.
+2. Open `/storage/wizard`, select the cluster and choose the hosts that should see the volume. Each must report a distinct CoreSAN node and the same online volume.
+3. Choose a datastore display name and review the volume path. The path follows the volume name, independently of the display name.
+4. Register the datastore. If a node fails validation, correct its CoreSAN service or volume membership and retry. A failed check creates no partial entry.
 
-| Filesystem | Description |
-|-----------|-------------|
-| **NFS** | Network File System — simple shared storage |
-| **GlusterFS** | Distributed replicated filesystem |
-| **CephFS** | Distributed storage with high availability |
+### Direct registration
 
-### Setup Steps
+Send an authenticated `POST /api/storage/datastores` with the actual cluster, host and volume IDs. Omitting `host_ids` selects all CoreSAN-enabled hosts in the cluster. An empty selection is invalid.
 
-1. **Choose filesystem type** and target cluster
-2. **Check packages** — detects if required packages are installed on each host
-3. **Install packages** — installs missing packages (apt/dnf/yum with optional sudo)
-4. **Configure & mount** — creates volumes, mounts on all hosts, registers datastore
-
-```bash
-# Step 1: Check package status
-curl -X POST http://cluster:9443/api/storage/wizard/check \
-  -H "Authorization: Bearer <token>" \
-  -H "Content-Type: application/json" \
-  -d '{"filesystem":"nfs","host_ids":["host-1","host-2"]}'
-
-# Step 2: Install missing packages
-curl -X POST http://cluster:9443/api/storage/wizard/install \
-  -H "Authorization: Bearer <token>" \
-  -H "Content-Type: application/json" \
-  -d '{"filesystem":"nfs","host_ids":["host-1"],"sudo_passwords":{"host-1":"pass"}}'
-
-# Step 3: Setup filesystem
-curl -X POST http://cluster:9443/api/storage/wizard/setup \
-  -H "Authorization: Bearer <token>" \
-  -H "Content-Type: application/json" \
-  -d '{"filesystem":"nfs","nfs_server":"192.168.1.1","nfs_path":"/exports/vms"}'
+```json
+{
+  "cluster_id": "cluster-1",
+  "name": "VM disks",
+  "host_ids": ["host-1", "host-2"],
+  "store_type": "coresan",
+  "mount_source": "coresan://32a99161-6ad6-4f4b-9694-a7010395e224",
+  "mount_path": "/vmm/san/shared"
+}
 ```
+
+Check the returned ID with `GET /api/storage/datastores/{id}`. An online entry confirms the node reports. Disk ownership, replication and RAM takeover require additional checks. When a host reports a different node ID, a missing volume or a changed volume name, investigate the binding before using the volume again. Legacy foreign datastores remain visible as read-only inventory. Registering a new datastore does not copy their contents.
 
 ## Notifications
 

@@ -47,7 +47,7 @@ apps/vmm-cluster/src/
 │   ├── clusters.rs         Cluster configuration
 │   ├── cluster_settings.rs LDAP, DRS exclusions, SMTP settings
 │   ├── storage.rs          Cluster-wide storage
-│   ├── storage_wizard.rs   Guided filesystem setup API
+│   ├── storage_wizard.rs   Guided CoreSAN registration API
 │   ├── datastores.rs       Shared datastore management
 │   ├── network.rs          SDN virtual networks + DHCP/DNS/PXE
 │   ├── notifications.rs    Notification channels and rules
@@ -71,7 +71,7 @@ apps/vmm-cluster/src/
 │   ├── alarm.rs            Alarm evaluation
 │   ├── notification.rs     Notification channels, rules, dispatch
 │   ├── network.rs          SDN network CRUD + DHCP/DNS/PXE
-│   ├── storage_wizard.rs   NFS/GlusterFS/CephFS setup orchestration
+│   ├── storage_wizard.rs   CoreSAN identity checks and transactional registration
 │   ├── validation.rs       Input validation (IP, CIDR, MAC, VLAN, etc.)
 │   ├── group.rs            User group management with role mapping
 │   ├── ldap.rs             LDAP/AD configuration and connection testing

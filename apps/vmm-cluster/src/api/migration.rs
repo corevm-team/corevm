@@ -11,7 +11,7 @@ use axum::{
 };
 use serde::Deserialize;
 use std::sync::Arc;
-use vmm_core::cluster::{ColdAction, ColdFence, ColdRuntime, ColdStatus};
+use vmm_core::cluster::{ColdAction, ColdFence, ColdImageSlot, ColdRuntime, ColdStatus};
 
 #[derive(Deserialize, Default)]
 enum ColdOnly {
@@ -116,6 +116,9 @@ struct Snapshot {
     active: bool,
     open_count: i64,
     ha_blocked: bool,
+    firmware_blocker: Option<&'static str>,
+    san_slots: Vec<ColdImageSlot>,
+    storage_blocker: Option<String>,
     task: Option<Checkpoint>,
     journal: Journal,
 }
@@ -168,14 +171,45 @@ fn snapshot(state: &ClusterState, vm: &str) -> Result<Snapshot, AppError> {
                        AND status IN ('pending','in_progress','needs_review')),
                       EXISTS(SELECT 1 FROM tasks WHERE target_id=?1
                         AND task_type IN ('vm.ha_restart','vm.ha_restore')
-                        AND status IN ('queued','pending','running','needs_review'))
+                        AND status IN ('queued','pending','running','needs_review')),v.config_json
                FROM migrations m JOIN vms v ON v.id=m.vm_id
                WHERE m.vm_id=?1 AND m.migration_type='cold'
                ORDER BY (m.status IN ('pending','in_progress','needs_review')) DESC, m.id DESC
                LIMIT 1";
     let mut record = db
         .query_row(sql, [vm], |r| {
+            let raw: String = r.get(8)?;
+            let config = serde_json::from_str::<serde_json::Value>(&raw);
+            let mut san_slots = Vec::new();
+            let firmware_blocker = match config {
+                Ok(ref config) if config.is_object() => {
+                    if let Some(disks) = config["disk_images"].as_array() {
+                        for (slot, disk) in disks.iter().enumerate() {
+                            if disk.as_str().is_some_and(ColdImageSlot::uses_coresan) {
+                                san_slots.push(ColdImageSlot::Disk(slot));
+                            }
+                        }
+                    }
+                    if config["iso_image"]
+                        .as_str()
+                        .is_some_and(ColdImageSlot::uses_coresan)
+                    {
+                        san_slots.push(ColdImageSlot::Iso);
+                    }
+                    crate::services::placement::check_firmware(config).err()
+                }
+                _ => Some("Cannot determine firmware from VM configuration"),
+            };
+            let storage_blocker = config.as_ref().ok().and_then(|cfg| {
+                if firmware_blocker.is_some() {
+                    return None;
+                }
+                vmm_core::cluster::cold_images(cfg).err()
+            });
             Ok(Snapshot {
+                storage_blocker,
+                firmware_blocker,
+                san_slots,
                 id: r.get(0)?,
                 status: r.get(1)?,
                 source: r.get(2)?,
@@ -335,7 +369,7 @@ fn recovery(record: &Snapshot, source: &Observation, target: &Observation) -> se
     }
     if unresolved {
         check("verify_storage_writer_exclusion", None);
-        check("verify_all_image_mounts", Some(&record.target));
+        check("verify_coresan_inventory", Some(&record.target));
     }
     if !matches!(record.journal, Journal::V1 { .. }) || task.is_none() {
         check("inspect_task_and_journal", None);
@@ -439,10 +473,23 @@ fn recovery(record: &Snapshot, source: &Observation, target: &Observation) -> se
             check("verify_target_runtime", host);
         }
     }
+    if record.storage_blocker.is_some() {
+        check("preserve_legacy_storage_and_review_ownership", None);
+    }
+    if record.firmware_blocker.is_some() {
+        check("verify_persistent_firmware_state", Some(&record.target));
+    }
     if writers > 1 {
         check("investigate_dual_writer_risk", None);
     }
-    serde_json::json!({"cluster_start_blocked":unresolved || record.active || record.ha_blocked,
+    for slot in &record.san_slots {
+        for host in [&record.source, &record.target] {
+            checks.push(
+                serde_json::json!({"code":"verify_coresan_uds_binding","host_id":host,"slot":slot}),
+            );
+        }
+    }
+    serde_json::json!({"storage_blocker":record.storage_blocker,"firmware_blocker":record.firmware_blocker,"cluster_start_blocked":unresolved || record.active || record.ha_blocked,
         "ha_blocked":record.ha_blocked,"next_checks":checks})
 }
 
@@ -636,6 +683,92 @@ pub(crate) mod diagnosis_tests {
     }
 
     #[test]
+    fn legacy_storage_after_lost_install_ack_requires_review_without_rewriting_history() {
+        let state = fixture();
+        {
+            let db = state.db.lock().unwrap();
+            db.execute_batch(r#"UPDATE vms SET host_id='a',config_json='{"disk_images":["/old/private.img"]}';
+                UPDATE tasks SET details_json=json_set(details_json,'$.ack_journal_version',1) WHERE id='task';
+                CREATE TABLE migration_ack_journal(migration_id,seq,step,recorded_at,vm_id,task_id,source_host_id,target_host_id);"#).unwrap();
+            for (i, step) in [
+                "reserved",
+                "target_absent",
+                "check_target_intent",
+                "target_checked",
+                "check_source_intent",
+                "source_checked",
+                "preflight_stopped",
+                "source_stopped",
+                "fence_intent",
+                "source_fenced",
+                "install_intent",
+            ]
+            .iter()
+            .enumerate()
+            {
+                db.execute(
+                    "INSERT INTO migration_ack_journal VALUES(4,?1,?2,'utc','v','task','a','b')",
+                    rusqlite::params![i + 1, step],
+                )
+                .unwrap();
+            }
+            db.execute_batch("PRAGMA query_only=ON").unwrap();
+        }
+        let record = snapshot(&state, "v").unwrap_or_else(|e| panic!("{}", e.1));
+        assert_eq!(record.last_confirmed_step(), Some("source_fenced"));
+        assert_eq!(record.journal.pending_step(), Some("install"));
+        let result = recovery(&record, &Err("offline"), &Err("offline"));
+        assert_eq!(result["cluster_start_blocked"], true);
+        assert!(result["next_checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["code"] == "preserve_legacy_storage_and_review_ownership"));
+        assert!(result["storage_blocker"]
+            .as_str()
+            .unwrap()
+            .contains("CoreSAN"));
+        assert!(!result.to_string().contains("private.img"));
+        assert!(crate::operations::VmOperation::acquire(&state, "v").is_err());
+        assert!(record == snapshot(&state, "v").unwrap_or_else(|e| panic!("{}", e.1)));
+    }
+
+    #[test]
+    fn legacy_review_exposes_current_firmware_and_sparse_uds_gaps_without_paths() {
+        let state = fixture();
+        for (uuid, reason) in [
+            (None, "configuration UUID"),
+            (Some("guest-1"), "copy may be stale"),
+        ] {
+            let config = serde_json::json!({"bios_type":"uefi","uuid":uuid,
+                "disk_images":["/shared/one","","/vmm/san/private/disk"],"iso_image":"/vmm/san/private/boot.iso"});
+            state
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE vms SET config_json=?1 WHERE id='v'",
+                    [config.to_string()],
+                )
+                .unwrap();
+            let record = snapshot(&state, "v").unwrap_or_else(|e| panic!("{}", e.1));
+            let result = recovery(&record, &Err("offline"), &Err("offline"));
+            assert!(result["firmware_blocker"]
+                .as_str()
+                .unwrap()
+                .contains(reason));
+            assert_eq!(result["cluster_start_blocked"], true);
+            assert!(!result.to_string().contains("private"));
+            let checks = result["next_checks"].as_array().unwrap();
+            for node in ["a", "b"] {
+                for slot in [serde_json::json!({"disk":2}), serde_json::json!("iso")] {
+                    assert!(checks.contains(&serde_json::json!({"code":"verify_coresan_uds_binding","host_id":node,"slot":slot})));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn diagnosis_never_infers_a_step_from_unrelated_or_ambiguous_tasks() {
         let state = fixture();
         let change = |sql| state.db.lock().unwrap().execute_batch(sql).unwrap();
@@ -786,6 +919,7 @@ pub(crate) mod diagnosis_tests {
         assert_eq!(record.journal.pending_step(), Some("retire"));
         record.open_count = 0;
         record.status = "completed".into();
+        record.storage_blocker = None;
         record.journal = journal(&[
             "source_fenced",
             "install_intent",

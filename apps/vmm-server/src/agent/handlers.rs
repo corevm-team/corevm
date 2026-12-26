@@ -388,52 +388,9 @@ pub async fn update_vm_config(
     Ok(Json(AgentResponse::ok()))
 }
 
-/// POST /agent/storage/mount — Mount a datastore.
-pub async fn mount_datastore(
-    _agent: AgentAuth,
-    Json(req): Json<MountDatastoreRequest>,
-) -> Result<Json<AgentResponse>, AppError> {
-    // Create mount point
-    std::fs::create_dir_all(&req.mount_path)
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("Cannot create mount point: {}", e)))?;
-
-    // Execute mount command
-    let mount_args = match req.store_type.as_str() {
-        "nfs" => format!("-t nfs -o {} {} {}", req.mount_opts, req.mount_source, req.mount_path),
-        "cephfs" => format!("-t ceph -o {} {} {}", req.mount_opts, req.mount_source, req.mount_path),
-        "glusterfs" => format!("-t glusterfs -o {} {} {}", req.mount_opts, req.mount_source, req.mount_path),
-        _ => return Err(AppError(StatusCode::BAD_REQUEST, format!("Unsupported store type: {}", req.store_type))),
-    };
-
-    let output = std::process::Command::new("mount")
-        .args(mount_args.split_whitespace())
-        .output()
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("Mount failed: {}", e)))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Ok(Json(AgentResponse::err(format!("Mount failed: {}", stderr))));
-    }
-
-    Ok(Json(AgentResponse::ok()))
-}
-
-/// POST /agent/storage/unmount — Unmount a datastore.
-pub async fn unmount_datastore(
-    _agent: AgentAuth,
-    Json(req): Json<UnmountDatastoreRequest>,
-) -> Result<Json<AgentResponse>, AppError> {
-    let output = std::process::Command::new("umount")
-        .arg(&req.mount_path)
-        .output()
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("Unmount failed: {}", e)))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Ok(Json(AgentResponse::err(format!("Unmount failed: {}", stderr))));
-    }
-
-    Ok(Json(AgentResponse::ok()))
+/// Old controllers must never be able to mount a foreign datastore on a CoreSAN node.
+pub async fn legacy_storage_mount(_agent: AgentAuth) -> Result<Json<AgentResponse>, AppError> {
+    Err(AppError(StatusCode::GONE, "CoreSAN uses the native disk service. Filesystem mount operations are disabled.".into()))
 }
 
 /// POST /agent/storage/create-disk — Create a disk image.
@@ -728,65 +685,25 @@ pub async fn migration_status(
     ))
 }
 
-fn check_images(cmd: &ColdCommand) -> Result<(), AppError> {
-    use std::path::Path;
-    // manager::start_vm maps at most five disk slots to AHCI ports.
-    if cmd.config.disk_images.iter().skip(5).any(|s| !s.is_empty()) {
-        return Err(conflict("Unsupported disk slot"));
-    }
-    let disks = cmd.config.disk_images.iter().filter(|s| !s.is_empty());
-    let images: Vec<_> = disks
-        .chain(
-            [&cmd.config.iso_image]
-                .into_iter()
-                .filter(|s| !s.is_empty()),
-        )
-        .collect();
-    if cmd.config.disk_images.iter().all(String::is_empty) || images.len() != cmd.roots.len() {
-        return Err(conflict("Incomplete image manifest"));
-    }
-    let disk_count = cmd
-        .config
-        .disk_images
-        .iter()
-        .filter(|s| !s.is_empty())
-        .count();
-    for (index, (image, (root, source, kind))) in images.into_iter().zip(&cmd.roots).enumerate() {
-        let path = Path::new(image);
-        let invalid = || conflict(&format!("Invalid or unavailable shared image: {image}"));
-        if root == "/"
-            || source.is_empty()
-            || !path.starts_with(root)
-            || path.canonicalize().map_err(|_| invalid())? != path
-            || !path.is_file()
+// These records are host-local and cascade on definition deletion. Check
+// again in the retire transaction even after a successful source preflight.
+fn check_local_dependencies(db: &rusqlite::Connection, id: &str) -> Result<(), AppError> {
+    for (sql, reason) in [
+        (
+            "SELECT EXISTS(SELECT 1 FROM snapshots WHERE vm_id=?1)",
+            "Snapshot chain: migration cannot transfer host-local snapshot metadata",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM port_forwards WHERE vm_id=?1)",
+            "Port forwarding: host-local rules have no verified target binding",
+        ),
+    ] {
+        if db
+            .query_row(sql, [id], |r| r.get::<_, bool>(0))
+            .map_err(db_error)?
         {
-            return Err(invalid());
+            return Err(conflict(reason));
         }
-        let mount = std::process::Command::new("findmnt")
-            .args(["-rn", "-o", "TARGET,SOURCE,FSTYPE", "-T", image])
-            .output()
-            .map_err(|_| invalid())?;
-        let info = String::from_utf8_lossy(&mount.stdout);
-        let fields: Vec<_> = info.split_whitespace().collect();
-        if !mount.status.success()
-            || fields.len() != 3
-            || fields[0] != root
-            || fields[1] != source
-            || !matches!(
-                (kind.as_str(), fields[2]),
-                ("nfs", "nfs" | "nfs4")
-                    | ("cephfs", "ceph")
-                    | ("glusterfs", "fuse.glusterfs" | "glusterfs")
-                    | ("coresan", "coresan")
-            )
-        {
-            return Err(invalid());
-        }
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(index < disk_count)
-            .open(path)
-            .map_err(|_| invalid())?;
     }
     Ok(())
 }
@@ -865,15 +782,18 @@ fn commit_migration(
     db: &mut rusqlite::Connection,
     cmd: &ColdCommand,
     cluster: &str,
+    grant: &ColdSanGrant,
 ) -> Result<(), AppError> {
     use rusqlite::{params, OptionalExtension, TransactionBehavior};
     use ColdAction::*;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
+    check_local_dependencies(&tx, &cmd.vm)?;
     receipt_schema(&tx)?;
-    let binding = serde_json::to_string(&(cluster, &cmd.node, &cmd.vm, &cmd.config, &cmd.roots))
-        .map_err(|_| conflict("Invalid migration identity"))?;
+    let binding =
+        serde_json::to_string(&(cluster, &cmd.node, &cmd.vm, &cmd.config, &cmd.roots, grant))
+            .map_err(|_| conflict("Invalid migration identity"))?;
     let previous = tx
         .query_row(
             "SELECT phase,vm_id=?2 AND binding=?3 FROM migration_receipts WHERE task=?1",
@@ -1005,9 +925,13 @@ fn commit_migration(
     Ok(())
 }
 
-fn apply_checked(state: &AppState, cmd: &ColdCommand) -> Result<ColdAck, AppError> {
-    cmd.validate_identity().map_err(conflict)?;
-    check_cold_firmware(&cmd.config.bios_type, &cmd.config.uuid).map_err(conflict)?;
+fn apply_with_proof(
+    state: &AppState,
+    cmd: &ColdCommand,
+    proof: Option<&ColdSanGrant>,
+) -> Result<ColdAck, AppError> {
+    cmd.verify_storage(proof).map_err(|e| conflict(&e))?;
+    let grant = proof.ok_or_else(|| conflict("Missing CoreSAN handoff grant"))?;
     let managed = state
         .managed_config
         .lock()
@@ -1032,7 +956,7 @@ fn apply_checked(state: &AppState, cmd: &ColdCommand) -> Result<ColdAck, AppErro
         db.execute_batch("PRAGMA main.synchronous=FULL")
             .map_err(db_error)?;
     }
-    let result = commit_migration(state, &mut db, cmd, &registration.cluster_id);
+    let result = commit_migration(state, &mut db, cmd, &registration.cluster_id, grant);
     if old < 2 {
         db.pragma_update(None, "synchronous", old)
             .map_err(db_error)?;
@@ -1047,25 +971,11 @@ pub async fn migration_receive(
     Json(req): Json<ColdRequest>,
 ) -> Result<Json<ColdAck>, AppError> {
     let cmd = req.cold_v1;
-    cmd.validate_identity().map_err(conflict)?;
-    check_cold_firmware(&cmd.config.bios_type, &cmd.config.uuid).map_err(conflict)?;
-    let managed = state
-        .managed_config
-        .lock()
-        .map_err(|_| conflict("Managed config lock"))?
-        .as_ref()
-        .map(|m| m.node_id.clone());
-    if managed.as_ref() != Some(&cmd.node) {
-        return Err(conflict("Wrong migration node"));
-    }
-    tokio::task::spawn_blocking(move || {
-        if cmd.action != ColdAction::Retire {
-            check_images(&cmd)?;
-        }
-        apply_checked(&state, &cmd).map(Json)
-    })
-    .await
-    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    // No JSON field, datastore registration or filesystem mount can supply
+    // an authenticated per-slot grant. Never open another UDS writer here.
+    tokio::task::spawn_blocking(move || apply_with_proof(&state, &cmd, None).map(Json))
+        .await
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
 // ── Package Management ──────────────────────────────────────────────────
@@ -1482,15 +1392,71 @@ fn read_tail_lines(path: &str, n: usize) -> Vec<String> {
 mod migration_tests {
     use super::*;
 
+    fn root() -> ColdMount {
+        (
+            "/vmm/san/demo".into(),
+            "coresan://11223344-1122-4334-8112-123456789012".into(),
+            "coresan".into(),
+        )
+    }
+
     fn command() -> ColdCommand {
         ColdCommand {
             action: ColdAction::Fence,
             task: "task".into(),
             vm: "vm".into(),
             node: "source".into(),
-            config: vmm_core::config::VmConfig::default(),
-            roots: vec![],
+            config: vmm_core::config::VmConfig {
+                disk_images: vec!["/vmm/san/demo/system".into()],
+                ..Default::default()
+            },
+            roots: vec![root()],
         }
+    }
+
+    fn test_grant(cmd: &ColdCommand) -> ColdSanGrant {
+        let slots = cmd
+            .storage_inventory()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(i, image)| {
+                let id = ColdSanIdentity {
+                    slot: image.slot,
+                    rel_path: image.slot.split(&image.path).unwrap().1.into(),
+                    file_id: 123 + i as i64,
+                    size_bytes: 4096,
+                    uds_socket: Some(format!("/run/vmm-san/{}.sock", image.volume_id)),
+                    volume_id: image.volume_id,
+                };
+                let uuid=|n|uuid::Uuid::from_u128((i as u128 + 1)*10+n).to_string();
+                let open=serde_json::from_value(serde_json::json!({
+                    "format":1,"transport":"coresan-uds","node_id":"san-a",
+                    "volume_id":id.volume_id,"rel_path":id.rel_path,"file_id":id.file_id.to_string(),
+                    "local_instance_id":uuid(1),"session_id":uuid(2),"client_pid":42,
+                    "version":3,"writer_epoch":4,"flush_id":uuid(3)
+                })).unwrap();
+                ColdSanProof {
+                    source_open:open,source_pid:42,target_receipt_id:uuid(4),
+                    pinned: id.clone(),
+                    source: id.clone(),
+                    target: id,
+                }
+            })
+            .collect();
+        let target = matches!(cmd.action, ColdAction::CheckTarget | ColdAction::Install);
+        ColdSanGrant {
+            san_nodes: ("san-a".into(), "san-b".into()),
+            task: cmd.task.clone(),
+            vm: cmd.vm.clone(),
+            source: if target { "other" } else { "source" }.into(),
+            target: if target { "source" } else { "other" }.into(),
+            slots,
+        }
+    }
+
+    fn apply_checked(state: &AppState, cmd: &ColdCommand) -> Result<ColdAck, AppError> {
+        apply_with_proof(state, cmd, Some(&test_grant(cmd)))
     }
 
     fn prepare_source(state: &AppState, cmd: &ColdCommand) {
@@ -1501,7 +1467,7 @@ mod migration_tests {
 
     fn test_source() -> Arc<AppState> {
         let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE vms(id TEXT PRIMARY KEY,name,config_json,owner_id)")
+        db.execute_batch("CREATE TABLE vms(id TEXT PRIMARY KEY,name,config_json,owner_id); CREATE TABLE snapshots(vm_id); CREATE TABLE port_forwards(vm_id)")
             .unwrap();
         state_with_db(db)
     }
@@ -1524,7 +1490,7 @@ mod migration_tests {
     }
 
     // Use the production schema, WAL settings and VM loader. Only the
-    // external mount verification before apply_checked is simulated.
+    // trusted CoreSAN grant is supplied by a typed test double.
     struct AgentDb(std::path::PathBuf);
 
     impl AgentDb {
@@ -1576,6 +1542,185 @@ mod migration_tests {
     }
 
     #[tokio::test]
+    async fn direct_agent_rejects_all_unproven_actions_and_mixed_storage() {
+        let state = test_source();
+        let before = state.db.lock().unwrap().total_changes();
+        for action in [
+            ColdAction::CheckSource,
+            ColdAction::CheckTarget,
+            ColdAction::Install,
+            ColdAction::Fence,
+            ColdAction::Retire,
+        ] {
+            for kind in ["local", "nfs", "cephfs", "glusterfs", "coresan"] {
+                let mut cmd = command();
+                cmd.action = action;
+                cmd.roots[0].2 = kind.into();
+                let result = migration_receive(
+                    State(state.clone()),
+                    AgentAuth,
+                    Json(ColdRequest { cold_v1: cmd }),
+                )
+                .await;
+                assert!(
+                    matches!(result,Err(AppError(StatusCode::CONFLICT,reason)) if reason.contains("CoreSAN"))
+                );
+            }
+        }
+        let mut cmd = command();
+        let mut proof = test_grant(&cmd);
+        proof.slots[0].target.file_id += 1;
+        assert!(apply_with_proof(&state, &cmd, Some(&proof)).is_err());
+        cmd.config
+            .disk_images
+            .extend([String::new(), "/tmp/local".into()]);
+        cmd.roots.push(root());
+        assert!(cmd.storage_inventory().unwrap_err().contains("Disk(2)"));
+        cmd.config.disk_images.pop();
+        cmd.config.iso_image = "/tmp/setup.iso".into();
+        assert!(cmd.storage_inventory().unwrap_err().contains("Iso"));
+        assert!(state.vms.is_empty());
+        assert_eq!(state.db.lock().unwrap().total_changes(), before);
+    }
+
+    #[test]
+    fn typed_grant_is_pinned_across_actions_and_rejects_replaced_proofs() {
+        let state = test_source();
+        let mut cmd = command();
+        cmd.action = ColdAction::CheckTarget;
+        let grant = test_grant(&cmd);
+        assert!(apply_with_proof(&state, &cmd, Some(&grant)).is_ok());
+        cmd.action = ColdAction::Install;
+        let mut wrong = grant.clone();
+        wrong.slots[0].target_receipt_id = uuid::Uuid::new_v4().to_string();
+        assert!(apply_with_proof(&state, &cmd, Some(&wrong)).is_err());
+        let mut wrong = grant.clone();
+        wrong.san_nodes.1 = "new-registration".into();
+        assert!(apply_with_proof(&state, &cmd, Some(&wrong)).is_err());
+        let mut wrong = grant.clone();
+        wrong.slots[0].source_pid += 1;
+        assert!(apply_with_proof(&state, &cmd, Some(&wrong)).is_err());
+        let mut wrong = grant.clone();
+        wrong.slots.clear();
+        assert!(apply_with_proof(&state, &cmd, Some(&wrong)).is_err());
+        assert!(state.vms.is_empty());
+        assert!(apply_with_proof(&state, &cmd, Some(&grant)).is_ok());
+        assert!(apply_with_proof(&state, &cmd, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_install_or_retire_replay_after_restart_preserves_definition_and_fence() {
+        for installed in [true, false] {
+            let disk = AgentDb::new();
+            let state = disk.reopen();
+            let mut cmd = command();
+            cmd.config.disk_images = vec!["/old/private.raw".into()];
+            cmd.roots = vec![("/old".into(), "legacy:/export".into(), "nfs".into())];
+            cmd.action = if installed {
+                ColdAction::Install
+            } else {
+                ColdAction::Retire
+            };
+            let binding =
+                serde_json::to_string(&("c", &cmd.node, &cmd.vm, &cmd.config, &cmd.roots)).unwrap();
+            install_vm(&state, &cmd.vm, cmd.config.clone()).unwrap_or_else(|e| panic!("{}", e.1));
+            {
+                let db = state.db.lock().unwrap();
+                receipt_schema(&db).unwrap_or_else(|e| panic!("{}", e.1));
+                db.execute(
+                    "INSERT INTO migration_receipts VALUES('task','vm',?1,?2)",
+                    [
+                        binding.as_str(),
+                        if installed { "installed" } else { "fenced" },
+                    ],
+                )
+                .unwrap();
+                if !installed {
+                    db.execute("INSERT INTO migration_fences VALUES('vm','task')", [])
+                        .unwrap();
+                }
+            }
+            drop(state);
+            let state = disk.reopen();
+            let before = state.db.lock().unwrap().total_changes();
+            let result = migration_receive(
+                State(state.clone()),
+                AgentAuth,
+                Json(ColdRequest {
+                    cold_v1: cmd.clone(),
+                }),
+            )
+            .await;
+            assert!(
+                matches!(result,Err(AppError(StatusCode::CONFLICT,reason)) if reason.contains("CoreSAN"))
+            );
+            let db = state.db.lock().unwrap();
+            assert!(verify_local_definition(&state, &db, &cmd, true).is_ok());
+            assert_eq!(
+                db.query_row(
+                    "SELECT binding FROM migration_receipts WHERE task='task'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                binding
+            );
+            assert!(
+                matches!(local_receipt(&db,"c","source","vm"),Ok(Some(ack)) if ack.task=="task")
+            );
+            let fence = local_fence(&db, "vm").unwrap_or_else(|e| panic!("{}", e.1));
+            assert_eq!(
+                fence,
+                if installed {
+                    ColdFence::Clear
+                } else {
+                    ColdFence::Held {
+                        task: "task".into(),
+                    }
+                }
+            );
+            assert_eq!(db.total_changes(), before);
+        }
+    }
+
+    #[test]
+    fn local_dependencies_block_preflight_and_late_retirement_without_cascade() {
+        for table in ["snapshots", "port_forwards"] {
+            let state = test_source();
+            let mut cmd = command();
+            install_vm(&state, &cmd.vm, cmd.config.clone()).unwrap_or_else(|e| panic!("{}", e.1));
+            let insert = || {
+                state
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute(&format!("INSERT INTO {table} VALUES('vm')"), [])
+                    .unwrap()
+            };
+            insert();
+            cmd.action = ColdAction::CheckSource;
+            assert!(apply_checked(&state, &cmd).is_err());
+            state
+                .db
+                .lock()
+                .unwrap()
+                .execute(&format!("DELETE FROM {table}"), [])
+                .unwrap();
+            accepted(&state, &cmd);
+            cmd.action = ColdAction::Fence;
+            accepted(&state, &cmd);
+            insert();
+            cmd.action = ColdAction::Retire;
+            assert!(apply_checked(&state, &cmd).is_err());
+            assert!(state.vms.contains_key("vm"));
+            assert!(matches!(
+                local_fence(&state.db.lock().unwrap(), "vm"),
+                Ok(ColdFence::Held { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn windows_uefi_never_accepts_an_unidentified_or_stale_local_copy() {
         use vmm_core::config::{BiosType, GuestOs};
         let disk = AgentDb::new();
@@ -1585,27 +1730,46 @@ mod migration_tests {
         cmd.config.bios_type = BiosType::Uefi;
         cmd.config.uuid.clear();
         cmd.action = ColdAction::CheckTarget;
-        assert!(matches!(apply_checked(&state,&cmd),Err(AppError(StatusCode::CONFLICT,reason)) if reason.contains("configuration UUID")));
+        assert!(
+            matches!(apply_checked(&state,&cmd),Err(AppError(StatusCode::CONFLICT,reason)) if reason.contains("configuration UUID"))
+        );
         cmd.config.uuid = uuid::Uuid::new_v4().to_string();
-        let path = std::env::temp_dir().join(format!("{}_ovmf.fd",cmd.config.uuid));
+        let path = std::env::temp_dir().join(format!("{}_ovmf.fd", cmd.config.uuid));
         struct CopyGuard(std::path::PathBuf);
         impl Drop for CopyGuard {
-            fn drop(&mut self) { let _=std::fs::remove_file(&self.0); }
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
         }
-        let mut file=std::fs::File::create_new(&path).unwrap();
-        let stale=CopyGuard(path);
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let stale = CopyGuard(path);
         use std::io::Write;
         file.write_all(b"old variables").unwrap();
         drop(file);
-        for action in [ColdAction::CheckTarget,ColdAction::CheckSource,ColdAction::Fence,ColdAction::Install,ColdAction::Retire] {
-            cmd.action=action;
-            let response=migration_receive(State(state.clone()),AgentAuth,Json(ColdRequest{cold_v1:cmd.clone()})).await;
-            assert!(matches!(response,Err(AppError(StatusCode::CONFLICT,reason)) if reason.contains("copy may be stale")));
-            assert!(apply_checked(&state,&cmd).is_err());
+        for action in [
+            ColdAction::CheckTarget,
+            ColdAction::CheckSource,
+            ColdAction::Fence,
+            ColdAction::Install,
+            ColdAction::Retire,
+        ] {
+            cmd.action = action;
+            let response = migration_receive(
+                State(state.clone()),
+                AgentAuth,
+                Json(ColdRequest {
+                    cold_v1: cmd.clone(),
+                }),
+            )
+            .await;
+            assert!(
+                matches!(response,Err(AppError(StatusCode::CONFLICT,reason)) if reason.contains("copy may be stale"))
+            );
+            assert!(apply_checked(&state, &cmd).is_err());
         }
-        assert_eq!(std::fs::read(&stale.0).unwrap(),b"old variables");
+        assert_eq!(std::fs::read(&stale.0).unwrap(), b"old variables");
         assert!(state.vms.is_empty());
-        assert!(verify_absent(&state,&state.db.lock().unwrap(),"vm").is_ok());
+        assert!(verify_absent(&state, &state.db.lock().unwrap(), "vm").is_ok());
     }
 
     #[test]
@@ -1621,14 +1785,12 @@ mod migration_tests {
             cmd.config.guest_os = os;
             cmd.config.bios_type = bios;
             cmd.config.disk_images = vec![
-                "/shared/system.raw".into(),
+                "/vmm/san/demo/system.raw".into(),
                 String::new(),
-                "/shared/data.raw".into(),
+                "/vmm/san/demo/data.raw".into(),
             ];
-            cmd.config.iso_image = "/media/setup.iso".into();
-            cmd.roots = vec![("/shared".into(), "host:/disk".into(), "nfs".into()); 2];
-            cmd.roots
-                .push(("/media".into(), "host:/iso".into(), "nfs".into()));
+            cmd.config.iso_image = "/vmm/san/demo/setup.iso".into();
+            cmd.roots = vec![root(); 3];
             cmd.action = ColdAction::CheckTarget;
             accepted(&state, &cmd);
             cmd.action = ColdAction::Install;
@@ -1707,14 +1869,7 @@ mod migration_tests {
         let state = disk.reopen();
         unchanged_replay(&state, &cmd);
         cmd.action = ColdAction::Retire;
-        let lost = migration_receive(
-            State(state.clone()),
-            AgentAuth,
-            Json(ColdRequest {
-                cold_v1: cmd.clone(),
-            }),
-        )
-        .await;
+        let lost = apply_checked(&state, &cmd);
         assert!(lost.is_ok());
         drop(lost);
         drop(state);
@@ -1931,7 +2086,9 @@ mod migration_tests {
             }),
         )
         .await;
-        assert!(matches!(result, Ok(Json(ref ack)) if cmd.verify_ack(ack).is_ok()));
+        assert!(matches!(result, Err(AppError(StatusCode::CONFLICT, _))));
+        assert!(state.vms.contains_key(&cmd.vm));
+        accepted(&state, &cmd);
         assert!(!state.vms.contains_key(&cmd.vm));
     }
 
@@ -1987,8 +2144,8 @@ mod migration_tests {
         cmd.config.iso_image = "/missing/boot.iso".into();
         cmd.roots
             .push(("/missing".into(), "server:/export".into(), "nfs".into()));
-        assert!(check_images(&cmd).is_err());
+        assert!(cmd.storage_inventory().is_err());
         cmd.roots.push(cmd.roots[0].clone());
-        assert!(check_images(&cmd).is_err());
+        assert!(cmd.storage_inventory().is_err());
     }
 }

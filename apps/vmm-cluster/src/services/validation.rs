@@ -92,15 +92,3 @@ pub fn validate_vm_config(name: &str, cpu_cores: u32, ram_mb: u32) -> Result<(),
     }
     Ok(())
 }
-
-/// Validate NFS mount source format (host:/path).
-pub fn validate_nfs_source(source: &str) -> Result<(), String> {
-    if !source.contains(':') || source.starts_with(':') {
-        return Err(format!("NFS source '{}' must be in format 'host:/path'", source));
-    }
-    let parts: Vec<&str> = source.splitn(2, ':').collect();
-    if parts.len() != 2 || parts[1].is_empty() || !parts[1].starts_with('/') {
-        return Err(format!("NFS source '{}' must be in format 'host:/path'", source));
-    }
-    Ok(())
-}

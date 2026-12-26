@@ -50,9 +50,10 @@ impl NodeClient {
     pub async fn cold_v1<C: serde::Serialize>(
         &self,
         request: &ColdRequest<C>,
+        grant: &vmm_core::cluster::ColdSanGrant,
     ) -> Result<(), String> {
         let cmd = &request.cold_v1;
-        cmd.validate_identity()?;
+        cmd.verify_storage(Some(grant))?;
         let action = cmd.action;
         let resp = self
             .http

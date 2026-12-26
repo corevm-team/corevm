@@ -3,6 +3,7 @@
 
 mod diagnostics;
 pub(crate) mod fencing;
+mod inventory;
 mod mirror;
 pub(crate) mod policy;
 use policy::{Mode, Policy};
@@ -13,7 +14,7 @@ use crate::{
     node_client::NodeClient,
     services::{
         event::EventService,
-        placement::shared_storage,
+        placement::check_firmware,
         task::TaskService,
         vm::{ClusterVm, VmService},
     },
@@ -59,6 +60,9 @@ pub async fn handle_host_failure(state: &Arc<ClusterState>, source: &str) {
 }
 
 struct Plan {
+    images: Vec<vmm_core::cluster::ColdSanImage>,
+    source_san: String,
+    target_san: String,
     target_heartbeat: i64,
     source_heartbeat: String,
     missed: u32,
@@ -68,7 +72,6 @@ struct Plan {
     config: Value,
     mode: Mode,
     ram: u32,
-    mounts: Vec<(String, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -104,12 +107,13 @@ fn plan(
         return Err("Source no longer offline".into());
     }
     let task = expected.map(|(_, id)| id);
-    let source_heartbeat: String = db.query_row(
-        "SELECT h.last_heartbeat FROM vms v JOIN clusters c ON c.id=v.cluster_id
+    let (source_heartbeat,source_san): (String,String) = db.query_row(
+        "SELECT h.last_heartbeat,h.san_node_id FROM vms v JOIN clusters c ON c.id=v.cluster_id
          JOIN hosts h ON h.id=v.host_id AND h.cluster_id=c.id
          WHERE v.id=?1 AND v.host_id=?2 AND c.id=?3 AND v.state='running'
          AND v.ha_protected=1 AND c.ha_enabled=1 AND c.ha_host_monitoring=1
          AND h.status='offline' AND h.maintenance_mode=0 AND h.connection_state='disconnected'
+         AND h.san_enabled=1 AND trim(h.san_node_id)<>''
          AND h.address=?5 AND h.agent_token=?6
          AND unixepoch(h.last_heartbeat)<=unixepoch('now')
          AND NOT EXISTS(SELECT 1 FROM migrations WHERE vm_id=v.id AND status IN ('pending','in_progress','needs_review'))
@@ -118,13 +122,14 @@ fn plan(
          AND (?4 IS NULL OR EXISTS(SELECT 1 FROM tasks WHERE id=?4 AND status='running'
              AND target_type='vm' AND target_id=v.id))",
         params![vm.id, source, vm.cluster_id, task, source_node.address, source_node.agent_token],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?,row.get(1)?)),
     ).map_err(|e| match e {
         rusqlite::Error::QueryReturnedNoRows => "HA disabled, source changed or VM busy".into(),
         other => other.to_string(),
     })?;
     if expected.is_some_and(|(p, _)| {
-        p.source_heartbeat != source_heartbeat
+        p.source_san != source_san
+            || p.source_heartbeat != source_heartbeat
             || source_node.missed_heartbeats < p.missed
             || p.source_address != source_node.address
             || p.source_token != source_node.agent_token
@@ -141,6 +146,13 @@ fn plan(
     if expected.is_some_and(|(p, _)| p.mode != mode) {
         return Err("HA disabled or policy changed".into());
     }
+    if let Some((slot, reason)) = policy.source_inventory.blocked.first_key_value() {
+        return Err(format!("Disk slot {slot}: {reason}"));
+    }
+    let images = policy.source_inventory.images;
+    if expected.is_some_and(|(p, _)| p.images != images) {
+        return Err("CoreSAN inventory changed".into());
+    }
     let config = policy.config;
     let ram = config["ram_mb"]
         .as_u64()
@@ -151,17 +163,15 @@ fn plan(
         return Err("VM configuration changed".into());
     }
 
-    let mounts = match mode {
-        Mode::Off => return Err("HA disabled".into()),
-        Mode::Restart => restart_mounts(db, &vm.cluster_id, &config)?,
-        Mode::RamMirror => vec![],
-    };
-    if expected.is_some_and(|(p, _)| p.mounts != mounts) {
-        return Err("Storage mapping changed".into());
+    if mode == Mode::Off {
+        return Err("HA disabled".into());
     }
+    check_firmware(&config)?;
+    fencing::disks(&config)?;
     let mut stmt = db
         .prepare(
-            "SELECT id,address,agent_token,unixepoch(last_heartbeat) FROM hosts WHERE cluster_id=?1 AND id<>?2
+            "SELECT id,address,agent_token,unixepoch(last_heartbeat),san_node_id FROM hosts WHERE cluster_id=?1 AND id<>?2
+         AND san_enabled=1 AND trim(san_node_id)<>'' AND san_node_id<>?4
          AND status='online' AND maintenance_mode=0 AND connection_state='connected'
          AND unixepoch('now')-unixepoch(last_heartbeat) BETWEEN 0 AND 30
          AND free_ram_mb BETWEEN ?3 AND total_ram_mb
@@ -175,13 +185,14 @@ fn plan(
         ram
     };
     let mut rows = stmt
-        .query(params![vm.cluster_id, source, minimum_free])
+        .query(params![vm.cluster_id, source, minimum_free, source_san])
         .map_err(|e| e.to_string())?;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let id: String = row.get(0).map_err(|e| e.to_string())?;
         let Some(node) = state.nodes.try_get(&id).try_unwrap().map(|n| n.clone()) else {
             continue;
         };
+        let target_san: String = row.get(4).map_err(|e| e.to_string())?;
         let target_heartbeat: i64 = row.get(3).map_err(|e| e.to_string())?;
         if node.status != NodeStatus::Online
             || node.missed_heartbeats != 0
@@ -191,7 +202,8 @@ fn plan(
             || row.get::<_, String>(1).as_ref() != Ok(&node.address)
             || row.get::<_, String>(2).as_ref() != Ok(&node.agent_token)
             || expected.is_some_and(|(p, _)| {
-                target_heartbeat < p.target_heartbeat
+                target_san != p.target_san
+                    || target_heartbeat < p.target_heartbeat
                     || p.node.node_id != id
                     || p.node.address != node.address
                     || p.node.agent_token != node.agent_token
@@ -199,12 +211,15 @@ fn plan(
         {
             continue;
         }
-        if mode == Mode::Restart
-            && shared_storage(db, &vm.cluster_id, source, &id, &config).is_err()
-        {
+        let inventory =
+            inventory::Inventory::load(db, &config, Some(&id)).map_err(|e| e.to_string())?;
+        if !inventory.blocked.is_empty() || inventory.images != images {
             continue;
         }
         return Ok(Plan {
+            images,
+            source_san,
+            target_san,
             target_heartbeat,
             source_heartbeat,
             missed: source_node.missed_heartbeats,
@@ -214,10 +229,9 @@ fn plan(
             config,
             mode,
             ram,
-            mounts,
         });
     }
-    Err("No eligible HA target with current heartbeat, storage and capacity".into())
+    Err("No eligible HA target with current heartbeat and capacity".into())
 }
 
 async fn recover(state: &ClusterState, vm: &ClusterVm, source: &str) -> Result<(), String> {
@@ -246,7 +260,7 @@ async fn recover_with<A: RestartAgent>(
         // Retain the selected hosts for diagnosis after the task has ended.
         // This snapshot never selects a future destination or grants authority.
         let details = json!({"vm_name":vm.name,"source_host":source,"target_host":p.node.node_id,
-            "missing_evidence_at_selection":diagnostics::gaps(p.mode,&p.config,Some(source),Some(&p.node.node_id))});
+            "missing_evidence_at_selection":diagnostics::gaps(p.mode,&p.config,Some(source),Some(&p.node.node_id),&Default::default())});
         let task = TaskService::create(&tx, kind, "vm", &vm.id, None, Some(&details.to_string()))?;
         TaskService::start(&tx, &task)?;
         tx.commit().map_err(|e| e.to_string())?;
@@ -256,6 +270,7 @@ async fn recover_with<A: RestartAgent>(
         let db = state.db.lock().map_err(|_| "DB unavailable")?;
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
         plan(state, &tx, vm, source, Stage::BeforeStart(&p, &task))?;
+        permit.require_inventory(&p.images)?;
         permit.reserve(&tx)?;
         permit.check_live(std::time::Instant::now())?;
         tx.commit().map_err(|e| e.to_string())
@@ -266,6 +281,8 @@ async fn recover_with<A: RestartAgent>(
         pending.check_current(&db)
     };
     let request = fencing::Attempt {
+        source_san: &p.source_san,
+        target_san: &p.target_san,
         cluster: &vm.cluster_id,
         vm: &vm.id,
         source,
@@ -343,42 +360,6 @@ async fn recover_with<A: RestartAgent>(
     Ok(())
 }
 
-// Bind the paths approved by shared_storage to the live agent's datastore IDs.
-// Never accept a parent mount in place of a more specific nested datastore.
-fn restart_mounts(
-    db: &Connection,
-    cluster: &str,
-    config: &Value,
-) -> Result<Vec<(String, String)>, String> {
-    use std::path::Path;
-    let mut stmt = db
-        .prepare("SELECT id,mount_path FROM datastores WHERE cluster_id=?1")
-        .map_err(|e| e.to_string())?;
-    let stores = stmt
-        .query_map([cluster], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    config["disk_images"]
-        .as_array()
-        .ok_or("Missing disks")?
-        .iter()
-        .chain(config.get("iso_image"))
-        .filter_map(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|path| {
-            stores
-                .iter()
-                .filter(|(_, root)| Path::new(path).starts_with(root))
-                .max_by_key(|(_, root)| Path::new(root).components().count())
-                .cloned()
-                .ok_or_else(|| format!("Unmapped VM image: {path}"))
-        })
-        .collect()
-}
-
 fn verify_target(
     p: &Plan,
     vm: &str,
@@ -398,23 +379,10 @@ fn verify_target(
     {
         return Err("Insufficient or invalid live RAM".into());
     }
-    for (id, path) in &p.mounts {
-        let mut reports = status
-            .datastores
-            .iter()
-            .filter(|d| d.datastore_id == *id || d.mount_path == *path);
-        if !reports
-            .next()
-            .is_some_and(|d| d.mounted && d.datastore_id == *id && d.mount_path == *path)
-            || reports.next().is_some()
-        {
-            return Err(format!("Live target mount unconfirmed: {path}"));
-        }
-    }
     Ok(())
 }
 
-trait RestartAgent {
+trait RestartAgent: fencing::readback::Authority {
     async fn get_status(&self) -> Result<HostStatus, String>;
     async fn provision_vm(&self, req: &ProvisionVmRequest) -> Result<ProvisionVmResponse, String>;
     // No production issuer exists. Never substitute GET status, cold_v1
@@ -432,6 +400,8 @@ trait RestartAgent {
         Err("Fenced start unavailable".into())
     }
 }
+
+impl fencing::readback::Authority for NodeClient {}
 
 impl RestartAgent for NodeClient {
     async fn get_status(&self) -> Result<HostStatus, String> {
@@ -457,6 +427,7 @@ async fn restart(
     let pending = permit.pending();
     let initial = client.get_status().await?;
     verify_target(p, request.vm, &initial, None)?;
+    pending.revalidate(&client).await?;
     recheck(&pending)?;
     permit.check_live(std::time::Instant::now())?;
     let reply = client
@@ -475,6 +446,7 @@ async fn restart(
     if installed.uptime_secs < initial.uptime_secs {
         return Err("Target agent restarted or returned an older status".into());
     }
+    pending.revalidate(&client).await?;
     recheck(&pending)?;
     permit.check_live(std::time::Instant::now())?;
     let start_time = std::time::Instant::now();
@@ -491,5 +463,7 @@ async fn restart(
     {
         return Err("Running status predates this activation or agent restarted".into());
     }
-    pending.confirm(receipt, std::time::Instant::now())
+    let pending = pending.confirm(receipt, std::time::Instant::now())?;
+    pending.revalidate(&client).await?;
+    Ok(pending)
 }

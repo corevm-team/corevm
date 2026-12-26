@@ -76,6 +76,7 @@ pub(super) fn gaps<'a>(
     config: &Value,
     source: Option<&'a str>,
     target: Option<&'a str>,
+    blocked: &std::collections::BTreeMap<usize, &'static str>,
 ) -> Vec<Gap<'a>> {
     use Code::*;
     if mode == Mode::Off {
@@ -99,9 +100,12 @@ pub(super) fn gaps<'a>(
         add(DiskInventory, source, Some(slot));
     }
     for (slot, _) in inventory.disks {
+        if blocked.contains_key(&slot) {
+            add(DiskInventory, source, Some(slot));
+        }
         add(ExclusiveWriter, target, Some(slot));
+        add(CoresanIdentity, source, Some(slot));
         if mode == Mode::RamMirror {
-            add(CoresanIdentity, source, Some(slot));
             add(RemoteGeneration, target, Some(slot));
             add(ReceiptVerify, target, Some(slot));
         }

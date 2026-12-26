@@ -26,11 +26,15 @@ Heartbeat reports update only VMs assigned to the reporting host. Reconciliation
 
 ## Moving a VM
 
-The [migration service](../apps/vmm-cluster/src/services/migration.rs) implements **cold** migration. Manual requests, maintenance and DRS share admission checks. Every image must be accessible at both endpoints. A shared mount unrelated to the VM proves nothing. Expect downtime. Inspect the returned task ID via `GET /api/tasks/{id}`, including when the task has left the recent list.
+The [migration service](../apps/vmm-cluster/src/services/migration.rs) implements **cold** migration. Manual requests, maintenance and DRS share admission checks. Only CoreSAN images qualify. Each slot needs the actual CoreSAN Unix socket binding and matching replica evidence. Local, mixed and foreign storage must be rejected. An unavailable proof provider blocks handover. Expect downtime. Inspect the returned task ID via `GET /api/tasks/{id}`, including when the task has left the recent list.
 
 Before retrying a failed move, determine which agent can still start the VM. For `needs_review`, preserve both copies and identify the authoritative disk writer and registered owner first. A lost response after a start request can mean a running guest. The legacy direct disk upload has incompatible sender and receiver semantics and is disabled.
 
 ## Storage and failure semantics
+
+Both registration paths call [the same CoreSAN service](../apps/vmm-cluster/src/services/storage_wizard.rs). It snapshots the selected cluster members, requests fresh status from their registered agents outside the DB lock and rechecks membership before committing. The inventory stores the volume UUID in `coresan://<uuid>`, the expected name in `/vmm/san/<name>` and the CoreSAN node ID for each host. The legacy `mounted` field represents a matching volume observation. Heartbeats invalidate mismatches. Capacity uses the smallest reported value across members. An operator cannot change the identity by editing the datastore label.
+
+An inventory match does not establish writer authority. At the [CoreSAN service](../apps/vmm-san/src/api/receipts.rs), check the actual open connection, local file instance, session and flush generation. Recreating a file under the same name can reuse a numeric file ID. Bind each observation to a VM slot at the runtime boundary before using it for migration or failover.
 
 A successful CoreSAN WRITE can refer to buffered data. An explicit FLUSH must receive a valid success reply. A failed flush must remain observable at AHCI completion. A local flush acknowledgement cannot prove that another node has a durable generation. Repaired chunks must be checked against authoritative metadata before promotion. Zero-fill is appropriate only for unwritten extents. Corruption and unavailable written data must remain distinguishable from holes.
 
@@ -57,7 +61,7 @@ A RAM-only restore or a successful QEMU transfer does not meet these criteria. N
 | Portal | In `apps/vmm-ui` run `npm ci`, `npm run build` and `npm run test:portal`. Exercise desktop, narrow viewports, keyboard, errors, empty states, optional guidance and the direct path. Fixtures test UI behavior only. |
 | Appliance | Use `tools/build-iso.sh --no-bump` in an isolated build tree. Require both the BIOS and UEFI paths and a boot from the installed disk. A GRUB menu alone is insufficient. |
 | Cluster | Use `tests/qemu/lab.py --accel kvm --iso <image>` for a boot from installed disks. The test probes APIs through a separate Ethernet hub to keep guest traffic away from the forwarding adapter. Require both nodes registered, network connectivity and correct inventory after restart. |
-| Migration | Record source and target identity, guest boot ID, an in-memory marker, disk consistency, downtime and the state of both writers. Repeat with Debian and licensed Windows 11 media on native CoreVM. |
+| Migration | Use a replicated CoreSAN volume. Record source and target identity, guest boot ID, an in-memory marker, disk consistency, downtime and the state of both writers. Repeat with Debian and licensed Windows 11 media on native CoreVM. |
 | Fault injection | Exercise lost acknowledgements, stale heartbeats, process restart, storage errors, a network partition and recovery. Confirm only one running writer. |
 
 Keep a record of the exact source revision and local changes in the tested ISO. A passing result from an earlier build cannot qualify a later one.

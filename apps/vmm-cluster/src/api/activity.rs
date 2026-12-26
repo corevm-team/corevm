@@ -162,9 +162,10 @@ pub async fn list_storage_pools(
 
 pub async fn delete_storage_pool(
     State(state): State<Arc<ClusterState>>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    crate::auth::middleware::require_operator(&auth)?;
     let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
     crate::services::datastore::DatastoreService::delete(&db, &id)
         .map_err(|e| AppError(StatusCode::BAD_REQUEST, e))?;
@@ -173,10 +174,11 @@ pub async fn delete_storage_pool(
 
 pub async fn update_storage_pool(
     State(state): State<Arc<ClusterState>>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    crate::auth::middleware::require_operator(&auth)?;
     let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
     crate::services::datastore::DatastoreService::update(
         &db, &id,

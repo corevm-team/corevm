@@ -104,7 +104,7 @@ CoreVM ships with **vmm-server**, **vmm-cluster**, and **vmm-ui** — a full-fea
 - **Cold migration** — shared storage with per-VM handover checks
 - **Host Maintenance Mode** — safely drain VMs before host maintenance
 - **SDN (Software-Defined Networking)** — cluster-wide virtual networks with integrated DHCP, DNS, and PXE
-- **Storage Wizard** — guided setup for NFS, GlusterFS, and CephFS cluster filesystems
+- **Storage Wizard** — register a CoreSAN volume after checking its identity on each selected cluster host
 - **Notifications** — email, webhook, and log channels with configurable rules and cooldowns
 - **LDAP / Active Directory** — external authentication with group-to-role mapping
 - **Managed Mode Enforcement** — blocks direct API access on managed nodes, redirects to cluster
@@ -412,9 +412,9 @@ DELETE /api/networks/{id}           # Delete network
 ### Storage Wizard (vmm-cluster only)
 
 ```
-POST   /api/storage/wizard/check    # Check packages on hosts
-POST   /api/storage/wizard/install  # Install missing packages
-POST   /api/storage/wizard/setup    # Setup NFS/GlusterFS/CephFS
+POST   /api/storage/wizard/check    # Check CoreSAN host inventory
+POST   /api/storage/datastores     # Register an existing CoreSAN volume
+POST   /api/storage/wizard/setup    # Verify and register a CoreSAN volume
 ```
 
 ### Notifications (vmm-cluster only)
@@ -611,7 +611,7 @@ libcorevm exposes 58 C ABI functions for dynamic loading (`dlopen`/`dlsym`):
 - [ ] Native live migration with complete CPU, device, memory and disk state
 - [x] **Host maintenance mode** — safe node drain before maintenance
 - [x] **Datastores** — cluster-wide shared storage
-- [x] **Storage Wizard** — guided NFS, GlusterFS, CephFS cluster filesystem setup
+- [x] **Storage Wizard** — register a CoreSAN volume after checking its identity on each selected cluster host
 - [x] **SDN** — software-defined networking with DHCP, DNS, and PXE
 - [x] **Notifications** — email, webhook, and log channels with rules
 - [x] **LDAP / Active Directory** — external authentication integration
@@ -649,7 +649,7 @@ CoreVM includes **vmm-cluster** — a central authority for managing multiple vm
 - **SDN (Software-Defined Networking)** — cluster-wide virtual networks with integrated DHCP, DNS, and PXE boot
   - Static DHCP reservations, automatic DNS A-record registration, PXE boot configuration
   - dnsmasq config generation, VLAN support, input validation (CIDR, IP, MAC)
-- **Storage Wizard** — guided 4-step setup for NFS, GlusterFS, and CephFS cluster filesystems
+- **Storage Wizard** — register a CoreSAN volume after checking its identity on each selected cluster host
   - Automatic package detection and installation, volume creation, mount on all hosts
 - **Notifications** — email (SMTP), webhook (with HMAC signing), and log channels
   - Configurable rules with severity filters, category matching, and cooldowns

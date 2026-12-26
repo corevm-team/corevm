@@ -53,6 +53,7 @@ fn durable(db: &Connection) -> rusqlite::Result<bool> {
 }
 
 pub(crate) struct Policy {
+    pub(super) source_inventory: super::inventory::Inventory,
     pub(super) durable: bool,
     pub mode: Option<Mode>,
     pub updated_at: Option<String>,
@@ -108,6 +109,7 @@ impl Policy {
                     db,id,source_host.as_deref(),row.get::<_,Option<String>>(9)?.as_deref()
                 )?;
                 Ok(Self {
+                    source_inventory:super::inventory::Inventory::load(db,&config,source_host.as_deref())?,
                     durable,
                     source_host,
                     target_host,
@@ -134,6 +136,7 @@ impl Policy {
                 &self.config,
                 self.source_host.as_deref(),
                 self.target_host.as_deref(),
+                &self.source_inventory.blocked,
             )
         })
         .unwrap_or_default()
@@ -146,6 +149,9 @@ impl Policy {
         }
         if mode == Mode::Off {
             return errors;
+        }
+        for (slot, why) in &self.source_inventory.blocked {
+            errors.push(format!("Disk slot {slot}: {why}"));
         }
         if !self.cluster_enabled {
             errors.push("Cluster HA disabled or unavailable".into())

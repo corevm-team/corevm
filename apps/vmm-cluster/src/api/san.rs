@@ -89,13 +89,53 @@ pub async fn status(
 
 // ── Volumes ───────────────────────────────────────────────────────
 
-/// GET /api/san/volumes — forward to any SAN host.
+#[derive(Deserialize)]
+pub struct VolumeQuery {
+    pub cluster_id: Option<String>,
+}
+
+/// A scoped request may never fall back to another cluster's inventory.
+fn volume_endpoint(db: &rusqlite::Connection, cluster: &str) -> Result<String, AppError> {
+    use rusqlite::OptionalExtension;
+    if cluster.trim().is_empty() {
+        return Err(AppError(StatusCode::BAD_REQUEST, "Select a cluster".into()));
+    }
+    db.query_row(
+        "SELECT san_address FROM hosts WHERE cluster_id=?1 AND status='online'
+         AND san_enabled=1 AND san_node_id!='' AND san_address!='' ORDER BY id LIMIT 1",
+        [cluster], |row| row.get(0),
+    ).optional().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| AppError(StatusCode::SERVICE_UNAVAILABLE, "No online CoreSAN host in this cluster".into()))
+}
+
+/// GET /api/san/volumes?cluster_id=... — inventory only. Registration rechecks every member.
 pub async fn list_volumes(
     State(state): State<Arc<ClusterState>>,
     _user: AuthUser,
+    Query(query): Query<VolumeQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = any_san_client(&state)?;
+    let client = match query.cluster_id {
+        Some(id) => {
+            let db = state.db.lock().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            SanClient::new(&volume_endpoint(&db, &id)?)
+        }
+        None => any_san_client(&state)?.0,
+    };
     client.list_volumes().await.map(Json).map_err(san_err)
+}
+
+#[test]
+fn scoped_volume_inventory_has_no_cross_cluster_or_offline_fallback() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE hosts(id,cluster_id,status,san_enabled,san_node_id,san_address);
+        INSERT INTO hosts VALUES('a','other','online',1,'a','other'),
+        ('b','mine','offline',1,'b','stale'),('c','mine','online',1,'c','local');").unwrap();
+    assert_eq!(volume_endpoint(&db, "mine").ok().as_deref(), Some("local"));
+    for cluster in ["", "missing"] {
+        assert!(volume_endpoint(&db, cluster).is_err());
+    }
+    db.execute("UPDATE hosts SET san_enabled=0 WHERE id='c'", []).unwrap();
+    assert!(volume_endpoint(&db, "mine").is_err());
 }
 
 /// POST /api/san/volumes — create volume, log event.

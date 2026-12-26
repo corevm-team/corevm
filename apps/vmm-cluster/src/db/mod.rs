@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS datastores (
 );
 
 CREATE TABLE IF NOT EXISTS datastore_hosts (
+    san_node_id     TEXT NOT NULL DEFAULT '',
     datastore_id    TEXT NOT NULL REFERENCES datastores(id) ON DELETE CASCADE,
     host_id         TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
     mounted         INTEGER NOT NULL DEFAULT 0,
@@ -527,6 +528,14 @@ pub fn init(db: &Connection) -> Result<(), String> {
     db.execute_batch(SCHEMA)
         .map_err(|e| format!("Failed to create schema: {}", e))?;
 
+    let has_node: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('datastore_hosts') WHERE name='san_node_id')",
+        [], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !has_node {
+        db.execute_batch("ALTER TABLE datastore_hosts ADD COLUMN san_node_id TEXT NOT NULL DEFAULT '';")
+            .map_err(|e| e.to_string())?;
+    }
     seed_defaults(db)?;
     Ok(())
 }

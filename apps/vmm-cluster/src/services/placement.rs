@@ -1,8 +1,6 @@
-//! Resolve each VM image against the most specific configured mount.
-//! A nested local/unavailable mount shadows any shared ancestor.
+//! CoreSAN inventory is a prerequisite. It never proves an actual UDS binding.
 use rusqlite::Connection;
-use std::path::{Component, Path};
-use vmm_core::cluster::ColdMount;
+use vmm_core::cluster::{cold_images, cold_inventory, ColdMount, ColdSanGrant, ColdSanImage};
 
 pub(crate) fn check_firmware(config: &serde_json::Value) -> Result<(), &'static str> {
     // Older inventories can omit firmware. The typed agent also verifies
@@ -21,10 +19,51 @@ pub fn shared_storage(
     target: &str,
     config: &serde_json::Value,
 ) -> Result<(), String> {
-    image_mounts(db, cluster, source, target, config).map(|_| ())
+    image_mounts(db, cluster, source, target, config)?;
+    // The HA signature carries neither a task nor trusted runtime evidence.
+    Err(MISSING_PROOF.into())
 }
 
-pub(super) fn image_mounts(
+pub(super) const MISSING_PROOF: &str =
+    "CoreSAN UDS proof and verified target receipt are required for every slot";
+pub(super) type ProofProvider =
+    fn(&str, &str, &str, &str, &[ColdSanImage]) -> Result<ColdSanGrant, String>;
+
+// No network I/O under the inventory lock. A trusted provider must pin the
+// actual VM/slot OPEN and revalidate the target without acquiring a writer.
+pub(super) fn runtime_proof(
+    _: &str,
+    _: &str,
+    _: &str,
+    _: &str,
+    _: &[ColdSanImage],
+) -> Result<ColdSanGrant, String> {
+    Err(MISSING_PROOF.into())
+}
+
+pub(super) fn host_bindings(
+    db: &Connection,
+    cluster: &str,
+    source: &str,
+    target: &str,
+) -> Result<(String, String), String> {
+    let (a,b):(String,String)=db.query_row(
+        "SELECT a.san_node_id,b.san_node_id FROM hosts a JOIN hosts b ON a.cluster_id=b.cluster_id
+         WHERE a.cluster_id=?1 AND a.id=?2 AND b.id=?3 AND a.id<>b.id
+         AND a.san_enabled=1 AND b.san_enabled=1 AND a.san_node_id<>b.san_node_id",
+        [cluster,source,target],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|"Two distinct registered CoreSAN hosts are required")?;
+    if [&a, &b]
+        .iter()
+        .any(|id| id.is_empty() || id.trim() != id.as_str() || id.chars().any(char::is_control))
+    {
+        return Err("Missing or invalid CoreSAN host identity".into());
+    }
+    Ok((a, b))
+}
+
+/// CoreSAN inventory only. Callers must independently establish per-slot UDS,
+/// target verification and exclusive writer authority before activation.
+pub(crate) fn image_mounts(
     db: &Connection,
     cluster: &str,
     source: &str,
@@ -32,140 +71,122 @@ pub(super) fn image_mounts(
     config: &serde_json::Value,
 ) -> Result<Vec<ColdMount>, String> {
     check_firmware(config)?;
-    let mut stmt = db.prepare(
-        "SELECT d.mount_path, d.store_type, COALESCE(d.status='online' AND a.mounted=1 AND a.mount_status='mounted',0),
-                COALESCE(b.mounted=1 AND b.mount_status='mounted',0), d.mount_source
+    let images = cold_images(config)?;
+    let (a, b) = host_bindings(db, cluster, source, target)?;
+    let mut stmt=db.prepare(
+        "SELECT d.mount_path,d.mount_source,d.store_type,d.status,d.mount_opts,
+                COALESCE(a.san_node_id=?4 AND b.san_node_id=?5 AND
+                 a.mounted=1 AND b.mounted=1 AND a.mount_status='mounted' AND b.mount_status='mounted',0)
          FROM datastores d
          LEFT JOIN datastore_hosts a ON a.datastore_id=d.id AND a.host_id=?2
          LEFT JOIN datastore_hosts b ON b.datastore_id=d.id AND b.host_id=?3
-         WHERE d.cluster_id=?1"
-    ).map_err(|e| e.to_string())?;
-    let mounts = stmt
-        .query_map([cluster, source, target], |r| {
+         WHERE d.cluster_id=?1").map_err(|e|e.to_string())?;
+    let stores = stmt
+        .query_map([cluster, source, target, &a, &b], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, bool>(2)? && r.get::<_, bool>(3)?,
-                r.get::<_, String>(4)?,
+                (
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ),
+                r.get::<_, String>(3)? == "online"
+                    && r.get::<_, String>(4)?.is_empty()
+                    && r.get::<_, bool>(5)?,
             ))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let mut roots = Vec::new();
-    for (slot, image) in config["disk_images"]
-        .as_array()
-        .ok_or("Missing disk list")?
-        .iter()
-        .enumerate()
-    {
-        let path = image.as_str().ok_or("Invalid disk path")?;
-        if !path.is_empty() {
-            if slot >= 5 {
-                return Err(format!("Unsupported disk slot {slot}"));
-            }
-            roots.push(check_image(path, &mounts)?);
+    for (slot, path) in images {
+        let (name, _) = slot.split(path)?;
+        let expected = format!("/vmm/san/{name}");
+        let mut matching = stores.iter().filter(|((root, _, _), _)| {
+            let mount = std::path::Path::new(root);
+            mount.starts_with(&expected) && std::path::Path::new(path).starts_with(mount)
+        });
+        let Some((root, true)) = matching.next() else {
+            return Err(format!(
+                "CoreSAN {slot:?}: missing online volume registration on both hosts"
+            ));
+        };
+        if matching.next().is_some() || root.0 != expected {
+            return Err(format!("CoreSAN {slot:?}: ambiguous or shadowed volume"));
         }
+        roots.push(root.clone());
     }
-    if roots.is_empty() {
-        return Err("No shared VM disks".into());
-    }
-    if config.get("iso_image").is_some_and(|v| !v.is_string()) {
-        return Err("Invalid ISO path".into());
-    }
-    if let Some(iso) = config["iso_image"].as_str().filter(|s| !s.is_empty()) {
-        roots.push(check_image(iso, &mounts)?);
-    }
+    cold_inventory(config, &roots)?;
     Ok(roots)
 }
 
-fn check_image(
-    image: &str,
-    mounts: &[(String, String, bool, String)],
-) -> Result<ColdMount, String> {
-    // manager::start_vm opens these disks and ISOs by volume name over
-    // CoreSAN UDS first. A mount (even an NFS mount at the same path)
-    // cannot identify the object that the guest would actually open.
-    if image.starts_with("/vmm/san/") {
-        return Err("CoreSAN direct I/O requires verified volume and file identity".into());
-    }
-    let path = Path::new(image);
-    let valid = |p: &Path| p.is_absolute() && !p.components().any(|c| c == Component::ParentDir);
-    let mut matches: Vec<_> = mounts
-        .iter()
-        .filter(|(root, _, _, _)| {
-            let root = Path::new(root);
-            valid(root) && root.parent().is_some() && path.starts_with(root)
-        })
-        .collect();
-    matches.sort_by_key(|m| std::cmp::Reverse(Path::new(&m.0).components().count()));
-    if let Some((root, kind, true, source)) = matches.first().copied() {
-        if valid(path)
-            && path != Path::new(root)
-            && !matches
-                .get(1)
-                .is_some_and(|m| Path::new(&m.0) == Path::new(root))
-            && matches!(kind.as_str(), "nfs" | "cephfs" | "glusterfs" | "coresan")
-        {
-            return Ok((root.clone(), source.clone(), kind.clone()));
+#[test]
+fn rejects_local_mixed_and_foreign_storage_even_with_forged_evidence() {
+    let db = Connection::open_in_memory().unwrap();
+    crate::db::init(&db).unwrap();
+    db.execute_batch("INSERT INTO clusters(id,name) VALUES('c','test');
+        INSERT INTO hosts(id,hostname,address,cluster_id,agent_token,san_enabled,san_node_id)
+        VALUES('a','a','a','c','t',1,'san-a'),('b','b','b','c','t',1,'san-b');
+        INSERT INTO datastores(id,name,cluster_id,mount_path,store_type,mount_source,status)
+        VALUES('d','demo','c','/vmm/san/demo','coresan','coresan://11223344-1122-4334-8112-123456789012','online');
+        INSERT INTO datastore_hosts(datastore_id,host_id,san_node_id,mounted,mount_status) VALUES('d','a','san-a',1,'mounted'),('d','b','san-b',1,'mounted');").unwrap();
+    let config =
+        serde_json::json!({"disk_images":["/vmm/san/demo/a","","/vmm/san/demo/b"],"verified":true});
+    assert_eq!(
+        shared_storage(&db, "c", "a", "b", &config).unwrap_err(),
+        MISSING_PROOF
+    );
+    for host in ["a", "b"] {
+        for changed in ["", " ", "new-registration"] {
+            db.execute(
+                "UPDATE hosts SET san_node_id=?1 WHERE id=?2",
+                [changed, host],
+            )
+            .unwrap();
+            assert!(image_mounts(&db, "c", "a", "b", &config).is_err());
+            db.execute(
+                "UPDATE hosts SET san_node_id='san-'||id WHERE id=?1",
+                [host],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE datastore_hosts SET san_node_id=?1 WHERE host_id=?2",
+                [changed, host],
+            )
+            .unwrap();
+            assert!(image_mounts(&db, "c", "a", "b", &config).is_err());
+            db.execute(
+                "UPDATE datastore_hosts SET san_node_id='san-'||host_id WHERE host_id=?1",
+                [host],
+            )
+            .unwrap();
         }
     }
-    Err(format!("Image is not on verified shared storage: {image}"))
-}
-
-#[test]
-fn placement_requires_every_image_on_both_hosts() {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE datastores(id,cluster_id,mount_path,store_type,mount_source,status DEFAULT 'online');
-        CREATE TABLE datastore_hosts(datastore_id,host_id,mounted,mount_status DEFAULT 'mounted');
-        INSERT INTO datastores(id,cluster_id,mount_path,store_type,mount_source) VALUES(1,'c','/shared','nfs','server:/export'),(2,'c','/shared/private','nfs','server:/export');
-        INSERT INTO datastore_hosts(datastore_id,host_id,mounted) VALUES(1,'a',1),(1,'b',1),(2,'a',1);").unwrap();
-    let check = |images| {
-        shared_storage(
-            &db,
-            "c",
-            "a",
-            "b",
-            &serde_json::json!({"disk_images":images}),
-        )
-    };
-    assert!(check(vec!["/shared/a", "/shared/b"]).is_ok());
-    for bad in [
-        "/shared2/b",
-        "/shared/../local",
-        "/shared/private/b",
-        "relative",
-    ] {
-        assert!(check(vec!["/shared/a", bad]).is_err());
+    assert!(image_mounts(&db, "c", "a", "b", &config).is_ok());
+    for kind in ["local", "nfs", "cephfs", "glusterfs", "vsan"] {
+        db.execute("UPDATE datastores SET store_type=?1", [kind])
+            .unwrap();
+        assert!(image_mounts(&db, "c", "a", "b", &config).is_err());
     }
-    assert!(check(vec![]).is_err());
-    assert!(shared_storage(
-        &db,
-        "c",
-        "a",
-        "b",
-        &serde_json::json!({"disk_images":["/shared/a"],"iso_image":"/local/boot.iso"})
-    )
-    .is_err());
-    assert!(check(vec!["/shared/a", "", "", "", "", "/shared/z"]).is_err());
-    db.execute_batch("UPDATE datastore_hosts SET mount_status='error' WHERE host_id='b'")
+    db.execute_batch("UPDATE datastores SET store_type='coresan'")
         .unwrap();
-    assert!(check(vec!["/shared/a"]).is_err());
-    db.execute_batch(
-        "UPDATE datastore_hosts SET mount_status='mounted';
-         UPDATE datastores SET status='offline' WHERE id=2;
-         INSERT INTO datastore_hosts(datastore_id,host_id,mounted) VALUES(2,'b',1);",
-    )
-    .unwrap();
-    assert!(check(vec!["/shared/private/a"]).is_err());
-    assert!(check(vec!["/shared/a"]).is_ok());
-}
-
-#[test]
-fn mount_identity_cannot_authorize_a_different_uds_backend() {
-    let mounts = vec![("/vmm".into(), "nfs".into(), true, "host:/export".into())];
-    for image in ["/vmm/san/volume/disk.raw", "/vmm/san/volume/setup.iso"] {
-        assert!(check_image(image, &mounts).unwrap_err().contains("CoreSAN"));
+    for path in [
+        "/tmp/disk",
+        "/vmm/san/demo/../other",
+        "/vmm/san/demo//disk",
+        "/vmm/san/missing/disk",
+    ] {
+        let mut bad = config.clone();
+        bad["disk_images"][2] = path.into();
+        assert!(image_mounts(&db, "c", "a", "b", &bad)
+            .unwrap_err()
+            .contains("Disk(2)"));
+        let mut bad = config.clone();
+        bad["iso_image"] = path.into();
+        assert!(image_mounts(&db, "c", "a", "b", &bad)
+            .unwrap_err()
+            .contains("Iso"));
     }
-    assert!(check_image("/vmm/sandbox/disk.raw", &mounts).is_ok());
+    db.execute_batch("UPDATE datastores SET mount_source='coresan://localhost:7443'")
+        .unwrap();
+    assert!(image_mounts(&db, "c", "a", "b", &config).is_err());
 }

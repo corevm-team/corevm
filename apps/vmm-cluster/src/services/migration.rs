@@ -1,7 +1,10 @@
-//! Shared-storage cold migration. The old binary transfer had no compatible
+//! CoreSAN-only cold migration. The old binary transfer had no compatible
 //! receiver. A cold_v1 envelope cannot be mistaken for a legacy provision.
 use super::{
-    event::EventService, host::HostService, placement::image_mounts, task::TaskService,
+    event::EventService,
+    host::HostService,
+    placement::{image_mounts, runtime_proof, ProofProvider},
+    task::TaskService,
     vm::VmService,
 };
 use crate::{
@@ -13,7 +16,8 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use vmm_core::cluster::{
-    ColdAction, ColdCommand, ColdFence, ColdMount, ColdRequest, ColdRuntime, ColdStatus,
+    cold_inventory, ColdAction, ColdCommand, ColdFence, ColdMount, ColdRequest, ColdRuntime,
+    ColdSanGrant, ColdStatus,
 };
 
 pub struct MigrationService;
@@ -28,6 +32,8 @@ pub struct Migration {
     target: NodeConnection,
     config: Value,
     roots: Vec<ColdMount>,
+    proof_provider: ProofProvider,
+    grant: ColdSanGrant,
     drs: Option<i64>,
     review: bool,
 }
@@ -187,6 +193,18 @@ impl MigrationService {
         user: Option<i64>,
         drs: Option<i64>,
     ) -> Result<Migration, String> {
+        Self::reserve_with_proof(state, vm_id, requested, evacuate, user, drs, runtime_proof)
+    }
+
+    fn reserve_with_proof(
+        state: &ClusterState,
+        vm_id: &str,
+        requested: Option<&str>,
+        evacuate: Option<&str>,
+        user: Option<i64>,
+        drs: Option<i64>,
+        proof_provider: ProofProvider,
+    ) -> Result<Migration, String> {
         let guard = VmOperation::acquire(state, vm_id)?;
         let mut db = state.db.lock().map_err(|_| "DB lock")?;
         let tx = db.transaction().map_err(sql)?;
@@ -250,13 +268,7 @@ impl MigrationService {
                     return None;
                 }
                 match image_mounts(&tx, &vm.cluster_id, src, &h.id, &config) {
-                    Ok(roots) if roots.iter().all(|(_, source, _)| !source.is_empty()) => {
-                        Some((node, roots))
-                    }
-                    Ok(_) => {
-                        error = "Missing mount source".into();
-                        None
-                    }
+                    Ok(roots) => Some((node, roots)),
                     Err(e) => {
                         error = e;
                         None
@@ -290,6 +302,9 @@ impl MigrationService {
             user,
             Some(&details.to_string()),
         )?;
+        let images = cold_inventory(&config, &roots)?;
+        let grant = proof_provider(&task, vm_id, src, &target.node_id, &images)?;
+        grant.verify(&task, vm_id, src, &target.node_id, &images)?;
         TaskService::start(&tx, &task)?;
         create_journal(&tx)?;
         let job = Migration {
@@ -302,6 +317,8 @@ impl MigrationService {
             target,
             config,
             roots,
+            proof_provider,
+            grant,
             drs,
             review: false,
         };
@@ -376,7 +393,11 @@ impl Migration {
         match step {
             "start_intent" => self.validate(&tx, true, true)?,
             "retire_intent" => self.validate(&tx, true, false)?,
-            "install_intent" | "fence_intent" | "stop_intent" => self.validate(&tx, false, true)?,
+            "check_target_intent"
+            | "check_source_intent"
+            | "install_intent"
+            | "fence_intent"
+            | "stop_intent" => self.validate(&tx, false, true)?,
             "preflight_running" | "preflight_stopped" => {
                 self.validate(&tx, false, true)?;
                 TaskService::update_progress(&tx, &self.task, 20)?;
@@ -456,6 +477,7 @@ impl Migration {
         let history = self.history(&tx)?;
         let last = history.last().ok_or("Missing migration journal")?.step;
         if status == "completed" {
+            self.validate(&tx, true, false)?;
             if last != "source_retired" {
                 return Err("Cannot complete without durable retirement ACK".into());
             }
@@ -568,6 +590,33 @@ impl Migration {
             )? != self.roots
         {
             return Err("Placement or configuration changed".into());
+        }
+        if super::placement::host_bindings(
+            db,
+            &self.cluster,
+            &self.source.node_id,
+            &self.target.node_id,
+        )? != self.grant.san_nodes
+        {
+            return Err("CoreSAN registration changed during handoff".into());
+        }
+        let images = cold_inventory(&self.config, &self.roots)?;
+        let current = (self.proof_provider)(
+            &self.task,
+            &self.vm,
+            &self.source.node_id,
+            &self.target.node_id,
+            &images,
+        )?;
+        current.verify(
+            &self.task,
+            &self.vm,
+            &self.source.node_id,
+            &self.target.node_id,
+            &images,
+        )?;
+        if current != self.grant {
+            return Err("CoreSAN handoff binding changed".into());
         }
         Ok(())
     }
@@ -759,16 +808,19 @@ impl Agent for Remote {
     }
     async fn command(&self, job: &Migration, action: ColdAction) -> Result<(), String> {
         self.client
-            .cold_v1(&ColdRequest {
-                cold_v1: ColdCommand {
-                    action,
-                    task: job.task.clone(),
-                    node: self.node_id.clone(),
-                    vm: job.vm.clone(),
-                    config: &job.config,
-                    roots: job.roots.clone(),
+            .cold_v1(
+                &ColdRequest {
+                    cold_v1: ColdCommand {
+                        action,
+                        task: job.task.clone(),
+                        node: self.node_id.clone(),
+                        vm: job.vm.clone(),
+                        config: &job.config,
+                        roots: job.roots.clone(),
+                    },
                 },
-            })
+                &job.grant,
+            )
             .await
     }
 
@@ -796,6 +848,117 @@ mod tests {
     use std::{cell::RefCell, collections::VecDeque};
     use vmm_core::cluster::AgentResponse;
 
+    fn test_proof(
+        task: &str,
+        vm: &str,
+        source: &str,
+        target: &str,
+        images: &[vmm_core::cluster::ColdSanImage],
+    ) -> Result<ColdSanGrant, String> {
+        use vmm_core::cluster::{ColdSanIdentity, ColdSanProof};
+        let slots = images
+            .iter()
+            .enumerate()
+            .map(|(i, image)| {
+                let id = ColdSanIdentity {
+                    slot: image.slot,
+                    volume_id: image.volume_id.clone(),
+                    rel_path: image.slot.split(&image.path).unwrap().1.into(),
+                    file_id: 123 + i as i64,
+                    size_bytes: 4096,
+                    uds_socket: Some(format!("/run/vmm-san/{}.sock", image.volume_id)),
+                };
+                let uuid=|n|uuid::Uuid::from_u128((i as u128 + 1)*10+n).to_string();
+                let open=serde_json::from_value(serde_json::json!({
+                    "format":1,"transport":"coresan-uds","node_id":format!("san-{source}"),
+                    "volume_id":id.volume_id,"rel_path":id.rel_path,"file_id":id.file_id.to_string(),
+                    "local_instance_id":uuid(1),"session_id":uuid(2),"client_pid":42,
+                    "version":3,"writer_epoch":4,"flush_id":uuid(3)
+                })).unwrap();
+                ColdSanProof {
+                    source_open:open,source_pid:42,target_receipt_id:uuid(4),
+                    pinned: id.clone(),
+                    source: id.clone(),
+                    target: id,
+                }
+            })
+            .collect();
+        Ok(ColdSanGrant {
+            san_nodes: (format!("san-{source}"), format!("san-{target}")),
+            task: task.into(),
+            vm: vm.into(),
+            source: source.into(),
+            target: target.into(),
+            slots,
+        })
+    }
+
+    fn reserve_test(
+        state: &ClusterState,
+        vm: &str,
+        requested: Option<&str>,
+        evacuate: Option<&str>,
+        user: Option<i64>,
+        drs: Option<i64>,
+    ) -> Result<Migration, String> {
+        MigrationService::reserve_with_proof(state, vm, requested, evacuate, user, drs, test_proof)
+    }
+
+    #[test]
+    fn production_never_accepts_mounts_or_client_evidence_for_any_entry_point() {
+        for mode in ["manual", "drs", "maintenance"] {
+            let state = fixture();
+            if mode == "maintenance" {
+                state
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute_batch("UPDATE hosts SET maintenance_mode=1 WHERE id='a'")
+                    .unwrap();
+            }
+            for kind in ["coresan", "nfs", "cephfs", "glusterfs", "local"] {
+                let db = state.db.lock().unwrap();
+                db.execute("UPDATE datastores SET store_type=?1", [kind])
+                    .unwrap();
+                db.execute_batch("UPDATE vms SET config_json=json_set(config_json,'$.verified',1,'$.coresan_proof','forged')").unwrap();
+                drop(db);
+                let error = MigrationService::reserve(
+                    &state,
+                    "v",
+                    (mode != "maintenance").then_some("b"),
+                    (mode == "maintenance").then_some("a"),
+                    None,
+                    (mode == "drs").then_some(1),
+                )
+                .err()
+                .unwrap();
+                assert!(error.contains("CoreSAN"), "{mode} {kind}: {error}");
+                if kind == "coresan" {
+                    assert!(error.contains("UDS proof"));
+                }
+                let db = state.db.lock().unwrap();
+                assert_eq!(
+                    db.query_row(
+                        "SELECT (SELECT count(*) FROM tasks)+(SELECT count(*) FROM migrations)",
+                        [],
+                        |r| r.get::<_, usize>(0)
+                    )
+                    .unwrap(),
+                    0
+                );
+                assert_eq!(
+                    db.query_row(
+                        "SELECT status FROM drs_recommendations WHERE id=1",
+                        [],
+                        |r| r.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                    "pending"
+                );
+            }
+        }
+    }
+
     fn fixture() -> ClusterState {
         let db = Connection::open_in_memory().unwrap();
         crate::db::init(&db).unwrap();
@@ -804,11 +967,12 @@ mod tests {
             INSERT INTO hosts(id,hostname,address,cluster_id,agent_token,status,cpu_cores,free_ram_mb)
             VALUES('a','a','a','c','t','online',4,8000),('b','b','b','c','t','online',4,4000),
                   ('x','x','x','c','t','online',4,16000);
+            UPDATE hosts SET san_enabled=1,san_node_id='san-'||id;
             INSERT INTO vms(id,name,cluster_id,host_id,config_json) VALUES
-                ('v','vm','c','a','{"disk_images":["/shared/1","/shared/2"],"iso_image":"/shared/boot"}');
+                ('v','vm','c','a','{"disk_images":["/vmm/san/demo/1","/vmm/san/demo/2"],"iso_image":"/vmm/san/demo/boot"}');
             INSERT INTO datastores(id,name,store_type,mount_source,mount_path,cluster_id,status)
-                VALUES('d','testds','nfs','server:/export','/shared','c','online');
-            INSERT INTO datastore_hosts(datastore_id,host_id,mounted,mount_status) VALUES('d','a',1,'mounted'),('d','b',1,'mounted');
+                VALUES('d','testds','coresan','coresan://11223344-1122-4334-8112-123456789012','/vmm/san/demo','c','online');
+            INSERT INTO datastore_hosts(datastore_id,host_id,san_node_id,mounted,mount_status) VALUES('d','a','san-a',1,'mounted'),('d','b','san-b',1,'mounted');
             INSERT INTO drs_recommendations(id,cluster_id,vm_id,source_host_id,target_host_id,reason)
                 VALUES(1,'c','v','a','b','test');
         "#).unwrap();
@@ -943,7 +1107,7 @@ mod tests {
                             .unwrap();
                     }
                 }
-                let result = MigrationService::reserve(
+                let result = reserve_test(
                     &state,
                     "v",
                     (mode != "maintenance").then_some("b"),
@@ -997,7 +1161,7 @@ mod tests {
         ];
         for (steps, expected, owner) in cases {
             let state = fixture();
-            let reserve = || MigrationService::reserve(&state, "v", Some("b"), None, None, Some(1));
+            let reserve = || reserve_test(&state, "v", Some("b"), None, None, Some(1));
             let mut job = reserve().unwrap();
             assert!(reserve().is_err());
             assert_eq!(job.roots.len(), 3);
@@ -1035,13 +1199,15 @@ mod tests {
     #[tokio::test]
     async fn late_registration_or_storage_change_prevents_start_or_retirement() {
         for (boundary,change,steps) in [
-            ("source_fenced","UPDATE datastore_hosts SET mount_status='error' WHERE host_id='a'","absent check_target check_source stopped fence"),
+            ("source_fenced","UPDATE hosts SET san_node_id='new' WHERE id='a'","absent check_target check_source stopped fence"),
+            ("target_assigned","UPDATE hosts SET san_node_id='new' WHERE id='b'; UPDATE datastore_hosts SET san_node_id='new' WHERE host_id='b'","absent check_target check_source running stop stopped fence install fenced stopped"),
+            ("source_fenced","DELETE FROM datastore_hosts WHERE host_id='a'","absent check_target check_source stopped fence"),
             ("target_assigned","UPDATE hosts SET agent_token='replacement' WHERE id='b'","absent check_target check_source running stop stopped fence install fenced stopped"),
             ("target_stopped","UPDATE datastores SET status='offline'","absent check_target check_source stopped fence install fenced stopped fenced stopped"),
             ("target_running","UPDATE vms SET config_json='{}' WHERE id='v'","absent check_target check_source running stop stopped fence install fenced stopped start fenced running")
         ] {
             let state=fixture();
-            let mut job=MigrationService::reserve(&state,"v",Some("b"),None,None,None).unwrap();
+            let mut job=reserve_test(&state,"v",Some("b"),None,None,None).unwrap();
             state.db.lock().unwrap().execute_batch(&format!(
                 "CREATE TEMP TRIGGER changed AFTER INSERT ON migration_ack_journal WHEN NEW.step='{boundary}' BEGIN {change}; END;"
             )).unwrap();
@@ -1076,8 +1242,7 @@ mod tests {
                 db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
                     .unwrap();
                 *state.db.get_mut().unwrap() = db;
-                let mut job =
-                    MigrationService::reserve(&state, "v", Some("b"), None, None, None).unwrap();
+                let mut job = reserve_test(&state, "v", Some("b"), None, None, None).unwrap();
                 // Simulate process loss during the next commit. Even if the RPC
                 // succeeded, its ACK and any associated DB updates must roll back.
                 state
@@ -1104,9 +1269,7 @@ mod tests {
                 assert!(state.active_vms.is_empty());
                 crate::api::migration::diagnosis_tests::assert_reopened(&state, "v", &path[..cut]);
                 assert!(VmOperation::acquire(&state, "v").is_err());
-                assert!(
-                    MigrationService::reserve(&state, "v", Some("b"), None, None, None).is_err()
-                );
+                assert!(reserve_test(&state, "v", Some("b"), None, None, None).is_err());
                 let db = state.db.get_mut().unwrap();
                 assert!(
                     crate::engine::ha::policy::Policy::load(db, "v")
@@ -1161,8 +1324,7 @@ mod tests {
         ];
         for (steps, pending) in replies {
             let state = fixture();
-            let mut job =
-                MigrationService::reserve(&state, "v", Some("b"), None, None, None).unwrap();
+            let mut job = reserve_test(&state, "v", Some("b"), None, None, None).unwrap();
             let script = Script(RefCell::new(steps.split_whitespace().collect()));
             let outcome = job.handoff(&state, &script, &script).await;
             assert!(outcome.is_err());
@@ -1195,7 +1357,7 @@ mod tests {
             response::IntoResponse,
         };
         let state = Arc::new(fixture());
-        let mut job = MigrationService::reserve(&state, "v", Some("b"), None, None, None).unwrap();
+        let mut job = reserve_test(&state, "v", Some("b"), None, None, None).unwrap();
         let script = Script(RefCell::new(
             "absent check_target check_source stopped fence !install"
                 .split_whitespace()
@@ -1250,7 +1412,7 @@ mod tests {
             .unwrap()
             .execute_batch("PRAGMA synchronous=NORMAL")
             .unwrap();
-        let err = MigrationService::reserve(&state, "v", Some("b"), None, None, Some(1))
+        let err = reserve_test(&state, "v", Some("b"), None, None, Some(1))
             .err()
             .unwrap();
         assert!(err.contains("synchronous"));
@@ -1275,7 +1437,7 @@ mod tests {
     #[tokio::test]
     async fn stale_owner_after_retire_blocks_finalization() {
         let state = fixture();
-        let mut job = MigrationService::reserve(&state, "v", Some("b"), None, None, None).unwrap();
+        let mut job = reserve_test(&state, "v", Some("b"), None, None, None).unwrap();
         let script = Script(RefCell::new(
             "absent check_target check_source stopped fence install fenced stopped fenced stopped retire"
                 .split_whitespace()
@@ -1296,7 +1458,7 @@ mod tests {
     #[test]
     fn inconsistent_or_incomplete_journal_never_unlocks() {
         let state = fixture();
-        let job = MigrationService::reserve(&state, "v", Some("b"), None, None, None).unwrap();
+        let job = reserve_test(&state, "v", Some("b"), None, None, None).unwrap();
         assert!(job.record(&state, "source_retired").is_err());
         assert!(job.finalize(&state, Ok(())).is_err());
         job.record(&state, "target_absent").unwrap();
@@ -1322,13 +1484,13 @@ mod tests {
         let state = fixture();
         let db_change = |query| state.db.lock().unwrap().execute_batch(query).unwrap();
         db_change("UPDATE drs_recommendations SET source_host_id='x'");
-        assert!(MigrationService::reserve(&state, "v", Some("b"), None, None, Some(1)).is_err());
-        assert!(MigrationService::reserve(&state, "v", Some("x"), None, None, None).is_err());
+        assert!(reserve_test(&state, "v", Some("b"), None, None, Some(1)).is_err());
+        assert!(reserve_test(&state, "v", Some("x"), None, None, None).is_err());
         db_change(
             "INSERT INTO tasks(id,task_type,target_type,target_id,status)
             VALUES('ha','vm.ha_restore','vm','v','needs_review')",
         );
-        assert!(MigrationService::reserve(&state, "v", Some("b"), None, None, None).is_err());
+        assert!(reserve_test(&state, "v", Some("b"), None, None, None).is_err());
         let db = state.db.lock().unwrap();
         assert_eq!(
             db.query_row("SELECT count(*) FROM migrations", [], |row| row
@@ -1356,7 +1518,7 @@ mod tests {
             .unwrap();
             claim(&db, "other", "other", "a", "b", "manual", None).unwrap();
         }
-        let job = MigrationService::reserve(&state, "v", None, Some("a"), None, None).unwrap();
+        let job = reserve_test(&state, "v", None, Some("a"), None, None).unwrap();
         assert_eq!(job.target.node_id, "b");
         assert!(job.finalize(&state, Err("unavailable".into())).is_err());
         let db = state.db.lock().unwrap();

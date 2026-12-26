@@ -264,17 +264,17 @@ pub(super) fn test_disk(slot: usize) -> DiskPoint {
     let file = super::fencing::test_file_id(slot);
     let rel_path = format!("disk-{slot}");
     let digest = format!("{:064x}", slot + 1);
-    let flush_id = Uuid::new_v4().to_string();
+    let flush_id = super::fencing::test_flush(slot);
     let receipt = json!({
         "manifest":{"format":1,"request":{
             "checkpoint_id":"checkpoint","source_node":"a","target_node":"b",
-            "volume_id":"vol","rel_path":rel_path,"file_id":file
+            "volume_id":super::fencing::TEST_VOLUME,"rel_path":rel_path,"file_id":file
         },"version":17,"writer_epoch":31,"flush_id":flush_id,
             "size_bytes":4097,"chunk_size":4096,"chunk_count":2,"manifest_sha256":digest},
         "receipt_id":Uuid::new_v4().to_string(),"target_epoch":0,"target_tick":0
     });
     DiskPoint {
-        volume: "vol".into(),
+        volume: super::fencing::TEST_VOLUME.into(),
         file: file.to_string(),
         rel_path,
         file_version: 17,
@@ -304,7 +304,7 @@ mod tests {
             raw.replace("\"version\":17", "\"version\":17.0"),
             raw.replace("\"target_epoch\":0", "\"target_epoch\":9223372036854775808"),
             raw.replace("\"format\":1", "\"format\":1,\"approved\":true"),
-            raw.replace("\"volume_id\":\"vol\"", "\"volume_id\":\"vol\",\"extra\":1"),
+            raw.replace("\"volume_id\":", "\"extra\":1,\"volume_id\":"),
         ] {
             assert!(parse(bad.as_bytes()).is_err());
         }

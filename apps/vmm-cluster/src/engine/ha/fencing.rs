@@ -3,7 +3,9 @@
 //! The provider must establish the current membership and storage identities
 //! independently of the grants and verify every attestation before construction.
 
+mod coresan;
 mod history;
+pub(super) mod readback;
 
 use super::{Mode, Value};
 use std::{
@@ -17,6 +19,8 @@ pub(crate) const UNAVAILABLE: &str =
 #[derive(Clone, PartialEq)]
 pub(super) struct Attempt<'a> {
     pub cluster: &'a str,
+    pub source_san: &'a str,
+    pub target_san: &'a str,
     pub vm: &'a str,
     pub source: &'a str,
     pub target: &'a str,
@@ -32,7 +36,7 @@ struct Binding {
     image: String,
     domain: String,
     file: String,
-    coresan_rel_path: Option<String>,
+    san: coresan::Evidence,
     previous_epoch: u64,
 }
 
@@ -109,8 +113,9 @@ impl Validity {
 
 // A start response must independently attest the exact operation, VM
 // incarnation and every writer epoch. A generic AgentResponse is insufficient.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Receipt {
+    transition: readback::Transition,
     operation: String,
     vm: String,
     target: String,
@@ -164,6 +169,7 @@ impl Permit<'_> {
         }
         Pending {
             expected: Receipt {
+                transition: proof.into(),
                 operation: proof.attempt.operation.into(),
                 vm: proof.attempt.vm.into(),
                 target: proof.attempt.target.into(),
@@ -188,12 +194,54 @@ impl Permit<'_> {
     }
 
     pub(super) fn coresan_rel_path(&self, slot: usize) -> Option<&str> {
+        Some(
+            &self
+                .proof
+                .bindings
+                .iter()
+                .find(|b| b.slot == slot)?
+                .san
+                .pinned
+                .rel_path,
+        )
+    }
+
+    pub(super) fn require_inventory(
+        &self,
+        images: &[vmm_core::cluster::ColdSanImage],
+    ) -> Result<(), String> {
+        if images.len() != self.proof.bindings.len()
+            || images.iter().zip(&self.proof.bindings).any(|(image, b)| {
+                image.slot != vmm_core::cluster::ColdImageSlot::Disk(b.slot)
+                    || image.path != b.image
+                    || image.volume_id != b.domain
+            })
+        {
+            return Err(
+                "Registered CoreSAN image does not match the authorized UDS binding".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn matches_flush(
+        &self,
+        slot: usize,
+        size: u64,
+        version: i64,
+        epoch: i64,
+        flush: &str,
+    ) -> bool {
         self.proof
             .bindings
             .iter()
-            .find(|b| b.slot == slot)?
-            .coresan_rel_path
-            .as_deref()
+            .find(|b| b.slot == slot)
+            .is_some_and(|b| {
+                b.san.pinned.size_bytes == size
+                    && b.san.check(b, &self.proof.source_node).is_ok_and(|f| {
+                        f.version == version && f.writer_epoch == epoch && f.flush_id == flush
+                    })
+            })
     }
 
     pub(super) fn covers(&self, slot: usize, volume: &str, file: &str) -> bool {
@@ -238,6 +286,13 @@ pub(super) fn inspect(config: &Value) -> Inventory<'_> {
     inventory
 }
 
+// A path can disqualify an image but can never prove a UDS OPEN.
+pub(super) fn san_path(slot: usize, image: &str) -> bool {
+    vmm_core::cluster::ColdImageSlot::Disk(slot)
+        .split(image)
+        .is_ok()
+}
+
 pub(super) fn disks(config: &Value) -> Result<Vec<(usize, &str)>, String> {
     let inventory = inspect(config);
     if let Some(slot) = inventory.invalid.first() {
@@ -245,6 +300,19 @@ pub(super) fn disks(config: &Value) -> Result<Vec<(usize, &str)>, String> {
     }
     if inventory.disks.is_empty() {
         return Err("Missing disk inventory or no writable disks".into());
+    }
+    if config
+        .get("iso_image")
+        .is_some_and(|s| s.as_str() != Some(""))
+    {
+        return Err("Attached media unsupported for CoreSAN HA".into());
+    }
+    if let Some((slot, _)) = inventory
+        .disks
+        .iter()
+        .find(|(slot, image)| !san_path(*slot, image))
+    {
+        return Err(format!("Disk slot {slot}: CoreSAN UDS path required"));
     }
     Ok(inventory.disks)
 }
@@ -268,10 +336,15 @@ pub(super) fn authorize<'a>(
         .any(|s| s.trim().is_empty())
         || proof.fenced_host != request.source
         || proof.fence_receipt.trim().is_empty()
+        || proof.source_node != request.source_san
+        || proof.target_node != request.target_san
         || proof.source_node == proof.target_node
         || proof.membership_epoch == 0
         || proof.members.len() < 2
-        || proof.members.iter().any(|s| s.trim().is_empty())
+        || proof
+            .members
+            .iter()
+            .any(|s| s.is_empty() || s.trim() != s || s.chars().any(char::is_control))
         || !proof.members.contains(&proof.source_node)
         || !proof.members.contains(&proof.target_node)
     {
@@ -282,6 +355,8 @@ pub(super) fn authorize<'a>(
         return Err("Incomplete disk fencing".into());
     }
     let mut files = BTreeSet::new();
+    let mut sessions = BTreeSet::new();
+    let mut flushes = BTreeSet::new();
     let mut domains = BTreeSet::new();
     let mut session = None;
     for ((slot, path), binding) in images.into_iter().zip(&proof.bindings) {
@@ -292,6 +367,10 @@ pub(super) fn authorize<'a>(
             || !files.insert((&binding.domain, &binding.file))
         {
             return Err("Disk identity missing, aliased or mismatched".into());
+        }
+        let open = binding.san.check(binding, &proof.source_node)?;
+        if !sessions.insert(open.session_id) || !flushes.insert(open.flush_id) {
+            return Err("Reused CoreSAN OPEN or FLUSH".into());
         }
         let grant = proof
             .grants
@@ -345,14 +424,38 @@ pub(super) fn authorize<'a>(
     Ok(permit)
 }
 
-// CoreSAN deterministic_file_id("vol", "disk-{slot}") for receipt fixtures.
+#[cfg(test)]
+pub(super) fn test_flush(slot: usize) -> String {
+    format!("11111111-1111-4111-8111-{slot:012}")
+}
+
+#[cfg(test)]
+pub(super) const TEST_VOLUME: &str = "11223344-1122-4334-8112-123456789012";
+
+// Simulated independent authority reports a later tenure on A (epoch 6),
+// fenced by a new majority. No controller code may manufacture such a grant.
+#[cfg(test)]
+pub(super) fn after_new_fence(mut proof: Proof<'_>) -> Proof<'_> {
+    proof.fence_receipt = "new-fence".into();
+    for b in &mut proof.bindings {
+        b.previous_epoch = 6;
+    }
+    for g in proof.grants.values_mut() {
+        g.fence_receipt = proof.fence_receipt.clone();
+        g.revoked_through = 6;
+        g.fence_index = 16;
+        g.grant_index = 17;
+        g.lease = "new-lease".into();
+        g.writers[0].epoch = 7;
+        g.writers[0].session = "new-session".into();
+    }
+    proof
+}
+
+// CoreSAN deterministic_file_id(TEST_VOLUME, "disk-{slot}") for receipt fixtures.
 #[cfg(test)]
 pub(super) fn test_file_id(slot: usize) -> i64 {
-    [
-        8749991312210315454,
-        2626375185744102316,
-        6111195053846939903,
-    ][slot]
+    [4676524153614074455, 227866015163734011, 4756631424063679387][slot]
 }
 
 #[cfg(test)]
@@ -364,14 +467,14 @@ pub(super) fn fixture<'a>(request: &Attempt<'a>, now: Instant) -> Proof<'a> {
         .map(|(slot, path)| Binding {
             slot,
             image: path.into(),
-            domain: "vol".into(),
+            domain: TEST_VOLUME.into(),
             file: test_file_id(slot).to_string(),
-            coresan_rel_path: Some(format!("disk-{slot}")),
+            san: coresan::fixture(slot, TEST_VOLUME),
             previous_epoch: 4,
         })
         .collect();
     let grant = Grant {
-        domain: "vol".into(),
+        domain: TEST_VOLUME.into(),
         fence_receipt: "host-fence".into(),
         operation: request.operation.into(),
         membership_epoch: 7,
@@ -398,7 +501,7 @@ pub(super) fn fixture<'a>(request: &Attempt<'a>, now: Instant) -> Proof<'a> {
         fence_receipt: "host-fence".into(),
         fence_expires: expires,
         bindings,
-        grants: [("vol".into(), grant)].into(),
+        grants: [(TEST_VOLUME.into(), grant)].into(),
     }
 }
 
@@ -409,6 +512,8 @@ mod tests {
 
     pub(super) fn attempt(config: &Value) -> Attempt<'_> {
         Attempt {
+            source_san: "a",
+            target_san: "b",
             cluster: "cluster",
             vm: "vm",
             source: "src",
@@ -421,11 +526,12 @@ mod tests {
 
     #[test]
     fn fence_is_bound_to_attempt_membership_and_exact_inventory() {
-        let config = serde_json::json!({"disk_images":["one","","two"]});
+        let config =
+            serde_json::json!({"disk_images":["/vmm/san/demo/disk-0","","/vmm/san/demo/disk-2"]});
         let request = attempt(&config);
         let now = Instant::now();
         let permit = authorize(&request, fixture(&request, now), now).unwrap();
-        assert!(permit.covers(2, "vol", &test_file_id(2).to_string()));
+        assert!(permit.covers(2, TEST_VOLUME, &test_file_id(2).to_string()));
         assert!(permit.check_live(now + Duration::from_secs(5)).is_err());
         let faults: &[fn(&mut Proof)] = &[
             |p| p.attempt.cluster = "wrong",
@@ -459,7 +565,7 @@ mod tests {
 
     #[test]
     fn stale_or_unrelated_ack_cannot_confirm_activation() {
-        let config = serde_json::json!({"disk_images":["one"]});
+        let config = serde_json::json!({"disk_images":["/vmm/san/demo/disk-0"]});
         let request = attempt(&config);
         let now = Instant::now();
         let permit = authorize(&request, fixture(&request, now), now).unwrap();
@@ -473,7 +579,7 @@ mod tests {
             |r| r.session = "previous".into(),
             |r| r.epochs.clear(),
             |r| {
-                r.epochs.insert("vol".into(), 4);
+                r.epochs.insert(TEST_VOLUME.into(), 4);
             },
             |r| {
                 r.checkpoint = Some(Checkpoint {
@@ -495,13 +601,15 @@ mod tests {
 
     #[test]
     fn every_domain_requires_a_unique_session_after_committed_revocation() {
-        let config = serde_json::json!({"disk_images":["one","two"]});
+        let config =
+            serde_json::json!({"disk_images":["/vmm/san/demo/disk-0","/vmm/san/demo/disk-1"]});
         let request = attempt(&config);
         let now = Instant::now();
         let two_domains = || {
             let mut proof = fixture(&request, now);
             proof.bindings[1].domain = "vol2".into();
-            let mut second = fixture(&request, now).grants.remove("vol").unwrap();
+            proof.bindings[1].san = coresan::fixture(1, "vol2");
+            let mut second = fixture(&request, now).grants.remove(TEST_VOLUME).unwrap();
             second.lease = "other".into();
             second.domain = "vol2".into();
             proof.grants.insert("vol2".into(), second);
@@ -510,7 +618,7 @@ mod tests {
         assert!(authorize(&request, two_domains(), now).is_ok());
         let faults: &[fn(&mut Grant)] = &[
             |g| g.operation = "old".into(),
-            |g| g.domain = "vol".into(),
+            |g| g.domain = TEST_VOLUME.into(),
             |g| g.fence_receipt = "stale".into(),
             |g| g.writers[0].session = "different-incarnation".into(),
             |g| g.voters = ["b".into()].into(),

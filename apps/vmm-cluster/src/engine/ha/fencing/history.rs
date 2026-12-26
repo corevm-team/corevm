@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn clock_reversal_or_expiration_cannot_revive_pending_ack() {
-        let config = serde_json::json!({"disk_images":["one"]});
+        let config = serde_json::json!({"disk_images":["/vmm/san/demo/disk-0"]});
         let request = super::super::tests::attempt(&config);
         let now = Instant::now();
         for jump in [1, 5, 10000] {
@@ -151,15 +151,17 @@ mod tests {
 
     #[test]
     fn conflicting_second_domain_rolls_back_first_and_newer_fence_supersedes_ack() {
-        let config = serde_json::json!({"disk_images":["one","two"]});
+        let config =
+            serde_json::json!({"disk_images":["/vmm/san/demo/disk-0","/vmm/san/demo/disk-1"]});
         let request = super::super::tests::attempt(&config);
         let now = Instant::now();
         let db = Connection::open_in_memory().unwrap();
         fn make<'a>(request: &Attempt<'a>, now: Instant) -> Proof<'a> {
             let mut proof = fixture(request, now);
-            let mut second = fixture(request, now).grants.remove("vol").unwrap();
+            let mut second = fixture(request, now).grants.remove(TEST_VOLUME).unwrap();
             second.domain = "vol2".into();
             proof.bindings[1].domain = second.domain.clone();
+            proof.bindings[1].san = coresan::fixture(1, "vol2");
             proof.grants.insert(second.domain.clone(), second);
             proof
         };
@@ -225,7 +227,7 @@ mod tests {
         let mut point = Checkpoint {
             manifest: "one".into(),
             generation: 5,
-            disks: [(("vol".into(), "file".into()), (9, "hash".into()))].into(),
+            disks: [((TEST_VOLUME.into(), "file".into()), (9, "hash".into()))].into(),
         };
         let save = |point: &Checkpoint| -> Result<(), String> {
             let tx = db.unchecked_transaction().unwrap();
@@ -252,7 +254,7 @@ mod tests {
         let path = std::path::Path::new("ha-guest.sqlite");
         assert_eq!(path.exists(), phase == "retry");
         let db = Connection::open(path).unwrap();
-        let config = serde_json::json!({"disk_images":["one"]});
+        let config = serde_json::json!({"disk_images":["/vmm/san/demo/disk-0"]});
         let request = Attempt {
             operation: &phase,
             ..super::super::tests::attempt(&config)
@@ -274,7 +276,7 @@ mod tests {
                 tx.rollback().unwrap();
                 assert_eq!(
                     db.query_row(
-                        "SELECT operation,epoch FROM ha_writer_history WHERE domain='vol'",
+                        "SELECT operation,epoch FROM ha_writer_history WHERE domain='11223344-1122-4334-8112-123456789012'",
                         [],
                         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                     )

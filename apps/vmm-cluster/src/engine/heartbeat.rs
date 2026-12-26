@@ -45,7 +45,10 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
             Err(_) => continue,
         };
 
-        match client.get_status().await {
+        let observed = client.get_status().await.and_then(|status| {
+            if status.node_id == node_id { Ok(status) } else { Err("Heartbeat node identity changed".to_string()) }
+        });
+        match observed {
             Ok(status) => {
                 // Heartbeat succeeded — update DB
                 if let Ok(db) = state.db.lock() {
@@ -60,13 +63,10 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
                         }
                     }
 
-                    // Sync datastore mount status
-                    for ds in &status.datastores {
-                        let _ = crate::services::datastore::DatastoreService::update_host_mount(
-                            &db, &ds.datastore_id, &node_id,
-                            ds.mounted, if ds.mounted { "mounted" } else { "error" },
-                            ds.total_bytes as i64, ds.free_bytes as i64,
-                        );
+                    if let Err(e) = crate::services::datastore::DatastoreService::observe(
+                        &db, &node_id, status.san.as_ref(),
+                    ) {
+                        tracing::warn!("CoreSAN volume update failed for {}: {}", node_id, e);
                     }
 
                     // Sync CoreSAN status into hosts table (auto-discovery)
@@ -96,7 +96,8 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
                                 let other_san_hosts: Vec<(String, String, String)> = {
                                     let mut stmt = db.prepare(
                                         "SELECT san_node_id, san_address, hostname FROM hosts
-                                         WHERE san_enabled = 1 AND san_address != '' AND id != ?1"
+                                         WHERE san_enabled = 1 AND san_address != '' AND id != ?1
+                                           AND cluster_id=(SELECT cluster_id FROM hosts WHERE id=?1)"
                                     ).unwrap();
                                     stmt.query_map(rusqlite::params![&node_id], |row| {
                                         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
@@ -150,20 +151,6 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
                                 }
                             }
 
-                            // Also update vsan-type datastores with volume capacity
-                            for vol in &san.volumes {
-                                let _ = db.execute(
-                                    "UPDATE datastores SET total_bytes = ?1, free_bytes = ?2,
-                                        status = CASE WHEN ?3 = 'online' THEN 'online'
-                                                      WHEN ?3 = 'degraded' THEN 'degraded'
-                                                      ELSE 'offline' END
-                                     WHERE store_type = 'vsan' AND name = ?4",
-                                    rusqlite::params![
-                                        vol.total_bytes as i64, vol.free_bytes as i64,
-                                        &vol.status, &vol.volume_name
-                                    ],
-                                );
-                            }
                         }
                         _ => {
                             // CoreSAN not running on this host
@@ -218,6 +205,9 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
                 if should_trigger_ha {
                     tracing::warn!("Host {} is OFFLINE (missed {} heartbeats)", node_id, MAX_MISSED_HEARTBEATS);
                     if let Ok(db) = state.db.lock() {
+                        if let Err(e) = crate::services::datastore::DatastoreService::observe(&db, &node_id, None) {
+                            tracing::warn!("CoreSAN offline update failed for {}: {}", node_id, e);
+                        }
                         let _ = HostService::mark_offline(&db, &node_id);
                         EventService::log(&db, "critical", "ha",
                             &format!("Host offline — {} missed heartbeats", MAX_MISSED_HEARTBEATS),
