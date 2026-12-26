@@ -8,6 +8,7 @@ import axios from 'axios'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import api from '../api/client'
+import type { Task } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
 import Button from './Button'
 import Card from './Card'
@@ -406,30 +407,45 @@ export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, h
     {haTarget !== undefined && <p className="text-vmm-warning">HA firmware destination · {haTarget ? <HostName id={haTarget} /> : 'Host unknown'}.
       The latest migration may have a different destination. Verify the firmware state for the HA request separately.</p>}
     <p>Cold migration stops a running VM and leaves an already stopped VM stopped. Live memory is never transferred. Verify every disk and attached ISO through CoreSAN.</p>
-    <Diagnosis key={JSON.stringify([vm, task, taskStatus, revision])} vm={vm} task={task} />
+    <Diagnosis key={JSON.stringify([vm, task, taskStatus, revision])} vm={vm} task={task} taskStatus={taskStatus} />
   </Card>
 }
 
-function Diagnosis({ vm, task }: { vm: string, task?: string }) {
+function Diagnosis({ vm, task, taskStatus }: { vm: string, task?: string, taskStatus?: string }) {
   const [result, setResult] = useState<{ data: Snapshot, time: string } | { message: string, empty: boolean } | null>(null)
   useEffect(() => {
     const controller = new AbortController()
     api.get<Snapshot>('/api/vms/' + encodeURIComponent(vm) + '/migration/status', { signal: controller.signal, timeout: 15000 })
-      .then(({ data }) => {
+      .then(async ({ data }) => {
         if (controller.signal.aborted) return
-        setResult({ data, time: new Date().toLocaleString() })
+        const time = new Date().toLocaleString()
+        // The task can change while the controller is reading both agents.
+        // This second read checks the binding only. It never supplies a start ID.
+        if (task && data?.vm_id === vm && data.task?.task_id === task && canonicalUuid(data.task.target_vm_start_id)) {
+          const changed = { message: 'Task status or VM changed. Wait for the task to update, then refresh the diagnosis.', empty: false }
+          if (!taskStatus || data.task.task_status !== taskStatus) return setResult(changed)
+          const { data: current } = await api.get<Task>('/api/tasks/' + encodeURIComponent(task), {
+            signal: controller.signal, timeout: 5000, headers: { 'Cache-Control': 'no-cache' },
+          })
+          if (controller.signal.aborted) return
+          if (current?.id !== task || current.task_type !== 'vm.migrate' || current.target_type !== 'vm' ||
+            current.target_id !== vm || current.status !== taskStatus) return setResult(changed)
+        }
+        setResult({ data, time })
       })
       .catch(error => {
         if (controller.signal.aborted) return
         const status = axios.isAxiosError(error) ? error.response?.status : null
-        const message = status === 404 ? 'No cold migration found for this VM.'
+        const message = status === 404 && task && axios.isAxiosError(error) && error.config?.url?.startsWith('/api/tasks/')
+          ? 'Task no longer available. Return to recent tasks.'
+          : status === 404 ? 'No cold migration found for this VM.'
           : status === 409 ? 'Migration records changed or are ambiguous. Refresh the diagnosis.'
           : status === 403 ? 'Operator access is required.'
           : 'Cannot load migration diagnosis. Check the controller connection and refresh.'
         setResult({ message, empty: status === 404 })
       })
     return () => controller.abort()
-  }, [vm])
+  }, [vm, task, taskStatus])
   if (!result) return <p role="status">Reading migration records and both hosts…</p>
   if ('message' in result) return <><p role="status">{result.message}</p>{(task || !result.empty) && <Warning />}</>
   return <>

@@ -55,11 +55,14 @@ function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, orig
   const [task, setTask] = useState<Task | null>(null)
   const { operator, admin } = useAccess()
   const haHolds = useVmStore(state => state.haHolds)
-  const { tasks, fetchTasks, backendMode } = useClusterStore()
+  // Keep each list response scoped to this route and its access decision.
+  const [tasks, setTasks] = useState<Task[]>([])
+  const backendMode = useClusterStore(state => state.backendMode)
   const load = useCallback(async () => {
     try {
       if (!id) {
-        await fetchTasks()
+        const { data } = await api.get<Task[]>('/api/tasks')
+        setTasks(inventory(data, 'task_type', 'status'))
         setDenied(false)
         return
       }
@@ -77,10 +80,17 @@ function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, orig
       setTask(null)
       setMismatch(false)
       const code = axios.isAxiosError(error) ? error.response?.status : null
-      setDenied(code === 403)
+      if (code === 403) {
+        setTasks([])
+        setDenied(true)
+      } else if (id && code === 404) setDenied(false)
       if (!id || code !== 404) throw error
     }
-  }, [id, origin, fetchTasks])
+  }, [id, origin])
+  useEffect(() => {
+    // A focused task link disappears on revocation. Leave outside focus alone.
+    if (denied && document.activeElement === document.body) heading.current?.focus()
+  }, [denied])
   const state = useInventoryRefresh(load, 5000)
   useEffect(() => {
     if (!restore || restored.current || state === 'loading') return
@@ -91,7 +101,7 @@ function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, orig
   const recent = vm ? tasks.filter(t => t.target_type === 'vm' && t.target_id === vm) : tasks
   const vmLink = vm && operator && !['.', '..'].includes(vm) && !vm.includes('/') &&
     <Link className="text-sm text-vmm-accent wrap-anywhere" to={'/vms/' + encodeURIComponent(vm) + '?tab=ha'}>VM HA · {vm}</Link>
-  const title = <h1 ref={heading} tabIndex={-1} className="text-2xl" aria-describedby={vm ? 'vm-task-scope' : undefined}>Tasks</h1>
+  const title = <h1 ref={heading} tabIndex={-1} className="text-2xl" aria-describedby={denied ? 'task-denied' : vm ? 'vm-task-scope' : undefined}>Tasks</h1>
   const returnLink = origin && <Link className="block text-sm text-vmm-accent wrap-anywhere"
     to={'/operations/tasks?vm=' + encodeURIComponent(origin)} state={{ vmTasks: { vm: origin, task: id } }}>
     Back to tasks for VM · {origin}
@@ -99,9 +109,7 @@ function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, orig
   if (denied) return <div className="space-y-3">
     {title}
     {returnLink}
-    {vm && <p id="vm-task-scope" className="text-sm wrap-anywhere">Tasks for VM {vm}</p>}
-    {vmLink}
-    <p role="alert">You do not have permission to view {id ? 'this task' : 'tasks'}.</p>
+    <p id="task-denied" role="alert">You do not have permission to view {id ? 'this task' : 'tasks'}.</p>
     <Link className="text-vmm-accent" to={id ? '/operations/tasks' : '/'}>{id ? 'Return to recent tasks' : 'Return to overview'}</Link>
   </div>
   const history = taskSelection(task?.details_json)

@@ -64,7 +64,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--vm-confirm', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -336,6 +336,37 @@ async function exercise(page, mode) {
     console.log(width, 'CoreSAN picker, temporary inventory failure, removed host and no allocation')
     return
   }
+  if (cluster && process.argv.includes('--task-revoked')) {
+    role = 'operator'
+    const main = page.locator('main')
+    const entry = { ...datasets.tasks[0], id: 'private-task', error: 'Prior task detail', status: 'failed' }
+    overrides.set('tasks', [[entry]])
+    await visit('/operations/tasks?vm=vm0')
+    const row = main.getByTitle(entry.id)
+    await row.waitFor()
+    await main.getByRole('link', { name: 'VM HA · vm0' }).waitFor()
+    await main.getByText('Prior task detail').waitFor()
+    await row.focus()
+    const rejected = page.waitForResponse(r => r.url().endsWith('/api/tasks') && r.status() === 403)
+    overrides.set('tasks', [{ error: 'Access revoked' }, 403])
+    await rejected
+    await main.getByRole('alert').filter({ hasText: /permission to view tasks/ }).waitFor()
+    await main.getByRole('heading', { name: 'Tasks' }).and(main.locator(':focus')).waitFor()
+    assert.equal(await main.locator('table, input, button, [title="private-task"]').count(), 0)
+    assert.equal(await main.getByText(/vm0|Prior task detail|private-task/).count(), 0)
+    assert.equal(await main.getByRole('link').count(), 1)
+    await page.keyboard.press('Tab')
+    const back = main.getByRole('link', { name: 'Return to overview' })
+    assert(await back.evaluate(el => el === document.activeElement))
+    assert.equal(await back.getAttribute('href'), '/')
+    await checkWidth(page)
+    await page.keyboard.press('Enter')
+    await page.waitForURL(origin + '/')
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'operator task poll 403 clears VM context, restores focus and permits overview only')
+    return
+  }
   if (cluster && process.argv.includes('--task-return')) {
     const main = page.locator('main')
     const vm = 'vm0'
@@ -404,8 +435,9 @@ async function exercise(page, mode) {
     await returnToList([{}, 403])
     await main.getByText(/permission to view tasks/).waitFor()
     await focused(heading)
+    assert.equal(await ha.count(), 0)
     await page.keyboard.press('Tab')
-    await focused(ha)
+    await focused(main.getByRole('link', { name: 'Return to overview' }))
     await checkWidth(page)
     overrides.set('tasks', rows)
     overrides.set('tasks/job-7', [entry])
@@ -1014,6 +1046,13 @@ async function exercise(page, mode) {
     assert(protectionRequests.every(([role, , method]) => role === 'admin' && method === 'GET'))
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
+    return
+  }
+  if (cluster && process.argv.includes('--receipt-race')) {
+    await receiptRaceChecks(page, visit, button, overrides)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'historical receipt rechecked against task VM and status after delayed diagnosis')
     return
   }
   if (cluster && process.argv.includes('--start-receipt')) {
@@ -1917,21 +1956,66 @@ function completedSnapshot(data) {
     recovery: { ha_blocked: false, cluster_start_blocked: false, target_start: null, next_checks: [] } }
 }
 
-async function startReceiptChecks(page, visit, button, overrides) {
-  const key = 'vms/vm0/migration/status'
-  const main = page.locator('main')
-  const history = main.getByRole('region', { name: 'Historical destination start' })
-  const refresh = button('Refresh diagnosis')
+function historicalSnapshot() {
   const id = 'a0b1c2d3-1111-4333-8111-0123456789ab'
   const later = 'a0b1c2d3-1111-4333-8111-0123456789ac'
   const completed = completedSnapshot(installedSnapshot())
-  const entries = completed.ack_journal.entries
   const checkpoint = { checkpoint_id: '32a0f410-b66b-40cb-82ac-5495aabc05cf', stop_seq: 8,
     target_prepared: true, source_closed: true, target_verified: true, uncertain: false, last_confirmed_phase: 'bind_target' }
   const task = { ...completed.task, target_vm_start_id: id }
   const snapshot = { ...completed, task, stop_checkpoint: checkpoint,
     recovery: { ...completed.recovery, target_vm_start_id: later },
     target: { ...completed.target, observation: { ...completed.target.observation, vm_start_id: later } } }
+  return { id, later, snapshot, task, checkpoint, completed }
+}
+
+async function receiptRaceChecks(page, visit, button, overrides) {
+  const { snapshot, id, later } = historicalSnapshot()
+  const key = 'vms/vm0/migration/status'
+  const job = 'tasks/transfer'
+  const task = { ...datasets.tasks[0], id: 'transfer', status: 'completed', progress_pct: 100,
+    details_json: JSON.stringify({ target_vm_start_id: later }) }
+  const main = page.locator('main')
+  const refresh = button('Refresh diagnosis')
+  const proof = main.getByText(id, { exact: true })
+  overrides.set(job, [task])
+  overrides.set(key, [snapshot])
+  await visit('/operations/tasks?id=transfer')
+  await proof.waitFor()
+  for (const change of [{ target_id: 'vm1' }, { status: 'running' }]) {
+    let release
+    overrides.set(key, new Promise(resolve => { release = resolve }))
+    const pending = page.waitForRequest(req => req.url().endsWith('/api/' + key))
+    await refresh.press('Enter')
+    await pending
+    await main.getByText(/Reading migration records/).waitFor()
+    assert.equal(await proof.count(), 0)
+    overrides.set(job, [{ ...task, ...change }])
+    release([snapshot])
+    await main.getByText(/Task status or VM changed/).waitFor()
+    assert.equal(await proof.count(), 0)
+    assert.equal(await main.getByText(later).count(), 0)
+    assert(await refresh.evaluate(el => el === document.activeElement))
+    overrides.set(job, [task])
+    overrides.set(key, [snapshot])
+    await page.keyboard.press('Enter')
+    await proof.waitFor()
+    assert(await refresh.evaluate(el => el === document.activeElement))
+    await checkWidth(page)
+  }
+  overrides.set(key, [{ ...snapshot, task: { ...snapshot.task, task_status: 'running' } }])
+  await refresh.press('Enter')
+  await main.getByText(/Task status or VM changed/).waitFor()
+  assert.equal(await proof.count(), 0)
+}
+
+async function startReceiptChecks(page, visit, button, overrides) {
+  const key = 'vms/vm0/migration/status'
+  const main = page.locator('main')
+  const history = main.getByRole('region', { name: 'Historical destination start' })
+  const refresh = button('Refresh diagnosis')
+  const { id, later, task, snapshot, checkpoint, completed } = historicalSnapshot()
+  const entries = completed.ack_journal.entries
   const accepted = { ...snapshot, status: 'needs_review', migration_blocked: true,
     task: { ...task, task_status: 'failed', progress_pct: 75 }, last_confirmed_step: 'start_accepted',
     ack_journal: { format: 'v1', entries: entries.slice(0, 17) },
@@ -3514,7 +3598,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = process.argv.includes('--cpu-timeout') ? [390] : focused || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]

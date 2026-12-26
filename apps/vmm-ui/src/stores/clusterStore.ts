@@ -5,7 +5,7 @@ import api from '../api/client'
 import { inventory } from '../api/inventory'
 import type {
   BackendMode, SystemInfoExtended, Host, Cluster, Datastore,
-  ClusterStats, Task, ClusterEvent, DrsRecommendation, Alarm,
+  ClusterStats, ClusterEvent, DrsRecommendation, Alarm,
 } from '../api/types'
 
 interface DrsDecision {
@@ -28,7 +28,6 @@ interface ClusterState {
   clusters: Cluster[]
   datastores: Datastore[]
   clusterStats: ClusterStats | null
-  tasks: Task[]
   events: ClusterEvent[]
   drsRecommendations: DrsRecommendation[]
   drsRefreshFailedFor: string | null
@@ -43,7 +42,6 @@ interface ClusterState {
   fetchClusters: () => Promise<void>
   fetchDatastores: () => Promise<void>
   fetchClusterStats: () => Promise<void>
-  fetchTasks: () => Promise<void>
   fetchEvents: () => Promise<void>
   fetchDrsRecommendations: (refresh?: boolean) => Promise<void>
   fetchAlarms: () => Promise<void>
@@ -73,7 +71,6 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   clusters: [],
   datastores: [],
   clusterStats: null,
-  tasks: [],
   events: [],
   drsRecommendations: [],
   drsDecisions: new Map(),
@@ -121,11 +118,6 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   fetchClusterStats: async () => {
     const { data } = await api.get<ClusterStats>('/api/system/stats')
     set({ clusterStats: data })
-  },
-
-  fetchTasks: async () => {
-    const { data } = await api.get<Task[]>('/api/tasks')
-    set({ tasks: inventory(data, 'task_type', 'status') })
   },
 
   fetchEvents: async () => {
