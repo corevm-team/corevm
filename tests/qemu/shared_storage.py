@@ -1,8 +1,54 @@
 """Boot extraction and independent cold-migration journal checks."""
 import json
+from pathlib import Path
 import re
+import struct
 import subprocess
+import tempfile
 import time
+
+
+def check_first_boot_marker(root, disk):
+    """Read only the powered-off disposable install. No host mount or device."""
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        header = Path(tmp) / 'gpt'
+        image = Path(tmp) / 'root.ext4'
+        subprocess.run(['qemu-img', 'dd', '-f', 'qcow2', '-O', 'raw', 'bs=512', 'count=34',
+                        f'if={disk}', f'of={header}'], check=True, timeout=15)
+        table = header.read_bytes()
+        # The installer uses a standard GPT with root on vda4 after variable swap.
+        if (len(table) != 34*512 or table[512:520] != b'EFI PART'
+                or struct.unpack_from('<QII', table, 512+72) != (2, 128, 128)):
+            raise RuntimeError('Unexpected installer GPT')
+        entry = table[1024+3*128:1024+4*128]
+        first, last = struct.unpack_from('<QQ', entry, 32)
+        length = (last-first+1)*512
+        if (entry[56:].decode('utf-16-le').rstrip('\0') != 'root' or first < 34
+                or not 0 < length <= 8*1024**3 or last >= 16*1024**3//512):
+            raise RuntimeError('Unexpected installed root partition')
+        source = dict(driver='raw', offset=first*512, size=length,
+                      file=dict(driver='qcow2', file=dict(driver='file', filename=str(disk.resolve()))))
+        subprocess.run(['qemu-img', 'convert', '-m', '1', '-O', 'raw', 'json:'+json.dumps(source), image],
+                       check=True, timeout=180)
+        listing = subprocess.check_output(['debugfs', '-R', 'ls -p /var/lib/vmm-san', image],
+                                          text=True, timeout=15)
+        validate_marker_listing(listing)
+
+
+def validate_marker_listing(listing):
+    # debugfs ls -p emits /inode/mode/uid/gid/name/size/ including hidden entries.
+    entries = []
+    for line in listing.splitlines():
+        if not line:
+            continue
+        row = re.fullmatch(r'/[1-9][0-9]*/([0-7]{6})/[0-9]+/[0-9]+/([^/]+)/([0-9]*)/', line)
+        if not row:
+            raise RuntimeError('Invalid CoreSAN directory listing')
+        if row[2] not in ('.', '..'):
+            entries.append(row.groups())
+    if (len(entries) != 1 or not entries[0][0].startswith('100')
+            or entries[0][1:] != ('.corevm-first-boot', '0')):
+        raise RuntimeError('Expected only one empty regular CoreSAN installer marker')
 
 
 def serial_boot(root, disk):

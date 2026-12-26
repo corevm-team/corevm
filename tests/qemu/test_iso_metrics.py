@@ -52,6 +52,7 @@ class IsoMetrics(unittest.TestCase):
         vm.proc.wait.return_value = 0
         vm.proc.poll.return_value = None
         self.vms.append(vm)
+        vm.preview.key = f"{len(self.vms):032x}"
         if self.cleanup_error and name == 'Appliance · controller':
             stack.callback(Mock(side_effect=OSError('secret-cleanup-error')))
         console = Mock()
@@ -78,6 +79,8 @@ class IsoMetrics(unittest.TestCase):
         self.assertEqual(result['status'], 'passed')
         self.assertIsNone(result['failure'])
         self.assertEqual(result['boot'], 'disk')
+        with self.assertRaises(ValueError):
+            iso_metrics.verify(records, require_scenario='iso_serial')
         rows = {(r['phase'], r['node']): r for r in records[1:-1]}
         for node in lab.NAMES:
             for name in ['install', 'launch', 'api_ready']:
@@ -112,6 +115,8 @@ class IsoMetrics(unittest.TestCase):
         self.assertNotIn('secret-', str(caught.exception))
         rows = self.records()
         self.assertEqual(rows[-2]['status'], 'failed')
+        self.vms[5].preview.finish.assert_called_once_with(False, 'Registrierung fehlgeschlagen')
+        self.assertNotIn('secret-', str(self.vms[5].preview.mock_calls))
         self.assertEqual(rows[-1]['failure'], dict(phase='register', node='node2',
                                                     error='check_failed', http={'502': 1}))
         self.assertEqual(rows[-1]['status'], 'failed')
@@ -169,3 +174,398 @@ class IsoMetrics(unittest.TestCase):
         result = self.records()[-1]
         self.assertEqual(result['status'], 'failed')
         self.assertEqual(result['failure'], dict(phase='cleanup', node=None, error='io'))
+
+    @staticmethod
+    def host_log(second):
+        return [dict(id=f'secret-host-{i+1}', cluster_id='cluster', hostname=f'node{i+1}',
+                     address=f'http://10.77.0.{11+i}:8443', status='online', connection_state='connected',
+                     san_enabled=True, san_node_id=f'11223344-1122-4334-8112-12345678901{i}',
+                     last_heartbeat=f'2026-12-26 20:00:{second:02d}') for i in range(2)]
+
+    def serial_run(self, duplicate=False, reboot=False, boot_error=None, change=None, reboot_error=None, same_boot=False):
+        self.args.append('--diagnose-network')
+        boot_ids = iter(['11223344-1122-4334-8112-123456789011', '11223344-1122-4334-8112-123456789012'])
+        self.enterContext(patch.object(lab.time, 'sleep'))
+        if reboot:
+            self.args.append('--reboot-host')
+            self.replies[-2:-2] = [(200, self.host_log(t)) for t in (12, 13, 14)]
+            if '--check-san-inventory' in self.args:
+                self.replies.insert(-2, (200, []))
+        logs = []
+        for tick in range(45 if change else 2):
+            rows = self.host_log(10 + tick)
+            if change:
+                change(rows)
+            logs.append((200, rows[::-1]))
+        self.replies[9:10] = logs
+
+        seen_first_boot = False
+
+        def serial(console, command, **kwargs):
+            nonlocal seen_first_boot
+            if command.startswith("grep '^BUILD_TIMESTAMP="):
+                return 'BUILD_TIMESTAMP="' + getattr(self, 'installed', '20261226T204942Z') + '"'
+            if '127.0.0.1:7443/api/status' in command:
+                index = console.index
+                self.assertIn(index, (0, 1))
+                return json.dumps(dict(running=True, hostname=lab.NAMES[index],
+                                       node_id=f'11223344-1122-4334-8112-12345678901{index}',
+                                       volumes=[])) + '\nSTATUS=200'
+            if command.endswith('/boot_id'):
+                return '11223344-1122-4334-8112-123456789011' if same_boot else next(boot_ids)
+            if command.startswith('python3 -IB'):
+                index = console.index
+                role = 'Cluster' if index == 2 else 'Server'
+                self.assertTrue(kwargs['probe'])
+                self.assertTrue(command.endswith(f'{role} {lab.NAMES[index]}'))
+                if index == 0 and reboot_error and seen_first_boot:
+                    return reboot_error
+                if index == 0:
+                    seen_first_boot = True
+                if index == 0 and boot_error:
+                    return boot_error
+                return 'SAN-BOOT 11223344-1122-4334-8112-12345678901' + str(0 if duplicate else index)
+            return ''
+
+        def network(*args, **kwargs):
+            for name in lab.NAMES:
+                for other in lab.NAMES:
+                    if name != other:
+                        with iso_metrics.phase('guest_http', name, peer=other):
+                            pass
+                if name != 'controller':
+                    with iso_metrics.phase('guest_login', 'controller', peer=name):
+                        pass
+
+        with patch.object(lab.shared_storage, 'serial_boot', return_value=[]), \
+                patch.dict(lab.qemu, expect=Mock()), patch.object(lab, 'shell', side_effect=serial), \
+                patch.object(lab.network_check, 'diagnose', network):
+            lab.cli()
+
+    def test_installed_coresan_boot_required_for_all_enabled_roles(self):
+        self.serial_run()
+        rows = self.records()
+        self.assertEqual(iso_metrics.verify(rows, require_scenario='iso_serial')['boot'], 'serial_kernel')
+        self.assertNotIn('11223344-', self.report.read_text())
+        checks = [r for r in rows if r.get('phase') == 'coresan_boot']
+        self.assertEqual([r['role'] for r in checks], ['Server', 'Server', 'Cluster'])
+        for change in (dict(node_sha256=checks[0]['node_sha256']), dict(role='Server'), dict(volumes=1),
+                       dict(persistence='missing'), dict(unit='inactive'), dict(management_uds='missing'),
+                       dict(disk_uds='listening')):
+            with patch.dict(checks[2], change), self.assertRaises(ValueError):
+                iso_metrics.verify(rows)
+        with self.assertRaises(ValueError):
+            iso_metrics.verify([r for r in rows if r is not checks[2]])
+
+    def test_duplicate_boot_identity_stops_before_registration(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(duplicate=True)
+        rows = self.records()
+        self.assertEqual(rows[-1]['failure']['phase'], 'coresan_boot')
+        self.assertEqual(rows[-1]['failure']['node'], 'node2')
+        self.assertEqual(rows[-1]['failure']['error'], 'san_node_id_duplicate')
+        self.assertNotIn('register', [r.get('phase') for r in rows])
+
+    def test_registered_host_reboot_retains_identity_and_registration(self):
+        with patch.object(lab.time, 'sleep'):
+            self.serial_run(reboot=True)
+        rows = self.records()
+        iso_metrics.verify(rows, require_scenario='iso_reboot')
+        self.assertEqual(len(self.vms), 6)
+        self.assertEqual(sum(r.get('phase') == 'register' for r in rows), 2)
+        after = next(r for r in rows if r.get('phase') == 'coresan_reboot')
+        with patch.dict(after, node_sha256='0'*64), self.assertRaises(ValueError):
+            iso_metrics.verify(rows)
+        with self.assertRaises(ValueError):
+            iso_metrics.verify([r for r in rows if r.get('phase') != 'registered_after'])
+
+    def assert_diagnostic(self, code, node, stage='heartbeats'):
+        rows = self.records()
+        result = rows[-1]
+        self.assertEqual(result['status'], 'failed')
+        error = result['failure']
+        self.assertEqual((error['error'], error['node'], error['phase']), (code, node, stage))
+        self.assertEqual(iso_metrics.registration_diagnostic(rows), f'CoreSAN {stage} / {node} / {code}')
+        self.assertEqual(rows[-2]['phase'], 'cleanup')
+        failed = next(row for row in rows if row.get('phase') == stage and row['status'] == 'failed')
+        self.assertEqual((failed['error'], failed['node']), (code, node))
+        self.assertNotIn('11223344-', self.report.read_text())
+        self.assertFalse(any(row.get('phase') in ('local_provision', 'host_reboot') for row in rows))
+        with self.assertRaises(ValueError):
+            iso_metrics.verify(rows)
+
+    def test_missing_service_precedes_server_timeout(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(reboot=True, boot_error='SAN-FAIL unit')
+        self.assert_diagnostic('san_service_missing', 'node1', 'coresan_boot')
+        self.assertFalse(any(r.get('phase') == 'services' for r in self.records()))
+
+    def test_failed_probe_does_not_confirm_controller(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(boot_error='SAN-FAIL node_id')
+        self.assert_diagnostic('san_node_id_invalid', 'node1', 'coresan_boot')
+        rows = self.records()
+        self.assertEqual(iso_metrics.boot_failure_summary(rows), dict(
+            node1='failed', node2='untested', controller='untested', registration='skipped', cleanup='passed'))
+        for row in rows:
+            row.pop('probe_protocol')
+        self.assertEqual(iso_metrics.boot_failure_summary(rows)['cause'], 'legacy_probe_or_uuid')
+        rows.pop(-2)
+        self.assertEqual(iso_metrics.boot_failure_summary(rows)['cleanup'], 'untested')
+        rows[0]['run'] = 'foreign'
+        self.assertIsNone(iso_metrics.boot_failure_summary(rows))
+
+    def test_short_uuid_is_probe_failure(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(boot_error='SAN-BOOT 11223344-1122-4334-8112-12345678901')
+        self.assert_diagnostic('san_boot_probe_failed', 'node1', 'coresan_boot')
+
+    def test_missing_guest_identity(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(boot_error='SAN-FAIL missing_id')
+        self.assert_diagnostic('san_node_id_missing', 'node1', 'coresan_boot')
+
+    def test_untrusted_probe_diagnostic_is_not_logged(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(boot_error='SAN-FAIL unit secret-credential')
+        self.assert_diagnostic('san_boot_probe_failed', 'node1', 'coresan_boot')
+
+    def test_controller_not_reporting_running_service(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(change=lambda hosts: hosts[1].update(san_enabled=False, san_node_id=''))
+        self.assert_diagnostic('san_not_reported', 'node2')
+
+    def test_controller_missing_id(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(change=lambda hosts: hosts[1].pop('san_node_id'))
+        self.assert_diagnostic('san_node_id_missing', 'node2')
+
+    def test_controller_duplicated_id(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(change=lambda hosts: hosts[1].update(san_node_id=hosts[0]['san_node_id']))
+        self.assert_diagnostic('san_node_id_duplicate', 'node2')
+
+    def test_controller_replaced_id(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(change=lambda hosts: hosts[0].update(san_node_id='secret-wrong-id'))
+        self.assert_diagnostic('san_node_id_changed', 'node1')
+
+    def test_stale_heartbeat_before_reboot(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(reboot=True, change=lambda hosts: hosts[1].update(last_heartbeat='2026-12-26 20:00:10'))
+        self.assert_diagnostic('san_heartbeat_stale', 'node2')
+
+    def test_missing_heartbeat(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(change=lambda hosts: hosts[0].update(last_heartbeat=None))
+        self.assert_diagnostic('san_heartbeat_missing', 'node1')
+
+    def test_registration_evidence_cannot_be_substituted(self):
+        self.serial_run(reboot=True)
+        rows = self.records()
+        for name in ('heartbeats', 'registered_before', 'registered_after'):
+            row = next(r for r in rows if r.get('phase') == name)
+            for change in (dict(registered_sha256=row['registered_sha256'][::-1]), dict(http={'200': 0})):
+                with patch.dict(row, change), self.assertRaises(ValueError):
+                    iso_metrics.verify(rows)
+
+    def test_bad_log_cannot_inject_diagnostic(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(boot_error='SAN-FAIL missing_id')
+        rows = self.records()
+        for change in (dict(error='secret-error'), dict(node='secret-host'),
+                       dict(phase='secret-phase'), dict(error='san_heartbeat_stale')):
+            with patch.dict(rows[-1]['failure'], change):
+                self.assertIsNone(iso_metrics.registration_diagnostic(rows))
+
+    def test_after_reboot_stale_second_host_is_identified(self):
+        rows = self.host_log(11)
+        responses = [rows, self.host_log(12)]
+        responses[1][1]['last_heartbeat'] = rows[1]['last_heartbeat']
+        api = Mock(side_effect=responses[:1] + responses[1:]*44)
+        with patch.object(lab.time, 'sleep'), self.assertRaises(iso_metrics.RegistrationError) as failure:
+            lab.registered_heartbeat(api, 'cluster', [h['id'] for h in rows], [h['san_node_id'] for h in rows])
+        self.assertEqual(failure.exception.args, ('san_heartbeat_stale', 'node2'))
+
+    def test_delayed_first_registration_can_recover(self):
+        def change(rows):
+            if rows[0]['last_heartbeat'].endswith(':10'):
+                rows[0].update(san_enabled=False, san_node_id='')
+        logs = [self.host_log(t) for t in (10, 11, 12)]
+        change(logs[0])
+        api = Mock(side_effect=logs)
+        with patch.object(lab.time, 'sleep'):
+            lab.registered_heartbeat(api, 'cluster', [h['id'] for h in logs[1]],
+                                     [h['san_node_id'] for h in logs[1]])
+        self.assertEqual(api.call_count, 3)
+
+    def test_existing_image_without_marker_contract(self):
+        with patch.object(lab.shared_storage, 'check_first_boot_marker') as inspect:
+            self.serial_run(reboot=True)
+        inspect.assert_not_called()
+        rows = self.records()
+        iso_metrics.verify(rows, require_scenario='iso_reboot')
+        self.assertNotIn('require_first_boot_marker', rows[-1])
+        for flag in ('require_first_boot_marker', 'require_iso_sha256', 'check_san_inventory'):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                iso_metrics.verify(rows, **{flag: True})
+
+    def test_marker_lifecycle_and_tampered_logs(self):
+        self.args.append('--require-first-boot-marker')
+        with patch.object(lab.shared_storage, 'check_first_boot_marker') as inspect:
+            self.serial_run(reboot=True)
+        self.assertEqual(inspect.call_count, 3)
+        rows = self.records()
+        iso_metrics.verify(rows, require_first_boot_marker=True, require_scenario='iso_reboot')
+        checks = [r for r in rows if 'first_boot_marker' in r]
+        self.assertEqual([r['first_boot_marker'] for r in checks], ['sole_empty_file']*3 + ['absent']*4)
+        for row in checks:
+            with self.subTest(stage=row['phase'], host=row['node']):
+                with self.assertRaises(ValueError):
+                    iso_metrics.verify([r for r in rows if r is not row])
+                with patch.dict(row, first_boot_marker='present'), self.assertRaises(ValueError):
+                    iso_metrics.verify(rows)
+                with patch.dict(row, require_first_boot_marker=False), self.assertRaises(ValueError):
+                    iso_metrics.verify(rows)
+        bad = rows.copy()
+        idx = bad.index(checks[0])
+        bad[idx], bad[idx-1] = bad[idx-1], bad[idx]
+        with self.assertRaises(ValueError):
+            iso_metrics.verify(bad)
+
+    def test_marker_missing_on_install_stops_before_launch(self):
+        self.args.append('--require-first-boot-marker')
+        with patch.object(lab.shared_storage, 'check_first_boot_marker', side_effect=RuntimeError), self.assertRaises(SystemExit):
+            self.serial_run(reboot=True)
+        rows = self.records()
+        self.assertEqual(rows[-1]['failure']['phase'], 'installer_marker')
+        self.assertNotIn('launch', [row.get('phase') for row in rows])
+
+    def test_marker_survives_first_boot(self):
+        self.args.append('--require-first-boot-marker')
+        with patch.object(lab.shared_storage, 'check_first_boot_marker'), self.assertRaises(SystemExit):
+            self.serial_run(reboot=True, boot_error='SAN-FAIL marker')
+        self.assert_diagnostic('san_marker_remaining', 'node1', 'coresan_boot')
+
+    def test_marker_reappears_after_reboot(self):
+        self.args.append('--require-first-boot-marker')
+        with patch.object(lab.shared_storage, 'check_first_boot_marker'), self.assertRaises(SystemExit):
+            self.serial_run(reboot=True, reboot_error='SAN-FAIL marker')
+        rows = self.records()
+        self.assertEqual(rows[-1]['failure']['phase'], 'coresan_reboot')
+        self.assertEqual(rows[-1]['failure']['error'], 'san_marker_remaining')
+        with self.assertRaises(ValueError):
+            iso_metrics.verify(rows, require_first_boot_marker=True)
+
+    def test_marker_option_requires_reboot(self):
+        self.args.extend(['--diagnose-network', '--require-first-boot-marker'])
+        with self.assertRaises(SystemExit):
+            lab.cli()
+        self.node.assert_not_called()
+
+    def publication(self, stamp='20261226T204942Z', name=None, digest=None):
+        checksum = digest or hashlib.sha256(self.iso.read_bytes()).hexdigest()
+        text = f'{checksum}  {name or self.iso.name}\n'
+        if stamp is not None:
+            text += f'# BUILD_TIMESTAMP={stamp}\n'
+        self.iso.with_suffix('.iso.sha256').write_text(text)
+        self.args.append('--require-iso-sha256')
+
+    def test_future_image_combined_acceptance(self):
+        self.publication()
+        self.args.extend(['--require-first-boot-marker', '--check-san-inventory'])
+        with patch.object(lab.shared_storage, 'check_first_boot_marker'):
+            self.serial_run(reboot=True)
+        rows = self.records()
+        result = iso_metrics.verify(rows, require_scenario='iso_reboot', require_first_boot_marker=True,
+                                    require_iso_sha256=True, check_san_inventory=True)
+        self.assertEqual(result['iso_sha256'], result['checksum_iso_sha256'])
+        self.assertEqual(result['build_timestamp'], '20261226T204942Z')
+        checks = [r for r in rows if r.get('phase') == 'san_inventory']
+        self.assertEqual([r['node'] for r in checks], ['controller', 'node1', 'node2'])
+        self.assertTrue(all(r['inventory'] == 'empty' and r['disk_io'] == 'untested' for r in checks))
+        for change in (dict(volume_count=1), dict(disk_io='verified'), dict(inventory='listed')):
+            with patch.dict(checks[1], change), self.assertRaises(ValueError):
+                iso_metrics.verify(rows)
+        for omit in ('san_inventory', 'reboot_build', 'installed_build'):
+            with self.assertRaises(ValueError):
+                iso_metrics.verify([r for r in rows if r.get('phase') != omit])
+        with patch.dict(result, checksum_iso_sha256='0'*64), self.assertRaises(ValueError):
+            iso_metrics.verify(rows)
+
+    def publication_rejected(self):
+        with self.assertRaises(SystemExit):
+            lab.cli()
+        self.node.assert_not_called()
+        self.assertEqual(self.records()[-1]['failure']['phase'], 'iso_check')
+
+    def test_builder_checksum_required_before_launch(self):
+        self.args.append('--require-iso-sha256')
+        self.publication_rejected()
+
+    def test_other_image_rejected_before_launch(self):
+        self.publication(digest='b'*64)
+        self.publication_rejected()
+
+    def test_wrong_iso_name_before_launch(self):
+        self.publication(name='another.iso')
+        self.publication_rejected()
+
+    def test_missing_timestamp_before_launch(self):
+        self.publication(stamp=None)
+        self.publication_rejected()
+
+    def test_impossible_timestamp_before_launch(self):
+        self.publication(stamp='20260230T204942Z')
+        self.publication_rejected()
+
+    def test_installed_timestamp_mismatch(self):
+        self.publication()
+        self.installed = '20261226T204943Z'
+        with self.assertRaises(SystemExit):
+            self.serial_run(reboot=True)
+        self.assertEqual(self.records()[-1]['failure']['phase'], 'installed_build')
+
+    def test_cluster_scoped_inventory_must_match_each_server(self):
+        key = '11223344-1122-4334-8112-123456789012'
+        controller = dict(id=key, name='test', status='online')
+        local = dict(volume_id=key, volume_name='test', status='online')
+        api = Mock(return_value=[controller])
+        def server(index, row):
+            return json.dumps(dict(node_id=str(index), hostname=lab.NAMES[index], running=True,
+                                   volumes=[row])) + 'STATUS=200'
+        with patch.object(lab, 'shell', side_effect=[server(0, local), server(1, local)]):
+            lab.compare_inventory(api, 'test/cluster', [0, 1], ['0', '1'])
+        api.assert_called_once_with('san/volumes?cluster_id=test%2Fcluster')
+        for change in (dict(status='offline'), dict(volume_name='other'),
+                       dict(volume_id='11223344-1122-4334-8112-123456789013')):
+            replies = [server(0, local), server(1, dict(local, **change))]
+            with patch.object(lab, 'shell', side_effect=replies), self.assertRaises(RuntimeError):
+                lab.compare_inventory(api, 'cluster', [0, 1], ['0', '1'])
+        with self.assertRaises(ValueError):
+            lab.volume_index([controller, controller], local=False)
+
+    def test_monitor_binds_installation_to_installed_roles(self):
+        self.serial_run(reboot=True)
+        rows = self.records()
+        iso_metrics.verify(rows)
+        for i, node in enumerate(lab.NAMES):
+            events = {r.get('phase'): r for r in rows if r.get('node') == node}
+            launch = events['launch']
+            self.assertEqual(launch['installer_preview_id'], self.vms[i].preview.key)
+            self.assertEqual(launch['role'], 'Server' if i < 2 else 'Cluster')
+            self.assertEqual(events['serial_login']['preview_id'], launch['preview_id'])
+            for change in (dict(installer_preview_id='0'*32), dict(disk_serial='wrong'),
+                           dict(preview_id=self.vms[i].preview.key), dict(role='unknown')):
+                with patch.dict(launch, change), self.assertRaises(ValueError):
+                    iso_metrics.verify(rows)
+
+    def test_missing_reboot_identifies_only_installed_node1(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(reboot=True, same_boot=True)
+        rows = self.records()
+        failure = next(row for row in rows if row.get('phase') == 'host_reboot')
+        self.assertEqual(failure['preview_id'], self.vms[4].preview.key)
+        self.vms[4].preview.finish.assert_called_once_with(False, 'Neustart nicht bestätigt')
+        self.vms[3].preview.finish.assert_not_called()
+        self.vms[5].preview.finish.assert_not_called()

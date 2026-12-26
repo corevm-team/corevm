@@ -73,6 +73,17 @@ A RAM-only restore or a successful QEMU transfer does not meet these criteria. N
 | Migration | Use a replicated CoreSAN volume. Record source and target identity, guest boot ID, an in-memory marker, disk consistency, downtime and the state of both writers. Repeat with Debian and licensed Windows 11 media on native CoreVM. |
 | Fault injection | Exercise lost acknowledgements, stale heartbeats, process restart, storage errors, a network partition and recovery. Confirm only one running writer. |
 
+### Isolated appliance registration and restart
+
+Use one exclusive lab window. The [QEMU runner](../tests/qemu/lab.py) installs two servers and one controller sequentially on temporary disks. It then boots the three installed kernels together on a private LAN. Choose a new metrics path for each run. These commands exercise serial boot with no host network.
+
+```sh
+python3 -B tests/qemu/lab.py --accel kvm --iso "$ISO" --no-slirp --reboot-host --metrics "$METRICS"
+python3 -B tests/qemu/iso_metrics.py --require-accel kvm --require-scenario iso_reboot "$METRICS"
+```
+
+Check the metrics even on failure. Separate the installer exit, serial login, local CoreSAN identity, controller registration, fresh heartbeats and final cleanup. A failed serial frame leaves the identity unknown. A successful restart requires a new boot ID and the same persistent CoreSAN identity. Add `--check-san-inventory` to both commands for an explicit comparison. Empty inventories can agree without proving disk I/O. Run the independent CoreSAN readback separately. The serial path loads the kernel directly and leaves the installed bootloader, BIOS and UEFI checks open.
+
 Keep a record of the exact source revision and local changes in the tested ISO. A passing result from an earlier build cannot qualify a later one.
 
 ## Consumer GPUs and CoreVM vGPU

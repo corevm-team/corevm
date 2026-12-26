@@ -37,12 +37,32 @@ static void request(uint32_t cmd, uint64_t offset, void *data, uint32_t size,
     if (length) transfer(reply, length, 0);
 }
 
+static void roundtrip(const char *payload, uint32_t length) {
+    if (payload) {
+        request(2, 4093, (void *)payload, length, NULL, 0);
+        request(3, 0, NULL, 0, NULL, 0);
+    }
+    uint64_t number;
+    request(5, 0, NULL, 0, &number, 8);
+    if (le64toh(number) != 4093 + length) exit(5);
+    unsigned char bytes[144], exact[143];
+    request(1, 4093, NULL, length, exact, length);
+    request(1, 4092, NULL, length + 1, bytes, length + 1);
+    if (bytes[0] || memcmp(bytes+1, exact, length)) exit(6);
+    if (payload && memcmp(exact, payload, length)) exit(7);
+    printf("IO %" PRIu64 " %ld ", file_id, (long)getpid());
+    for (uint32_t i = 0; i < length; ++i) printf("%02x", exact[i]);
+    puts("");
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 3 || (strcmp(argv[1], "source") && strcmp(argv[1], "target"))) return 1;
+    if (argc != 3 || (strcmp(argv[1], "source") && strcmp(argv[1], "target")
+                     && strcmp(argv[1], "target-series"))) return 1;
     int source = !strcmp(argv[1], "source");
-    char payload[48] = "across-boundary";
+    char payload[144] = "across-boundary";
     if (source && (scanf("%32[0-9a-f]", payload+15) != 1 || strlen(payload) != 47)) return 2;
-    alarm(180);
+    alarm(240);
     struct sockaddr_un addr = {.sun_family=AF_UNIX};
     if (strlen(argv[2]) >= sizeof(addr.sun_path)) return 3;
     strcpy(addr.sun_path, argv[2]);
@@ -52,22 +72,19 @@ int main(int argc, char **argv) {
     uint64_t number;
     request(0, 0, path, sizeof(path)-1, &number, 8);
     file_id = le64toh(number);
+    roundtrip(source ? payload : NULL, !strcmp(argv[1], "target-series") ? 143 : 47);
     if (source) {
-        request(2, 4093, payload, 47, NULL, 0);
-        request(3, 0, NULL, 0, NULL, 0);
-    }
-    request(5, 0, NULL, 0, &number, 8);
-    if (le64toh(number) != 4140) return 5;
-    unsigned char bytes[48], exact[47];
-    request(1, 4093, NULL, 47, exact, 47);
-    request(1, 4092, NULL, 48, bytes, 48);
-    if (bytes[0] || memcmp(bytes+1, exact, 47)) return 6;
-    if (source && memcmp(exact, payload, 47)) return 7;
-    printf("IO %" PRIu64 " %ld ", file_id, (long)getpid());
-    for (size_t i = 0; i < sizeof(exact); ++i) printf("%02x", exact[i]);
-    puts("");
-    fflush(stdout);
-    if (source) {
+        // Only a verified checkpoint unlocks the next write. Keep one OPEN.
+        const char *names[] = {"generation2", "generation3"};
+        const uint32_t lengths[] = {79, 143};
+        for (int i = 0; i < 2; ++i) {
+            while (access(names[i], F_OK) && access("release", F_OK)) usleep(50000);
+            if (!access("release", F_OK)) break;
+            FILE *input = fopen(names[i], "rb");
+            if (!input || fread(payload, 1, sizeof(payload), input) != lengths[i]
+                || ferror(input) || fclose(input)) return 8;
+            roundtrip(payload, lengths[i]);
+        }
         while (access("release", F_OK)) usleep(50000);
     }
     request(4, 0, NULL, 0, NULL, 0);

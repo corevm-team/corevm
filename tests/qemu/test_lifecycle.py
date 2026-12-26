@@ -60,7 +60,10 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(len(procs), starts)
                 self.assertEqual(len(views), starts)
                 self.assertEqual([c.args[0] for c in descriptors.close.call_args_list], [11, 10] * starts)
-                for proc, path, view in zip(procs, paths, views):
+                completed = min(starts - 1, len(lab.NAMES))
+                names = [f'Installation · {name}' for name in lab.NAMES]
+                names.extend(f'Appliance · {name}' for name in ('controller', 'node1', 'node2'))
+                for index, (proc, path, view) in enumerate(zip(procs, paths, views)):
                     proc.terminate.assert_called_once()
                     proc.wait.assert_any_call(timeout=10)
                     proc.stdin.close.assert_called_once()
@@ -69,7 +72,12 @@ class Lifecycle(unittest.TestCase):
                     self.assertFalse(view.worker.is_alive())
                     self.assertFalse(view.sock.parent.exists())
                     info = json.loads((root / 'monitor' / (view.key + '.json')).read_text())
-                    self.assertEqual(info['status'], 'ended' if starts > 3 and view in views[:3] else 'failed')
+                    self.assertEqual(info['name'], names[index])
+                    if index < completed:
+                        self.assertEqual(info['status'], 'passed', info['name'])
+                        self.assertIn('Installer beendet, Bootprüfung folgt', info['step'])
+                    else:
+                        self.assertEqual(info['status'], 'failed', info['name'])
                 for sig, old in original.items():
                     self.assertEqual(signal.getsignal(sig), old)
                 with lock():
@@ -108,4 +116,7 @@ class Lifecycle(unittest.TestCase):
     def test_failed_installer_prevents_peer_launch(self):
         def failed(proc):
             proc.wait.return_value = 1
-        self.assertIn('installer exited unsuccessfully', str(self.exercise(failed, RuntimeError)))
+        for starts in (1, 2, 3):
+            with self.subTest(starts=starts):
+                self.assertIn('installer exited unsuccessfully',
+                              str(self.exercise(failed, RuntimeError, starts=starts)))

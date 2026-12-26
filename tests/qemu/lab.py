@@ -1,5 +1,11 @@
 """Private CoreVM lab. Run from the repository root."""
 import argparse
+import base64
+import hashlib
+import uuid
+from urllib.parse import quote
+from datetime import datetime
+import zlib
 import http.client
 import json
 import os
@@ -20,7 +26,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import iso_metrics
-from iso_metrics import phase, http_status
+from iso_metrics import phase, http_status, RegistrationError
 import shared_storage
 import network_check
 import probe_link
@@ -88,13 +94,37 @@ def pipe_network(root, stack):
     return args
 
 
-def shell(console, script, timeout=120):
-    console.sendall(f'( {script} ); echo LAB-END-$?\r'.encode())
-    result = qemu['expect'](console, rb'(?s)(.*?)LAB-END-(\d+)', timeout)
-    output = result[1].decode(errors='replace').strip()
-    if int(result[2]):
-        raise RuntimeError(output[-1200:])
-    return output
+class SerialFrameError(RuntimeError):
+    pass
+
+
+def shell(console, script, timeout=120, *, probe=False):
+    # The echoed command cannot contain the expanded markers. Wait for the
+    # entire exit status, even when recv splits a multi-digit return code.
+    tag = secrets.token_hex(12)
+    line = (f"printf '\\nLAB-%s-BEGIN\\n' {tag}; ( {script} ); "
+            f"printf '\\nLAB-%s-END-%s\\n' {tag} \"$?\"\r").encode()
+    if probe and len(line) > 4096:
+        raise SerialFrameError('Serial command too long')
+    marker = b'LAB-' + tag.encode()
+    pattern = (rb'(?s)\n' + marker + rb'-BEGIN\r*\n(.*?)\r*\n'
+               + marker + rb'-END-([0-9]{1,3})\r*\n')
+    try:
+        console.sendall(line)
+        result = qemu['expect'](console, pattern, timeout)
+    except (RuntimeError, OSError):
+        raise SerialFrameError('Incomplete serial response') from None
+    status = int(result[2])
+    if probe:
+        # appliance_san prints one newline-terminated record, including on
+        # assertion failure. Never accept a success line from a failed process.
+        record = re.fullmatch(rb'([^\r\n]+)\r*\n', result[1])
+        if not record or status != int(record[1].startswith(b'SAN-FAIL ')):
+            raise RuntimeError('Invalid probe response')
+        return record[1].decode(errors='replace')
+    if status:
+        raise RuntimeError('Serial command failed', status)
+    return result[1].decode(errors='replace').strip()
 
 
 def debian(root, stack, args):
@@ -153,7 +183,7 @@ def debian(root, stack, args):
         vm.preview.finish(True, 'Verbindung geprüft')
 
 
-def register(console=None, endpoint=None, inventory=None):
+def register(console=None, endpoint=None, inventory=None, san_ids=None):
     token = ''
 
     def api(path, data=None, expected=200):
@@ -196,13 +226,16 @@ def register(console=None, endpoint=None, inventory=None):
             ids.append(host['id'])
             print('Registered', ip, flush=True)
     with phase('heartbeats'):
-        for _ in range(40):
-            hosts = api('hosts')
-            if len(set(ids)) == 2 and {h['id'] for h in hosts if h['status'] == 'online'} == set(ids):
-                break
-            time.sleep(2)
+        if san_ids is not None:
+            registered_heartbeat(api, cluster, ids, san_ids)
         else:
-            raise RuntimeError('No confirmed heartbeat', [h['status'] for h in hosts])
+            for _ in range(40):
+                hosts = api('hosts')
+                if len(set(ids)) == 2 and {h['id'] for h in hosts if h['status'] == 'online'} == set(ids):
+                    break
+                time.sleep(2)
+            else:
+                raise RuntimeError('No confirmed heartbeat', [h['status'] for h in hosts])
         print('Both hosts online', flush=True)
 
     # A local-only image must never be accepted for a shared-storage migration.
@@ -229,6 +262,174 @@ def nic(index):
     return ['-device', f'virtio-net-pci,netdev=lan,mac={MACS[index]}']
 
 
+def boot_identity(reply, name, seen):
+    codes = {'unit': 'san_service_missing', 'pid': 'san_service_missing',
+             'missing_id': 'san_node_id_missing', 'node_id': 'san_node_id_invalid',
+             'management': 'san_management_missing', 'sockets': 'san_management_missing',
+             'persistence': 'san_persistence_missing', 'active_db': 'san_persistence_missing',
+             'marker': 'san_marker_remaining'}
+    if reply.startswith('SAN-FAIL '):
+        raise RegistrationError(codes.get(reply[9:], 'san_boot_probe_failed'), name)
+    match = re.fullmatch(r'SAN-BOOT ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})', reply)
+    if not match:
+        raise RegistrationError('san_boot_probe_failed', name)
+    if int(match[1].replace('-', ''), 16) == 0:
+        raise RegistrationError('san_node_id_invalid', name)
+    if match[1] in seen:
+        raise RegistrationError('san_node_id_duplicate', name)
+    return match[1]
+
+
+def check_appliance_san(consoles, nodes, previous=None):
+    # The installed kernel serial path is the only one with guest-local access.
+    # No extra NIC, listener, SSH session, filesystem write or volume creation.
+    payload = base64.b64encode(zlib.compress((HERE/'appliance_san.py').read_bytes())).decode()
+    program = f'import base64,zlib;exec(zlib.decompress(base64.b64decode("{payload}")))'
+    seen = []
+    for i, name in enumerate(NAMES if previous is None else NAMES[:1]):
+        role = 'Cluster' if i == 2 else 'Server'
+        with phase('coresan_boot' if previous is None else 'coresan_reboot', name):
+            nodes[i].preview.step('CoreSAN · Dienst, Identität, Datenverzeichnis und Management-UDS')
+            command = f'python3 -IB -c {shlex.quote(program)} {role} {name}'
+            if len(command) > 3900:
+                raise RuntimeError('CoreSAN probe exceeds console limit')
+            try:
+                reply = shell(consoles[i], command, timeout=100, probe=True)
+            except SerialFrameError:
+                raise RegistrationError('san_serial_frame_invalid', name) from None
+            except (RuntimeError, OSError):
+                raise RegistrationError('san_boot_probe_failed', name) from None
+            identity = boot_identity(reply, name, seen)
+            if previous is not None and previous != identity:
+                raise RegistrationError('san_node_id_changed', name)
+            seen.append(identity)
+            iso_metrics.boot_observed(role, hashlib.sha256(identity.encode()).hexdigest())
+    return seen
+
+
+def serial_login(console, password):
+    try:
+        qemu['expect'](console, b'login:', 180)
+        console.sendall(b'root\r')
+        qemu['expect'](console, b'Password:', 15)
+        console.sendall(password.encode() + b'\r')
+        qemu['expect'](console, b'# ', 30)
+        console.sendall(b"stty -echo; PS1=''; echo SHELL-$$\r")
+        qemu['expect'](console, rb'SHELL-\d+', 10)
+    except (OSError, RuntimeError):
+        raise RuntimeError('Private serial login failed') from None
+
+
+def registered_heartbeat(api, cluster, ids, identities, *, fresh=True):
+    # Compare controller timestamps to earlier samples from that same controller.
+    # Host clocks and the time of the HTTP request are not authoritative.
+    first = [None, None]
+    for _ in range(45):
+        rows = api('hosts')
+        if len(rows) != 2 or len(set(ids)) != 2 or {h['id'] for h in rows} != set(ids):
+            raise RegistrationError('san_host_set_changed', 'controller')
+        by_id = {h['id']: h for h in rows}
+        hosts = [by_id[key] for key in ids]
+        reported = [host.get('san_node_id') for host in hosts]
+        if isinstance(reported[0], str) and reported[0].strip() and reported[0] == reported[1]:
+            raise RegistrationError('san_node_id_duplicate', 'node1' if reported[0] == identities[1] else 'node2')
+        pending = []
+        for i, host in enumerate(hosts):
+            name = NAMES[i]
+            if host.get('cluster_id') != cluster or host.get('address') != f'http://{IPS[i]}:8443':
+                raise RegistrationError('san_assignment_changed', name)
+            if isinstance(reported[i], str) and reported[i].strip() and reported[i] != identities[i]:
+                raise RegistrationError('san_node_id_changed', name)
+            stamp = host.get('last_heartbeat')
+            try:
+                beat = datetime.strptime(stamp, '%Y-%m-%d %H:%M:%S')
+            except (TypeError, ValueError):
+                pending.append(('san_heartbeat_missing', name))
+                continue
+            if host.get('status') != 'online' or host.get('connection_state') != 'connected':
+                pending.append(('san_heartbeat_stale', name))
+            elif host.get('san_enabled') is not True:
+                pending.append(('san_not_reported', name))
+            elif not isinstance(reported[i], str) or not reported[i].strip():
+                pending.append(('san_node_id_missing', name))
+            elif host.get('hostname') != name:
+                raise RegistrationError('san_assignment_changed', name)
+            elif fresh and (first[i] is None or beat <= first[i]):
+                first[i] = first[i] or beat
+                pending.append(('san_heartbeat_stale', name))
+        if not pending:
+            iso_metrics.registration_observed(reported)
+            return
+        time.sleep(2)
+    raise RegistrationError(*pending[0])
+
+
+def reboot_registered(api, cluster, ids, consoles, nodes, password, identities):
+    # Reboot inside the same QEMU process, retaining the private disk and LAN.
+    console = consoles[0]
+    with phase('registered_before', NAMES[0]):
+        registered_heartbeat(api, cluster, ids, identities, fresh=False)
+    with phase('host_reboot', NAMES[0]):
+        nodes[0].preview.step('Registrierten Host mit derselben Testdisk neu starten')
+        command = 'cat /proc/sys/kernel/random/boot_id'
+        old = shell(console, command)
+        console.sendall(b'systemctl reboot\r')
+        serial_login(console, password)
+        new = shell(console, command)
+        if old == new or not all(re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', x)
+                                 for x in (old, new)):
+            raise RuntimeError('No new boot ID')
+        shell(console, 'for i in {1..90}; do systemctl is-active --quiet vmm-san.service && exit 0; '
+              'sleep 1; done; exit 1', timeout=100)
+    check_appliance_san(consoles, nodes, previous=identities[0])
+    with phase('registered_after', NAMES[0]):
+        registered_heartbeat(api, cluster, ids, identities)
+
+
+def volume_index(rows, *, local):
+    if not isinstance(rows, list):
+        raise ValueError('Missing CoreSAN volume list')
+    result = {}
+    prefix = 'volume_' if local else ''
+    for row in rows:
+        key, name, status = row[prefix+'id'], row[prefix+'name'], row['status']
+        if (not isinstance(key, str) or str(uuid.UUID(key)) != key or not uuid.UUID(key).int
+                or key in result or not isinstance(name, str) or not name.strip()
+                or not isinstance(status, str) or not status.strip()):
+            raise ValueError('Invalid CoreSAN inventory')
+        result[key] = (name, status)
+    return result
+
+
+def compare_inventory(api, cluster, consoles, identities):
+    with phase('san_inventory', 'controller'):
+        if not isinstance(cluster, str) or not cluster.strip():
+            raise ValueError('Missing registered cluster')
+        volumes = volume_index(api('san/volumes?cluster_id='+quote(cluster, safe='')), local=False)
+        iso_metrics.inventory_observed(len(volumes))
+    for i, name in enumerate(NAMES[:2]):
+        with phase('san_inventory', name):
+            output = shell(consoles[i], "curl -q --noproxy '*' -fsS --max-time 5 "
+                           r"-w '\nSTATUS=%{http_code}' http://127.0.0.1:7443/api/status", timeout=10)
+            body, code = output.rsplit('STATUS=', 1)
+            http_status(int(code))
+            info = json.loads(body, object_pairs_hook=iso_metrics.unique_fields)
+            if (int(code) != 200 or info['running'] is not True or info['hostname'] != name
+                    or info['node_id'] != identities[i]
+                    or volume_index(info['volumes'], local=True) != volumes):
+                raise RuntimeError('Controller and server CoreSAN inventory differ')
+            iso_metrics.inventory_observed(len(volumes))
+    print('CoreSAN inventory matched' if volumes else 'CoreSAN inventory empty',
+          'volumes', len(volumes), 'disk I/O untested', flush=True)
+
+
+def check_build_stamp(console, expected):
+    value = shell(console, "grep '^BUILD_TIMESTAMP=' /etc/os-release", timeout=10)
+    if value.strip() != f'BUILD_TIMESTAMP="{expected}"':
+        raise RuntimeError('Installed build timestamp differs from ISO publication')
+    iso_metrics.installed_stamp(expected)
+
+
 def appliance(root, stack, args):
     with phase('iso_check'):
         iso = args.iso.resolve(strict=True)
@@ -236,8 +437,10 @@ def appliance(root, stack, args):
             raise ValueError('Expected regular appliance ISO')
         # A private name also avoids QEMU option parsing of commas in user paths.
         iso_metrics.identify(iso)
+        stamp = iso_metrics.check_publication(iso) if getattr(args, 'require_iso_sha256', False) else None
         (root / 'boot.iso').symlink_to(iso)
     diagnostic = args.diagnose_network or args.no_slirp
+    reboot = getattr(args, 'reboot_host', False)
     disks = []
     passwords = []
     direct_boot = []
@@ -247,10 +450,11 @@ def appliance(root, stack, args):
             subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', disk, '16G'], check=True)
             disks.append(disk)
             serial = f'corevm-test{i+1}'
+            role = 'Cluster' if i == 2 else 'Server'
             password = secrets.token_hex(24)
             request = root / f'{name}.json'
             with os.fdopen(os.open(request, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as f:
-                json.dump(dict(role='Cluster' if i == 2 else 'Server', hostname=name,
+                json.dump(dict(role=role, hostname=name,
                                disk_serial=serial, confirm_erase='/dev/vda',
                                root_password=password, address=IPS[i] + '/24'), f)
             with ExitStack() as install:
@@ -261,12 +465,17 @@ def appliance(root, stack, args):
                            '-netdev', 'hubport,id=lan,hubid=0', *nic(i)]
                 vm, _ = qemu['node'](install, disk, args.accel, 'Installation · ' + name,
                                      options, memory=4096, serial=serial)
-                vm.preview.step('Installation auf temporäre VirtIO-Disk')
+                iso_metrics.bind_appliance_preview(vm.preview, role, serial)
+                vm.preview.step(f'{role} · Installation auf temporäre VirtIO-Disk')
                 if vm.proc.wait(timeout=1200):
                     raise RuntimeError(f'{name}: installer exited unsuccessfully')
-                vm.preview.step('Ausgeschaltet, Prüfung folgt beim Festplattenstart')
+                vm.preview.finish(True, f'{role} · Installer beendet, Bootprüfung folgt')
                 print(name, 'installer exited', flush=True)
 
+        if getattr(args, 'require_first_boot_marker', False):
+            with phase('installer_marker', name):
+                shared_storage.check_first_boot_marker(root, disk)
+                iso_metrics.marker_observed()
         if diagnostic:
             passwords.append(password)
             with phase('extract_kernel', name):
@@ -281,11 +490,14 @@ def appliance(root, stack, args):
     check_link = None
     for i in (2, 0, 1):
         with phase('launch', NAMES[i]):
-            options = network[i] + ['-boot', 'order=c', '-no-reboot']
+            options = network[i] + ['-boot', 'order=c']
+            if i != 0 or not reboot:
+                options.append('-no-reboot')
             if diagnostic:
                 options.extend(direct_boot[i])
             vm, console = qemu['node'](stack, disks[i], args.accel, 'Appliance · ' + NAMES[i], options,
                                        memory=2048, serial=f'corevm-test{i+1}')
+            iso_metrics.bind_appliance_preview(vm.preview, 'Cluster' if i == 2 else 'Server', f'corevm-test{i+1}')
             vm.preview.step('Installierter Kernel mit serieller Konsole' if diagnostic
                             else 'Festplattenstart ohne ISO')
             nodes[i] = vm
@@ -296,17 +508,12 @@ def appliance(root, stack, args):
     if diagnostic:
         for i, console in enumerate(shared):
             with phase('serial_login', NAMES[i]):
-                try:
-                    qemu['expect'](console, b'login:', 180)
-                    console.sendall(b'root\r')
-                    qemu['expect'](console, b'Password:', 15)
-                    console.sendall(passwords[i].encode() + b'\r')
-                    qemu['expect'](console, b'# ', 30)
-                    console.sendall(b"stty -echo; PS1=''; echo SHELL-$$\r")
-                    qemu['expect'](console, rb'SHELL-\d+', 10)
-                except (OSError, RuntimeError):
-                    raise RuntimeError(f'{NAMES[i]}: private serial login failed') from None
-        passwords.clear()
+                serial_login(console, passwords[i])
+        identities = check_appliance_san(shared, nodes)
+        if stamp:
+            for i, name in enumerate(NAMES):
+                with phase('installed_build', name):
+                    check_build_stamp(shared[i], stamp)
         with phase('local_disk', 'node1'):
             shell(shared[0], 'set -C; : > /tmp/lab-local.raw && truncate -s 8M /tmp/lab-local.raw')
     if not args.no_slirp:
@@ -318,9 +525,20 @@ def appliance(root, stack, args):
         nodes[2].preview.step('Adressen, Routen, Nachbarn und API im Gast prüfen')
         with phase('guest_network'):
             network_check.diagnose(run, NAMES, IPS, MACS, wait=True, serial_only=args.no_slirp)
+
+    def after_registration(api, cluster, ids, _config):
+        reboot_registered(api, cluster, ids, shared, nodes, passwords[0], identities)
+        if stamp:
+            with phase('reboot_build', NAMES[0]):
+                check_build_stamp(shared[0], stamp)
+        if args.check_san_inventory:
+            compare_inventory(api, cluster, shared, identities)
+
     nodes[2].preview.step('Registrierung, Heartbeats und Migrationsschutz prüfen')
     register(console=shared[2] if args.no_slirp else None,
-             endpoint=None if args.no_slirp else root / 'api2')
+             endpoint=None if args.no_slirp else root / 'api2',
+             inventory=after_registration if reboot else None, san_ids=identities[:2] if diagnostic else None)
+    passwords.clear()
     with phase('management'):
         check_managed(root, shared if args.no_slirp else None)
         if check_link:
@@ -437,19 +655,37 @@ def main():
     group.add_argument('--coresan', type=Path, metavar='VMM_SAN',
                        help='Two Debian overlays, native CoreSAN binary, UDS and peer replication only')
     scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument('--generations', action='store_true',
+                          help='CoreSAN: verify three different write sizes on a single open disk')
     scenario.add_argument('--interrupt-before-put', action='store_true',
                           help='CoreSAN: isolate before the first WRITE and verify deferred replication')
     scenario.add_argument('--restart-target', action='store_true',
                           help='CoreSAN: restart the target service after verification and recheck the receipt')
     scenario.add_argument('--interrupt-link', action='store_true',
                         help='CoreSAN: briefly disconnect the private link after both UDS sessions close')
+    parser.add_argument('--require-iso-sha256', action='store_true',
+                        help='Require matching builder .iso.sha256 with UTC timestamp before installation')
+    parser.add_argument('--check-san-inventory', action='store_true',
+                        help='Read and compare cluster-scoped CoreSAN volume lists after host reboot')
+    parser.add_argument('--require-first-boot-marker', action='store_true',
+                        help='Future ISO only: require sole installer marker and its removal across both boots')
+    parser.add_argument('--reboot-host', action='store_true',
+                        help='ISO serial mode: reboot registered node1 once on its original disposable disk')
     parser.add_argument('--diagnose-network', action='store_true',
-                        help='ISO: verify actual addresses, routes, ARP and inter-guest HTTP over serial')
+                        help='ISO: serial installed-kernel boot, guest networking and read-only CoreSAN readiness')
     parser.add_argument('--no-slirp', action='store_true',
                         help='ISO: enable network diagnostics and use only guest-to-guest networking')
     parser.add_argument('--metrics', type=Path, help='ISO or CoreSAN: new private JSONL file')
     args = parser.parse_args()
-    if (args.interrupt_link or args.interrupt_before_put or args.restart_target) and not args.coresan:
+    if args.require_iso_sha256 and not args.iso:
+        parser.error('--require-iso-sha256 requires --iso')
+    if args.check_san_inventory and not args.reboot_host:
+        parser.error('--check-san-inventory requires --reboot-host')
+    if args.require_first_boot_marker and not args.reboot_host:
+        parser.error('--require-first-boot-marker requires --reboot-host')
+    if args.reboot_host and not (args.iso and (args.diagnose_network or args.no_slirp)):
+        parser.error('--reboot-host requires --iso with --diagnose-network or --no-slirp')
+    if (args.generations or args.interrupt_link or args.interrupt_before_put or args.restart_target) and not args.coresan:
         parser.error('CoreSAN scenarios require --coresan')
     if args.metrics and not (args.iso or args.coresan):
         parser.error('--metrics requires --iso or --coresan')
@@ -477,6 +713,8 @@ def main():
 def cli():
     try:
         main()
+    except RegistrationError as exc:
+        raise SystemExit(f'CoreSAN {exc.node} / {exc.code}. Check the phase log.') from None
     except FileExistsError:
         raise SystemExit('Output already exists. Choose a new metrics file.') from None
     except Exception as exc:

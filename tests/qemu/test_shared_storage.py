@@ -2,6 +2,7 @@
 import io
 import json
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +12,46 @@ from unittest.mock import patch
 
 import lab
 import shared_storage as shared
+
+
+class InstallerMarker(unittest.TestCase):
+    def test_only_empty_regular_marker_is_accepted(self):
+        marker = '/16/100644/0/0/.corevm-first-boot/0/'
+        shared.validate_marker_listing(marker)
+        for listing in ('', marker.replace('100644', '120777'), marker.replace('boot/0/', 'boot/1/'),
+                        marker.replace('boot', 'old'), marker+'\n'+marker,
+                        marker+'\n/17/100600/0/0/vmm-san.db/4096/', marker+'\ninvalid'):
+            with self.subTest(listing=listing), self.assertRaises(RuntimeError):
+                shared.validate_marker_listing(listing)
+
+    @unittest.skipUnless(all(shutil.which(x) for x in ('mkfs.ext4', 'debugfs', 'qemu-img')), 'needs disk utilities')
+    def test_read_only_root_slice(self):
+        # Private miniature disk, no mounts, real qcow2 reader and ext4 listing.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root/'tree/var/lib/vmm-san'
+            data.mkdir(parents=True)
+            (data/'.corevm-first-boot').touch()
+            part = root/'part'
+            subprocess.run(['mkfs.ext4', '-q', '-d', root/'tree', part, '8M'], check=True)
+            header = bytearray(34*512)
+            header[512:520] = b'EFI PART'
+            struct.pack_into('<QII', header, 512+72, 2, 128, 128)
+            pos = 1024+3*128
+            struct.pack_into('<QQ', header, pos+32, 4096, 4096+part.stat().st_size//512-1)
+            header[pos+56:pos+64] = 'root'.encode('utf-16-le')
+            raw = root/'fixture.raw'
+            with raw.open('wb') as stream, part.open('rb') as fs:
+                stream.write(header)
+                stream.seek(4096*512)
+                shutil.copyfileobj(fs, stream)
+            disk = root/'fixture.qcow2'
+            subprocess.run(['qemu-img', 'convert', '-f', 'raw', '-O', 'qcow2', raw, disk], check=True)
+            before = disk.read_bytes()
+            files = set(root.iterdir())
+            shared.check_first_boot_marker(root, disk)
+            self.assertEqual(disk.read_bytes(), before)
+            self.assertEqual(set(root.iterdir()), files)
 
 
 class StoppedMigration(unittest.TestCase):

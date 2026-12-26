@@ -14,7 +14,7 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 
-from iso_metrics import phase, http_status, evidence, link_observed, transfer_observed
+from iso_metrics import phase, http_status, evidence, link_observed, transfer_observed, generation_observed
 
 IPS = ('10.77.0.11', '10.77.0.12')
 BASE = tuple(f'http://{ip}:17443' for ip in IPS)
@@ -60,10 +60,10 @@ def manifest_hash(fid, version, data):
     return h.hexdigest()
 
 
-def validate_open(proof, request, pid):
+def validate_open(proof, request, pid, version=1):
     expected = dict(format=1, transport='coresan-uds', client_pid=pid,
                     node_id=request['source_node'], volume_id=request['volume_id'],
-                    rel_path=DISK, file_id=str(request['file_id']), version=1)
+                    rel_path=DISK, file_id=str(request['file_id']), version=version)
     for key in ('local_instance_id', 'session_id', 'flush_id'):
         expected[key] = identifier(proof[key])
     epoch = proof['writer_epoch']
@@ -170,7 +170,7 @@ class Guest:
             return {}
         return json.loads(base64.b64decode(match[2], validate=True), object_pairs_hook=unique)
 
-    def io(self, volume, data=None):
+    def io(self, volume, data=None, series=False):
         path = f'sock/{identifier(volume)}.sock'
         self.run(f'for n in {{1..50}}; do test -S {path} && exit 0; sleep .1; done; exit 1')
         if data is not None:
@@ -180,9 +180,21 @@ class Guest:
                      'test ! -e io.exit || exit 1; sleep .1; done; exit 1')
             out = self.run('cat io.out')
         else:
-            out = self.run(f'/lab/coresan-io target {path}')
+            mode = 'target-series' if series else 'target'
+            out = self.run(f'/lab/coresan-io {mode} {path}')
             require('CLOSED' in out, 'Target CLOSE failed')
-        found = re.search(r'IO (\d+) (\d+) ([0-9a-f]{94})\b', out)
+        return self.parse_io(volume, out, 143 if series else 47)
+
+    def advance(self, volume, version, data):
+        require(version in (2, 3) and re.fullmatch(b'[0-9a-f]+', data), 'Invalid generation')
+        out = self.run(f'printf %s {data.decode()} >pending && mv pending generation{version} && '
+                       f'for n in {{1..80}}; do if test "$(grep -c "^IO " io.out)" = {version}; '
+                       'then tail -n 1 io.out; exit $?; fi; test ! -e io.exit || exit 1; sleep .1; done; exit 1')
+        return self.parse_io(volume, out, len(data))
+
+    @staticmethod
+    def parse_io(volume, out, size):
+        found = re.search(rf'IO (\d+) (\d+) ([0-9a-f]{{{size*2}}})\b', out)
         require(found and int(found[1]) == file_id(volume), 'Wrong UDS file ID')
         return int(found[2]), bytes.fromhex(found[3])
 
@@ -272,7 +284,60 @@ def outage_rejection(guests, request, data):
         check_transfers(guests, volume, data, 'stale')
 
 
-def replicate(guests, volume, before_put=False, restart=False):
+def confirm_generation(guests, request, path, proof, data, series=False):
+    a, b = guests
+    version = proof['version']
+    suffix = '' if version == 1 else f'_{version}'
+    with phase('replication_confirm'+suffix, a.name, peer=b.name):
+        deadline = time.monotonic() + 60
+        while time.monotonic() + 5 <= deadline:
+            receipt = a.api(API+'confirm', request, retry=True)
+            if receipt is not None:
+                break
+            time.sleep(.5)
+        else:
+            raise TimeoutError('No target confirmation')
+        validate_receipt(receipt, request, proof, data)
+    with phase('replication_verify'+suffix, b.name):
+        b.vm.preview.step(f'CoreSAN · Zielbeleg für Generation {version} prüfen')
+        verified = b.api(API+'verify', receipt)
+        require(canonical(verified) == canonical(receipt), 'Target receipt changed')
+        require(canonical(a.api(path)) == canonical(proof), 'Source FLUSH changed')
+        if series:
+            generation_observed(version, len(data), hashlib.sha256(data).hexdigest(),
+                                receipt['manifest']['manifest_sha256'])
+    return receipt
+
+
+def more_generations(guests, request, path, initial, pid, first):
+    a, b = guests
+    history = [first]
+    flushes = {initial['flush_id']}
+    for version, size in [(2, 79), (3, 143)]:
+        data = str(version).encode() + secrets.token_hex((size-1)//2).encode()
+        with phase(f'uds_source_{version}', a.name):
+            a.vm.preview.step(f'CoreSAN · Generation {version}, {size} Byte')
+            writer, result = a.advance(request['volume_id'], version, data)
+            require(writer == pid and result == data, 'Unexpected writer or source data')
+            proof = a.api(path)
+            validate_open(proof, request, pid, version)
+            require(all(proof[k] == initial[k] for k in ('session_id', 'local_instance_id', 'writer_epoch'))
+                    and proof['flush_id'] not in flushes, 'Replaced session or reused FLUSH')
+            flushes.add(proof['flush_id'])
+        request = dict(request, checkpoint_id=str(uuid.uuid4()))
+        receipt = confirm_generation(guests, request, path, proof, data, series=True)
+        with phase(f'reject_previous_{version}', b.name):
+            for old in history:
+                require(receipt['receipt_id'] != old['receipt_id']
+                        and old['manifest']['request']['checkpoint_id'] != request['checkpoint_id'],
+                        'Reused receipt or checkpoint')
+                require(b.api(API+'verify', old, expected=409, reasons=(b'manifest mismatch',)) is None,
+                        'Superseded generation accepted')
+            history.append(receipt)
+    return receipt, data
+
+
+def replicate(guests, volume, before_put=False, restart=False, series=False):
     a, b = guests
     data = b'across-boundary' + secrets.token_hex(16).encode()
     request = dict(checkpoint_id=str(uuid.uuid4()), source_node=a.node, target_node=b.node,
@@ -294,21 +359,9 @@ def replicate(guests, volume, before_put=False, restart=False):
         if before_put:
             with phase('recovered_flush', a.name):
                 require(canonical(a.api(path)) == canonical(proof), 'Changed FLUSH after outage')
-        with phase('replication_confirm', a.name, peer=b.name):
-            deadline = time.monotonic() + 60
-            while time.monotonic() + 5 <= deadline:
-                receipt = a.api(API+'confirm', request, retry=True)
-                if receipt is not None:
-                    break
-                time.sleep(.5)
-            else:
-                raise TimeoutError('No target confirmation')
-            validate_receipt(receipt, request, proof, data)
-        with phase('replication_verify', b.name):
-            b.vm.preview.step('CoreSAN · Zielbeleg vor eigenem OPEN prüfen')
-            verified = b.api(API+'verify', receipt)
-            require(canonical(verified) == canonical(receipt), 'Target receipt changed')
-            require(canonical(a.api(path)) == canonical(proof), 'Source FLUSH changed')
+        receipt = confirm_generation(guests, request, path, proof, data, series=series)
+        if series:
+            receipt, data = more_generations(guests, request, path, proof, pid, receipt)
         if restart:
             # Supersede a genuine receipt without changing the open writer or bytes.
             with phase('new_checkpoint', a.name, peer=b.name):
@@ -346,7 +399,7 @@ def replicate(guests, volume, before_put=False, restart=False):
             require(canonical(b.api(API+'verify', receipt)) == canonical(receipt),
                     'Target receipt changed after restart')
     with phase('uds_target', b.name):
-        _, readback = b.io(volume)
+        _, readback = b.io(volume, series=True) if series else b.io(volume)
         require(readback == data, 'Target readback mismatch')
         digest = hashlib.sha256(readback).hexdigest()
         evidence(digest, receipt['manifest']['manifest_sha256'])
@@ -466,7 +519,7 @@ def run(root, stack, args, qemu, shell):
                 qemu['expect'](console, rb'SHELL-\d+', 15)
                 guest.start(key, cleanup)
         provision(guests, key, volume)
-        replicate(guests, volume, args.interrupt_before_put, args.restart_target)
+        replicate(guests, volume, args.interrupt_before_put, args.restart_target, args.generations)
         if args.interrupt_link:
             interrupt_link(guests)
     for guest in guests:

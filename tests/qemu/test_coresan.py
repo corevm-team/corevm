@@ -189,10 +189,10 @@ class Replication(unittest.TestCase):
             self.assertEqual(guest.io(self.volume, self.payload), (123, self.payload))
             guest.release()
 
-    def record(self, link=False, stop_error=False, before_put=False, restart=False):
+    def record(self, link=False, stop_error=False, before_put=False, restart=False, series=False):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = root / 'simulated.jsonl'
-        args = SimpleNamespace(coresan=True, interrupt_before_put=before_put, restart_target=restart, accel='kvm', interrupt_link=link, metrics=self.path,
+        args = SimpleNamespace(coresan=True, generations=series, interrupt_before_put=before_put, restart_target=restart, accel='kvm', interrupt_link=link, metrics=self.path,
                                no_slirp=False, diagnose_network=False)
         with iso_metrics.measurements(args):
             for name in ('lock', 'setup'):
@@ -215,7 +215,7 @@ class Replication(unittest.TestCase):
                         iso_metrics.http_status(200)
                 try:
                     with patch.object(san, 'quorum', quorum), patch.object(san.time, 'sleep'):
-                        san.replicate(self.guests, self.volume, before_put, restart)
+                        san.replicate(self.guests, self.volume, before_put, restart, series)
                         if link:
                             san.interrupt_link(self.guests, Mock())
                 finally:
@@ -501,3 +501,115 @@ class Replication(unittest.TestCase):
                                     other, '--help'], capture_output=True)
             self.assertNotEqual(check.returncode, 0)
             self.assertIn(b'not allowed', check.stderr)
+
+    def setup_series(self, *, change=None, stale_accepted=False):
+        data = self.payload
+        receipts = []
+
+        def advance(volume, version, payload):
+            nonlocal data
+            self.assertEqual(volume, self.volume)
+            self.assertEqual(len(payload), {2: 79, 3: 143}[version])
+            data = payload
+            self.proof.update(version=version, flush_id=str(uuid.uuid4()))
+            if change:
+                change(self.proof)
+            return 123, payload
+
+        def source(path, body=None, retry=False):
+            if body is None:
+                return self.source(path)
+            self.assertTrue(retry)
+            self.assertEqual(path, san.API+'confirm')
+            iso_metrics.http_status(200)
+            version = self.proof['version']
+            manifest = dict(format=1, request=body.copy(), version=version, writer_epoch=9,
+                            flush_id=self.proof['flush_id'], size_bytes=4093+len(data), chunk_size=4096,
+                            chunk_count=2, manifest_sha256=san.manifest_hash(body['file_id'], version, data))
+            receipt = dict(manifest=manifest, receipt_id=str(uuid.uuid4()), target_epoch=0, target_tick=0)
+            receipts.append(copy.deepcopy(receipt))
+            return receipt
+
+        def verify(path, receipt, expected=200, reasons=()):
+            self.assertEqual(path, san.API+'verify')
+            if receipt == receipts[-1]:
+                self.assertEqual(expected, 200)
+                return self.target(path, receipt)
+            self.assertIn(receipt, receipts[:-1])
+            self.assertEqual((expected, reasons), (409, (b'manifest mismatch',)))
+            self.events.append(('rejected', receipt['manifest']['version']))
+            iso_metrics.http_status(200 if stale_accepted else 409)
+            return receipt if stale_accepted else None
+
+        def target_read(volume, series):
+            self.assertEqual(volume, self.volume)
+            self.assertTrue(series)
+            self.assertEqual(self.events[-1], 'close')
+            return 222, data
+
+        self.a.advance = Mock(side_effect=advance)
+        self.a.api = source
+        self.b.api = verify
+        self.b.io = Mock(side_effect=target_read)
+
+    def test_three_generations_on_one_session(self):
+        self.setup_series()
+        self.record(series=True)
+        rows = self.rows()
+        iso_metrics.verify(rows, require_scenario='generations')
+        self.assertEqual([r['write_bytes'] for r in rows if 'version' in r], [47, 79, 143])
+        self.assertEqual([e[1] for e in self.events if isinstance(e, tuple)], [1, 1, 2])
+        self.a.io.assert_called_once()
+        self.assertEqual(self.a.advance.call_count, 2)
+        self.a.release.assert_called_once()
+        self.b.io.assert_called_once()
+        for phase, change in [('replication_verify_2', dict(write_bytes=47)),
+                              ('replication_verify_3', dict(write_sha256='0'*64)),
+                              ('reject_previous_3', dict(http={'409': 1}))]:
+            row = next(r for r in rows if r.get('phase') == phase)
+            with self.subTest(phase=phase), patch.dict(row, change), self.assertRaises(ValueError):
+                iso_metrics.verify(rows)
+
+    def test_changed_writer_session_blocks_generation(self):
+        self.setup_series(change=lambda proof: proof.update(session_id=str(uuid.uuid4())))
+        self.rejected('uds_source_2', 'node1', series=True)
+        self.a.release.assert_called_once()
+        self.b.io.assert_not_called()
+
+    def test_reused_flush_blocks_generation(self):
+        old = self.proof['flush_id']
+        self.setup_series(change=lambda proof: proof.update(flush_id=old))
+        self.rejected('uds_source_2', 'node1', series=True)
+        self.b.io.assert_not_called()
+
+    def test_superseded_generation_cannot_still_verify(self):
+        self.setup_series(stale_accepted=True)
+        self.rejected('reject_previous_2', 'node2', series=True)
+        self.b.io.assert_not_called()
+
+    def test_serial_generation_protocol(self):
+        def command(console, script, timeout):
+            subprocess.run(['bash', '-n'], input=f'( {script} ); echo LAB-END-$?', text=True, check=True)
+            return f'IO {san.file_id(self.volume)} 123 {data.hex()}'
+        guest = san.Guest(0, Mock(), Mock(), command)
+        guest.root = '/var/tmp/coresan.abcdefgh'
+        for version, data in [(2, b'2'*79), (3, b'3'*143)]:
+            self.assertEqual(guest.advance(self.volume, version, data), (123, data))
+
+    def test_generation_log_rejects_duplicate_missing_readback_or_wrong_length(self):
+        self.setup_series()
+        self.record(series=True)
+        rows = self.rows()
+        iso_metrics.verify(rows, require_scenario='generations')
+        second = next(r for r in rows if r.get('phase') == 'replication_verify_2')
+        for change in (dict(version=1), dict(version=3), dict(write_bytes=78), dict(write_bytes=79.0)):
+            with self.subTest(change=change), patch.dict(second, change), self.assertRaises(ValueError):
+                iso_metrics.verify(rows, require_scenario='generations')
+        close = next(r for r in rows if r.get('phase') == 'uds_close')
+        with patch.dict(close, version=2), self.assertRaises(ValueError):
+            iso_metrics.verify(rows, require_scenario='generations')
+        for broken in (rows[:rows.index(second)] + [second] + rows[rows.index(second):],
+                       [r for r in rows if r.get('phase') != 'uds_target'],
+                       [r for r in rows if r.get('phase') != 'replication_verify_2']):
+            with self.assertRaises(ValueError):
+                iso_metrics.verify(broken, require_scenario='generations')

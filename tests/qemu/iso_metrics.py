@@ -1,6 +1,7 @@
 """One ISO or CoreSAN run, monotonic phase timings and a credential-free JSONL event stream."""
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -13,7 +14,22 @@ _current = ContextVar('iso_run', default=None)
 _active = ContextVar('iso_phase', default=None)
 
 
+class RegistrationError(RuntimeError):
+    """Only fixed diagnostic labels can enter the measurement stream."""
+    def __init__(self, code, node):
+        if code not in {'san_service_missing', 'san_not_reported', 'san_node_id_missing', 'san_serial_frame_invalid',
+                        'san_node_id_invalid', 'san_node_id_duplicate', 'san_node_id_changed',
+                        'san_heartbeat_missing', 'san_heartbeat_stale', 'san_assignment_changed',
+                        'san_host_set_changed', 'san_boot_probe_failed', 'san_management_missing',
+                        'san_persistence_missing', 'san_marker_remaining'} or node not in ('node1', 'node2', 'controller'):
+            raise ValueError('Invalid registration diagnostic')
+        self.code, self.node = code, node
+        super().__init__(code, node)
+
+
 def error_kind(exc):
+    if isinstance(exc, RegistrationError):
+        return exc.code
     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
         return 'timeout'
     if isinstance(exc, (KeyboardInterrupt, SystemExit)):
@@ -33,18 +49,32 @@ class Run:
         self.start = time.monotonic_ns()
         self.failure = None
         self.launches = {}
+        self.previews = {}
+        self.installations = {}
         self.meta = dict(schema='corevm.iso.v2', run=secrets.token_hex(12), accel=args.accel,
                          started_unix_ms=time.time_ns() // 1_000_000,
                          boot='serial_kernel' if args.diagnose_network or args.no_slirp
                          else 'disk', slirp=not args.no_slirp)
+        for flag in ('check_san_inventory', 'require_iso_sha256'):
+            if getattr(args, flag, False):
+                self.meta[flag] = True
+        if getattr(args, 'require_first_boot_marker', False):
+            self.meta['require_first_boot_marker'] = True
+        if getattr(args, 'reboot_host', False):
+            self.meta['reboot_host'] = True
         if getattr(args, 'coresan', None):
             self.meta.update(schema='corevm.coresan.v1', boot='debian_overlay', slirp=False,
                              interrupt_link=args.interrupt_link, migration='blocked', ha='blocked',
                              replication='unverified')
-            if getattr(args, 'interrupt_before_put', False):
+            if getattr(args, 'generations', False):
+                self.meta['scenario'] = 'generations'
+            elif getattr(args, 'interrupt_before_put', False):
                 self.meta['scenario'] = 'before_put'
             elif getattr(args, 'restart_target', False):
                 self.meta['scenario'] = 'restart_target'
+
+        elif self.meta['boot'] == 'serial_kernel':
+            self.meta['probe_protocol'] = 'framed-v1'
 
     def emit(self, fields):
         line = json.dumps({**self.meta, **fields}, separators=(',', ':'))
@@ -83,10 +113,75 @@ def identify(iso, field="iso_sha256"):
             run.meta[field] = hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def validate_stamp(stamp):
+    if not isinstance(stamp, str) or not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z', stamp):
+        raise ValueError('Missing builder timestamp')
+    datetime.strptime(stamp, '%Y%m%dT%H%M%SZ')
+
+
+def check_publication(iso):
+    # Match the exact single-file sha256sum format emitted by tools/build-iso.sh.
+    sidecar = iso.with_name(iso.name+'.sha256')
+    if sidecar.is_symlink() or not sidecar.is_file() or sidecar.stat().st_size > 1024:
+        raise ValueError('Missing builder checksum')
+    data = sidecar.read_bytes()
+    run = _current.get()
+    digest = run.meta['iso_sha256']
+    prefix = f'{digest}  {iso.name}\n# BUILD_TIMESTAMP='
+    text = data.decode('utf-8')
+    if not text.startswith(prefix) or not text.endswith('\n') or text.count('\n') != 2:
+        raise ValueError('ISO publication mismatch')
+    stamp = text[len(prefix):-1]
+    validate_stamp(stamp)
+    run.meta.update(build_timestamp=stamp, checksum_iso_sha256=digest,
+                    sidecar_sha256=hashlib.sha256(data).hexdigest())
+    return stamp
+
+
+def installed_stamp(stamp):
+    fields = _active.get()
+    if fields is not None:
+        fields['installed_timestamp'] = stamp
+
+
+def inventory_observed(count):
+    fields = _active.get()
+    if fields is not None:
+        fields.update(volume_count=count, inventory='empty' if not count else 'listed', disk_io='untested')
+
+
 def evidence(payload, manifest):
     run = _current.get()
     if run:
         run.meta.update(replication='verified', payload_sha256=payload, manifest_sha256=manifest)
+
+
+def generation_observed(version, size, payload, manifest):
+    fields = _active.get()
+    if fields is not None:
+        fields.update(version=version, write_bytes=size, write_sha256=payload, generation_sha256=manifest)
+
+
+def registration_observed(identities):
+    fields = _active.get()
+    if fields is not None:
+        fields['registered_sha256'] = [hashlib.sha256(value.encode()).hexdigest() for value in identities]
+
+
+def marker_observed():
+    fields = _active.get()
+    if fields is not None:
+        fields['first_boot_marker'] = 'sole_empty_file'
+
+
+def boot_observed(role, identity):
+    fields = _active.get()
+    if fields is not None:
+        if _current.get().meta.get('require_first_boot_marker'):
+            fields['first_boot_marker'] = 'absent'
+        fields.update(role=role, node_sha256=identity, unit='active', persistence='open',
+                      management_uds='listening', disk_uds='absent', volumes=0)
+        http_status(200)
 
 
 def transfer_observed(state, count):
@@ -108,6 +203,42 @@ def http_status(code):
         counts[code] = counts.get(code, 0) + 1
 
 
+def bind_appliance_preview(preview, role, serial):
+    """Bind the install and installed-guest cards by role and private disk serial."""
+    run, fields = _current.get(), _active.get()
+    if not run:
+        return
+    node = fields['node']
+    key = preview.key
+    if not isinstance(key, str) or not re.fullmatch('[a-f0-9]{32}', key):
+        raise ValueError('Missing preview ID')
+    fields.update(role=role, disk_serial=serial, preview_id=key)
+    if fields['phase'] == 'install':
+        run.installations[node] = key
+    else:
+        fields['installer_preview_id'] = run.installations[node]
+        run.previews[node] = preview
+
+
+def report_appliance_failure(run, fields):
+    labels = {'register': 'Registrierung fehlgeschlagen',
+              'heartbeats': 'Registrierung ohne bestätigten Heartbeat',
+              'registered_before': 'Registrierung vor Neustart fehlt',
+              'host_reboot': 'Neustart nicht bestätigt',
+              'coresan_reboot': 'CoreSAN nach Neustart nicht bestätigt',
+              'registered_after': 'Registrierung nach Neustart fehlt',
+              'managed_identity': 'Controller-Zuordnung fehlt'}
+    node = fields['node']
+    preview = run.previews.get(node)
+    label = labels.get(fields['phase'])
+    if preview and label:
+        # Never pass guest data, HTTP bodies or exception strings to the web UI.
+        try:
+            preview.finish(False, label)
+        except OSError:
+            pass  # Keep the original lab failure if the monitor is unavailable.
+
+
 def failed_check(error='check_failed'):
     fields = _active.get()
     if fields is None:
@@ -116,6 +247,7 @@ def failed_check(error='check_failed'):
     run = _current.get()
     if run.failure is None:
         run.failure = {key: fields[key] for key in ('phase', 'node', 'peer', 'error', 'http') if key in fields}
+        report_appliance_failure(run, fields)
 
 
 @contextmanager
@@ -139,11 +271,15 @@ def phase(name, node=None, *, peer=None):
     try:
         yield
     except BaseException as exc:
+        if isinstance(exc, RegistrationError):
+            fields['node'] = exc.node
         error = 'busy' if name == 'lock' and isinstance(exc, SystemExit) else error_kind(exc)
         failed_check(error)
         raise
     finally:
         _active.reset(token)
+        if fields['phase'] != 'install' and fields['node'] in run.previews:
+            fields['preview_id'] = run.previews[fields['node']].key
         fields['duration_ms'] = (time.monotonic_ns() - start) // 1_000_000
         run.emit(fields)
 
@@ -160,7 +296,8 @@ def scenario_name(result):
     return 'after_close' if result['interrupt_link'] else result.get('scenario', 'baseline')
 
 
-def verify(rows, *, require_scenario=None, require_accel=None):
+def verify(rows, *, require_scenario=None, require_accel=None, require_first_boot_marker=False, require_iso_sha256=False,
+           check_san_inventory=False):
     """Check one completed acceptance stream without trusting a lone result line."""
     if len(rows) < 3 or rows[0]['event'] != 'start' or rows[-1]['event'] != 'result':
         raise ValueError('Missing start or result')
@@ -168,7 +305,18 @@ def verify(rows, *, require_scenario=None, require_accel=None):
     san = result['schema'] == 'corevm.coresan.v1'
     if result['schema'] not in ('corevm.iso.v2', 'corevm.coresan.v1') or result['status'] != 'passed' or result['failure'] is not None:
         raise ValueError('Lab acceptance did not pass')
-    if require_scenario and scenario_name(result) != require_scenario:
+    marked = result.get('require_first_boot_marker', False)
+    if (type(marked) is not bool or (require_first_boot_marker and not marked)
+            or any(r.get('require_first_boot_marker', False) is not marked for r in rows)
+            or (marked and (san or result['boot'] != 'serial_kernel' or result.get('reboot_host') is not True))):
+        raise ValueError('Missing or inconsistent installer marker contract')
+    if require_scenario == 'iso_reboot':
+        if scenario_name(result) != 'iso' or result.get('reboot_host') is not True:
+            raise ValueError('Missing host reboot')
+    elif require_scenario == 'iso_serial':
+        if scenario_name(result) != 'iso' or result['boot'] != 'serial_kernel':
+            raise ValueError('Missing installed guest-local checks')
+    elif require_scenario and scenario_name(result) != require_scenario:
         raise ValueError('Wrong acceptance scenario')
     if require_accel and result['accel'] != require_accel:
         raise ValueError('Wrong accelerator')
@@ -193,6 +341,74 @@ def verify(rows, *, require_scenario=None, require_accel=None):
             raise ValueError(f'Missing phase {name} {node or ""} {peer or ""}')
         return phases[name, node, peer]
 
+    publication = result.get('require_iso_sha256', False)
+    inventory = result.get('check_san_inventory', False)
+    for flag, enabled, mandatory in [('require_iso_sha256', publication, require_iso_sha256),
+                                     ('check_san_inventory', inventory, check_san_inventory)]:
+        if (type(enabled) is not bool or mandatory and not enabled or enabled and san
+                or any(row.get(flag, False) is not enabled for row in rows)):
+            raise ValueError('Missing or inconsistent ISO options')
+    if publication:
+        validate_stamp(result['build_timestamp'])
+        if (not re.fullmatch('[a-f0-9]{64}', result['sidecar_sha256'])
+                or result['checksum_iso_sha256'] != result['iso_sha256']
+                or list(phases)[:3] != [('lock', None, None), ('setup', None, None), ('iso_check', None, None)]):
+            raise ValueError('Invalid ISO publication')
+        for row in rows[3:]:  # iso_check through result, after start, lock and setup
+            if any(row.get(key) != result[key] for key in
+                   ('iso_sha256', 'checksum_iso_sha256', 'build_timestamp', 'sidecar_sha256')):
+                raise ValueError('Inconsistent builder checksum evidence')
+        if result['boot'] == 'serial_kernel':
+            checks = [require('installed_build', name) for name in ('node1', 'node2', 'controller')]
+            if result.get('reboot_host'):
+                checks.append(require('reboot_build', 'node1'))
+            if any(row.get('installed_timestamp') != result['build_timestamp'] for row in checks):
+                raise ValueError('Missing installed timestamp')
+    if inventory:
+        if result.get('reboot_host') is not True:
+            raise ValueError('Missing inventory reboot')
+        checks = [require('san_inventory', name) for name in ('controller', 'node1', 'node2')]
+        count = checks[0].get('volume_count')
+        if type(count) is not int or count < 0:
+            raise ValueError('Invalid volume count')
+        expected = 'empty' if count == 0 else 'listed'
+        for row in checks:
+            if (row.get('inventory') != expected or row.get('disk_io') != 'untested'
+                    or type(row.get('volume_count')) is not int or row['volume_count'] != count
+                    or row.get('http') != {'200': 1}):
+                raise ValueError('Inconsistent inventory results')
+        sequence = [require('registered_after', 'node1'), *checks, require('management')]
+        if [row for row in phases.values() if row['phase'] in
+                ('registered_after', 'san_inventory', 'management')] != sequence:
+            raise ValueError('Inventory must follow registration')
+    elif any(name == 'san_inventory' for name, _, _ in phases):
+        raise ValueError('Unexpected inventory results')
+
+    observations = [(r.get('phase'), r.get('node'), r.get('peer'), r.get('first_boot_marker'))
+                    for r in rows if 'first_boot_marker' in r or r.get('phase') == 'installer_marker']
+    if marked:
+        guests = ('node1', 'node2', 'controller')
+        expected_markers = [('installer_marker', name, None, 'sole_empty_file') for name in guests]
+        expected_markers.extend(('coresan_boot', name, None, 'absent') for name in guests)
+        expected_markers.append(('coresan_reboot', 'node1', None, 'absent'))
+        if observations != expected_markers:
+            raise ValueError('Incomplete first-boot marker evidence')
+        order = list(phases)
+        for guest in guests:
+            sequence = ['install', 'installer_marker', 'extract_kernel', 'launch', 'coresan_boot']
+            if guest == 'node1':
+                sequence += ['host_reboot', 'coresan_reboot']
+            if [name for name, node, _ in order if node == guest and name in sequence] != sequence:
+                raise ValueError('Incorrect installer marker phase order')
+            prior = 0
+            for name in sequence:
+                row = require(name, guest)
+                if row['offset_ms'] < prior or row.get('iso_sha256') != result['iso_sha256']:
+                    raise ValueError('Inconsistent marker timing or ISO identity')
+                prior = row['offset_ms'] + row['duration_ms']
+    elif observations:
+        raise ValueError('Unexpected installer marker observations')
+
     if san:
         a, b = 'node1', 'node2'
         expected = [require('lock'), require('setup'), require('coresan_payload')]
@@ -201,7 +417,7 @@ def verify(rows, *, require_scenario=None, require_accel=None):
         expected.append(require('coresan_join'))
         expected.extend(require('coresan_volume', node) for node in (a, b))
         scenario = result.get('scenario', 'baseline')
-        if scenario not in ('baseline', 'before_put', 'restart_target') or (
+        if scenario not in ('baseline', 'before_put', 'restart_target', 'generations') or (
                 scenario != 'baseline' and result['interrupt_link']):
             raise ValueError('Invalid CoreSAN scenario')
 
@@ -224,6 +440,29 @@ def verify(rows, *, require_scenario=None, require_accel=None):
             link('link_restore')
             expected.append(require('recovered_flush', a))
         expected.extend([require('replication_confirm', a, b), require('replication_verify', b)])
+        if scenario == 'generations':
+            generation_keys = {'version', 'write_bytes', 'write_sha256', 'generation_sha256'}
+            if any(generation_keys.intersection(row) and row.get('phase') not in
+                   ('replication_verify', 'replication_verify_2', 'replication_verify_3') for row in rows):
+                raise ValueError('Unexpected generation evidence')
+            seen = set()
+            for version, size in enumerate((47, 79, 143), 1):
+                suffix = '' if version == 1 else f'_{version}'
+                row = require('replication_verify'+suffix, b)
+                if version > 1:
+                    expected.extend([require('uds_source'+suffix, a),
+                                     require('replication_confirm'+suffix, a, b), row,
+                                     require('reject_previous'+suffix, b)])
+                if (type(row.get('version')) is not int or row['version'] != version
+                        or type(row.get('write_bytes')) is not int or row['write_bytes'] != size):
+                    raise ValueError('Wrong write generation')
+                for key in ('write_sha256', 'generation_sha256'):
+                    value = row.get(key, '')
+                    if not re.fullmatch('[a-f0-9]{64}', value) or value in seen:
+                        raise ValueError('Missing or repeated generation digest')
+                    seen.add(value)
+            if row['write_sha256'] != result['payload_sha256'] or row['generation_sha256'] != result['manifest_sha256']:
+                raise ValueError('Target read did not match final generation')
         if scenario == 'restart_target':
             expected.append(require('new_checkpoint', a, b))
         expected.append(require('uds_close', a))
@@ -292,11 +531,15 @@ def verify(rows, *, require_scenario=None, require_accel=None):
                 required = {'409': 1}
             elif name == 'coresan_volume':
                 required = {'200': 1, '201': 1}
-            elif name == 'replication_confirm':
+            elif name in ('reject_previous_2', 'reject_previous_3'):
+                required = {'409': int(name[-1])-1}
+            elif name in ('uds_source_2', 'uds_source_3'):
+                required = {'200': 1}
+            elif name.startswith('replication_confirm'):
                 required = {'200': 1}
                 if '409' in responses:
                     required['409'] = responses['409']
-            elif name == 'replication_verify':
+            elif name.startswith('replication_verify'):
                 required = {'200': 2}
             elif name in ('coresan_start', 'coresan_empty_source', 'open_proof',
                           'recovered_flush', 'target_restart', 'restart_verify'):
@@ -315,6 +558,23 @@ def verify(rows, *, require_scenario=None, require_accel=None):
         raise ValueError('Missing local rejection or source check')
     hosts = ('node1', 'node2')
     guests = (*hosts, 'controller')
+    if any('preview_id' in row for row in rows):
+        used = set()
+        for index, guest in enumerate(guests, 1):
+            install, launch = require('install', guest), require('launch', guest)
+            for record in (install, launch):
+                key = record.get('preview_id', '')
+                if (not re.fullmatch('[a-f0-9]{32}', key) or key in used
+                        or record.get('role') != ('Cluster' if guest == 'controller' else 'Server')
+                        or record.get('disk_serial') != f'corevm-test{index}'):
+                    raise ValueError('Incorrect ISO monitor role or serial')
+                used.add(key)
+            if launch.get('installer_preview_id') != install['preview_id']:
+                raise ValueError('Wrong installation card')
+            for (name, node, _), row in phases.items():
+                if node == guest and name not in ('install', 'extract_kernel', 'installer_marker'):
+                    if row.get('preview_id') != launch['preview_id']:
+                        raise ValueError('Incorrect installed guest card')
     for guest in guests:
         for name in ('install', 'launch', 'api_ready'):
             require(name, guest)
@@ -325,10 +585,49 @@ def verify(rows, *, require_scenario=None, require_accel=None):
             require('server_login', host)
     if result['slirp']:
         require('services')
+    reboot = result.get('reboot_host', False)
+    if type(reboot) is not bool or any(r.get('reboot_host', False) is not reboot for r in rows):
+        raise ValueError('Inconsistent host reboot settings')
+    stages = ('registered_before', 'host_reboot', 'coresan_reboot', 'registered_after')
+    if [(p, n, peer) for p, n, peer in phases if p in stages] != (
+            [(p, 'node1', None) for p in stages] if reboot else []):
+        raise ValueError('Unexpected host reboot sequence')
+    if reboot:
+        if result['boot'] != 'serial_kernel':
+            raise ValueError('Missing reboot console')
+        before, after = require('coresan_boot', 'node1'), require('coresan_reboot', 'node1')
+        order = [r['phase'] for r in phases.values()]
+        sequence = ['heartbeats', 'local_migration_guard', *stages, 'management']
+        if [p for p in order if p in sequence] != sequence:
+            raise ValueError('Unexpected registration order')
+        for field in ('node_sha256', 'role', 'unit', 'persistence', 'management_uds', 'disk_uds', 'volumes', 'http'):
+            if before[field] != after.get(field):
+                raise ValueError('Changed CoreSAN boot evidence')
     if result['boot'] == 'serial_kernel':
         require('guest_network')
         require('local_disk', 'node1')
+        hashes = [require('coresan_boot', host).get('node_sha256') for host in hosts]
+        records = [require('heartbeats')]
+        if reboot:
+            records.extend(require(name, 'node1') for name in ('registered_before', 'registered_after'))
+        for record in records:
+            counts = record.get('http', {})
+            minimum = 1 if record['phase'] == 'registered_before' else 2
+            if (record.get('registered_sha256') != hashes or set(counts) != {'200'}
+                    or type(counts['200']) is not int or counts['200'] < minimum):
+                raise ValueError('Missing fresh two-host CoreSAN registration')
+        identities = set()
         for guest in guests:
+            row = require('coresan_boot', guest)
+            identity = row.get('node_sha256', '')
+            role = 'Cluster' if guest == 'controller' else 'Server'
+            if (row.get('role') != role or row.get('http') != {'200': 1}
+                    or row.get('unit') != 'active' or row.get('persistence') != 'open'
+                    or row.get('management_uds') != 'listening' or row.get('disk_uds') != 'absent'
+                    or type(row.get('volumes')) is not int or row['volumes'] != 0
+                    or not re.fullmatch('[a-f0-9]{64}', identity) or identity in identities):
+                raise ValueError('Missing or inconsistent installed CoreSAN boot evidence')
+            identities.add(identity)
             require('extract_kernel', guest)
             require('serial_login', guest)
             for other in guests:
@@ -339,6 +638,53 @@ def verify(rows, *, require_scenario=None, require_accel=None):
     elif result['boot'] != 'disk' or not result['slirp']:
         raise ValueError('Inconsistent boot mode')
     return result
+
+
+def registration_diagnostic(rows):
+    """Report only matching, allowlisted phase and result labels."""
+    if not rows:
+        return None
+    result = rows[-1]
+    if (result.get('schema') != 'corevm.iso.v2' or result.get('event') != 'result'
+            or result.get('status') != 'failed' or not isinstance(result.get('failure'), dict)):
+        return None
+    failure = result['failure']
+    stage = failure.get('phase')
+    if stage not in ('coresan_boot', 'coresan_reboot', 'heartbeats', 'registered_before', 'registered_after'):
+        return None
+    try:
+        diagnostic = RegistrationError(failure.get('error'), failure.get('node'))
+    except (ValueError, TypeError):
+        return None
+    if any(row.get('event') == 'phase' and row.get('status') == 'failed'
+           and row.get('run') == result.get('run') and row.get('schema') == result['schema']
+           and all(row.get(key) == failure[key] for key in ('phase', 'node', 'error'))
+           for row in rows[:-1]):
+        return f'CoreSAN {stage} / {diagnostic.node} / {diagnostic.code}'
+    return None
+
+
+def boot_failure_summary(rows):
+    """Report only observed steps, never infer acceptance from login or cleanup."""
+    if not registration_diagnostic(rows) or rows[-1]['failure']['phase'] != 'coresan_boot':
+        return None
+    result = rows[-1]
+    if (rows[0].get('event') != 'start' or not result.get('run')
+            or any(r.get(k) != result.get(k) for r in rows
+                   for k in ('run', 'schema', 'probe_protocol'))
+            or any(r.get('event') != 'phase' for r in rows[1:-1])):
+        return None
+    phases = rows[1:-1]
+    def outcome(stage, node):
+        states = [r.get('status') for r in phases if r.get('phase') == stage and r.get('node') == node]
+        return states[0] if states in (['passed'], ['failed']) else 'untested'
+
+    summary = {name: outcome('coresan_boot', name) for name in ('node1', 'node2', 'controller')}
+    summary['registration'] = 'attempted' if any(r.get('phase') == 'register' for r in phases) else 'skipped'
+    summary['cleanup'] = outcome('cleanup', None) if phases[-1].get('phase') == 'cleanup' else 'untested'
+    if result['failure']['error'] == 'san_node_id_invalid' and result.get('probe_protocol') != 'framed-v1':
+        summary['cause'] = 'legacy_probe_or_uuid'
+    return summary
 
 
 def unique_fields(pairs):
@@ -354,18 +700,37 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description='Verify one ISO or CoreSAN JSONL file or one lab log with ISO_METRIC lines.')
     parser.add_argument('log', type=Path)
-    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'iso'))
+    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'generations', 'iso', 'iso_serial', 'iso_reboot'))
+    parser.add_argument('--require-iso-sha256', action='store_true', help='Require verified builder checksum')
+    parser.add_argument('--check-san-inventory', action='store_true', help='Require read-only inventory comparison')
+    parser.add_argument('--require-first-boot-marker', action='store_true',
+                        help='Require pre-boot installer marker and confirmed absence after both boots')
     parser.add_argument('--require-accel', choices=('kvm', 'tcg'))
     args = parser.parse_args()
     try:
         lines = args.log.read_text().splitlines()
         events = [line.split(' ', 1)[1] for line in lines if line.startswith(('ISO_METRIC ', 'SAN_METRIC '))]
-        result = verify([json.loads(line, object_pairs_hook=unique_fields) for line in events or lines],
-                        require_scenario=args.require_scenario, require_accel=args.require_accel)
+        rows = [json.loads(line, object_pairs_hook=unique_fields) for line in events or lines]
+        diagnostic = registration_diagnostic(rows)
+        if diagnostic:
+            summary = boot_failure_summary(rows)
+            if summary:
+                diagnostic += ' ' + json.dumps(summary, separators=(',', ':'))
+            parser.error(diagnostic)
+        result = verify(rows, require_scenario=args.require_scenario, require_accel=args.require_accel,
+                        require_first_boot_marker=args.require_first_boot_marker,
+                        require_iso_sha256=args.require_iso_sha256, check_san_inventory=args.check_san_inventory)
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         parser.error('Failed or incomplete lab run. Inspect phase and result records.')
     if result['schema'] == 'corevm.coresan.v1':
         print('CoreSAN replication verified, migration and HA blocked', scenario_name(result),
               result['accel'], result['duration_ms'], 'ms')
     else:
-        print('ISO acceptance passed', result['iso_sha256'], result['duration_ms'], 'ms')
+        if result.get('require_iso_sha256'):
+            print('ISO builder checksum matched', result['build_timestamp'])
+        if result.get('check_san_inventory'):
+            inventory = next(row for row in rows if row.get('phase') == 'san_inventory')
+            print('CoreSAN inventory', inventory['inventory'], inventory['volume_count'], 'disk I/O untested')
+        if result.get('require_first_boot_marker'):
+            print('CoreSAN installer marker verified before boot and absent after first boot and reboot')
+        print('ISO acceptance passed', result['boot'], result['iso_sha256'], result['duration_ms'], 'ms')
