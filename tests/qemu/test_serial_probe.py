@@ -1,6 +1,7 @@
 """Offline byte-stream fixtures using the lab's actual expect loop."""
 import re
 import subprocess
+import sys
 import unittest
 from unittest.mock import Mock
 
@@ -37,6 +38,13 @@ class SerialProbe(unittest.TestCase):
         self.assertNotIn('secret', str(caught.exception))
         self.assertLessEqual(len(console.line), 4096)
 
+    def test_missing_guest_import_before_main(self):
+        program = lab.probe_program(b'import secret_missing_guest_module')
+        self.assertNotIn('\n', program)
+        result = subprocess.run([sys.executable, '-IB', '-c', program], capture_output=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b'SAN-FAIL imports\n', b''))
+        self.check_error('san_probe_import_failed', Console(result.stdout.decode(), 1))
+
     def test_fragmented_echo_prompt_and_crlf(self):
         for newline in ('\n', '\r\n', '\r\r\n'):
             c = Console(OK + newline)
@@ -72,3 +80,66 @@ class SerialProbe(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(RuntimeError, '123'):
                     lab.shell(c, script)
+
+
+class EchoPty(unittest.TestCase):
+    """Real local Bash over an echoing PTY. Never execute the appliance payload."""
+
+    def setUp(self):
+        import os
+        import termios
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        self.assertTrue(termios.tcgetattr(slave)[3] & termios.ECHO)
+        proc = subprocess.Popen(['/bin/bash', '--noprofile', '--norc', '-s'],
+                                stdin=slave, stdout=slave, stderr=slave, env={'PATH': '/nonexistent'})
+        self.addCleanup(proc.wait, timeout=2)
+        self.addCleanup(proc.kill)
+        self.console = lab.qemu['Console'](master, proc)
+        self.command = ("payload='" + lab.base64.b64encode(lab.zlib.compress(
+            (lab.HERE / 'appliance_san.py').read_bytes())).decode() + "'; printf '%s\\n' '" + OK + "'")
+        self.assertGreater(len(self.command), 2000)
+
+    def test_echo_long_payload_and_missing_python(self):
+        self.assertEqual(lab.shell(self.console, self.command, 2, probe=True), OK)
+        with self.assertRaisesRegex(RuntimeError, '^Invalid probe response$'):
+            lab.shell(self.console, 'python3 -IB -c pass', 2, probe=True)
+
+    def test_interrupted_frame_never_accepted(self):
+        from unittest.mock import patch
+        import os
+        write = os.write
+
+        def partial(fd, data):
+            if fd == self.console.fd:
+                write(fd, data[:17])
+                raise InterruptedError
+            return write(fd, data)
+
+        with patch.object(os, 'write', partial), self.assertRaises(lab.SerialFrameError):
+            lab.shell(self.console, self.command, 1, probe=True)
+
+    def test_short_write_cannot_confirm_truncated_command(self):
+        from unittest.mock import patch
+        import os
+        write = os.write
+        sent = bytearray()
+
+        def short(fd, data):
+            if fd != self.console.fd:
+                return write(fd, data)
+            count = write(fd, data[:37])
+            sent.extend(data[:count])
+            return count
+
+        with patch.object(os, 'write', short):
+            try:
+                reply = lab.shell(self.console, self.command, 1, probe=True)
+            except lab.SerialFrameError:
+                self.assertEqual(len(sent), 37)
+                self.assertNotIn(b'\r', sent)
+            else:
+                self.assertTrue(sent.endswith(b'\r'))
+                self.assertIn(self.command.encode(), sent)
+                self.assertEqual(reply, OK)

@@ -225,9 +225,10 @@ def register(console=None, endpoint=None, inventory=None, san_ids=None):
                        admin_username='admin', admin_password='admin'))
             ids.append(host['id'])
             print('Registered', ip, flush=True)
+    initial = None
     with phase('heartbeats'):
         if san_ids is not None:
-            registered_heartbeat(api, cluster, ids, san_ids)
+            initial = registered_heartbeat(api, cluster, ids, san_ids)
         else:
             for _ in range(40):
                 hosts = api('hosts')
@@ -255,7 +256,7 @@ def register(console=None, endpoint=None, inventory=None, san_ids=None):
             raise RuntimeError('Unexpected migration decision')
         print('Migration rejected, source assignment preserved (local storage)', flush=True)
     if inventory:
-        inventory(api, cluster, ids, config)
+        inventory(api, cluster, ids, config, initial)
 
 
 def nic(index):
@@ -267,7 +268,9 @@ def boot_identity(reply, name, seen):
              'missing_id': 'san_node_id_missing', 'node_id': 'san_node_id_invalid',
              'management': 'san_management_missing', 'sockets': 'san_management_missing',
              'persistence': 'san_persistence_missing', 'active_db': 'san_persistence_missing',
-             'marker': 'san_marker_remaining'}
+             'marker': 'san_marker_remaining', 'imports': 'san_probe_import_failed',
+             'api': 'san_status_api_failed', 'db_read': 'san_database_unreadable',
+             'header': 'san_database_invalid'}
     if reply.startswith('SAN-FAIL '):
         raise RegistrationError(codes.get(reply[9:], 'san_boot_probe_failed'), name)
     match = re.fullmatch(r'SAN-BOOT ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})', reply)
@@ -280,11 +283,18 @@ def boot_identity(reply, name, seen):
     return match[1]
 
 
+def probe_program(source):
+    payload = base64.b64encode(zlib.compress(source)).decode()
+    # Keep one physical console line even if importing the probe fails before main.
+    code = (f'try:\n import base64,zlib\n exec(zlib.decompress(base64.b64decode("{payload}")))'
+            '\nexcept ImportError:\n print("SAN-FAIL imports")\n raise SystemExit(1)')
+    return f'exec({code!r})'
+
+
 def check_appliance_san(consoles, nodes, previous=None):
     # The installed kernel serial path is the only one with guest-local access.
     # No extra NIC, listener, SSH session, filesystem write or volume creation.
-    payload = base64.b64encode(zlib.compress((HERE/'appliance_san.py').read_bytes())).decode()
-    program = f'import base64,zlib;exec(zlib.decompress(base64.b64decode("{payload}")))'
+    program = probe_program((HERE/'appliance_san.py').read_bytes())
     seen = []
     for i, name in enumerate(NAMES if previous is None else NAMES[:1]):
         role = 'Cluster' if i == 2 else 'Server'
@@ -320,7 +330,7 @@ def serial_login(console, password):
         raise RuntimeError('Private serial login failed') from None
 
 
-def registered_heartbeat(api, cluster, ids, identities, *, fresh=True):
+def registered_heartbeat(api, cluster, ids, identities, *, fresh=True, before=None):
     # Compare controller timestamps to earlier samples from that same controller.
     # Host clocks and the time of the HTTP request are not authoritative.
     first = [None, None]
@@ -334,6 +344,7 @@ def registered_heartbeat(api, cluster, ids, identities, *, fresh=True):
         if isinstance(reported[0], str) and reported[0].strip() and reported[0] == reported[1]:
             raise RegistrationError('san_node_id_duplicate', 'node1' if reported[0] == identities[1] else 'node2')
         pending = []
+        samples = []
         for i, host in enumerate(hosts):
             name = NAMES[i]
             if host.get('cluster_id') != cluster or host.get('address') != f'http://{IPS[i]}:8443':
@@ -346,6 +357,7 @@ def registered_heartbeat(api, cluster, ids, identities, *, fresh=True):
             except (TypeError, ValueError):
                 pending.append(('san_heartbeat_missing', name))
                 continue
+            samples.append(beat)
             if host.get('status') != 'online' or host.get('connection_state') != 'connected':
                 pending.append(('san_heartbeat_stale', name))
             elif host.get('san_enabled') is not True:
@@ -354,21 +366,23 @@ def registered_heartbeat(api, cluster, ids, identities, *, fresh=True):
                 pending.append(('san_node_id_missing', name))
             elif host.get('hostname') != name:
                 raise RegistrationError('san_assignment_changed', name)
+            elif before is not None and beat < before[i]:
+                pending.append(('san_heartbeat_stale', name))
             elif fresh and (first[i] is None or beat <= first[i]):
                 first[i] = first[i] or beat
                 pending.append(('san_heartbeat_stale', name))
         if not pending:
-            iso_metrics.registration_observed(reported)
-            return
+            iso_metrics.registration_observed(reported, samples, first if fresh and before else None)
+            return samples
         time.sleep(2)
     raise RegistrationError(*pending[0])
 
 
-def reboot_registered(api, cluster, ids, consoles, nodes, password, identities):
+def reboot_registered(api, cluster, ids, consoles, nodes, password, identities, initial):
     # Reboot inside the same QEMU process, retaining the private disk and LAN.
     console = consoles[0]
     with phase('registered_before', NAMES[0]):
-        registered_heartbeat(api, cluster, ids, identities, fresh=False)
+        before = registered_heartbeat(api, cluster, ids, identities, fresh=False, before=initial)
     with phase('host_reboot', NAMES[0]):
         nodes[0].preview.step('Registrierten Host mit derselben Testdisk neu starten')
         command = 'cat /proc/sys/kernel/random/boot_id'
@@ -383,7 +397,7 @@ def reboot_registered(api, cluster, ids, consoles, nodes, password, identities):
               'sleep 1; done; exit 1', timeout=100)
     check_appliance_san(consoles, nodes, previous=identities[0])
     with phase('registered_after', NAMES[0]):
-        registered_heartbeat(api, cluster, ids, identities)
+        registered_heartbeat(api, cluster, ids, identities, before=before)
 
 
 def volume_index(rows, *, local):
@@ -526,8 +540,8 @@ def appliance(root, stack, args):
         with phase('guest_network'):
             network_check.diagnose(run, NAMES, IPS, MACS, wait=True, serial_only=args.no_slirp)
 
-    def after_registration(api, cluster, ids, _config):
-        reboot_registered(api, cluster, ids, shared, nodes, passwords[0], identities)
+    def after_registration(api, cluster, ids, _config, initial):
+        reboot_registered(api, cluster, ids, shared, nodes, passwords[0], identities, initial)
         if stamp:
             with phase('reboot_build', NAMES[0]):
                 check_build_stamp(shared[0], stamp)

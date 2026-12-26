@@ -79,6 +79,25 @@ class ApplianceSan(unittest.TestCase):
             self.probe()
         self.assertFalse(self.db.exists())
 
+    def test_unreadable_db_before_api(self):
+        with patch.object(Path, 'open', autospec=True, side_effect=self.db_open), \
+                self.assertRaisesRegex(RuntimeError, '^db_read$'):
+            self.probe()
+        san.status.assert_not_called()
+
+    original_open = Path.open
+
+    def db_open(self, path, *args, **kwargs):
+        if path == self.db:
+            raise PermissionError('secret-db-path')
+        return type(self).original_open(path, *args, **kwargs)
+
+    def test_api_unreachable_or_invalid(self):
+        for error in (TimeoutError('secret-host'), ValueError('secret-api-body')):
+            san.status.side_effect = error
+            with self.assertRaisesRegex(RuntimeError, '^api$'):
+                self.probe()
+
     def test_service_restart_during_probe(self):
         self.ctl.side_effect = ['enabled', 'active', '123', '124']
         with self.assertRaisesRegex(RuntimeError, 'unstable'):

@@ -20,6 +20,8 @@ class RegistrationError(RuntimeError):
         if code not in {'san_service_missing', 'san_not_reported', 'san_node_id_missing', 'san_serial_frame_invalid',
                         'san_node_id_invalid', 'san_node_id_duplicate', 'san_node_id_changed',
                         'san_heartbeat_missing', 'san_heartbeat_stale', 'san_assignment_changed',
+                        'san_probe_import_failed', 'san_status_api_failed',
+                        'san_database_unreadable', 'san_database_invalid',
                         'san_host_set_changed', 'san_boot_probe_failed', 'san_management_missing',
                         'san_persistence_missing', 'san_marker_remaining'} or node not in ('node1', 'node2', 'controller'):
             raise ValueError('Invalid registration diagnostic')
@@ -162,9 +164,12 @@ def generation_observed(version, size, payload, manifest):
         fields.update(version=version, write_bytes=size, write_sha256=payload, generation_sha256=manifest)
 
 
-def registration_observed(identities):
+def registration_observed(identities, samples, first):
     fields = _active.get()
     if fields is not None:
+        fields['heartbeat'] = [beat.isoformat() for beat in samples]
+        if first:
+            fields['first_after_boot'] = [beat.isoformat() for beat in first]
         fields['registered_sha256'] = [hashlib.sha256(value.encode()).hexdigest() for value in identities]
 
 
@@ -616,6 +621,18 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
             if (record.get('registered_sha256') != hashes or set(counts) != {'200'}
                     or type(counts['200']) is not int or counts['200'] < minimum):
                 raise ValueError('Missing fresh two-host CoreSAN registration')
+        if reboot:
+            def beats(record, key='heartbeat'):
+                values = record.get(key)
+                if (not isinstance(values, list) or len(values) != 2 or
+                        not all(isinstance(s, str) and datetime.fromisoformat(s).isoformat() == s
+                                and len(s) == 19 for s in values)):
+                    raise ValueError('Missing controller heartbeat samples')
+                return values
+            initial, prior, final = map(beats, records)
+            observed = beats(records[-1], 'first_after_boot')
+            if not all(a <= b <= c < d for a, b, c, d in zip(initial, prior, observed, final)):
+                raise ValueError('Stale controller heartbeat after reboot')
         identities = set()
         for guest in guests:
             row = require('coresan_boot', guest)

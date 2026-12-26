@@ -64,8 +64,11 @@ def inspect_boot(role, name, root=Path('/')):
         pass
     else:
         raise RuntimeError('marker')
-    with db.open('rb') as stream:
-        require(stream.read(16) == b'SQLite format 3\0', 'header')
+    try:
+        with db.open('rb') as stream:
+            require(stream.read(16) == b'SQLite format 3\0', 'header')
+    except OSError:
+        raise RuntimeError('db_read') from None
     targets = set()
     for fd in (proc/'fd').iterdir():
         try:
@@ -83,7 +86,11 @@ def inspect_boot(role, name, root=Path('/')):
     tcp = [line.split() for line in (root/'proc/net/tcp').read_text().splitlines()]
     require(any(len(row) > 9 and row[1] == '00000000:1D13' and row[3] == '0A'
                 and f'socket:[{row[9]}]' in targets for row in tcp), 'tcp')
-    info = status()
+    try:
+        info = status()
+        require(isinstance(info, dict), 'api')
+    except (OSError, http.client.HTTPException, ValueError):
+        raise RuntimeError('api') from None
     require(info.get('running') is True, 'unit')
     require(info.get('hostname') == name and info.get('volumes') == [], 'identity')
     require(isinstance(info.get('node_id'), str) and info['node_id'].strip(), 'missing_id')

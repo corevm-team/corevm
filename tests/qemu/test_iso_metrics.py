@@ -182,13 +182,13 @@ class IsoMetrics(unittest.TestCase):
                      san_enabled=True, san_node_id=f'11223344-1122-4334-8112-12345678901{i}',
                      last_heartbeat=f'2026-12-26 20:00:{second:02d}') for i in range(2)]
 
-    def serial_run(self, duplicate=False, reboot=False, boot_error=None, change=None, reboot_error=None, same_boot=False):
+    def serial_run(self, duplicate=False, reboot=False, boot_error=None, change=None, reboot_error=None, same_boot=False, reboot_ticks=(12, 13, 14)):
         self.args.append('--diagnose-network')
         boot_ids = iter(['11223344-1122-4334-8112-123456789011', '11223344-1122-4334-8112-123456789012'])
         self.enterContext(patch.object(lab.time, 'sleep'))
         if reboot:
             self.args.append('--reboot-host')
-            self.replies[-2:-2] = [(200, self.host_log(t)) for t in (12, 13, 14)]
+            self.replies[-2:-2] = [(200, self.host_log(t)) for t in reboot_ticks]
             if '--check-san-inventory' in self.args:
                 self.replies.insert(-2, (200, []))
         logs = []
@@ -290,7 +290,12 @@ class IsoMetrics(unittest.TestCase):
         failed = next(row for row in rows if row.get('phase') == stage and row['status'] == 'failed')
         self.assertEqual((failed['error'], failed['node']), (code, node))
         self.assertNotIn('11223344-', self.report.read_text())
-        self.assertFalse(any(row.get('phase') in ('local_provision', 'host_reboot') for row in rows))
+        if stage == 'registered_after':
+            for name in ('local_provision', 'host_reboot', 'coresan_reboot'):
+                self.assertEqual([r['status'] for r in rows if r.get('phase') == name], ['passed'])
+            self.assertFalse(any(row.get('phase') == 'management' for row in rows))
+        else:
+            self.assertFalse(any(row.get('phase') in ('local_provision', 'host_reboot') for row in rows))
         with self.assertRaises(ValueError):
             iso_metrics.verify(rows)
 
@@ -319,6 +324,30 @@ class IsoMetrics(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.serial_run(boot_error='SAN-BOOT 11223344-1122-4334-8112-12345678901')
         self.assert_diagnostic('san_boot_probe_failed', 'node1', 'coresan_boot')
+
+    def test_preboot_responses_cannot_prove_reconnect(self):
+        # The previous code accepted 11 -> 12 although both preceded reboot.
+        with self.assertRaises(SystemExit):
+            self.serial_run(reboot=True, reboot_ticks=[12, 11] + [12] * 44)
+        self.assert_diagnostic('san_heartbeat_stale', 'node1', 'registered_after')
+
+    def test_cached_samples_then_real_update(self):
+        self.serial_run(reboot=True, reboot_ticks=[12, 11, 12, 13])
+        rows = self.records()
+        iso_metrics.verify(rows, require_scenario='iso_reboot')
+        after = next(r for r in rows if r.get('phase') == 'registered_after')
+        self.assertEqual(after['http'], {'200': 3})
+        for change in (dict(heartbeat=after['first_after_boot']), dict(first_after_boot=[]),
+                       dict(first_after_boot=['2026-12-26T20:00:11'] * 2)):
+            with patch.dict(after, change), self.assertRaises(ValueError):
+                iso_metrics.verify(rows)
+
+    def test_fixed_probe_failure_codes(self):
+        for label, code in [('imports', 'san_probe_import_failed'), ('api', 'san_status_api_failed'),
+                            ('db_read', 'san_database_unreadable'), ('header', 'san_database_invalid')]:
+            with self.subTest(label=label), self.assertRaises(iso_metrics.RegistrationError) as err:
+                lab.boot_identity('SAN-FAIL ' + label, 'node1', [])
+            self.assertEqual(err.exception.code, code)
 
     def test_missing_guest_identity(self):
         with self.assertRaises(SystemExit):
