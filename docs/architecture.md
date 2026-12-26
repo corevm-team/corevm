@@ -90,6 +90,17 @@ The example registers a weight of 20 and a logical buffer budget of 4 GiB. The [
 
 For a host-only test of two clients, run `python3 apps/vmm-vgpu/measure.py --worker target/debug/vmm-vgpu --adapter 'NVIDIA GeForce RTX 5090'` after the build above. The clients use distinct private Unix sockets. This measures a fixed operation on synthetic input. Validate real guest isolation, memory pressure and scheduling under sustained load separately. The [native VirtIO GPU transport](../libs/libcorevm/src/devices/virtio_gpu/cvg1.rs) needs an attached backend and a compatible guest client. Its device tests and the Debian serial test cover different paths.
 
+Administrators can plan a complete CVG1 pool on one card with `POST /api/system/gpus/check` or `POST /api/hosts/{id}/gpus/check`. For example, two sessions can split GPU time and memory in different proportions.
+
+```json
+{"mode":"corevm_vgpu","bdf":"0000:01:00.0","assignments":[
+  {"vm_id":"a","time_percent":35,"vram_bytes":4294967296},
+  {"vm_id":"b","time_percent":65,"vram_bytes":2147483648}
+]}
+```
+
+The check returns `planning_only`, `blockers`, `total_time_percent` and `total_vram_bytes`. Submit 1–32 distinct VM labels. Each proposed session needs 1–100 percent of GPU time and at least 32,800 bytes for the current CVG1 operation. Time shares must sum to at most 100. The memory ceiling comes from inventory. Unknown capacity blocks the plan. A byte total beyond the unsigned 64-bit range saturates and reports overbooking. This calculation ignores existing reservations, driver overhead and other processes. It cannot grant an allocation, prove driver support or guarantee compute throughput. The worker must check its own available pool again at admission.
+
 Hardware assignment has a separate diagnostic path. Administrators can inspect `GET /api/system/gpus` on a standalone server or `GET /api/hosts/{id}/gpus` on the cluster. Append `/check` and POST a request to examine exclusive assignment or a mediated hardware profile. The following example asks about a provider profile.
 
 ```json

@@ -8,6 +8,9 @@ use libcorevm::gpu::{self, Inventory, Mode, Request};
 use serde_json::{json, Value};
 use vmm_core::gpu::GpuCheck;
 
+#[cfg(all(feature = "linux", target_os = "linux"))]
+mod plan;
+
 type Reply = Result<Json<Value>, AppError>;
 
 fn blockers(host: &Inventory, bdf: &str, mode: Mode<'_>) -> Vec<&'static str> {
@@ -20,6 +23,13 @@ fn blockers(host: &Inventory, bdf: &str, mode: Mode<'_>) -> Vec<&'static str> {
 fn inspect(host: &Inventory, check: Option<GpuCheck>) -> Value {
     if let Some(check) = check {
         let reasons = match check {
+            #[cfg(all(feature = "linux", target_os = "linux"))]
+            GpuCheck::CoreVmVgpu { bdf, assignments } => {
+                return plan::inspect(host, &bdf, &assignments);
+            }
+            // discover() already rejects unsupported hosts before inspecting a request.
+            #[cfg(not(all(feature = "linux", target_os = "linux")))]
+            GpuCheck::CoreVmVgpu { .. } => vec!["UnsupportedHost"],
             GpuCheck::Exclusive { bdf } => blockers(host, &bdf, Mode::Exclusive),
             GpuCheck::Shared {
                 bdf,
