@@ -40,6 +40,8 @@ An inventory match does not establish writer authority. At the [CoreSAN service]
 
 A successful CoreSAN WRITE can refer to buffered data. An explicit FLUSH must receive a valid success reply. A failed flush must remain observable at AHCI completion. A local flush acknowledgement cannot prove that another node has a durable generation. Repaired chunks must be checked against authoritative metadata before promotion. Zero-fill is appropriate only for unwritten extents. Corruption and unavailable written data must remain distinguishable from holes.
 
+At handover, the [native CoreSAN client](../libs/libcorevm/src/san_disk.rs) consumes its connection on the first explicit CLOSE attempt. Only an empty success reply confirms that session. An incomplete frame invalidates the connection. Keep the source fenced after an uncertain CLOSE and require a separate writer and replica check before activating the target. Automatic cleanup on drop supplies no handover evidence.
+
 Loss of heartbeats identifies a suspected failure. Restart HA boots a guest from disk and loses volatile state. A partition can leave the old writer operational. Do not rely on heartbeat loss for exclusion. The admin policy endpoint `GET /api/vms/{id}/ha` reports blockers. A request to change policy uses PUT and a mode of `off`, `restart` or `ram_mirror`. Rejection must preserve the previous setting.
 
 When an operator edits a stopped VM, the controller preserves the previous HA choice from legacy configuration before replacing that configuration. The policy, configuration and optional rename commit together. An unknown legacy choice blocks the edit until an administrator resolves the policy through the HA endpoint. Retaining a mirror policy does not grant permission to resume.

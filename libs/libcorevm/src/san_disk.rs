@@ -58,7 +58,7 @@ impl SanResponseHeader {
 
 /// Connection to a SAN disk — provides pread/pwrite over UDS.
 pub struct SanDiskConnection {
-    stream: Mutex<UnixStream>,
+    stream: Mutex<Option<UnixStream>>,
     pub file_id: u64,
     pub disk_size: u64,
     pub volume_id: String,
@@ -73,8 +73,10 @@ impl SanDiskConnection {
         let mut stream = UnixStream::connect(&sock_path)
             .map_err(|e| format!("Cannot connect to SAN at {}: {}", sock_path, e))?;
 
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
-        stream.set_write_timeout(Some(std::time::Duration::from_secs(30))).ok();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .map_err(|e| format!("SAN read timeout: {e}"))?;
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))
+            .map_err(|e| format!("SAN write timeout: {e}"))?;
 
         // OPEN
         let path_bytes = rel_path.as_bytes();
@@ -85,7 +87,7 @@ impl SanDiskConnection {
         stream.write_all(&req.to_bytes()).map_err(|e| format!("Send OPEN: {}", e))?;
         stream.write_all(path_bytes).map_err(|e| format!("Send path: {}", e))?;
 
-        let resp = read_response(&mut stream)?;
+        let resp = read_response_from(&mut stream)?;
         if !resp.is_ok() || resp.size != 8 {
             return Err(format!("SAN OPEN failed: status={}", resp.status));
         }
@@ -99,7 +101,7 @@ impl SanDiskConnection {
             file_id, offset: 0, size: 0, flags: 0,
         };
         stream.write_all(&req.to_bytes()).map_err(|e| format!("Send GETSIZE: {}", e))?;
-        let resp = read_response(&mut stream)?;
+        let resp = read_response_from(&mut stream)?;
         let disk_size = if resp.is_ok() && resp.size == 8 {
             let mut buf = [0u8; 8];
             stream.read_exact(&mut buf).map_err(|e| format!("Read size: {}", e))?;
@@ -109,7 +111,7 @@ impl SanDiskConnection {
         };
 
         Ok(SanDiskConnection {
-            stream: Mutex::new(stream),
+            stream: Mutex::new(Some(stream)),
             file_id, disk_size,
             volume_id: volume_id.to_string(),
             rel_path: rel_path.to_string(),
@@ -118,85 +120,81 @@ impl SanDiskConnection {
 
     /// Read data at offset — equivalent to pread(fd, buf, size, offset).
     pub fn pread(&self, buf: &mut [u8], offset: u64) -> Result<usize, String> {
-        let mut stream = self.stream.lock().map_err(|_| "Lock error")?;
-
-        let req = SanRequestHeader {
-            magic: REQUEST_MAGIC, cmd: CMD_READ,
-            file_id: self.file_id, offset, size: buf.len() as u32, flags: 0,
-        };
-        stream.write_all(&req.to_bytes()).map_err(|e| format!("Send READ: {}", e))?;
-
-        let resp = read_response(&mut stream)?;
-        if !resp.is_ok() {
-            return Err(format!("SAN READ failed: status={}", resp.status));
-        }
-
-        if resp.size as usize != buf.len() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            return Err("SAN READ length mismatch".into());
-        }
-        let to_read = buf.len();
-        stream.read_exact(&mut buf[..to_read]).map_err(|e| format!("Read data: {}", e))?;
-        Ok(to_read)
+        self.io(CMD_READ, "READ", offset, &[], buf)?;
+        Ok(buf.len())
     }
 
     /// Write data at offset — equivalent to pwrite(fd, buf, size, offset).
     pub fn pwrite(&self, buf: &[u8], offset: u64) -> Result<(), String> {
-        let mut stream = self.stream.lock().map_err(|_| "Lock error")?;
-
-        let req = SanRequestHeader {
-            magic: REQUEST_MAGIC, cmd: CMD_WRITE,
-            file_id: self.file_id, offset, size: buf.len() as u32, flags: 0,
-        };
-        stream.write_all(&req.to_bytes()).map_err(|e| format!("Send WRITE: {}", e))?;
-        stream.write_all(buf).map_err(|e| format!("Send data: {}", e))?;
-
-        let resp = read_response(&mut stream)?;
-        if !resp.is_ok() {
-            return Err(format!("SAN WRITE failed: status={}", resp.status));
-        }
-        Ok(())
+        self.io(CMD_WRITE, "WRITE", offset, buf, &mut [])
     }
 
     /// Flush cached data to disk.
     pub fn flush(&self) -> Result<(), String> {
-        let mut stream = self.stream.lock().map_err(|_| "Lock error")?;
+        self.io(CMD_FLUSH, "FLUSH", 0, &[], &mut [])
+    }
 
+    fn io(&self, cmd: u32, name: &str, offset: u64, send: &[u8], recv: &mut [u8]) -> Result<(), String> {
+        let size = u32::try_from(send.len().max(recv.len())).map_err(|_| "SAN transfer too large")?;
         let req = SanRequestHeader {
-            magic: REQUEST_MAGIC, cmd: CMD_FLUSH,
+            magic: REQUEST_MAGIC, cmd, file_id: self.file_id, offset, size, flags: 0,
+        };
+        let mut slot = self.stream.lock().map_err(|_| "SAN lock error")?;
+        let stream = slot.as_mut().ok_or("SAN connection closed")?;
+        // A partial request or reply makes all subsequent acknowledgements ambiguous.
+        // Only a complete, well-framed error response permits a retry on this socket.
+        match exchange(stream, &req, send, recv) {
+            Ok(0) => Ok(()),
+            Ok(status) => Err(format!("SAN {name} failed: status={status}")),
+            Err(error) => {
+                slot.take();
+                Err(format!("SAN {name}: {error}"))
+            }
+        }
+    }
+
+    /// Consume the session on the first attempt, even if its acknowledgement is lost.
+    /// A caller must keep the source fenced when this returns an error.
+    pub fn close_confirmed(&mut self) -> Result<(), String> {
+        let mut stream = self.stream.get_mut().map_err(|_| "SAN lock error")?
+            .take().ok_or("SAN connection already closed")?;
+        let req = SanRequestHeader {
+            magic: REQUEST_MAGIC, cmd: CMD_CLOSE,
             file_id: self.file_id, offset: 0, size: 0, flags: 0,
         };
-        stream.write_all(&req.to_bytes()).map_err(|e| format!("Send FLUSH: {}", e))?;
-        let resp = read_response(&mut stream)?;
-        if !resp.is_ok() || resp.size != 0 {
-            return Err(format!("SAN FLUSH failed: status={}, size={}", resp.status, resp.size));
+        match exchange(&mut stream, &req, &[], &mut []) {
+            Ok(0) => Ok(()),
+            Ok(status) => Err(format!("SAN CLOSE failed: status={status}")),
+            Err(error) => Err(format!("SAN CLOSE unconfirmed: {error}")),
         }
-        Ok(())
     }
 }
 
 impl Drop for SanDiskConnection {
     fn drop(&mut self) {
-        if let Ok(mut stream) = self.stream.lock() {
-            let req = SanRequestHeader {
-                magic: REQUEST_MAGIC, cmd: CMD_CLOSE,
-                file_id: self.file_id, offset: 0, size: 0, flags: 0,
-            };
-            if stream.write_all(&req.to_bytes()).is_err()
-                || !matches!(read_response(&mut stream), Ok(r) if r.is_ok() && r.size == 0) {
-                eprintln!("[san] CLOSE not confirmed for file {}", self.file_id);
-            }
+        if matches!(self.stream.get_mut(), Ok(None)) {
+            return;
+        }
+        if let Err(error) = self.close_confirmed() {
+            eprintln!("[san] CLOSE not confirmed for file {}: {}", self.file_id, error);
         }
     }
 }
 
-fn read_response(stream: &mut UnixStream) -> Result<SanResponseHeader, String> {
-    let response = read_response_from(stream);
-    // A timed-out or malformed frame makes subsequent replies ambiguous.
-    if response.is_err() {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+fn exchange(stream: &mut UnixStream, req: &SanRequestHeader, send: &[u8], recv: &mut [u8])
+    -> Result<u32, String>
+{
+    stream.write_all(&req.to_bytes()).map_err(|e| format!("send request: {e}"))?;
+    stream.write_all(send).map_err(|e| format!("send data: {e}"))?;
+    let response = read_response_from(stream)?;
+    let expected = if response.is_ok() { recv.len() } else { 0 };
+    if response.size as usize != expected {
+        return Err(format!("unexpected response length {} (expected {expected})", response.size));
     }
-    response
+    if response.is_ok() {
+        stream.read_exact(recv).map_err(|e| format!("read data: {e}"))?;
+    }
+    Ok(response.status)
 }
 
 fn read_response_from(stream: &mut dyn Read) -> Result<SanResponseHeader, String> {
@@ -205,6 +203,9 @@ fn read_response_from(stream: &mut dyn Read) -> Result<SanResponseHeader, String
     let response = SanResponseHeader::from_bytes(&buf);
     if response._magic != RESPONSE_MAGIC {
         return Err("Invalid SAN response magic".into());
+    }
+    if response._reserved != 0 {
+        return Err("Invalid SAN reserved field".into());
     }
     Ok(response)
 }
@@ -234,7 +235,7 @@ mod tests {
     #[test]
     fn flush_requires_valid_reply_and_allows_retry_on_io_error() {
         let (client, mut peer) = UnixStream::pair().unwrap();
-        let conn = SanDiskConnection { stream: Mutex::new(client), file_id: 7,
+        let conn = SanDiskConnection { stream: Mutex::new(Some(client)), file_id: 7,
             disk_size: 512, volume_id: "volume".into(), rel_path: "disk".into() };
         let worker = std::thread::spawn(move || {
             for (cmd, status) in [(CMD_FLUSH, 3u32), (CMD_FLUSH, 0), (CMD_CLOSE, 0)] {
@@ -253,5 +254,51 @@ mod tests {
         worker.join().unwrap();
         assert!(read_response_from(&mut &[0u8;16][..]).is_err());
         assert!(read_response_from(&mut &[0u8;8][..]).is_err());
+    }
+
+    fn pair() -> (SanDiskConnection, UnixStream) {
+        let (client, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        (SanDiskConnection { stream: Mutex::new(Some(client)), file_id: 7,
+            disk_size: 512, volume_id: "volume".into(), rel_path: "disk".into() }, peer)
+    }
+
+    #[test]
+    fn close_is_terminal_even_if_reply_is_invalid_or_lost() {
+        for (fields, len, confirmed) in [
+            ([RESPONSE_MAGIC, 0, 0, 0], 16, true),
+            ([RESPONSE_MAGIC, 3, 0, 0], 16, false),
+            ([RESPONSE_MAGIC, 0, 8, 0], 16, false),
+            ([RESPONSE_MAGIC, 0, 0, 1], 16, false),
+            ([0, 0, 0, 0], 16, false),
+            ([RESPONSE_MAGIC, 0, 0, 0], 15, false),
+            ([RESPONSE_MAGIC, 0, 0, 0], 0, false),
+        ] {
+            let (mut conn, mut peer) = pair();
+            let reply = fields.map(u32::to_le_bytes).concat();
+            peer.write_all(&reply[..len]).unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(conn.close_confirmed().is_ok(), confirmed);
+            assert!(conn.flush().is_err());
+            assert!(conn.pread(&mut [0], 0).is_err());
+            assert!(conn.pwrite(&[1], 0).is_err());
+            assert!(conn.close_confirmed().is_err());
+            drop(conn);
+            let mut sent = Vec::new();
+            peer.read_to_end(&mut sent).unwrap();
+            let expected = SanRequestHeader {
+                magic: REQUEST_MAGIC, cmd: CMD_CLOSE, file_id: 7, offset: 0, size: 0, flags: 0,
+            };
+            assert_eq!(sent, expected.to_bytes());
+        }
+    }
+
+    #[test]
+    fn malformed_flush_cannot_supply_a_later_close_ack() {
+        let (mut conn, mut peer) = pair();
+        peer.write_all(&[RESPONSE_MAGIC, 0, 16, 0, RESPONSE_MAGIC, 0, 0, 0]
+            .map(u32::to_le_bytes).concat()).unwrap();
+        assert!(conn.flush().is_err());
+        assert!(conn.close_confirmed().is_err());
     }
 }
