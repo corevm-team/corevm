@@ -49,9 +49,10 @@ A RAM-only restore or a successful QEMU transfer does not meet these criteria. N
 | Check | What to verify |
 |---|---|
 | Unit and integration tests | `cargo test -j 3 -p libcorevm -p vmm-server -p vmm-cluster -p vmm-san -p vmm-appliance`. Record ignored hardware tests separately. |
+| Single guest | Run a component build with [the isolated Debian runner](../tests/qemu/single.md). Record the accelerator and the guest-side assertions. |
 | Portal | In `apps/vmm-ui` run `npm ci`, `npm run build` and `npm run test:portal`. Exercise desktop, narrow viewports, keyboard, errors, empty states, optional guidance and the direct path. Fixtures test UI behavior only. |
 | Appliance | Use `tools/build-iso.sh --no-bump` in an isolated build tree. Require both the BIOS and UEFI paths and a boot from the installed disk. A GRUB menu alone is insufficient. |
-| Cluster | Use `tests/qemu/lab.py --accel kvm --iso <image>` with the Debian probe image. Require both nodes registered, network connectivity and correct inventory after restart. |
+| Cluster | Use `tests/qemu/lab.py --accel kvm --iso <image>` for a boot from installed disks. The test probes APIs through a separate Ethernet hub to keep guest traffic away from the forwarding adapter. Require both nodes registered, network connectivity and correct inventory after restart. |
 | Migration | Record source and target identity, guest boot ID, an in-memory marker, disk consistency, downtime and the state of both writers. Repeat with Debian and licensed Windows 11 media on native CoreVM. |
 | Fault injection | Exercise lost acknowledgements, stale heartbeats, process restart, storage errors, a network partition and recovery. Confirm only one running writer. |
 
@@ -68,7 +69,9 @@ CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path apps/vmm-vgpu/Cargo.t
 python3 -B tests/qemu/vgpu.py --adapter 'NVIDIA GeForce RTX 5090'
 ```
 
-The example registers a weight of 20 and a logical buffer budget of 4 GiB. The [scheduler](../libs/libcorevm/src/gpu/scheduler.rs) accounts for measured GPU time and explicit buffer bytes. A runnable client can use spare cycles. The single-request lab cannot demonstrate contention or enforce a hardware partition. Driver allocations, compilation and transfers fall outside these counters. The worker requires Vulkan timestamps. The next acceptance test needs a persistent pool shared by all sessions on a physical adapter, bounded work, per-session cleanup after a crash and contention measurements. A general guest graphics driver, native VM display acceleration and transparent CUDA compatibility are still open.
+The example registers a weight of 20 and a logical buffer budget of 4 GiB. The [scheduler](../libs/libcorevm/src/gpu/scheduler.rs) accounts for measured GPU time and explicit buffer bytes. A runnable client can use spare cycles. The single-request lab cannot demonstrate contention or enforce a hardware partition. Driver allocations, compilation and transfers fall outside these counters. The worker requires Vulkan timestamps. The persistent worker supports independent per-session GPU time and memory settings. In weighted mode a session can use idle time. In cap mode a cooldown follows each measured dispatch. A single in-flight dispatch can exceed the requested share during a short interval. Neither mode controls other processes on the physical GPU. A general guest graphics driver, native VM display acceleration and transparent CUDA compatibility are still open.
+
+For a host-only test of two clients, run `python3 apps/vmm-vgpu/measure.py --worker target/debug/vmm-vgpu --adapter 'NVIDIA GeForce RTX 5090'` after the build above. The clients use distinct private Unix sockets. This measures a fixed operation on synthetic input. Validate real guest isolation, memory pressure and scheduling under sustained load separately. The [native VirtIO GPU transport](../libs/libcorevm/src/devices/virtio_gpu/cvg1.rs) needs an attached backend and a compatible guest client. Its device tests and the Debian serial test cover different paths.
 
 Hardware assignment has a separate diagnostic path. Administrators can inspect `GET /api/system/gpus` on a standalone server or `GET /api/hosts/{id}/gpus` on the cluster. Append `/check` and POST a request to examine exclusive assignment or a mediated hardware profile. The following example asks about a provider profile.
 

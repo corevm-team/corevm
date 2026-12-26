@@ -2,6 +2,7 @@
 import json
 import os
 import stat
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,8 @@ class LabContract(unittest.TestCase):
             root = Path(tmp)
             iso = root / 'sample.iso'
             iso.touch()
-            args = SimpleNamespace(iso=iso, accel='kvm', image=root / 'base')
+            args = SimpleNamespace(iso=iso, accel='kvm', image=root / 'base', shared_nfs=False,
+                                   diagnose_network=False, no_slirp=False)
 
             def launch(stack, disk, accel, name, options, **kwargs):
                 vm = Mock()
@@ -46,7 +48,8 @@ class LabContract(unittest.TestCase):
                 return vm, Mock()
 
             with patch.dict(lab.qemu, node=launch), \
-                    patch.object(lab, 'wait_for_services'), \
+                    patch.object(lab.probe_link, 'connect'), \
+                    patch.object(lab, 'wait_for_services'), patch.object(lab, 'check_managed'), \
                     patch.object(lab, 'register') as register:
                 lab.appliance(root, stack, args)
                 register.assert_called_once()
@@ -56,13 +59,22 @@ class LabContract(unittest.TestCase):
             self.assertEqual(sorted(boots), sorted([(d, r['disk_serial'], n) for d, r, n in requests]))
 
     def test_lock_excludes_all_commands(self):
+        # Exercise all entry points with an isolated fixture lock, never
+        # reserving the real cluster for a simulated contention test.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for rel in ('tests/qemu/lab.py', 'tests/qemu/network_check.py', 'tests/qemu/probe_link.py',
+                    'tests/qemu/shared_storage.py', 'tests/qemu/windows11.py',
+                    'tools/test-live/preview.py', 'tools/qemu-debian-migration.py'):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(lab.HERE.parents[1] / rel, root / rel)
         lock = lab.qemu['cluster_lock']
+        self.enterContext(patch.dict(lab.qemu['node'].__globals__, LOCK=root / 'dist/qemu-lab/cluster.lock'))
         with lock():
             for script, args in [('tests/qemu/lab.py', ['--iso', 'missing.iso']),
                                  ('tests/qemu/windows11.py', ['--image', 'missing.qcow2']),
                                  ('tools/qemu-debian-migration.py', ['missing.qcow2'])]:
                 result = subprocess.run([sys.executable, '-B', script, *args], timeout=4,
-                                        cwd=lab.HERE.parents[1], capture_output=True)
+                                        cwd=root, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(b'Labor belegt', result.stderr)
         with lock():
@@ -84,7 +96,8 @@ class LabContract(unittest.TestCase):
             return {}
 
         run = lab.qemu['run']
-        with patch.dict(run.__globals__, node=launch, command=command, login=Mock(),
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.dict(run.__globals__, LOCK=root / 'fixture.lock', node=launch, command=command, login=Mock(),
                         expect=Mock(), overlay=Mock(), boot_id=Mock(side_effect=['a', 'b'])):
             with self.assertRaisesRegex(RuntimeError, 'migration state'):
                 run(None, 'tcg')

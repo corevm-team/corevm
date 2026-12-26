@@ -8,6 +8,7 @@ import re
 import secrets
 import socket
 import shlex
+import shutil
 import select
 import subprocess
 import tarfile
@@ -18,10 +19,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from pathlib import Path
 
+import shared_storage
+import network_check
+import probe_link
+
 HERE = Path(__file__).resolve().parent
 qemu = runpy.run_path(str(HERE.parents[1] / 'tools/qemu-debian-migration.py'))
 NAMES = ['node1', 'node2', 'controller']
 IPS = ['10.77.0.11', '10.77.0.12', '10.77.0.13']
+MACS = ['52:54:00:77:00:11', '52:54:00:77:00:12', '52:54:00:77:00:13']
 
 
 def payload(root, binaries, use_pipes):
@@ -140,12 +146,12 @@ def debian(root, stack, args):
         shell(console, 'for i in {1..120}; do grep -qi listening /tmp/service.log && exit 0; '
               'sleep 1; done; tail /tmp/service.log; exit 1', 180)
     nodes[2][0].preview.step('Registrierung, Heartbeats und Migrationsschutz prüfen')
-    register(nodes[2][1])
+    register(nodes[2][1], shared=[item[1] for item in nodes] if args.shared_nfs else None)
     for vm, console in nodes:
         vm.preview.finish(True, 'Verbindung geprüft')
 
 
-def register(console=None, endpoint=None):
+def register(console=None, endpoint=None, shared=None):
     token = ''
 
     def api(path, data=None, expected=200):
@@ -160,8 +166,12 @@ def register(console=None, endpoint=None):
             status, response = request_unix(endpoint, request)
         else:
             request = request.replace('\r\n', '\\r\\n')
-            out = shell(console, "exec 3<>/dev/tcp/10.77.0.13/9443 || exit 1; "
-                        f"printf '%b' {shlex.quote(request)} >&3; cat <&3", 180)
+            try:
+                out = shell(console, "exec 3<>/dev/tcp/10.77.0.13/9443 || exit 1; "
+                            f"printf '%b' {shlex.quote(request)} >&3; cat <&3", 180)
+            except (RuntimeError, OSError):
+                # Serial exception tails may include the authorization header.
+                raise RuntimeError(f'{path}: serial HTTP exchange failed') from None
             match = re.search(r'HTTP/1\.[01] (\d{3}) .*?\n\n(.*)', out.replace('\r', ''), re.S)
             if not match:
                 raise RuntimeError(f'{path}: invalid HTTP response')
@@ -202,10 +212,14 @@ def register(console=None, endpoint=None):
     if 'shared storage' not in error or api(path)['vm']['host_id'] != ids[0]:
         raise RuntimeError('Unexpected migration decision', error)
     print('Migration rejected, source assignment preserved:', error, flush=True)
+    if shared is not None:
+        def run(index, command):
+            return shell(shared[index], command, timeout=60)
+        shared_storage.migrate(api, run, IPS, cluster, ids, config)
 
 
 def nic(index):
-    return ['-device', f'virtio-net-pci,netdev=lan,mac=52:54:00:77:00:{11+index}']
+    return ['-device', f'virtio-net-pci,netdev=lan,mac={MACS[index]}']
 
 
 def appliance(root, stack, args):
@@ -214,17 +228,21 @@ def appliance(root, stack, args):
         raise ValueError('Expected regular appliance ISO')
     # A private name also avoids QEMU option parsing of commas in user paths.
     (root / 'boot.iso').symlink_to(iso)
+    diagnostic = args.diagnose_network or args.shared_nfs or args.no_slirp
     disks = []
+    passwords = []
+    direct_boot = []
     for i, name in enumerate(NAMES):
         disk = root / f'{name}.qcow2'
         subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', disk, '16G'], check=True)
         disks.append(disk)
         serial = f'corevm-test{i+1}'
+        password = secrets.token_hex(24)
         request = root / f'{name}.json'
         with os.fdopen(os.open(request, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as f:
             json.dump(dict(role='Cluster' if i == 2 else 'Server', hostname=name,
                            disk_serial=serial, confirm_erase='/dev/vda',
-                           root_password=secrets.token_hex(24), address=IPS[i] + '/24'), f)
+                           root_password=password, address=IPS[i] + '/24'), f)
         with ExitStack() as install:
             install.callback(request.unlink)
             options = ['-no-reboot', '-boot', 'order=d', '-drive',
@@ -239,17 +257,58 @@ def appliance(root, stack, args):
             vm.preview.step('Ausgeschaltet, Prüfung folgt beim Festplattenstart')
             print(name, 'installer exited', flush=True)
 
-    network = ethernet(root, True)
+        if diagnostic:
+            passwords.append(password)
+            direct_boot.append(shared_storage.serial_boot(root, disk))
+
+    network = ethernet(root, not args.no_slirp)
+    shared = [None] * 3 if diagnostic else None
+    print('Private LAN', list(zip(NAMES, IPS, MACS)), flush=True)
+    print('SLIRP disabled' if args.no_slirp else
+          'SLIRP 10.77.0.2, DNS .3, DHCP from .100, restricted Unix forwards via isolated probe hub', flush=True)
     nodes = [None] * 3
+    check_link = None
     for i in (2, 0, 1):
         options = network[i] + ['-boot', 'order=c', '-no-reboot']
-        vm, _ = qemu['node'](stack, disks[i], args.accel, 'Appliance · ' + NAMES[i], options,
-                             memory=2048, serial=f'corevm-test{i+1}')
-        vm.preview.step('Festplattenstart ohne ISO')
+        if diagnostic:
+            options.extend(direct_boot[i])
+        vm, console = qemu['node'](stack, disks[i], args.accel, 'Appliance · ' + NAMES[i], options,
+                                   memory=2048, serial=f'corevm-test{i+1}')
+        vm.preview.step('Installierter Kernel mit serieller Konsole' if diagnostic
+                        else 'Festplattenstart ohne ISO')
         nodes[i] = vm
-    wait_for_services(root, nodes)
+        if i == 2 and not args.no_slirp:
+            check_link = stack.enter_context(probe_link.connect(root, IPS))
+        if diagnostic:
+            shared[i] = console
+    if diagnostic:
+        for i, console in enumerate(shared):
+            try:
+                qemu['expect'](console, b'login:', 180)
+                console.sendall(b'root\r')
+                qemu['expect'](console, b'Password:', 15)
+                console.sendall(passwords[i].encode() + b'\r')
+                qemu['expect'](console, b'# ', 30)
+                console.sendall(b"stty -echo; PS1=''; echo SHELL-$$\r")
+                qemu['expect'](console, rb'SHELL-\d+', 10)
+            except (OSError, RuntimeError):
+                raise RuntimeError(f'{NAMES[i]}: private serial login failed') from None
+        passwords.clear()
+        shell(shared[0], 'set -C; : > /tmp/lab-local.raw && truncate -s 8M /tmp/lab-local.raw')
+    if not args.no_slirp:
+        wait_for_services(root, nodes, check_link)
+    if diagnostic:
+        def run(index, command):
+            return shell(shared[index], command, timeout=20)
+        nodes[2].preview.step('Adressen, Routen, Nachbarn und API im Gast prüfen')
+        network_check.diagnose(run, NAMES, IPS, MACS, wait=True)
     nodes[2].preview.step('Registrierung, Heartbeats und Migrationsschutz prüfen')
-    register(endpoint=root / 'api2')
+    register(console=shared[2] if args.no_slirp else None,
+             endpoint=None if args.no_slirp else root / 'api2',
+             shared=shared if args.shared_nfs else None)
+    check_managed(root, shared if args.no_slirp else None)
+    if check_link:
+        check_link()
     for vm in nodes:
         vm.preview.finish(True, 'Cluster-Anbindung geprüft')
 
@@ -266,8 +325,14 @@ def ethernet(root, probe):
     if probe:
         rules = ''.join(f',hostfwd=unix:{root}/api{i}-{ip}:{9443 if i == 2 else 8443}'
                         for i, ip in enumerate(IPS))
-        hub.extend(['-netdev', 'user,id=api,net=10.77.0.0/24,restrict=on,ipv6=off' + rules,
-                    '-netdev', 'hubport,id=probe,hubid=0,netdev=api'])
+        # A shared hub floods unicast frames to SLIRP. Separate it and
+        # forward only ARP and TCP for the probe address via probe_link.
+        for index, name in enumerate(('guest-link', 'probe-link')):
+            hub.extend(['-netdev', f'stream,id=link{index},server=on,addr.type=unix,addr.path={root}/{name}',
+                        '-netdev', f'hubport,id=port{index},hubid={index},netdev=link{index}'])
+        hub.extend(['-netdev', 'user,id=api,net=10.77.0.0/24,host=10.77.0.2,dns=10.77.0.3,'
+                    'dhcpstart=10.77.0.100,restrict=on,ipv6=off' + rules,
+                    '-netdev', 'hubport,id=probe,hubid=1,netdev=api'])
     return [*network, hub]
 
 
@@ -281,19 +346,50 @@ def request_unix(endpoint, request, timeout=100):
             return response.status, json.load(response)
 
 
-def wait_for_services(root, nodes):
+def check_managed(root, consoles=None):
+    for i, ip in enumerate(IPS[:2]):
+        if consoles is None:
+            status, info = request_unix(root / f'api{i}', 'GET /api/system/info HTTP/1.0\r\n\r\n', 5)
+        else:
+            # Local guest reads over the existing serial consoles. No probe
+            # port on the hub and no management traffic between guests.
+            out = shell(consoles[i], "curl -q --noproxy '*' -fsS --max-time 5 "
+                        f"-w '\\nSTATUS=%{{http_code}}' http://{ip}:8443/api/system/info")
+            info, _ = json.JSONDecoder().raw_decode(out[out.index('{'):])
+            status = int(out.rsplit('STATUS=', 1)[-1])
+        identity = (info.get('hostname'), info.get('mode'), info.get('cluster_url'))
+        print('Managed identity', ip, status, identity, flush=True)
+        if status != 200 or identity != (NAMES[i], 'managed', f'http://{IPS[2]}:9443'):
+            raise RuntimeError('Unexpected management endpoint', ip, identity)
+
+
+def wait_for_services(root, nodes, check_link=None):
     waiting = set(range(3))
     deadline = time.monotonic() + 240
     while waiting and time.monotonic() < deadline:
+        if check_link:
+            check_link()
         if any(vm.proc.poll() is not None for vm in nodes):
             raise RuntimeError('Appliance stopped during startup')
         for i in list(waiting):
             try:
-                status, _ = request_unix(root / f'api{i}',
+                status, info = request_unix(root / f'api{i}',
                                          'GET /api/system/info HTTP/1.0\r\n\r\n', 2)
             except (OSError, http.client.HTTPException, ValueError):
                 continue
-            if status in (200, 401, 403):
+            if status == 200:
+                print('Unix probe', IPS[i], status, info.get('hostname'), info.get('mode'), flush=True)
+                if (info.get('mode') != ('cluster' if i == 2 else 'standalone')
+                        or (i != 2 and info.get('hostname') != NAMES[i])):
+                    raise RuntimeError('Wrong API endpoint', IPS[i])
+                if i != 2:
+                    body = json.dumps(dict(username='admin', password='admin'))
+                    code, login = request_unix(root / f'api{i}',
+                        'POST /api/auth/login HTTP/1.0\r\nContent-Type: application/json\r\n'
+                        f'Content-Length: {len(body)}\r\n\r\n{body}', 15)
+                    print('Unix login probe', IPS[i], code, flush=True)
+                    if code != 200 or not login.get('access_token'):
+                        raise RuntimeError('Unix login failed', IPS[i], code)
                 nodes[i].preview.step('HTTP-API erreichbar')
                 waiting.remove(i)
         if waiting:
@@ -309,7 +405,17 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--iso', type=Path)
     group.add_argument('--bin-dir', type=Path)
+    parser.add_argument('--shared-nfs', action='store_true',
+                        help='Also verify a stopped migration via NFSv4 on the lab controller')
+    parser.add_argument('--diagnose-network', action='store_true',
+                        help='ISO: verify actual addresses, routes, ARP and inter-guest HTTP over serial')
+    parser.add_argument('--no-slirp', action='store_true',
+                        help='ISO: enable network diagnostics and use only guest-to-guest networking')
     args = parser.parse_args()
+    if not args.iso and (args.diagnose_network or args.no_slirp):
+        parser.error('--diagnose-network and --no-slirp require --iso')
+    if args.iso and (args.shared_nfs or args.diagnose_network or args.no_slirp) and not shutil.which('debugfs'):
+        parser.error('ISO diagnostics require debugfs for serial boot')
     with qemu['cluster_lock'](), tempfile.TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
         if args.iso:
             appliance(Path(tmp), stack, args)
