@@ -146,6 +146,12 @@ async function exercise(page, mode) {
     console.log(mode, width, 'navigation on VM creation')
     return
   }
+  if (process.argv.includes('--gpu-switch')) {
+    await gpuSwitchChecks(page, visit, button, overrides, gpuPath, gpuKey)
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    return
+  }
   if (process.argv.includes('--gpu-loss') || process.argv.includes('--native-start')) {
     if (process.argv.includes('--gpu-loss')) await gpuLossChecks(page, visit, button, overrides, gpuPath, gpuKey, cluster)
     else await nativeStartChecks(page, visit, button, overrides, storagePosts, cluster)
@@ -728,6 +734,80 @@ async function nativeStartChecks(page, visit, button, overrides, posts, cluster)
     }
   }
   console.log(page.viewportSize().width, 'native rejection, missing response, keyboard diagnosis and no retry')
+}
+
+async function gpuSwitchChecks(page, visit, button, overrides, path, key) {
+  const large = '0000:01:00.0'
+  const small = '0000:02:00.0'
+  const gpu = { model: 'Test GPU', vendor: '10de', device: '2b85', driver: 'nvidia', profiles: [],
+    group_members: [], exclusive_blockers: [], iommu_group: null }
+  overrides.set(key, [{ devices: [{ ...gpu, bdf: large, vram_bytes: 16 * GiB }, { ...gpu, bdf: small, vram_bytes: 8 * GiB }] }])
+  await visit(path)
+  await button('GPU diagnostics').press('Enter')
+  const select = page.getByRole('combobox', { name: 'GPU for budget planning' })
+  const plan = page.getByRole('form', { name: 'CoreVM vGPU budget' })
+  const field = name => plan.getByLabel(name, { exact: true })
+  const check = button('Check CoreVM budget')
+  const total = plan.getByText(/Plan total/)
+  const active = locator => locator.evaluate(el => el === document.activeElement)
+  const response = (time, blockers) => [{ planning_only: true, total_time_percent: time, total_vram_bytes: 9 * GiB, blockers }]
+  async function submit(bdf, time, reply) {
+    overrides.set(key + '/check', reply)
+    const request = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/api/' + key + '/check'))
+    await check.press('Enter')
+    assert.deepEqual((await request).postDataJSON(), { mode: 'corevm_vgpu', bdf, assignments: [
+      { vm_id: 'a', time_percent: 35, vram_bytes: 2 * GiB },
+      { vm_id: 'b', time_percent: time, vram_bytes: 7 * GiB },
+    ] })
+  }
+  async function switchTo(bdf, time) {
+    await select.press(bdf === small ? 'ArrowDown' : 'ArrowUp')
+    await plan.getByText('Plan balance · ' + bdf, { exact: true }).waitFor()
+    assert(await active(select))
+    assert.equal(await total.count(), 0)
+    assert.equal(await field('VM ID 2').inputValue(), 'b')
+    assert.equal(await field('Time limit 2 (%)').inputValue(), String(time))
+    assert.equal(await field('Video memory 2').inputValue(), '7168')
+    assert.equal(await field('Memory unit 2').inputValue(), 'MiB')
+    await checkWidth(page)
+  }
+  await field('VM ID 1').fill('a')
+  await field('Time limit 1 (%)').fill('35')
+  await field('Video memory 1').fill('2')
+  await button('Add VM to plan').press('Enter')
+  await field('VM ID 2').fill('b')
+  await field('Time limit 2 (%)').fill('47')
+  await field('Video memory 2').fill('7168')
+  await field('Memory unit 2').selectOption('MiB')
+  await submit(large, 47, response(82, []))
+  await plan.getByText(/No budget conflict/).waitFor()
+  await plan.getByText(/7 GiB of reported VRAM left/).waitFor()
+  await switchTo(small, 47)
+  await plan.getByText(/Memory limit exceeded by 1 GiB/).waitFor()
+  assert.equal(await button('Review time limits').count(), 0)
+  await field('Time limit 2 (%)').fill('75')
+  await submit(small, 75, response(110, ['TimeOverbooked', 'VramOverbooked']))
+  await plan.getByText(/Time limit exceeded by 10 percentage points/).waitFor()
+  await plan.getByText(/GPU time exceeds/).waitFor()
+  await plan.getByText(/exceeds the reported VRAM/).waitFor()
+  await page.keyboard.press('Tab')
+  assert(await active(button('Review time limits')))
+  await page.keyboard.press('Tab')
+  assert(await active(button('Review VRAM limits')))
+  await page.keyboard.press('Enter')
+  assert(await active(field('Video memory 1')))
+  await button('Review time limits').press('Enter')
+  assert(await active(field('Time limit 1 (%)')))
+  let release
+  await submit(small, 75, new Promise(resolve => { release = resolve }))
+  await switchTo(large, 75)
+  release(response(110, ['TimeOverbooked', 'VramOverbooked']))
+  assert.equal(await button('Review VRAM limits').count(), 0)
+  await submit(large, 75, response(110, ['TimeOverbooked']))
+  await total.waitFor()
+  assert.equal(await plan.getByText(/exceeds the reported VRAM/).count(), 0)
+  await checkWidth(page)
+  console.log(page.viewportSize().width, key, 'GPU switch, unchanged VM rows, keyboard limit review and stale reply')
 }
 
 async function gpuLossChecks(page, visit, button, overrides, path, key, cluster) {
@@ -2472,7 +2552,7 @@ async function main() {
     const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = focused || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = focused || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

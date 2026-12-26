@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import api from '../api/client'
-import { assignmentRows, checkedPlan, GiB, maxAssignments, planRequest, type PlanRow, type PlanResult } from '../api/vgpuBudget'
+import { assignmentRows, checkedPlan, GiB, maxAssignments, planBalance, planRequest, type PlanRow, type PlanResult } from '../api/vgpuBudget'
 import Button from './Button'
 
 const empty = (key: number): PlanRow => ({ key, vm: '', time: '', memory: '', unit: 'GiB' })
@@ -22,16 +22,49 @@ function memoryLabel(bytes: number) {
   return bytes % GiB ? bytes / (1024 ** 2) + ' MiB' : bytes / GiB + ' GiB'
 }
 
-export default function VgpuPlanner({ endpoint, bdf, knownMemory }: { endpoint: string, bdf: string, knownMemory: boolean }) {
+interface PlanDevice {
+  bdf: string
+  model: string | null
+  vram_bytes: number | null
+}
+
+export default function VgpuPlanner({ endpoint, devices }: { endpoint: string, devices: PlanDevice[] }) {
+  const [selected, setSelected] = useState(devices[0].bdf)
+  const [rows, setRows] = useState<PlanRow[]>([empty(0)])
+  const gpu = devices.find(device => device.bdf === selected)
+  return <>
+    {devices.length > 1 && <label className="block">GPU for budget planning
+      <select className={field} value={selected} onChange={event => setSelected(event.target.value)}>
+        {devices.map(device => <option key={device.bdf} value={device.bdf}>
+          {device.model || 'GPU'} · {device.bdf} · {device.vram_bytes && device.vram_bytes > 0 ? memoryLabel(device.vram_bytes) : 'VRAM unknown'}
+        </option>)}
+      </select>
+    </label>}
+    {gpu && <BudgetForm key={gpu.bdf} endpoint={endpoint} gpu={gpu} rows={rows} setRows={setRows} />}
+  </>
+}
+
+// Switching devices preserves the proposed rows but unmounts the previous
+// request, focus targets and verdict. Refreshing the host resets the draft.
+function BudgetForm({ endpoint, gpu, rows, setRows }: {
+  endpoint: string, gpu: PlanDevice, rows: PlanRow[], setRows: (rows: PlanRow[]) => void
+}) {
   const id = useId()
-  const nextKey = useRef(1)
+  const bdf = gpu.bdf
+  const knownMemory = Number.isSafeInteger(gpu.vram_bytes) && (gpu.vram_bytes ?? 0) > 0
+  const nextKey = useRef(Math.max(...rows.map(row => row.key)) + 1)
   const focusKey = useRef<number | null>(null)
   const request = useRef<AbortController | null>(null)
-  const [rows, setRows] = useState<PlanRow[]>([empty(0)])
   const [result, setResult] = useState<PlanResult | 'loading' | 'failed'>()
   const parsed = assignmentRows(rows)
   const body = planRequest(bdf, rows)
   const busy = result === 'loading'
+  const balance = body && planBalance(body.assignments, gpu.vram_bytes)
+  const timeOver = balance && balance.time < 0
+  const memoryOver = balance?.memory != null && balance.memory < 0
+  function focusLimit(limit: 'time' | 'memory') {
+    document.getElementById(id + '-' + limit + '-' + rows[0].key)?.focus()
+  }
 
   useLayoutEffect(() => () => request.current?.abort(), [])
   useLayoutEffect(() => {
@@ -86,11 +119,11 @@ export default function VgpuPlanner({ endpoint, bdf, knownMemory }: { endpoint: 
               onChange={event => edit(index, { vm: event.target.value })} />
           </label>
           <label className="min-w-0">Time limit (%)
-            <input aria-label={'Time limit ' + number + ' (%)'} inputMode="numeric" required value={row.time} className={field}
+            <input id={id + '-time-' + row.key} aria-label={'Time limit ' + number + ' (%)'} inputMode="numeric" required value={row.time} className={field}
               onChange={event => edit(index, { time: event.target.value })} />
           </label>
           <label className="min-w-0">Video memory
-            <input aria-label={'Video memory ' + number} inputMode="decimal" required value={row.memory} className={field}
+            <input id={id + '-memory-' + row.key} aria-label={'Video memory ' + number} inputMode="decimal" required value={row.memory} className={field}
               onChange={event => edit(index, { memory: event.target.value })} />
           </label>
           <label>Unit
@@ -105,11 +138,24 @@ export default function VgpuPlanner({ endpoint, bdf, knownMemory }: { endpoint: 
         <p id={hint} className="text-xs text-vmm-warning mt-1" aria-live="polite">{(row.vm || row.time || row.memory) && error}</p>
       </fieldset>
     })}
+    {balance && <div className="text-sm space-y-1" aria-live="polite">
+      <p className="font-medium">Plan balance · {bdf}</p>
+      <p className={timeOver ? 'text-vmm-warning' : undefined}>{timeOver
+        ? `Time limit exceeded by ${-balance.time} percentage points. Reduce the combined limits to 100%.`
+        : `${balance.time}% of scheduled time left in this plan.`}</p>
+      {balance.memory !== null && <p className={memoryOver ? 'text-vmm-warning' : undefined}>{memoryOver
+        ? `Memory limit exceeded by ${memoryLabel(-balance.memory)}. Reduce VRAM or choose another GPU.`
+        : `${memoryLabel(balance.memory)} of reported VRAM left in this plan.`}</p>}
+    </div>}
     <div className="flex flex-wrap gap-2">
       <Button type="button" variant="outline" size="sm" disabled={rows.length >= maxAssignments}
         onClick={() => { const row = empty(nextKey.current++); change([...rows, row], row.key) }}>Add VM to plan</Button>
-      <Button size="sm" type="submit" disabled={!body || busy}>Check CoreVM budget</Button>
+      <Button size="sm" type="submit" disabled={!body} aria-disabled={busy || !body}>Check CoreVM budget</Button>
     </div>
+    {(timeOver || memoryOver) && <div className="flex flex-wrap gap-2">
+      {timeOver && <Button type="button" size="sm" variant="outline" onClick={() => focusLimit('time')}>Review time limits</Button>}
+      {memoryOver && <Button type="button" size="sm" variant="outline" onClick={() => focusLimit('memory')}>Review VRAM limits</Button>}
+    </div>}
     <div role="status" className="space-y-1">
       {busy && 'Checking the plan…'}
       {result === 'failed' && <p className="text-vmm-warning">Plan unconfirmed. Check host connectivity, access and planner support.</p>}
@@ -117,7 +163,7 @@ export default function VgpuPlanner({ endpoint, bdf, knownMemory }: { endpoint: 
         <p className="font-semibold">Plan total · {result.total_time_percent}% GPU time · {memoryLabel(result.total_vram_bytes)}</p>
         {result.blockers.length ? <ul className="list-disc pl-5 text-vmm-warning">
           {[...new Set(result.blockers)].map(code => <li key={code}>{Object.hasOwn(reasons, code) ? reasons[code] : 'Unrecognized planner blocker · ' + code}</li>)}
-        </ul> : !knownMemory ? <p>Memory budget unconfirmed.</p> : <p>No budget conflict reported. Hardware availability remains unconfirmed.</p>}
+        </ul> : memoryOver || timeOver ? <p>Plan and inventory disagree. Refresh GPUs before checking again.</p> : !knownMemory ? <p>Memory budget unconfirmed.</p> : <p>No budget conflict reported. Hardware availability remains unconfirmed.</p>}
       </>}
     </div>
   </form>

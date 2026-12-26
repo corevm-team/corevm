@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = readFileSync(new URL('../src/api/vgpuBudget.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { planRequest, checkedPlan, GiB } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { planRequest, planBalance, checkedPlan, GiB } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const bdf = '0000:01:00.0'
 const a = { key: 0, vm: 'a', time: '35', memory: '2', unit: 'GiB' }
@@ -41,4 +41,19 @@ test('CVG1 minimum per VM and stale totals even for blocked plans', () => {
   assert.equal(assignments[0].vram_bytes, 32800)
   assert.throws(() => checkedPlan({ planning_only: true, blockers: ['VramUnknown'],
     total_time_percent: 36, total_vram_bytes: 32800 }, assignments))
+})
+
+test('switching plan capacity preserves all requests and separates time and memory limits', () => {
+  const rows = [a, { ...b, memory: '7168' }]
+  const first = planRequest(bdf, rows)
+  const other = planRequest('0000:02:00.0', rows)
+  assert.deepEqual(first.assignments, other.assignments)
+  assert.deepEqual(planBalance(first.assignments, 16 * GiB), { time: 18, memory: 7 * GiB })
+  assert.deepEqual(planBalance(other.assignments, 8 * GiB), { time: 18, memory: -GiB })
+  const over = planRequest(other.bdf, [a, { ...rows[1], time: '75' }])
+  assert.deepEqual(planBalance(over.assignments, 8 * GiB), { time: -10, memory: -GiB })
+  assert.deepEqual(planBalance(over.assignments, 16 * GiB), { time: -10, memory: 7 * GiB })
+  assert.deepEqual(planBalance(over.assignments, null), { time: -10, memory: null })
+  assert.equal(over.assignments[1].time_percent, 75)
+  assert.equal(over.assignments[1].vram_bytes, 7 * GiB)
 })

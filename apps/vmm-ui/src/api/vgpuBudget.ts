@@ -39,6 +39,17 @@ export function planRequest(bdf: string, rows: PlanRow[]) {
   return { mode: 'corevm_vgpu', bdf, assignments }
 }
 
+// Differences against the planning ceilings only. No live reservation data
+// is available from the diagnostics endpoint.
+export function planBalance(assignments: Assignment[], capacity: number | null) {
+  const total = assignments.reduce((sum, item) => sum + item.vram_bytes, 0)
+  return {
+    time: 100 - assignments.reduce((sum, item) => sum + item.time_percent, 0),
+    memory: capacity !== null && Number.isSafeInteger(capacity) && capacity > 0 && Number.isSafeInteger(total)
+      ? capacity - total : null,
+  }
+}
+
 export interface PlanResult {
   planning_only: true
   blockers: string[]

@@ -71,7 +71,7 @@ function isCodes(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(item => typeof item === 'string')
 }
 
-function GpuCard({ gpu, endpoint }: { gpu: Device, endpoint: string }) {
+function GpuCard({ gpu, endpoint, single }: { gpu: Device, endpoint: string, single: boolean }) {
   const knownMemory = Number.isSafeInteger(gpu.vram_bytes) && (gpu.vram_bytes ?? 0) > 0
   const [profile, setProfile] = useState(gpu.profiles?.[0]?.id ?? '')
   const id = useId()
@@ -111,7 +111,7 @@ function GpuCard({ gpu, endpoint }: { gpu: Device, endpoint: string }) {
         <h3 className="text-base font-semibold">{gpu.model || 'GPU'} · {gpu.bdf}</h3>
         <p className="text-vmm-text-muted">PCI ID {gpu.vendor}:{gpu.device} · Driver {gpu.driver || 'unknown'} · VRAM {knownMemory ? ((gpu.vram_bytes ?? 0) / GiB).toLocaleString() + ' GiB' : 'unknown'}</p>
       </div>
-      <VgpuPlanner endpoint={endpoint} bdf={gpu.bdf} knownMemory={knownMemory} />
+      {single && <VgpuPlanner endpoint={endpoint} devices={[gpu]} />}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 border-t border-vmm-border pt-4">
         <section className="space-y-2 min-w-0">
           <h4 className="font-semibold">Manufacturer profiles</h4>
@@ -212,7 +212,8 @@ function GpuList({ endpoint, refreshId }: { endpoint: string, refreshId: string 
       setFailure(diagnosticError(error))
       throw error
     })
-    if (!Array.isArray(data.devices) || data.devices.some(d => !d?.bdf || !isCodes(d.exclusive_blockers) ||
+    if (!Array.isArray(data.devices) || new Set(data.devices.map(d => d?.bdf)).size !== data.devices.length ||
+      data.devices.some(d => typeof d?.bdf !== 'string' || !d.bdf.trim() || !isCodes(d.exclusive_blockers) ||
       !isCodes(d.group_members) || (d.profiles !== null && (!Array.isArray(d.profiles) || d.profiles.some(p => !p?.id))))) {
       throw new Error('Invalid GPU inventory')
     }
@@ -222,5 +223,10 @@ function GpuList({ endpoint, refreshId }: { endpoint: string, refreshId: string 
   if (state === 'loading') return <p role="status">Loading GPUs…</p>
   if (state === 'error') return <p role="alert">Cannot read GPU inventory. {failure || 'Invalid host response.'}</p>
   if (!devices.length) return <p role="status">No GPU devices reported by this host. Check the host inventory, then use Refresh GPUs.</p>
-  return devices.map(gpu => <GpuCard key={gpu.bdf} gpu={gpu} endpoint={endpoint} />)
+  return <>
+    {devices.length > 1 && <article className="wrap-anywhere"><Card className="space-y-3">
+      <VgpuPlanner endpoint={endpoint} devices={devices} />
+    </Card></article>}
+    {devices.map(gpu => <GpuCard key={gpu.bdf} gpu={gpu} endpoint={endpoint} single={devices.length === 1} />)}
+  </>
 }
