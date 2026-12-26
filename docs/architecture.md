@@ -18,6 +18,12 @@ The browser uses the cluster API in managed deployments. The controller calls th
 
 Both HTTP servers use [the shared static router](../apps/portal_static.rs). Direct requests to portal routes receive the application shell with HTTP 200. Missing API paths, assets and icons retain their error status. When adding a top-level browser route, check the router's namespace list and include a direct navigation test in the Debian guest.
 
+### VirtIO queue ownership
+
+VirtIO Net and Input each expose one shared PCI notification address. The guest writes a 16-bit queue index to select the operation. For Net, queue 1 starts transmission. The bootstrap vCPU retries buffered receive packets on queue 0 when the guest supplies fresh buffers, even if the backend has no new traffic. For Input, queue 0 delivers events and queue 1 consumes guest status messages. Keyboard LED state belongs to the virtual keyboard and clears on device reset.
+
+The [queue tests](../libs/libcorevm/src/vm/virtio_notify_tests.rs) populate both rings at once and check which used index changes. A guest test must also verify interrupt delivery and retry after buffer exhaustion.
+
 ## Who may change a VM?
 
 The [controller database](../apps/vmm-cluster/src/db/mod.rs) enables WAL, foreign keys and at least `synchronous=FULL` before schema initialization or recovery. Set the synchronization level on every new connection. SQLite persists WAL mode across restarts but the synchronization level is connection-specific. This protects local journal commits. A durable local record alone cannot prove exclusive access to a CoreSAN volume.

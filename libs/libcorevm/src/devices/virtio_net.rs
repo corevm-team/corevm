@@ -605,9 +605,13 @@ impl MmioHandler for VirtioNet {
             return Ok(());
         }
         if offset >= NOTIFY_OFFSET && offset < NOTIFY_OFFSET + NOTIFY_SIZE {
-            // Queue notification doorbell.
-            // The value written identifies which queue, but we process both.
-            self.process_transmitq();
+            // Shared doorbell (multiplier zero). RX runs on the BSP, not
+            // concurrently on the notifying vCPU. Only queue 1 kicks TX.
+            if offset == NOTIFY_OFFSET && size == 2 && val == 1
+                && self.status & VIRTIO_STATUS_DRIVER_OK != 0
+            {
+                self.process_transmitq();
+            }
             return Ok(());
         }
         if offset >= ISR_OFFSET && offset < ISR_OFFSET + ISR_SIZE {

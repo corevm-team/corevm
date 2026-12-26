@@ -1413,6 +1413,9 @@ fn setup_virtio_pci_caps(pci_dev: &mut crate::devices::bus::PciDevice, device_le
     }
 }
 
+#[cfg(test)]
+mod virtio_notify_tests;
+
 #[test]
 fn net_and_input_report_descriptor_lengths_separately_from_bar_windows() {
     use crate::devices::bus::{PciBus, PciDevice};

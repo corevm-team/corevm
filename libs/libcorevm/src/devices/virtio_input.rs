@@ -141,6 +141,8 @@ pub struct VirtioInput {
     /// Current config select/subsel for device-specific config reads.
     cfg_select: u8,
     cfg_subsel: u8,
+    /// Guest keyboard LED bits. Never propagate to the host keyboard.
+    pub(crate) led_state: u8,
 
     // ── Event queue ──
     /// Pending input events to deliver to the guest.
@@ -174,6 +176,7 @@ impl VirtioInput {
             device_type,
             cfg_select: 0,
             cfg_subsel: 0,
+            led_state: 0,
             event_queue: VecDeque::new(),
             guest_mem_ptr: core::ptr::null_mut(),
             guest_mem_len: 0,
@@ -419,6 +422,94 @@ impl VirtioInput {
         }
     }
 
+    /// One readable virtio_input_event per chain. No indirect descriptors
+    /// are negotiated. Bound traversal even if the driver supplies a cycle.
+    fn status_event(&self, mut index: u16) -> Option<[u8; 8]> {
+        let q = &self.queues[1];
+        let mut event = [0; 8];
+        let mut filled = 0;
+        for _ in 0..q.size {
+            let mut desc = [0; 16];
+            if index >= q.size || !self.dma_read(q.desc_addr.checked_add(u64::from(index) * 16)?, &mut desc) {
+                return None;
+            }
+            let addr = u64::from_le_bytes(desc[..8].try_into().ok()?);
+            let len = u32::from_le_bytes(desc[8..12].try_into().ok()?) as usize;
+            let flags = u16::from_le_bytes([desc[12], desc[13]]);
+            if flags & !VRING_DESC_F_NEXT != 0 || len > event.len() - filled
+                || !self.dma_read(addr, &mut event[filled..filled + len])
+            {
+                return None;
+            }
+            filled += len;
+            if flags & VRING_DESC_F_NEXT == 0 {
+                return (filled == event.len()).then_some(event);
+            }
+            index = u16::from_le_bytes([desc[14], desc[15]]);
+        }
+        None
+    }
+
+    fn process_statusq(&mut self) {
+        let q = &self.queues[1];
+        if !self.driver_ready() || q.ready != 1 || q.size == 0 || q.desc_addr == 0
+            || q.avail_addr == 0 || q.used_addr == 0
+        {
+            return;
+        }
+        let (size, avail, used) = (q.size, q.avail_addr, q.used_addr);
+        let mut next = q.last_avail_idx;
+        let mut header = [0; 4];
+        if !self.dma_read(avail, &mut header) || avail.checked_add(4 + 2 * u64::from(size)).is_none()
+            || used.checked_add(4 + 8 * u64::from(size)).is_none()
+        {
+            return;
+        }
+        let end = u16::from_le_bytes([header[2], header[3]]);
+        if end.wrapping_sub(next) > size {
+            return;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let mut completed = false;
+        while next != end {
+            let slot = u64::from(next % size);
+            let mut head = [0; 2];
+            if !self.dma_read(avail + 4 + 2 * slot, &mut head) {
+                break;
+            }
+            let id = u16::from_le_bytes(head);
+            let Some(event) = self.status_event(id) else { break };
+            // The device writes no payload into a status descriptor.
+            let mut elem = [0; 8];
+            elem[..4].copy_from_slice(&u32::from(id).to_le_bytes());
+            if !self.dma_write(used + 4 + 8 * slot, &elem) {
+                break;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            let new_idx = next.wrapping_add(1);
+            if !self.dma_write(used + 2, &new_idx.to_le_bytes()) {
+                break;
+            }
+            let code = u16::from_le_bytes([event[2], event[3]]);
+            if self.device_type == InputDeviceType::Keyboard
+                && u16::from_le_bytes([event[0], event[1]]) == EV_LED && code < 3
+            {
+                let bit = 1 << code;
+                if event[4..] == [0; 4] {
+                    self.led_state &= !bit;
+                } else {
+                    self.led_state |= bit;
+                }
+            }
+            next = new_idx;
+            completed = true;
+        }
+        self.queues[1].last_avail_idx = next;
+        if completed && header[0] & 1 == 0 {
+            self.virtio_notify();
+        }
+    }
+
     fn dma_read(&self, gpa: u64, buf: &mut [u8]) -> bool {
         if self.guest_mem_ptr.is_null() { return false; }
         let offset = if gpa < PCI_HOLE_START { gpa as usize }
@@ -487,6 +578,7 @@ impl VirtioInput {
                     self.status = 0; self.driver_features = 0;
                     for q in &mut self.queues { q.ready = 0; q.last_avail_idx = 0; }
                     self.isr_status = 0; self.event_queue.clear();
+                    self.led_state = 0;
                     return;
                 }
                 self.status = val as u8;
@@ -722,8 +814,15 @@ impl MmioHandler for VirtioInput {
             return Ok(());
         }
         if offset >= NOTIFY_OFFSET && offset < NOTIFY_OFFSET + 4 {
-            // Notification doorbell — process event delivery.
-            self.process_eventq();
+            // The two queues share one notification address. The driver
+            // writes the queue index regardless of the current queue_select.
+            if offset == NOTIFY_OFFSET && size == 2 {
+                match val {
+                    0 => self.process_eventq(),
+                    1 => self.process_statusq(),
+                    _ => {}
+                }
+            }
             return Ok(());
         }
         if offset >= ISR_OFFSET && offset < ISR_OFFSET + 4 {

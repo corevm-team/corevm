@@ -261,6 +261,9 @@ fn poll_devices(
 
     // Network backend polling.
     if config.net_enabled {
+        // Retry buffered RX after the guest replenishes queue 0, even when
+        // the backend has no new packets. Only the BSP drains RX.
+        corevm_virtio_net_process_rx(handle);
         corevm_net_poll(handle);
     }
 
