@@ -7,6 +7,8 @@ import type { ClusterVmSummary } from '../api/types'
 interface VmState {
   vms: ClusterVmSummary[]
   loading: boolean
+  closeHolds: ReadonlySet<string>
+  setCloseHold: (id: string, held: boolean) => void
   fetchVms: () => Promise<void>
   startVm: (id: string, managed?: boolean) => Promise<void>
   stopVm: (id: string) => Promise<void>
@@ -17,6 +19,14 @@ interface VmState {
 export const useVmStore = create<VmState>((set, get) => ({
   vms: [],
   loading: false,
+  closeHolds: new Set(),
+  setCloseHold: (id, held) => set(state => {
+    if (state.closeHolds.has(id) === held) return state
+    const closeHolds = new Set(state.closeHolds)
+    if (held) closeHolds.add(id)
+    else closeHolds.delete(id)
+    return { closeHolds }
+  }),
 
   fetchVms: async () => {
     set({ loading: true })
@@ -29,6 +39,7 @@ export const useVmStore = create<VmState>((set, get) => ({
   },
 
   startVm: async (id, managed) => {
+    if (managed && get().closeHolds.has(id)) throw new UnconfirmedStart('CoreSAN handover unresolved. Refresh HA and review migration diagnosis.')
     const { data } = await api.post(`/api/vms/${id}/start`)
     if (managed && (data?.ok !== true || data.state !== 'starting' || data.error)) {
       throw new UnconfirmedStart(typeof data?.error === 'string' ? data.error : '')

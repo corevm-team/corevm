@@ -1,3 +1,5 @@
+import { firmwareCode } from './firmwareEvidence'
+import { closeCode } from './stopEvidence'
 import { volumeRoot, volumeUuid } from './coreSan'
 import type { Datastore, VmDetail } from './types'
 
@@ -9,7 +11,7 @@ export interface Gap {
 }
 
 const scopes: Record<string, Gap['role']> = {
-  quorum: 'cluster', host_fence: 'source', atomic_activation: 'target', consistent_checkpoint: 'source',
+  [firmwareCode]: 'target', [closeCode]: 'source', quorum: 'cluster', host_fence: 'source', atomic_activation: 'target', consistent_checkpoint: 'source',
   disk_inventory: 'source', exclusive_writer: 'target', coresan_identity: 'source',
   remote_generation: 'target', receipt_verify: 'target',
 }
@@ -26,8 +28,8 @@ export function evidence(list: unknown): list is Gap[] {
   })
 }
 
-export function matchesVm(gaps: Gap[], vm: VmDetail) {
-  const sources = new Set(gaps.filter(g => g.role === 'source' && g.host_id).map(g => g.host_id))
+export function matchesVm(gaps: Gap[], vm: Pick<VmDetail, 'host_id'>) {
+  const sources = new Set(gaps.filter(g => g.code !== closeCode && g.role === 'source' && g.host_id).map(g => g.host_id))
   const targets = new Set(gaps.filter(g => g.role === 'target' && g.host_id).map(g => g.host_id))
   return sources.size <= 1 && targets.size <= 1 && (!sources.size || sources.has(vm.host_id)) && !targets.has(vm.host_id)
 }
@@ -51,7 +53,7 @@ export function selectionEvidence(raw?: string | null): Gap[] | undefined {
     if (![source_host, target_host].every(id => typeof id === 'string' && id.trim()) ||
       source_host === target_host || !evidence(gaps)) return
     if (gaps.some(gap => gap.role === 'cluster' ? gap.host_id != null :
-      gap.host_id !== (gap.role === 'source' ? source_host : target_host))) return
+      !(gap.code === firmwareCode && gap.host_id === null) && gap.host_id !== (gap.role === 'source' ? source_host : target_host))) return
     return gaps
   } catch {
     return

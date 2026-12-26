@@ -48,9 +48,10 @@ export default function VmDetail() {
   const volumeCluster = params.get('cluster_id')
   const backToVolume = volumeCluster && volumeCluster === vm?.cluster_id && volume && volumeUuid(volume) && name && pathPart(name)
     ? '/storage/coresan?' + new URLSearchParams({ cluster_id: volumeCluster, volume, name }) : null
-  const [activeTab, setActiveTab] = useState(volumeCluster && volume && name ? 'storage' : 'general')
+  const [activeTab, setActiveTab] = useState(volumeCluster && volume && name ? 'storage' : operator && params.get('tab') === 'ha' ? 'ha' : 'general')
+  const [haContext, setHaContext] = useState<{ vm: string, cluster?: string, target: string | null }>()
   const [activities, setActivities] = useState<AuditEntry[]>([])
-  const { startVm, stopVm, forceStopVm, deleteVm } = useVmStore()
+  const { startVm, stopVm, forceStopVm, deleteVm, closeHolds } = useVmStore()
   const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
   const isMobileLandscape = useMobileLandscape()
@@ -61,7 +62,9 @@ export default function VmDetail() {
   const [showMigrateDialog, setShowMigrateDialog] = useState(false)
   const [powerError, setPowerError] = useState('')
   const [switching, setSwitching] = useState(false)
-  const showLandscapeConsole = isMobileLandscape && !landscapeExitOverride && !showMigrateDialog && !showDeleteConfirm
+  const held = !!id && isCluster && closeHolds.has(id)
+  const diagnosis = activeTab === 'migration' || activeTab === 'ha'
+  const showLandscapeConsole = !held && !diagnosis && isMobileLandscape && !landscapeExitOverride && !showMigrateDialog && !showDeleteConfirm
   const load = useCallback(async () => {
     const { data } = await api.get(`/api/vms/${id}`)
     const detail = data.vm ? { ...data.vm, config: data.config || data.vm.config } : data
@@ -192,7 +195,8 @@ export default function VmDetail() {
         </div>
 
         {/* Power controls */}
-        {operator && activeTab !== 'migration' && <div className="flex items-center gap-2 flex-wrap">
+        {operator && held && !diagnosis && <Button variant="outline" onClick={() => setActiveTab('ha')}>Review HA · CoreSAN handover unresolved</Button>}
+        {operator && !diagnosis && !held && <div className="flex items-center gap-2 flex-wrap">
           {isStopped ? (
             <Button variant="primary" size="sm" icon={<Power size={14} />} disabled={pending} onClick={handleStart}>Power On</Button>
           ) : (
@@ -221,7 +225,7 @@ export default function VmDetail() {
         ...(isCluster && operator ? [{ id: 'migration', label: 'Migration diagnosis' }] : []),
         ...tabs.slice(1),
         ...(isCluster && operator ? [{ id: 'ha', label: admin ? 'HA policy' : 'HA information' }] : []),
-      ]} active={activeTab} onChange={setActiveTab} />
+      ]} active={activeTab} onChange={tab => { setHaContext(undefined); setActiveTab(tab) }} />
 
       {/* ── General Tab ────────────────────────────────────────────── */}
       {activeTab === 'general' && (
@@ -341,10 +345,15 @@ export default function VmDetail() {
         </Card>
       )}
 
-      {operator && isCluster && activeTab === 'migration' && <MigrationDiagnostics vm={vm.id} />}
+      {operator && isCluster && activeTab === 'migration' && <MigrationDiagnostics vm={vm.id}
+        haTarget={haContext?.vm === vm.id && haContext.cluster === vm.cluster_id ? haContext.target : undefined} />}
       {operator && isCluster && activeTab === 'ha' && (admin ? <VmHaPolicy
         key={JSON.stringify([vm.id, vm.cluster_id, vm.host_id, vm.config.disk_images, state === 'error'])}
-        vm={vm} stale={state === 'error'} /> :
+        vm={vm} stale={state === 'error'} onDiagnosis={target => {
+          setHaContext(target === undefined ? undefined : { vm: vm.id, cluster: vm.cluster_id, target })
+          setActiveTab('migration')
+          requestAnimationFrame(() => document.getElementById('migration-diagnosis')?.focus())
+        }} /> :
         <Card className="text-sm space-y-2">
           <h2 className="font-semibold">High availability</h2>
           <p>Inventory protection flag · {vm.ha_protected === true ? 'Enabled' : vm.ha_protected === false ? 'Disabled' : 'Unknown'}</p>

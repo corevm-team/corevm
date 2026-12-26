@@ -1,3 +1,7 @@
+import { firmwareCode, firmwareTarget } from '../api/firmwareEvidence'
+import { closeCode, closeHold } from '../api/stopEvidence'
+import { useVmStore } from '../stores/vmStore'
+import { useClusterStore } from '../stores/clusterStore'
 import { useEffect, useState } from 'react'
 import axios from 'axios'
 import api from '../api/client'
@@ -28,7 +32,16 @@ function enabled(flag?: boolean) {
   return flag === true ? 'Enabled' : flag === false ? 'Disabled' : 'Unknown'
 }
 
-function editable(p: Policy, vm: VmDetail) {
+function policyHold(p: Policy) {
+  return closeHold(p.missing_evidence, p.ram_mirror?.missing_evidence)
+}
+
+function remaining(gaps?: Gap[]) {
+  return Array.isArray(gaps) ? gaps.filter(g => g?.code !== closeCode && g?.code !== firmwareCode) : gaps
+}
+
+function editable(p: Policy, vm: Pick<VmDetail, 'host_id'>) {
+  if (policyHold(p)) return false
   const gaps = [p.missing_evidence, p.ram_mirror?.missing_evidence].filter(list => list !== undefined)
   if (!gaps.every(evidence) || !matchesVm(gaps.flat(), vm)) return false
   if (p.ha_protected !== undefined && p.ha_protected !== (p.mode !== 'off')) return false
@@ -37,8 +50,11 @@ function editable(p: Policy, vm: VmDetail) {
     messages(p.blockers) && !p.blockers.includes('VM operation pending, running or awaiting review')
 }
 
-export default function VmHaPolicy({ vm, stale }: { vm: VmDetail, stale: boolean }) {
+export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, stale: boolean, onDiagnosis: (target?: string | null) => void }) {
   const id = vm.id
+  const hostId = vm.host_id
+  const setCloseHold = useVmStore(state => state.setCloseHold)
+  const hosts = useClusterStore(state => state.hosts)
   const path = '/api/vms/' + encodeURIComponent(id) + '/ha'
   const [policy, setPolicy] = useState<Policy | null>(null)
   const [choice, setChoice] = useState('')
@@ -68,12 +84,20 @@ export default function VmHaPolicy({ vm, stale }: { vm: VmDetail, stale: boolean
     api.get<Policy>(path, { signal: controller.signal, timeout: 15000 }).then(({ data }) => {
       if (controller.signal.aborted) return
       if (data?.vm_id !== id) throw new Error('Unexpected VM')
+      if (policyHold(data)) setCloseHold(id, true)
+      else if (!stale && evidence(data.missing_evidence) && editable(data, { host_id: hostId })) setCloseHold(id, false)
       setPolicy(data)
     }).catch(() => { if (!controller.signal.aborted) setFailed(true) })
     return () => controller.abort()
-  }, [path, id, revision])
+  }, [path, id, hostId, stale, revision, setCloseHold])
 
-  const blocked = stale || !policy || !editable(policy, vm) || uncertain || busy
+  const hold = closeHold(policy?.missing_evidence, policy?.ram_mirror?.missing_evidence, rejected)
+  const firmware = firmwareTarget(hostId, policy?.missing_evidence, policy?.ram_mirror?.missing_evidence, rejected)
+  const specialized = !!hold || firmware !== undefined
+  const destinations = firmware ? hosts.filter(h => h.id === firmware && h.cluster_id === vm.cluster_id) : []
+  const source = hold?.source
+  const matching = source ? hosts.filter(h => h.id === source && h.cluster_id === vm.cluster_id) : []
+  const blocked = !!hold || stale || !policy || !editable(policy, vm) || uncertain || busy
   async function save() {
     if (blocked || !choice || choice === policy.mode) return
     setBusy(true)
@@ -89,7 +113,8 @@ export default function VmHaPolicy({ vm, stale }: { vm: VmDetail, stale: boolean
       const body = response?.data
       if (response?.status === 409 && body?.vm_id === id && body.requested_mode === choice && body.mode === policy.mode) {
         setMessage(messages(body.blockers) && body.blockers.length ? body.blockers.join(' · ') : 'Policy change blocked.')
-        if (evidence(body.missing_evidence)) setRejected(body.missing_evidence)
+        if (closeHold(body.missing_evidence)) setCloseHold(id, true)
+        if (evidence(body.missing_evidence) || closeHold(body.missing_evidence)) setRejected(body.missing_evidence)
       } else {
         setUncertain(true)
         setMessage('Change could not be confirmed. Refresh HA before making another change.')
@@ -110,30 +135,47 @@ export default function VmHaPolicy({ vm, stale }: { vm: VmDetail, stale: boolean
         ['Cluster HA', enabled(policy.cluster_ha_enabled)],
         ['Host monitoring', enabled(policy.host_monitoring)],
       ]} />
+      {hold && <section aria-label="CoreSAN handover" className="space-y-2 border-l-2 border-vmm-warning pl-3">
+        <p role="alert" className="font-semibold text-vmm-warning">HA blocked · CoreSAN handover unresolved</p>
+        <p>Migration source · {source ? (matching.length === 1 ? matching[0].hostname + ' (' + source + ')' : source) : 'Host unknown'}</p>
+        <p>Verify the final FLUSH and CLOSE for every source disk, the destination acknowledgement and source fencing.
+          A stopped VM or a local lock cannot confirm exclusive write access. Do not start either copy or clear locks.</p>
+      </section>}
+      {firmware !== undefined && <section aria-label="Persistent firmware" className="space-y-2 border-l-2 border-vmm-warning pl-3">
+        <h3 className="font-semibold">Persistent firmware state unverified</h3>
+        <p>HA destination · {firmware ? (destinations.length === 1 ? destinations[0].hostname + ' (' + firmware + ')' : firmware) : 'Host unknown'}</p>
+        <p>Verify that the destination can load the latest firmware variables for this VM. A local UEFI variable store may be stale.
+          For RAM recovery, the variables must match the memory and device checkpoint.</p>
+      </section>}
+      {specialized && <Button size="sm" variant="outline" onClick={() => onDiagnosis(firmware)}>Open migration diagnosis</Button>}
       {policy.recovery_needs_review === true
         ? <p role="alert" className="text-vmm-warning">Activation is uncertain. Check both hosts and exclusive storage ownership. Do not retry recovery or start either copy.</p>
-        : !editable(policy, vm) && <p role="alert">Incomplete policy or conflicting recovery status. Changes are disabled. Check current operations and refresh HA.</p>}
+        : !hold && !editable(policy, vm) && <p role="alert">Incomplete policy or conflicting recovery status. Changes are disabled. Check current operations and refresh HA.</p>}
       {messages(policy.blockers) && !!policy.blockers.length &&
         <ul className="list-disc pl-5 text-vmm-warning">{policy.blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
-      {policy.mode !== 'off' && <Evidence vm={vm} gaps={policy.missing_evidence} />}
-      <div className="flex flex-wrap gap-3 items-end">
-        <label>Change policy
-          <select className="block mt-1 p-2 rounded-md bg-vmm-surface border border-vmm-border" disabled={blocked}
-            value={choice} onChange={e => { setChoice(e.target.value); clearFeedback() }}>
-            <option value="">Select a mode…</option>
-            <option value="off">Off</option>
-            <option value="restart">Restart</option>
-          </select>
-        </label>
-        <Button disabled={blocked || !choice || choice === policy.mode} onClick={save}>{busy ? 'Saving…' : 'Save policy'}</Button>
-      </div>
-      {choice && choice !== policy.mode && <p>{choice === 'off' ? 'Saving disables automatic HA recovery for this VM.' : 'Saving requests restart protection. Missing isolation or disk evidence still blocks failover.'}</p>}
+      {policy.mode !== 'off' && (!specialized || !!remaining(policy.missing_evidence)?.length) &&
+        <Evidence vm={vm} gaps={remaining(policy.missing_evidence)} />}
+      {!hold && <>
+        <div className="flex flex-wrap gap-3 items-end">
+          <label>Change policy
+            <select className="block mt-1 p-2 rounded-md bg-vmm-surface border border-vmm-border" disabled={blocked}
+              value={choice} onChange={e => { setChoice(e.target.value); clearFeedback() }}>
+              <option value="">Select a mode…</option>
+              <option value="off">Off</option>
+              <option value="restart">Restart</option>
+            </select>
+          </label>
+          <Button disabled={blocked || !choice || choice === policy.mode} onClick={save}>{busy ? 'Saving…' : 'Save policy'}</Button>
+        </div>
+        {choice && choice !== policy.mode && <p>{choice === 'off' ? 'Saving disables automatic HA recovery for this VM.' : 'Saving requests restart protection. Missing isolation or disk evidence still blocks failover.'}</p>}
+      </>}
       {message && <p role="status">{message}</p>}
-      {rejected && <section aria-label="Rejected policy"><h3>Requested policy blocked</h3><Evidence vm={vm} gaps={rejected} /></section>}
+      {rejected && !hold && (!specialized || !!remaining(rejected)?.length) && <section aria-label="Rejected policy"><h3>Requested policy blocked</h3><Evidence vm={vm} gaps={remaining(rejected)} /></section>}
       <details className="text-vmm-text-dim"><summary className="cursor-pointer">RAM mirroring prerequisites</summary>
         <p className="my-2">This portal does not enable RAM mirroring.</p>
         {messages(policy.ram_mirror?.blockers) && <ul className="list-disc pl-5">{policy.ram_mirror.blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
-        <Evidence vm={vm} gaps={policy.ram_mirror?.missing_evidence} />
+        {(!specialized || !!remaining(policy.ram_mirror?.missing_evidence)?.length) &&
+          <Evidence vm={vm} gaps={remaining(policy.ram_mirror?.missing_evidence)} />}
       </details>
     </>}
   </section>

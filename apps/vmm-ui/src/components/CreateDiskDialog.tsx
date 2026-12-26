@@ -1,3 +1,5 @@
+import PoolBrowser from './PoolBrowser'
+import { allocationConfirmed, allocationFailure, allocationMessages, type AllocationIssue } from '../api/diskAllocation'
 import { registeredVolumes } from '../api/registeredVolumes'
 import { pathPart, volumeQuery } from '../api/coreSan'
 import axios from 'axios'
@@ -32,7 +34,22 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
   const [selectedIdx, setSelectedIdx] = useState(0)
   const [sizeGb, setSizeGb] = useState(32)
   const [error, setError] = useState('')
+  const [issue, setIssue] = useState<AllocationIssue>()
+  const [checking, setChecking] = useState(false)
+  const [checked, setChecked] = useState(false)
+  const notice = useRef<HTMLDivElement>(null)
+  const [fileName, setFileName] = useState('disk.raw')
+  const [browse, setBrowse] = useState(false)
   const [saving, setSaving] = useState(false)
+
+  const message = error || (issue && allocationMessages[issue])
+  const locked = saving || checking || issue === 'unknown' || issue === 'registration'
+  useLayoutEffect(() => { if (message) notice.current?.focus() }, [message])
+  function clearIssue() {
+    setIssue(undefined)
+    setChecked(false)
+    setError('')
+  }
 
   const lifetime = useRef<AbortController | null>(null)
   useLayoutEffect(() => {
@@ -77,10 +94,11 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
   const selected = targets[selectedIdx]
   const safeName = vmName.replace(/\s/g, '_').replace(/\//g, '_').toLowerCase()
 
+  const validFile = pathPart(fileName) && !fileName.includes('\\') && fileName.length > 4 && fileName.toLowerCase().endsWith('.raw')
   const previewPath = selected
     ? selected.type === 'pool'
-      ? `${selected.pool.path}/${safeName}/disk.raw`
-      : `/vmm/san/${selected.volume.name}/${safeName}/disk.raw`
+      ? `${selected.pool.path}/${safeName}/${fileName}`
+      : `/vmm/san/${selected.volume.name}/${safeName}/${fileName}`
     : '—'
 
   const freeBytes = selected
@@ -89,13 +107,36 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
       : selected.volume.free_bytes
     : 0
 
+  async function checkPath() {
+    const signal = lifetime.current?.signal
+    if (!clusterId || !signal || signal.aborted || selected?.type !== 'san' || checking) return
+    setChecking(true)
+    setError('')
+    try {
+      const { id, name } = selected.volume
+      const { data } = await api.get(`/api/san/volumes/${id}/browse/${encodeURIComponent(safeName)}`, {
+        signal, params: volumeQuery(clusterId, name), timeout: 15000,
+      })
+      if (signal.aborted) return
+      if (!Array.isArray(data) || data.some(entry => !pathPart(entry?.name) || typeof entry.is_dir !== 'boolean')) throw Error()
+      const exists = data.some(entry => entry.name === fileName)
+      setIssue(exists ? 'exists' : undefined)
+      setChecked(!exists)
+    } catch {
+      if (!signal.aborted) setError('Cannot verify this path. Check the volume and connection before retrying.')
+    } finally {
+      if (!signal.aborted) setChecking(false)
+    }
+  }
+
   const handleCreate = async () => {
     const signal = lifetime.current?.signal
-    if (!signal || signal.aborted || saving) return
+    if (!signal || signal.aborted || locked || issue === 'exists') return
     if (!selected) { setError('Select a storage target'); return }
     if (sizeGb < 1 || sizeGb > 2048) { setError('Choose a size between 1 and 2048 GB'); return }
+    if (clusterId && !validFile) { setError('Enter a .raw file name without folder separators.'); return }
     setSaving(true)
-    setError('')
+    clearIssue()
 
     try {
       if (selected.type === 'pool') {
@@ -106,23 +147,32 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
       } else {
         // Create disk on CoreSAN volume — server-side allocation (not from browser)
         const sanBase = clusterId ? '/api/san' : `${window.location.protocol}//${window.location.hostname}:7443/api`
-        const dirPath = `${safeName}`
-        const diskPath = `${dirPath}/disk.raw`
+        const diskPath = `${safeName}/${fileName}`
 
-        // Use the allocate-disk endpoint which creates the file server-side with full size
+        // The server reserves a new path and never resizes an existing image.
         const allocUrl = `${sanBase}/volumes/${selected.volume.id}/allocate-disk`
         if (clusterId) {
           if (!pathPart(safeName)) { setError('Choose a machine name suitable for a disk folder.'); return }
           const live = await registeredVolumes(clusterId, hostId, signal)
           if (signal.aborted) return
           if (!live.some(v => v.id === selected.volume.id && v.name === selected.volume.name)) {
-            setError('CoreSAN registration changed. Close and reopen this dialog to check the available volumes.')
+            setIssue('registration')
             return
           }
-          await api.post(allocUrl, { path: diskPath, size_gb: sizeGb }, {
-            signal, params: volumeQuery(clusterId, selected.volume.name),
-          })
-          if (signal.aborted) return
+          try {
+            const { data } = await api.post(allocUrl, { path: diskPath, size_gb: sizeGb }, {
+              signal, params: volumeQuery(clusterId, selected.volume.name), timeout: 30000,
+            })
+            if (signal.aborted) return
+            if (!allocationConfirmed(data, selected.volume.id, diskPath, sizeGb)) {
+              setIssue('unknown')
+              return
+            }
+          } catch (e) {
+            const response = axios.isAxiosError(e) ? e.response : undefined
+            if (!signal.aborted) setIssue(allocationFailure(response?.status, response?.data))
+            return
+          }
         } else {
           const response = await fetch(allocUrl, {
             method: 'POST',
@@ -136,13 +186,14 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
       onClose()
     } catch (e) {
       if (signal.aborted) return
-      setError(axios.isAxiosError(e) ? e.response?.data?.error || e.message : 'Failed to create disk')
+      if (clusterId) setIssue('registration')
+      else setError(axios.isAxiosError(e) ? e.response?.data?.error || e.message : 'Failed to create disk')
     } finally {
       if (!signal.aborted) setSaving(false)
     }
   }
 
-  return (
+  return (<>
     <Dialog open={open} onClose={() => { if (!saving) onClose() }} title="Create VM Disk" width="max-w-lg">
       <div className="space-y-4">
         <FormField label="Storage Target">
@@ -159,8 +210,8 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
               return (
                 <label key={i} className={`flex items-center gap-3 p-2.5 rounded-lg border cursor-pointer transition-colors
                   ${selectedIdx === i ? 'bg-vmm-accent/5 border-vmm-accent/30' : 'border-vmm-border hover:border-vmm-accent/20'}`}>
-                  <input type="radio" name="storage-target" checked={selectedIdx === i}
-                    onChange={() => setSelectedIdx(i)} className="accent-vmm-accent" />
+                  <input type="radio" disabled={locked} name="storage-target" checked={selectedIdx === i}
+                    onChange={() => { setSelectedIdx(i); clearIssue() }} className="accent-vmm-accent" />
                   {isSan
                     ? <Boxes size={14} className="text-vmm-accent flex-shrink-0" />
                     : <HardDrive size={14} className="text-vmm-text-muted flex-shrink-0" />}
@@ -181,8 +232,13 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
           </div>
         </FormField>
 
+        {clusterId && <FormField label="Disk file name">
+          <TextInput aria-label="Disk file name" disabled={locked} value={fileName}
+            onChange={event => { setFileName(event.target.value); clearIssue() }} />
+          <p className="mt-1 text-xs text-vmm-text-muted">Use a new .raw file name. Existing disks are never overwritten.</p>
+        </FormField>}
         <FormField label="Disk Size (GB)">
-          <TextInput aria-label="Disk size in GB" type="number" min={1} max={2048} value={sizeGb}
+          <TextInput aria-label="Disk size in GB" disabled={locked} type="number" min={1} max={2048} value={sizeGb}
             onChange={(e) => setSizeGb(parseInt(e.target.value) || 1)} />
           {freeBytes > 0 && sizeGb * 1024 * 1024 * 1024 > freeBytes && (
             <p className="text-[10px] text-vmm-warning mt-1">
@@ -196,15 +252,25 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
           <div className="text-sm text-vmm-text font-mono mt-1 wrap-anywhere">{previewPath}</div>
         </div>
 
-        {error && <div role="alert" className="text-xs text-vmm-danger">{error}</div>}
+        {message && <div ref={notice} tabIndex={-1} role="alert" className="text-sm text-vmm-danger">{message}</div>}
+        {checked && <p role="status">No entry found at this path. Review the name and size before creating the disk.</p>}
+        {issue === 'unknown' && <Button disabled={checking} onClick={checkPath}>
+          {checking ? 'Checking…' : 'Check disk path'}
+        </Button>}
+        {clusterId && selected?.type === 'san' && (
+          <Button variant="outline" size="sm" disabled={saving || checking || issue === 'registration'} onClick={() => setBrowse(true)}>Browse existing disks</Button>
+        )}
 
-        <div className="flex justify-end gap-3 pt-2">
+        <div className="flex flex-wrap justify-end gap-3 pt-2">
           <Button variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
-          <Button variant="primary" onClick={handleCreate} disabled={saving || targets.length === 0}>
+          <Button variant="primary" onClick={handleCreate} disabled={locked || issue === 'exists' || targets.length === 0}>
             {saving ? 'Creating...' : `Create ${sizeGb} GB Disk`}
           </Button>
         </div>
       </div>
     </Dialog>
-  )
+    {browse && clusterId && selected?.type === 'san' && <PoolBrowser open onClose={() => setBrowse(false)} pinned={selected.volume}
+      title="Select existing CoreSAN disk" filterExt=".raw" clusterId={clusterId} hostId={hostId}
+      onSelect={(path, volume) => { onCreated(path, volume); onClose() }} />}
+  </>)
 }

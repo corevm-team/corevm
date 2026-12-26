@@ -146,6 +146,22 @@ async function exercise(page, mode) {
     console.log(mode, width, 'navigation on VM creation')
     return
   }
+  if (cluster && (process.argv.includes('--disk-conflict') || !process.argv.slice(2).length)) {
+    await diskConflictChecks(page, visit, button, overrides, storagePosts)
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    if (process.argv.includes('--disk-conflict')) return
+  }
+  if (cluster && process.argv.includes('--close')) {
+    await closeChecks(page, visit, button, overrides)
+    role = 'operator'
+    await migrationChecks(page, visit, button, overrides)
+    assert(protectionRequests.every(([role, , method]) => role === 'admin' && method === 'GET'))
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    console.log(width, 'HA close hold, keyboard transition, stop checkpoint and legacy data')
+    return
+  }
   if (cluster && (process.argv.includes('--power') || !process.argv.slice(2).length)) {
     await managedStartChecks(page, visit, button, overrides, storagePosts)
     assert.deepEqual(errors, [])
@@ -161,10 +177,23 @@ async function exercise(page, mode) {
   if (cluster && (process.argv.includes('--migration') || !process.argv.slice(2).length)) {
     role = 'operator'
     await migrationPolling(page, visit, button, overrides)
+    if (width === 320) await migrationChecks(page, visit, button, overrides)
     role = 'admin'
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
     if (width === 320 && process.argv.includes('--migration')) return
+  }
+  if (cluster && (process.argv.includes('--ha') || !process.argv.slice(2).length)) {
+    const before = diagnoses.length
+    const priorHA = protectionRequests.length
+    await closeChecks(page, visit, button, overrides)
+    assert(protectionRequests.splice(priorHA).every(([role, key, method]) =>
+      role === 'admin' && key === 'vms/vm0/ha' && method === 'GET'))
+    assert(diagnoses.splice(before).every(([role, key, method]) =>
+      role === 'admin' && key === 'vms/vm0/migration/status' && method === 'GET'))
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    if (width === 320 && process.argv.slice(2).length) return
   }
   if (width === 320) {
     if (!process.argv.includes('--gpu')) await mobileChecks(page, visit, button, overrides, cluster)
@@ -404,6 +433,7 @@ async function exercise(page, mode) {
     await page.getByLabel('Change policy').selectOption('restart')
     await button('Save policy').click()
     await page.getByText('Disk inventory missing').waitFor()
+    await button('General').press('Enter')
     await button('Cold migrate').click()
     const target = page.getByLabel('Destination host')
     await target.selectOption('h1')
@@ -539,6 +569,39 @@ async function navigationChecks(page, button) {
   await page.keyboard.press('Escape')
   await button('Close navigation').waitFor({ state: 'hidden' })
   await page.waitForFunction(() => document.activeElement === document.querySelector('header button[aria-label="Open navigation"]'))
+}
+
+async function closeChecks(page, visit, button, overrides) {
+  const key = 'vms/vm0/ha'
+  const diagnosis = 'vms/vm0/migration/status'
+  const gap = { role: 'source', code: 'verify_coresan_flush_and_close', host_id: 'h0' }
+  const main = page.locator('main')
+  const hold = main.getByRole('region', { name: 'CoreSAN handover' })
+  overrides.set(key, [{ ...policy, missing_evidence: [gap], ram_mirror: { missing_evidence: [gap] } }])
+  await visit('/vms/vm0')
+  await button('HA policy').press('Enter')
+  await hold.getByText('Migration source · berlin-01 (h0)').waitFor()
+  for (const host_id of [null, 'h1', 'host-' + 'w'.repeat(140)]) {
+    const gaps = host_id === 'h1' ? [gap, { ...gap, host_id }] : [{ ...gap, host_id }]
+    overrides.set(key, [{ ...policy, mode: 'restart', missing_evidence: gaps }])
+    await button('Refresh HA').press('Enter')
+    await hold.getByText('Migration source · ' + (host_id?.startsWith('host-') ? host_id : 'Host unknown')).waitFor()
+    for (const action of ['Power On', 'Cold migrate', 'Save policy']) assert.equal(await button(action).count(), 0)
+    await checkWidth(page)
+  }
+  await button('General').press('Enter')
+  assert.equal(await button('Power On').count(), 0)
+  await button('HA policy').press('Enter')
+  await hold.waitFor()
+  overrides.set(diagnosis, [{}, 404])
+  await button('Open migration diagnosis').press('Enter')
+  await page.waitForFunction(() => document.activeElement?.id === 'migration-diagnosis')
+  await page.keyboard.press('Tab')
+  assert(await button('Refresh diagnosis').evaluate(el => el === document.activeElement))
+  assert.equal(await button('Power On').count(), 0)
+  await page.getByText('No cold migration found for this VM.').waitFor()
+  overrides.delete(diagnosis)
+  overrides.delete(key)
 }
 
 async function protectionChecks(page, visit, button, overrides, requests, setRole) {
@@ -988,9 +1051,24 @@ async function migrationChecks(page, visit, button, overrides) {
     await page.keyboard.press('Tab')
     assert(await button(name).evaluate(el => el === document.activeElement), 'Expected focus on ' + name)
   }
+  const stop = { ...data, last_confirmed_step: 'preflight_running', pending_step: 'stop',
+    ack_journal: journal(steps.slice(0, 8)), recovery: { cluster_start_blocked: true, ha_blocked: false,
+      next_checks: [{ code: 'verify_coresan_flush_and_close', host_id: 'h0' }] } }
+  const checkpoint = { checkpoint_id: '32a0f410-b66b-40cb-82ac-5495aabc05cf', stop_seq: 8,
+    target_prepared: true, source_closed: false, target_verified: false }
+  await show({ ...stop, stop_checkpoint: checkpoint }, 'Source FLUSH and CLOSE · Awaiting confirmation')
+  await page.getByText('Destination preparation · Confirmed').waitFor()
+  await page.getByText(/Verify final CoreSAN FLUSH and CLOSE/).waitFor()
+  await show({ ...stop, stop_checkpoint: { ...checkpoint, source_closed: true } }, 'Source FLUSH and CLOSE · Confirmed')
+  await page.getByText('Destination verification · Awaiting confirmation').waitFor()
+  await show({ ...data, stop_checkpoint: { ...checkpoint, source_closed: true, target_verified: true } }, 'Destination verification · Confirmed')
+  await show({ ...stop, stop_checkpoint: { ...checkpoint, stop_seq: 9 } }, /Stop checkpoint inconsistent/)
+  assert.equal(await page.getByText('Destination verification · Confirmed').count(), 0)
   await show(data, 'Source start lock acknowledged')
+  assert.equal(await page.getByRole('region', { name: 'CoreSAN stop checkpoint' }).count(), 0)
   assert.equal(await button('Power On').count(), 0)
   assert.equal(await button('Cold migrate').count(), 0)
+  if (width === 320 || process.argv.includes('--close')) { overrides.delete(key); return }
   await page.getByText('Source · berlin-01 (h0)').waitFor()
   await page.getByText('Install destination definition · No acknowledgement yet').waitFor()
   await page.getByText(/Absent. This does not confirm a stop/).waitFor()
@@ -1067,6 +1145,79 @@ async function migrationChecks(page, visit, button, overrides) {
   assert.equal(await page.getByText('Source definition retired').count(), 0)
   console.log(width, 'migration diagnosis, keyboard, history, task identity and conflicts')
   overrides.set(key, [data])
+}
+
+async function diskConflictChecks(page, visit, button, overrides, posts) {
+  const volume = { id: datasets['storage/datastores'][0].mount_source.slice('coresan://'.length),
+    name: 'archive', status: 'online', total_bytes: 100 * GiB, free_bytes: 70 * GiB }
+  const scope = { cluster_id: 'c1', volume_name: volume.name }
+  const base = 'san/volumes/' + volume.id
+  const allocate = base + '/allocate-disk'
+  const root = base + '/browse'
+  const folder = root + '/existing'
+  overrides.set('san/volumes:c1', [[volume]])
+  overrides.set(root, [[{ name: 'prior.raw', is_dir: false, size_bytes: GiB }]])
+  await visit('/vms/create')
+  await page.getByLabel('Machine Name').fill('existing')
+  await page.getByLabel('Cluster', { exact: true }).selectOption('c1')
+  for (let i = 0; i < 3; i++) await button('Next').press('Enter')
+  const create = button('Create SAN Disk')
+  const submit = button('Create 32 GB Disk')
+  const input = page.getByLabel('Disk file name')
+  const browse = button('Browse existing disks')
+  const dialog = page.getByRole('dialog', { name: 'Create VM Disk' })
+  const attached = path => page.locator('main').getByText('/vmm/san/archive/' + path, { exact: true })
+  async function attempt(status, error, text) {
+    overrides.set(allocate, [{ error }, status])
+    await submit.press('Enter')
+    const notice = dialog.getByRole('alert').filter({ hasText: text })
+    await notice.waitFor()
+    assert(await notice.evaluate(el => el === document.activeElement))
+    assert(await submit.isDisabled())
+    assert(await dialog.getByRole('radio').isChecked())
+    assert.deepEqual(posts.splice(0), [[allocate, 'POST', scope, { path: 'existing/disk.raw', size_gb: 32 }]])
+    await checkWidth(page)
+  }
+  await create.press('Enter')
+  await dialog.getByRole('radio').waitFor()
+  await attempt(409, 'Disk already exists', /not overwritten/)
+  await page.keyboard.press('Tab')
+  assert(await browse.evaluate(el => el === document.activeElement))
+  await page.keyboard.press('Enter')
+  await page.getByRole('button', { name: /^prior.raw / }).waitFor()
+  await page.keyboard.press('Escape')
+  assert(await browse.evaluate(el => el === document.activeElement))
+  await browse.press('Enter')
+  await page.getByRole('button', { name: /^prior.raw / }).press('Enter')
+  await attached('prior.raw').waitFor()
+  await create.press('Enter')
+  await dialog.getByRole('radio').waitFor()
+  await attempt(409, 'Volume name changed', /registration changed/)
+  assert(await browse.isDisabled())
+  await page.keyboard.press('Escape')
+  await create.press('Enter')
+  await dialog.getByRole('radio').waitFor()
+  await attempt(502, 'Disk already exists', /creation unconfirmed/)
+  overrides.set(folder, [[{ name: 'disk.raw', is_dir: false, size_bytes: GiB }]])
+  const read = page.waitForRequest(req => new URL(req.url()).pathname === '/api/' + folder)
+  await button('Check disk path').press('Enter')
+  assert.deepEqual(Object.fromEntries(new URL((await read).url()).searchParams), scope)
+  await dialog.getByText(/Disk already exists/).waitFor()
+  assert.deepEqual(posts, [])
+  await input.fill('../bad.raw')
+  await submit.press('Enter')
+  await dialog.getByText(/without folder separators/).waitFor()
+  assert.deepEqual(posts, [])
+  await input.fill('second.raw')
+  overrides.set(allocate, [{ success: true, path: '/vmm/san/' + volume.id + '/existing/second.raw', size_bytes: 32 * GiB }])
+  await submit.press('Enter')
+  await dialog.waitFor({ state: 'hidden' })
+  await attached('prior.raw').waitFor()
+  await attached('existing/second.raw').waitFor()
+  assert.deepEqual(posts.splice(0), [[allocate, 'POST', scope, { path: 'existing/second.raw', size_gb: 32 }]])
+  for (const key of ['san/volumes:c1', allocate, root, folder]) overrides.delete(key)
+  await checkWidth(page)
+  console.log(page.viewportSize().width, 'disk conflict, changed volume, uncertain response, existing disk and new name')
 }
 
 async function storageChecks(page, visit, button, overrides, posts, setRole) {
@@ -1272,7 +1423,7 @@ async function storageChecks(page, visit, button, overrides, posts, setRole) {
   overrides.set(firstRoot, new Promise(resolve => { finishOld = resolve }))
   overrides.set(root, [[{ name: 'images', is_dir: true }, { name: 'boot.iso', is_dir: false, size_bytes: GiB }]])
   overrides.set(root + '/images', [[{ name: 'current.raw', is_dir: false, size_bytes: GiB }]])
-  overrides.set(allocation, [{ ok: true }])
+  overrides.set(allocation, [{ success: true, path: '/vmm/san/' + twin.id + '/placements/disk.raw', size_bytes: 32 * GiB }])
   await visit('/vms/create')
   await page.getByLabel('Machine Name').fill('placements')
   await page.getByLabel('Cluster', { exact: true }).selectOption('c1')
@@ -1534,9 +1685,9 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const modes = process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
+    const modes = process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

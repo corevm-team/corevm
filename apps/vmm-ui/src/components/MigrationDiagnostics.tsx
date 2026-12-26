@@ -1,3 +1,5 @@
+import { firmwareCode } from '../api/firmwareEvidence'
+import { readCheckpoint } from '../api/stopEvidence'
 import axios from 'axios'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
@@ -31,6 +33,7 @@ interface Snapshot {
   migration_blocked: boolean
   vm_operation_active: boolean
   task: { task_id: string, task_status: string, progress_pct: number } | null
+  stop_checkpoint?: unknown
   last_confirmed_step: string | null
   pending_step: string | null
   ack_journal: { format: string, entries?: { seq: number, step: string, recorded_at: string }[] }
@@ -117,6 +120,7 @@ function validId(value: unknown): value is string {
 const checkLabels: Record<string, string> = {
   wait_for_vm_operation: 'Wait for the current VM operation to finish, then refresh.',
   inspect_ha_task: 'Check the HA task for a pending or disputed restart.',
+  verify_coresan_flush_and_close: 'Verify final CoreSAN FLUSH and CLOSE for every source slot and confirm source fencing. Keep both copies stopped until exclusive ownership is verified.',
   verify_coresan_inventory: 'Confirm the registered volume UUID and name on the destination.',
   verify_coresan_uds_binding: 'Verify the CoreSAN socket binding for this slot on this host. A path alone is insufficient.',
   preserve_legacy_storage_and_review_ownership: 'Leave existing storage unchanged. Have an administrator verify ownership before any retry.',
@@ -151,6 +155,8 @@ function nextChecks(s: Snapshot) {
     r.cluster_start_blocked !== (s.migration_blocked || s.vm_operation_active || r.ha_blocked) ||
     [r.firmware_blocker, r.storage_blocker].some(value => value != null && !validId(value)) ||
     !Array.isArray(r.next_checks) || r.next_checks.some(check => !validId(check?.code) ||
+      (check.code === firmwareCode && (check.slot !== undefined || (check.host_id !== null && check.host_id !== s.target.host_id))) ||
+      (check.code === 'verify_coresan_flush_and_close' && (check.slot !== undefined || (check.host_id !== null && check.host_id !== s.source.host_id))) ||
       (check.code === 'verify_coresan_uds_binding' && (!check.host_id || (check.slot !== 'iso' &&
         (!check.slot || !Number.isSafeInteger(check.slot.disk) || check.slot.disk < 0 || Object.keys(check.slot).length !== 1)))) ||
       ![null, s.source.host_id, s.target.host_id].includes(check.host_id))) return null
@@ -168,7 +174,9 @@ function Checks({ recovery }: { recovery: ReturnType<typeof nextChecks> }) {
     {!!recovery.next_checks.length && <ul className="list-disc pl-5 text-vmm-text-dim space-y-1">
       {recovery.next_checks.map(({ code, host_id, slot }, index) => <li key={index}
         className={code === 'investigate_dual_writer_risk' ? 'text-vmm-danger font-semibold' : undefined}>
-        {host_id && <strong><HostName id={host_id} /> · </strong>}
+        {code === firmwareCode
+          ? <strong>Firmware destination · {host_id ? <HostName id={host_id} /> : 'Host unknown'} · </strong>
+          : host_id && <strong><HostName id={host_id} /> · </strong>}
         {code === 'verify_coresan_uds_binding' && <strong>{slot === 'iso' ? 'ISO' : 'Disk slot ' + slot?.disk} · </strong>}
         {Object.hasOwn(checkLabels, code) ? checkLabels[code] : 'Ask the cluster administrator to review code ' + code}
       </li>)}
@@ -249,11 +257,12 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
     <p>The current VM diagnosis cannot be matched to this task. Open the VM to inspect its latest migration.</p><Warning />
   </>
   const steps = readSteps(s)
+  const checkpoint = readCheckpoint(s.stop_checkpoint, steps && !steps.legacy ? s.ack_journal.entries : undefined)
   const source = observation(s.source, vm, s.task?.task_id)
   const target = observation(s.target, vm, s.task?.task_id)
   const bothActive = source && target && [source, target].every(info => ['running', 'paused', 'stopping'].includes(info.runtime))
   const recovery = nextChecks(s)
-  const uncertain = !recovery || recovery.cluster_start_blocked || recovery.next_checks.length > 0 ||
+  const uncertain = checkpoint === null || !recovery || recovery.cluster_start_blocked || recovery.next_checks.length > 0 ||
     s.status !== 'completed' || !steps || s.task?.task_status !== 'completed' ||
     s.owner_host_id !== s.target.host_id || s.vm_operation_active || !source || !target ||
     source.receipt === 'Inconsistent' || s.source.receipt_matches_task === false || target.uncertain ||
@@ -271,6 +280,15 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
       <div><dt className="text-vmm-text-muted">Pending step</dt>
         <dd>{!steps || steps.legacy ? 'Unknown' : steps.open ? steps.open + ' · No acknowledgement yet' : 'No pending request recorded'}</dd></div>
     </dl>
+    {checkpoint === null && <p role="alert" className="text-vmm-warning">Stop checkpoint inconsistent with the journal. Ask an administrator to compare the task and source and destination receipts.</p>}
+    {checkpoint && <section aria-label="CoreSAN stop checkpoint" className="space-y-1">
+      <h4 className="font-semibold">CoreSAN stop checkpoint · Step {checkpoint.stop_seq}</h4>
+      <p className="font-mono text-xs wrap-anywhere">{checkpoint.checkpoint_id}</p>
+      <p>Destination preparation · {checkpoint.target_prepared ? 'Confirmed' : 'Awaiting confirmation'}</p>
+      <p>Source FLUSH and CLOSE · {checkpoint.source_closed ? 'Confirmed' : 'Awaiting confirmation'}</p>
+      <p>Destination verification · {checkpoint.target_verified ? 'Confirmed' : 'Awaiting confirmation'}</p>
+      <p className="text-vmm-text-dim">These acknowledgements alone cannot authorize a writer change or a VM start.</p>
+    </section>}
     {!steps && <p className="text-vmm-warning">Journal unavailable or inconsistent. Progress and runtime cannot confirm a step.</p>}
     {steps?.legacy && <p>Legacy task checkpoint only. Intermediate steps and pending requests were not recorded.</p>}
     <div className="border-t border-vmm-border pt-3 space-y-1">
@@ -286,13 +304,15 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
   </div>
 }
 
-export default function MigrationDiagnostics({ vm, task, taskStatus }: { vm: string, task?: string, taskStatus?: string }) {
+export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget }: { vm: string, task?: string, taskStatus?: string, haTarget?: string | null }) {
   const [revision, setRevision] = useState(0)
   return <Card className="space-y-3 text-sm wrap-anywhere">
     <div className="flex flex-wrap gap-2 items-center justify-between">
-      <h3 className="font-semibold text-base">Cold migration diagnosis</h3>
+      <h3 id="migration-diagnosis" tabIndex={-1} className="font-semibold text-base">Cold migration diagnosis</h3>
       <Button size="sm" variant="outline" onClick={() => setRevision(n => n + 1)}>Refresh diagnosis</Button>
     </div>
+    {haTarget !== undefined && <p className="text-vmm-warning">HA firmware destination · {haTarget ? <HostName id={haTarget} /> : 'Host unknown'}.
+      The latest migration may have a different destination. Verify the firmware state for the HA request separately.</p>}
     <p>Cold migration stops a running VM and leaves an already stopped VM stopped. Live memory is never transferred. Verify every disk and attached ISO through CoreSAN.</p>
     <Diagnosis key={JSON.stringify([vm, task, taskStatus, revision])} vm={vm} task={task} />
   </Card>

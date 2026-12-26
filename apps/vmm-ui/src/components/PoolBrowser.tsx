@@ -21,13 +21,15 @@ interface Props {
   /** In cluster mode: only show pools accessible by all hosts in this cluster */
   clusterId?: string
   hostId?: string
+  // Reopening an allocation conflict must never fall back to another volume.
+  pinned?: Pick<CoreSanVolume, 'id' | 'name'>
 }
 
 type Source =
   | { type: 'pool'; pool: StoragePool }
   | { type: 'san'; volume: CoreSanVolume }
 
-export default function PoolBrowser({ open, onClose, filterExt, onSelect, title, clusterId, hostId }: Props) {
+export default function PoolBrowser({ open, onClose, filterExt, onSelect, title, clusterId, hostId, pinned }: Props) {
   const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
 
@@ -54,6 +56,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
       const result: Source[] = []
       if (Array.isArray(local)) for (const pool of local) result.push({ type: 'pool', pool })
       if (Array.isArray(san)) for (const volume of san) {
+        if (pinned && (volume?.id !== pinned.id || volume?.name !== pinned.name)) continue
         if (volume?.status === 'online') result.push({ type: 'san', volume })
       }
       setSources(result)
@@ -61,7 +64,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
       setSanPath('')
     })
     return () => controller.abort()
-  }, [open, clusterId, hostId, isCluster, base])
+  }, [open, clusterId, hostId, isCluster, base, pinned])
 
   useEffect(() => {
     const src = sources[selectedIdx]
