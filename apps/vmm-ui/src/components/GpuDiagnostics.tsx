@@ -184,8 +184,9 @@ export default function GpuDiagnostics({ hostId, disconnected, refreshHost }: {
   return <section className="space-y-3 text-sm" aria-label="GPU diagnostics">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="font-semibold text-lg">GPU diagnostics</h2>
-      <Button id={refreshId} variant="outline" size="sm" aria-disabled={reconnecting} onClick={refresh}>Refresh GPUs</Button>
+      <Button id={refreshId} aria-describedby={disconnected ? undefined : refreshId + '-draft'} variant="outline" size="sm" aria-disabled={reconnecting} onClick={refresh}>Refresh GPUs</Button>
     </div>
+    {!disconnected && <p id={refreshId + '-draft'} className="text-vmm-text-dim">Refreshing the inventory clears unsaved vGPU plans and check results on this page.</p>}
     <p>Diagnostics only. Checks do not reserve resources, assign a GPU or change host drivers.</p>
     <div className="border-l-2 border-vmm-accent pl-3">
       <h3 className="font-semibold">CoreVM vGPU · Experimental</h3>

@@ -155,6 +155,14 @@ async function exercise(page, mode) {
     console.log(mode, width, 'navigation on VM creation')
     return
   }
+  if (process.argv.includes('--vgpu-guide')) {
+    await vgpuGuideChecks(page, visit, button, overrides, gpuPath, gpuKey)
+    assert.deepEqual(gpuRequests.filter(([, method]) => method !== 'GET'), [[gpuKey + '/check', 'POST']])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(mode, width, 'vGPU guide, shared draft, exact limits, keyboard, same-model switch and refresh warning')
+    return
+  }
   if (process.argv.includes('--gpu-unmeasured')) {
     const gpu = { model: 'Same GPU', vendor: '10de', device: '2b85', driver: 'nvidia', profiles: [],
       group_members: [], exclusive_blockers: [], iommu_group: null }
@@ -1628,6 +1636,126 @@ async function nativeStartChecks(page, visit, button, overrides, posts, cluster)
     }
   }
   console.log(page.viewportSize().width, 'native rejection, missing response, keyboard diagnosis and no retry')
+}
+
+async function vgpuGuideChecks(page, visit, button, overrides, path, key) {
+  const bdf = '0000:03:00.0'
+  const other = '0000:05:00.0'
+  const gpu = { model: 'Studio accelerator', vendor: '10de', device: '2b85', driver: 'nvidia',
+    profiles: [], group_members: [], exclusive_blockers: [], iommu_group: null }
+  const known = { ...gpu, bdf, vram_bytes: 12 * GiB }
+  const unknown = { ...gpu, bdf: other, vram_bytes: null }
+  overrides.set(key, [{ devices: [known, unknown] }])
+  await visit(path)
+  await button('GPU diagnostics').press('Enter')
+  const plan = page.getByRole('form', { name: 'CoreVM vGPU budget' })
+  const field = name => plan.getByLabel(name, { exact: true })
+  const select = page.getByRole('combobox', { name: 'GPU for budget planning' })
+  const check = button('Check CoreVM budget')
+  const guide = button('Guide me')
+  const total = plan.getByText(/Plan total/)
+  const posts = []
+  page.on('request', req => { if (req.method() !== 'GET') posts.push(req.url()) })
+  const focused = async item => item.and(page.locator(':focus')).waitFor()
+  const step = async name => {
+    await focused(page.getByRole('heading', { name }))
+    await checkWidth(page)
+  }
+  await field('VM ID 1').fill('graphics-a')
+  await field('Time limit 1 (%)').fill('29')
+  await field('Video memory 1').fill('1,')
+  await guide.press('Enter')
+  await step(/Choose a GPU/)
+  await page.locator('p').filter({ hasText: 'Studio accelerator · ' + bdf + ' · 12 GiB reported VRAM' }).waitFor()
+  await page.keyboard.press('Tab')
+  await focused(select)
+  await page.keyboard.press('ArrowDown')
+  await focused(select)
+  await plan.getByText(/VRAM capacity unknown/).waitFor()
+  await page.keyboard.press('ArrowUp')
+  await button('Next').press('Enter')
+  await step(/Set VM limits/)
+  assert.equal(await field('Video memory 1').inputValue(), '1,')
+  assert(await button('Review plan').isDisabled())
+  assert.equal(await check.count(), 0)
+  await button('Go to first error').press('Enter')
+  await focused(field('Video memory 1'))
+  await field('Video memory 1').fill('1,25')
+  await button('Add VM to plan').press('Enter')
+  await focused(field('VM ID 2'))
+  await field('VM ID 2').fill('graphics-b')
+  await field('Time limit 2 (%)').fill('43')
+  await field('Memory unit 2').press('ArrowDown')
+  await field('Video memory 2').fill('768')
+  await button('Review plan').press('Enter')
+  await step(/Review and check/)
+  const summary = plan.getByRole('region', { name: 'Planned VM limits' })
+  assert.deepEqual(await summary.getByRole('listitem').allTextContents(), [
+    'graphics-a · 29% of scheduled GPU time · 1,25 GiB VRAM',
+    'graphics-b · 43% of scheduled GPU time · 768 MiB VRAM',
+  ])
+  await plan.getByText(/28% of scheduled time left/).waitFor()
+  await plan.getByText(/10 GiB of reported VRAM left/).waitFor()
+  await button('Back').press('Enter')
+  await step(/Set VM limits/)
+  await button('Cancel guide').press('Enter')
+  await focused(guide)
+  assert.equal(await field('Video memory 2').inputValue(), '768')
+  assert.equal(await field('Memory unit 2').inputValue(), 'MiB')
+  await field('Time limit 1 (%)').fill('31')
+  await guide.press('Enter')
+  await button('Next').press('Enter')
+  await button('Review plan').press('Enter')
+  await step(/Review and check/)
+  assert.deepEqual(posts, [])
+  overrides.set(key + '/check', [{ planning_only: true, blockers: [], total_time_percent: 74, total_vram_bytes: 2 * GiB }])
+  const request = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/api/' + key + '/check'))
+  await check.press('Enter')
+  assert.deepEqual((await request).postDataJSON(), { mode: 'corevm_vgpu', bdf, assignments: [
+    { vm_id: 'graphics-a', time_percent: 31, vram_bytes: 1.25 * GiB },
+    { vm_id: 'graphics-b', time_percent: 43, vram_bytes: 768 * 1024 ** 2 },
+  ] })
+  await plan.getByText('Plan total · 74% GPU time · 2 GiB').waitFor()
+  await plan.getByText(/No hardware was reserved/).waitFor()
+  await button('Direct entry').press('Enter')
+  await focused(guide)
+  await total.waitFor()
+  assert.equal(await select.inputValue(), bdf)
+  await select.press('ArrowDown')
+  assert.equal(await select.inputValue(), other)
+  await plan.getByText('Plan balance · ' + other).waitFor()
+  await plan.getByText(/VRAM capacity unknown/).waitFor()
+  assert.equal(await total.count(), 0)
+  assert.equal(await plan.getByText(/No budget conflict|of reported VRAM left|Memory limit exceeded/).count(), 0)
+  assert.equal(await field('VM ID 1').inputValue(), 'graphics-a')
+  assert.equal(await field('Video memory 2').inputValue(), '768')
+  await field('Time limit 2 (%)').fill('38')
+  await plan.getByText(/31% of scheduled time left/).waitFor()
+  const refresh = button('Refresh GPUs')
+  const warning = page.getByText(/Refreshing the inventory clears unsaved vGPU plans/)
+  await warning.waitFor({ state: 'visible' })
+  const description = await warning.getAttribute('id')
+  assert(description)
+  assert.equal(await refresh.getAttribute('aria-describedby'), description)
+  let release
+  overrides.set(key, new Promise(resolve => { release = resolve }))
+  await refresh.press('Enter')
+  await page.getByText('Loading GPUs…').waitFor()
+  await focused(refresh)
+  assert.equal(await plan.count(), 0)
+  assert.equal(await select.count(), 0)
+  release([{ devices: [unknown, known] }])
+  await plan.getByText(/VRAM capacity unknown/).waitFor()
+  await focused(refresh)
+  assert.equal(await select.inputValue(), other)
+  for (const name of ['VM ID 1', 'Time limit 1 (%)', 'Video memory 1']) {
+    assert.equal(await field(name).inputValue(), '')
+  }
+  assert.equal(await field('Video memory 2').count(), 0)
+  assert.equal(await plan.getByText(/Plan total|Plan balance|No budget conflict|of reported VRAM left/).count(), 0)
+  assert(await check.isDisabled())
+  assert.deepEqual(posts, [origin + '/api/' + key + '/check'])
+  await checkWidth(page)
 }
 
 async function gpuSwitchChecks(page, visit, button, overrides, path, key) {
@@ -3743,7 +3871,7 @@ async function main() {
     const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--cpu-timeout') ? [390] : focused || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--cpu-timeout') ? [390] : focused || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useRef, useState } from 'react'
 import api from '../api/client'
 import { assignmentRows, changeMemoryUnit, checkedPlan, GiB, maxAssignments, planBalance, planRequest, type PlanRow, type PlanResult } from '../api/vgpuBudget'
 import Button from './Button'
+import { StepHeading } from './Guide'
 
 const empty = (key: number): PlanRow => ({ key, vm: '', time: '', memory: '', unit: 'GiB' })
 const field = 'w-full min-w-0 rounded border border-vmm-border bg-vmm-bg p-2'
@@ -30,26 +31,55 @@ interface PlanDevice {
   vram_bytes: number | null
 }
 
+const steps = ['Choose a GPU', 'Set VM limits', 'Review and check']
+type Step = 0 | 1 | 2 | null
+
+function deviceLabel(device: PlanDevice) {
+  const capacity = Number.isSafeInteger(device.vram_bytes) && device.vram_bytes && device.vram_bytes > 0
+    ? memoryLabel(device.vram_bytes) + ' reported VRAM' : 'VRAM unknown'
+  return `${device.model || 'GPU'} · ${device.bdf} · ${capacity}`
+}
+
 export default function VgpuPlanner({ endpoint, devices }: { endpoint: string, devices: PlanDevice[] }) {
   const [selected, setSelected] = useState(devices[0].bdf)
   const [rows, setRows] = useState<PlanRow[]>([empty(0)])
+  const [step, setStep] = useState<Step>(null)
+  const controls = useRef<HTMLDivElement>(null)
   const gpu = devices.find(device => device.bdf === selected)
+  function direct() {
+    setStep(null)
+    controls.current?.querySelector('button')?.focus()
+  }
   return <>
-    {devices.length > 1 && <label className="block">GPU for budget planning
+    <div ref={controls} className="flex flex-wrap items-center justify-between gap-2">
+      <h4 className="font-semibold">CoreVM vGPU budget · Planning only</h4>
+      <Button type="button" variant="outline" size="sm" onClick={step === null ? () => setStep(0) : direct}>
+        {step === null ? 'Guide me' : 'Direct entry'}
+      </Button>
+    </div>
+    {step !== null && gpu && <StepHeading steps={steps} index={step}>
+      <p className="wrap-anywhere">{deviceLabel(gpu)}</p>
+      {step === 0 && <p>Identify the GPU by its PCI address, especially when model names match.
+        Switching GPUs keeps your entries and clears the previous result. Cancel returns to direct entry with your draft.</p>}
+      {step === 1 && <p>Enter a unique ID for each VM. Time limits and memory budgets are independent.</p>}
+      {step === 2 && <p>Check the plan for conflicts on this GPU. Go back to adjust the limits.
+        A plan within both limits does not guarantee performance or available hardware.</p>}
+    </StepHeading>}
+    {(step === null || step === 0) && devices.length > 1 && <label className="block">GPU for budget planning
       <select className={field} value={selected} onChange={event => setSelected(event.target.value)}>
-        {devices.map(device => <option key={device.bdf} value={device.bdf}>
-          {device.model || 'GPU'} · {device.bdf} · {device.vram_bytes && device.vram_bytes > 0 ? memoryLabel(device.vram_bytes) : 'VRAM unknown'}
-        </option>)}
+        {devices.map(device => <option key={device.bdf} value={device.bdf}>{deviceLabel(device)}</option>)}
       </select>
     </label>}
-    {gpu && <BudgetForm key={gpu.bdf} endpoint={endpoint} gpu={gpu} rows={rows} setRows={setRows} />}
+    {gpu && <BudgetForm key={gpu.bdf} endpoint={endpoint} gpu={gpu} rows={rows} setRows={setRows}
+      step={step} setStep={setStep} cancel={direct} />}
   </>
 }
 
 // Switching devices preserves the proposed rows but unmounts the previous
 // request, focus targets and verdict. Refreshing the host resets the draft.
-function BudgetForm({ endpoint, gpu, rows, setRows }: {
+function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
   endpoint: string, gpu: PlanDevice, rows: PlanRow[], setRows: (rows: PlanRow[]) => void
+  step: Step, setStep: (step: Step) => void, cancel: () => void
 }) {
   const id = useId()
   const bdf = gpu.bdf
@@ -66,6 +96,8 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
   const parsed = assignmentRows(rows)
   const body = planRequest(bdf, rows)
   const busy = result === 'loading'
+  const editing = step === null || step === 1
+  const showCheck = step === null || step === 2
   const balance = body && planBalance(body.assignments, gpu.vram_bytes)
   const timeOver = balance && balance.time < 0
   const memoryOver = balance?.memory != null && balance.memory < 0
@@ -90,7 +122,7 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
     change(rows.map((row, i) => i === index ? { ...row, ...patch } : row))
   }
   async function check() {
-    if (!body || busy) return
+    if (!showCheck || !body || busy) return
     const controller = new AbortController()
     request.current = controller
     setResult('loading')
@@ -104,17 +136,24 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
 
   return <form ref={form} aria-label="CoreVM vGPU budget" className="space-y-3 border-t border-vmm-border pt-4"
     onSubmit={event => { event.preventDefault(); void check() }}>
-    <h4 className="font-semibold">CoreVM vGPU budget · Planning only</h4>
-    <p>Plan 1–32 VM IDs on this device without mdev or MIG profiles. This check cannot establish free capacity or reserve hardware.</p>
-    <dl className="grid gap-2 sm:grid-cols-2 text-vmm-text-dim">
+    {(step === null || step === 0) && <p>Plan 1–32 VM IDs on this device without mdev or MIG profiles. This check cannot establish free capacity or reserve hardware.</p>}
+    {editing && <dl className="grid gap-2 sm:grid-cols-2 text-vmm-text-dim">
       <div><dt className="font-medium text-vmm-text">GPU time</dt>
         <dd>Each percentage limits a VM’s share of scheduled time. All limits together must fit within 100%. Performance is not guaranteed.</dd></div>
       <div><dt className="font-medium text-vmm-text">Video memory</dt>
         <dd>Switching between GiB and MiB preserves each VM’s VRAM budget. The total must fit the reported device memory, regardless of time limits.</dd></div>
-    </dl>
-    {!knownMemory && <p role="status" className="text-vmm-warning">VRAM capacity unknown. Refresh GPUs after checking the host inventory.
-      Time limits can still be checked.</p>}
-    {rows.map((row, index) => {
+    </dl>}
+    {!knownMemory && <p role="status" className="text-vmm-warning">VRAM capacity unknown. Time limits can still be checked.
+      Refreshing the GPU inventory clears your draft.</p>}
+    {step === 2 && body && <section aria-label="Planned VM limits" className="space-y-2 wrap-anywhere">
+      <h5 className="font-semibold">Proposed limits · {body.assignments.length} {rows.length === 1 ? 'VM' : 'VMs'}</h5>
+      <ul className="divide-y divide-vmm-border">
+        {body.assignments.map((entry, index) => <li key={rows[index].key} className="py-2">
+          <strong>{entry.vm_id}</strong> · {entry.time_percent}% of scheduled GPU time · {rows[index].memory} {rows[index].unit} VRAM
+        </li>)}
+      </ul>
+    </section>}
+    {editing && rows.map((row, index) => {
       const number = index + 1
       const { errors } = parsed[index]
       const unitLocked = !!row.memory && !!errors.memory
@@ -157,7 +196,7 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
         </div>
       </fieldset>
     })}
-    {balance && <div className="text-sm space-y-1" aria-live="polite">
+    {step !== 0 && balance && <div className="text-sm space-y-1" aria-live="polite">
       <p className="font-medium">Plan balance · {bdf}</p>
       <p className={timeOver ? 'text-vmm-warning' : undefined}>{timeOver
         ? `Time limit exceeded by ${-balance.time} percentage points. Reduce the combined limits to 100%.`
@@ -167,24 +206,29 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
         : `${memoryLabel(balance.memory)} of reported VRAM left in this plan.`}</p>}
     </div>}
     <div className="flex flex-wrap gap-2">
-      <Button type="button" variant="outline" size="sm" disabled={rows.length >= maxAssignments}
-        onClick={() => { const row = empty(nextKey.current++); change([...rows, row], row.key) }}>Add VM to plan</Button>
-      {!body && <Button type="button" variant="outline" size="sm" onClick={() => setReview(n => n + 1)}>Go to first error</Button>}
-      <Button size="sm" type="submit" disabled={!body} aria-disabled={busy || !body}>Check CoreVM budget</Button>
+      {step !== null && <Button type="button" variant="ghost" size="sm" onClick={cancel}>Cancel guide</Button>}
+      {step !== null && step > 0 && <Button type="button" variant="outline" size="sm" onClick={() => setStep(step === 2 ? 1 : 0)}>Back</Button>}
+      {editing && <Button type="button" variant="outline" size="sm" disabled={rows.length >= maxAssignments}
+        onClick={() => { const row = empty(nextKey.current++); change([...rows, row], row.key) }}>Add VM to plan</Button>}
+      {editing && !body && <Button type="button" variant="outline" size="sm" onClick={() => setReview(n => n + 1)}>Go to first error</Button>}
+      {step === 0 && <Button type="button" size="sm" onClick={() => setStep(1)}>Next</Button>}
+      {step === 1 && <Button type="button" size="sm" disabled={!body} onClick={() => setStep(2)}>Review plan</Button>}
+      {showCheck && <Button size="sm" type="submit" disabled={!body} aria-disabled={busy || !body}>Check CoreVM budget</Button>}
     </div>
-    {(timeOver || memoryOver) && <div className="flex flex-wrap gap-2">
+    {editing && (timeOver || memoryOver) && <div className="flex flex-wrap gap-2">
       {timeOver && <Button type="button" size="sm" variant="outline" onClick={() => focusLimit('time')}>Review time limits</Button>}
       {memoryOver && <Button type="button" size="sm" variant="outline" onClick={() => focusLimit('memory')}>Review VRAM limits</Button>}
     </div>}
-    <div role="status" className="space-y-1">
+    {showCheck && <div role="status" className="space-y-1">
       {busy && 'Checking the plan…'}
       {result === 'failed' && <p className="text-vmm-warning">Plan unconfirmed. Check host connectivity, access and planner support.</p>}
       {result && typeof result === 'object' && <>
+        {step === 2 && <p>Budget check for {bdf} · {rows.length} {rows.length === 1 ? 'VM' : 'VMs'}. No hardware was reserved.</p>}
         <p className="font-semibold">Plan total · {result.total_time_percent}% GPU time · {memoryLabel(result.total_vram_bytes)}</p>
         {result.blockers.length ? <ul className="list-disc pl-5 text-vmm-warning">
           {[...new Set(result.blockers)].map(code => <li key={code}>{Object.hasOwn(reasons, code) ? reasons[code] : 'Unrecognized planner blocker · ' + code}</li>)}
         </ul> : memoryOver || timeOver ? <p>Plan and inventory disagree. Refresh GPUs before checking again.</p> : !knownMemory ? <p>Memory budget unconfirmed.</p> : <p>No budget conflict reported. Hardware availability remains unconfirmed.</p>}
       </>}
-    </div>
+    </div>}
   </form>
 }
