@@ -189,6 +189,12 @@ impl NetworkState {
     pub fn handle_key(&mut self, key: KeyEvent, config: &mut InstallConfig) -> ScreenResult {
         // Ignore input while verifying network
         if self.verifying {
+            if key.code == KeyCode::Esc {
+                self.verify_rx = None;
+                self.verifying = false;
+                self.verify_status = None;
+                return ScreenResult::Prev;
+            }
             return ScreenResult::Continue;
         }
 
@@ -250,9 +256,9 @@ impl NetworkState {
         let buf = frame.buffer_mut();
 
         let help = if self.verifying {
-            "Verifying network configuration..."
+            "Checking the live network... [Esc] Stop waiting and go back"
         } else {
-            "[Tab] Next field  [↑↓] Select/type  [Enter] Continue  [Esc] Back"
+            "[Tab] Next  [↑↓] Choose DHCP/static  [Enter] Apply to live system  [Esc] Back"
         };
 
         let content = render_installer_frame(
@@ -267,14 +273,14 @@ impl NetworkState {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(5),   // 0: interface list
-                Constraint::Length(1),   // 1: gap
-                Constraint::Length(4),   // 2: mode list
-                Constraint::Length(1),   // 3: gap
-                Constraint::Length(4),   // 4: address
-                Constraint::Length(4),   // 5: gateway
-                Constraint::Length(4),   // 6: dns
-                Constraint::Length(4),   // 7: hostname
+                Constraint::Length(3),   // 0: interface list
+                Constraint::Length(0),   // 1: gap
+                Constraint::Length(3),   // 2: mode list
+                Constraint::Length(0),   // 3: gap
+                Constraint::Length(if dhcp { 0 } else { 3 }),   // 4: address
+                Constraint::Length(if dhcp { 0 } else { 3 }),   // 5: gateway
+                Constraint::Length(if dhcp { 0 } else { 3 }),   // 6: dns
+                Constraint::Length(2),   // 7: hostname
                 Constraint::Min(0),      // 8: spacer
                 Constraint::Length(1),   // 9: error/status
             ])

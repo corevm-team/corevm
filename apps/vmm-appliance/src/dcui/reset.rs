@@ -1,204 +1,146 @@
+use crate::common::config::{write_default_config, ApplianceConfig, ApplianceRole};
+use crate::common::widgets::{ConfirmDialog, SelectList};
+use anyhow::{ensure, Context, Result};
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::prelude::*;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use crossterm::event::KeyEvent;
-use ratatui::layout::Rect;
-use ratatui::prelude::*;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-use ratatui::Frame;
-
-use crate::common::config::{write_default_config, ApplianceRole};
-use crate::common::widgets::ConfirmDialog;
 
 pub enum DialogResult {
     Continue,
     Close,
 }
 
-#[derive(PartialEq)]
-enum Stage {
-    Confirm1,
-    Confirm2,
-    ConfirmImages,
-    Resetting,
-    Done,
-}
-
 pub struct Dialog {
-    confirm1: ConfirmDialog,
-    confirm2: ConfirmDialog,
-    confirm_images: ConfirmDialog,
-    stage: Stage,
-    message: Option<(String, bool)>,
+    scope: SelectList,
+    review: Option<ConfirmDialog>,
+    result: Option<Result<()>>,
+    role: Result<ApplianceRole>,
 }
 
 impl Dialog {
     pub fn new() -> Self {
-        let confirm1 = ConfirmDialog::new(
-            " Factory Reset ",
-            "Are you sure you want to factory reset this appliance?",
-        );
-        let confirm2 = ConfirmDialog::new(
-            " Confirm Reset ",
-            "This will delete ALL configuration. This cannot be undone. Continue?",
-        );
-        let confirm_images = ConfirmDialog::new(
-            " Delete VM Images? ",
-            "Also delete all VM disk images in /var/lib/vmm/images/? This is IRREVERSIBLE.",
-        );
-
-        Self {
-            confirm1,
-            confirm2,
-            confirm_images,
-            stage: Stage::Confirm1,
-            message: None,
-        }
+        let role = ApplianceConfig::load(Path::new("/etc/vmm/appliance.toml")).map(|cfg| cfg.role);
+        Self::for_role(role)
     }
 
-    fn do_reset(&mut self, delete_images: bool) {
-        self.stage = Stage::Resetting;
+    fn for_role(role: Result<ApplianceRole>) -> Self {
+        let mut scope = SelectList::new("Choose what to reset:", vec![
+            "Reset settings and keep VM images".into(),
+            "Reset settings and DELETE local VM images".into(),
+        ]);
+        scope.focused = true;
+        Self { scope, review: None, result: None, role }
+    }
 
-        // Stop services
-        for svc in &["vmm-server", "vmm-cluster"] {
-            let _ = Command::new("systemctl").args(["stop", svc]).status();
-        }
-
-        // Delete databases
-        for db in &["/var/lib/vmm/vmm.db", "/var/lib/vmm/vmm-cluster.db"] {
-            if Path::new(db).exists() {
-                let _ = fs::remove_file(db);
-            }
-        }
-
-        // Delete VM images if requested
-        if delete_images {
-            let images_dir = "/var/lib/vmm/images";
-            if Path::new(images_dir).exists() {
-                let _ = fs::remove_dir_all(images_dir);
-                let _ = fs::create_dir_all(images_dir);
-            }
-        }
-
-        // Write default config
-        let role = detect_role();
-        match write_default_config(Path::new("/"), &role) {
-            Ok(_) => {}
-            Err(e) => {
-                self.message = Some((format!("Reset partially failed: {}", e), true));
-                self.stage = Stage::Done;
-                return;
-            }
-        }
-
-        // Restart services
+    fn review(&self, role: &ApplianceRole) -> ConfirmDialog {
         let service = match role {
-            ApplianceRole::Server => "vmm-server",
             ApplianceRole::Cluster => "vmm-cluster",
+            ApplianceRole::Server => "vmm-server",
         };
-        let _ = Command::new("systemctl").args(["start", service]).status();
-
-        self.message = Some(("Factory reset complete. Configuration restored to defaults.".to_string(), false));
-        self.stage = Stage::Done;
+        let images = if self.scope.selected == 1 {
+            "DELETE ALL files in /var/lib/vmm/images/ permanently."
+        } else {
+            "Keep /var/lib/vmm/images/ and its contents."
+        };
+        ConfirmDialog::new(" Final reset review ", &format!(
+            "Stop services and restore {service} and appliance defaults.\n\
+             Remove legacy vmm.db and vmm-cluster.db in /var/lib/vmm/.\n\
+             {images}\n\
+             Current account databases and networking are retained.\n\
+             Back up first. This cannot be undone.\n\
+             Backspace: change selection"
+        ))
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {
-        if self.message.is_some() {
-            self.message = None;
+        if self.result.is_some() || key.code == KeyCode::Esc || self.role.is_err() {
             return DialogResult::Close;
         }
-
-        match self.stage {
-            Stage::Confirm1 => {
-                self.confirm1.handle_key(key);
-                if let Some(confirmed) = self.confirm1.confirmed {
-                    if confirmed {
-                        self.stage = Stage::Confirm2;
-                    } else {
-                        return DialogResult::Close;
-                    }
+        if let Some(dialog) = &mut self.review {
+            if key.code == KeyCode::Backspace {
+                self.review = None;
+                return DialogResult::Continue;
+            }
+            dialog.handle_key(key);
+            match dialog.confirmed {
+                Some(true) => {
+                    self.result = Some(reset(self.role.as_ref().unwrap(), self.scope.selected == 1));
                 }
+                Some(false) => return DialogResult::Close,
+                None => {}
             }
-            Stage::Confirm2 => {
-                self.confirm2.handle_key(key);
-                if let Some(confirmed) = self.confirm2.confirmed {
-                    if confirmed {
-                        self.stage = Stage::ConfirmImages;
-                    } else {
-                        return DialogResult::Close;
-                    }
-                }
-            }
-            Stage::ConfirmImages => {
-                self.confirm_images.handle_key(key);
-                if let Some(delete_images) = self.confirm_images.confirmed {
-                    self.do_reset(delete_images);
-                }
-            }
-            Stage::Resetting => {
-                // waiting, ignore input
-            }
-            Stage::Done => return DialogResult::Close,
+        } else if key.code == KeyCode::Enter {
+            self.review = Some(self.review(self.role.as_ref().unwrap()));
+        } else {
+            self.scope.handle_key(key);
         }
         DialogResult::Continue
     }
 
     pub fn render(&self, frame: &mut Frame) {
         let area = frame.area();
-
-        if let Some((msg, is_err)) = &self.message {
-            let popup_width = area.width.min(60).max(40);
-            let popup_height = 8u16.min(area.height);
-            let popup = centered_rect(popup_width, popup_height, area);
-            let buf = frame.buffer_mut();
-            Clear.render(popup, buf);
-            let block = Block::default()
-                .title(" Reset Result ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(if *is_err { Color::Red } else { Color::Green }));
-            let inner = block.inner(popup);
-            block.render(popup, buf);
-            Paragraph::new(msg.as_str())
-                .style(Style::default().fg(if *is_err { Color::Red } else { Color::Green }))
-                .wrap(ratatui::widgets::Wrap { trim: true })
-                .render(inner, buf);
-            return;
-        }
-
-        match self.stage {
-            Stage::Confirm1 => self.confirm1.render(area, frame.buffer_mut()),
-            Stage::Confirm2 => self.confirm2.render(area, frame.buffer_mut()),
-            Stage::ConfirmImages => self.confirm_images.render(area, frame.buffer_mut()),
-            Stage::Resetting | Stage::Done => {
-                let popup_width = area.width.min(50).max(30);
-                let popup_height = 5u16.min(area.height);
-                let popup = centered_rect(popup_width, popup_height, area);
-                let buf = frame.buffer_mut();
-                Clear.render(popup, buf);
-                let block = Block::default()
-                    .title(" Factory Reset ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Red));
-                let inner = block.inner(popup);
-                block.render(popup, buf);
-                Paragraph::new("Resetting... please wait.")
-                    .style(Style::default().fg(Color::Yellow))
-                    .render(inner, buf);
+        if let Some(dialog) = &self.review {
+            if self.result.is_none() {
+                dialog.render(area, frame.buffer_mut());
+                return;
             }
         }
+        let width = area.width.min(68);
+        let height = area.height.min(12);
+        let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+        let block = Block::default().title(" Reset settings ").borders(Borders::ALL);
+        let inner = block.inner(popup);
+        let buf = frame.buffer_mut();
+        Clear.render(popup, buf);
+        block.render(popup, buf);
+        let message = match (&self.role, &self.result) {
+            (Err(err), _) => format!("Cannot determine appliance role. Reset blocked.\n{err}"),
+            (_, Some(Err(err))) => format!("Reset failed. Check service and data state before retrying.\n{err:#}"),
+            (_, Some(Ok(()))) => "Settings reset. Check services with F5 and firewall ports.".into(),
+            _ => {
+                let [intro, list, help] = Layout::vertical([
+                    Constraint::Length(2), Constraint::Min(3), Constraint::Length(1),
+                ]).areas(inner);
+                Paragraph::new("Stop workloads and back up configuration and images first.").render(intro, buf);
+                self.scope.render(list, buf);
+                Paragraph::new("[↑↓] Select  [Enter] Review  [Esc] Cancel").render(help, buf);
+                return;
+            }
+        };
+        Paragraph::new(format!("{message}\n\n[Enter] Close")).wrap(Wrap { trim: true }).render(inner, buf);
     }
 }
 
-fn detect_role() -> ApplianceRole {
-    if Path::new("/etc/vmm/vmm-cluster.toml").exists() {
-        ApplianceRole::Cluster
-    } else {
-        ApplianceRole::Server
+fn reset(role: &ApplianceRole, delete_images: bool) -> Result<()> {
+    ensure!(!cfg!(test), "Reset disabled in tests");
+    let images = Path::new("/var/lib/vmm/images");
+    if delete_images {
+        let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+        ensure!(!images.is_symlink() && !mounts.lines().filter_map(|s| s.split_whitespace().nth(4))
+            .any(|path| Path::new(path).starts_with(images)), "Refusing mounted or linked image directory");
     }
-}
-
-fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    Rect { x, y, width: width.min(area.width), height: height.min(area.height) }
+    let mut services = vec!["vmm-server"];
+    if role == &ApplianceRole::Cluster {
+        services.push("vmm-cluster");
+    }
+    let service_action = |action: &str| -> Result<()> {
+        let status = Command::new("systemctl").arg(action).args(&services).status()?;
+        ensure!(status.success(), "Service {action} failed. Check F5 and F7.");
+        Ok(())
+    };
+    service_action("stop")?;
+    write_default_config(Path::new("/"), role)?;
+    for legacy in ["/var/lib/vmm/vmm.db", "/var/lib/vmm/vmm-cluster.db"] {
+        if Path::new(legacy).try_exists()? {
+            fs::remove_file(legacy).with_context(|| format!("Cannot delete {legacy}"))?;
+        }
+    }
+    if delete_images && images.try_exists()? {
+        fs::remove_dir_all(images)?;
+        fs::create_dir(images)?;
+    }
+    service_action("start")
 }

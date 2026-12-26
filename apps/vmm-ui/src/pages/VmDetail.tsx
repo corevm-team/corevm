@@ -121,7 +121,7 @@ export default function VmDetail() {
             </button>
           ))}
 
-          {operator && <button onClick={handleForceStop} disabled={isStopped || switching}
+          {operator && <button onClick={handleForceStop} disabled={isStopped || switching || state === 'error'}
             className="w-9 h-9 rounded-lg bg-vmm-danger/20 flex items-center justify-center text-vmm-danger active:bg-vmm-danger/40 disabled:opacity-30">
             <Square size={14} />
           </button>}
@@ -152,7 +152,7 @@ export default function VmDetail() {
           {isRunning ? (
             <ConsoleCanvas vmId={vm.id} captureKeyboard />
           ) : (
-            <div className="text-vmm-text-muted text-sm">VM is powered off</div>
+            <div className="text-vmm-text-muted text-sm">VM state · {vm.state}</div>
           )}
         </div>
       </div>
@@ -185,7 +185,7 @@ export default function VmDetail() {
           ) : (
             <Button variant="outline" size="sm" icon={<Power size={14} />} disabled={pending} onClick={handleStop}>Shutdown</Button>
           )}
-          <Button variant="danger" size="icon" onClick={handleForceStop} title="Force Stop" disabled={isStopped || switching}>
+          <Button variant="danger" size="icon" onClick={handleForceStop} title="Force Stop" disabled={isStopped || switching || state === 'error'}>
             <Square size={12} />
           </Button>
           {isStopped && <Button variant="outline" size="sm" onClick={() => navigate(`/vms/${vm.id}/settings`)}>Edit Settings</Button>}
@@ -373,7 +373,7 @@ export default function VmDetail() {
       )}
 
       {showMigrateDialog && operator && isCluster && <ColdMigration
-        vm={vm} onClose={() => setShowMigrateDialog(false)} />}
+        vm={vm} stale={state === 'error'} onClose={() => setShowMigrateDialog(false)} />}
     </div>
   )
 }

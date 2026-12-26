@@ -38,7 +38,7 @@ impl WelcomeState {
         role_list.focused = true;
 
         let lang_list = SelectList::new(
-            "Language:",
+            "Installed system locale:",
             vec![
                 "English".to_string(),
                 "Deutsch".to_string(),
@@ -84,8 +84,8 @@ impl WelcomeState {
                     _ => Some(ApplianceRole::Cluster),
                 };
                 config.language = match self.lang_list.selected {
-                    0 => "en".to_string(),
-                    _ => "de".to_string(),
+                    0 => "en_US.UTF-8".to_string(),
+                    _ => "de_DE.UTF-8".to_string(),
                 };
                 return ScreenResult::Next;
             }
@@ -105,13 +105,13 @@ impl WelcomeState {
         let content = render_installer_frame(
             area, buf,
             "Welcome",
-            "[Tab] Switch field  [↑↓] Select  [Enter] Continue  [Esc] Quit",
+            "[Tab] Switch field  [↑↓] Select  [Enter] Continue  [Esc] Cancel",
             None,
         );
 
         // Layout within content area
-        let logo_lines = LOGO.lines().count() as u16;
-        let field_height = 8u16;
+        let logo_lines = if content.height >= 21 { LOGO.lines().count() as u16 } else { 0 };
+        let field_height = 5u16;
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -138,6 +138,13 @@ impl WelcomeState {
         // Language list – centered block
         let lang_area = centered_horizontal(chunks[4], 50);
         self.lang_list.render(lang_area, buf);
+        let role = if self.role_list.selected == 0 {
+            "Server hosts VMs and can join a cluster later."
+        } else {
+            "Controller manages the cluster and also runs a local server."
+        };
+        Paragraph::new(format!("{role}\nUse defaults or choose expert settings during review.\nNo disk writes until you type ERASE."))
+            .alignment(Alignment::Center).render(chunks[5], buf);
     }
 }
 

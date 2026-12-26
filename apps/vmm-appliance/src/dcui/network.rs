@@ -60,6 +60,7 @@ pub struct Dialog {
     hostname: TextInput,
     focus: Field,
     message: Option<String>,
+    failed: bool,
 }
 
 impl Dialog {
@@ -126,6 +127,7 @@ impl Dialog {
             hostname,
             focus: Field::Interface,
             message: None,
+            failed: false,
         }
     }
 
@@ -144,6 +146,7 @@ impl Dialog {
     }
 
     fn save(&mut self) {
+        self.failed = true;
         let dhcp = self.is_dhcp();
         let iface = self.iface_list.selected_item().unwrap_or("eth0").to_string();
         let hostname = self.hostname.value.trim().to_string();
@@ -177,7 +180,11 @@ impl Dialog {
             return;
         }
 
-        let _ = fs::write("/etc/hostname", format!("{}\n", hostname_clone));
+        if let Err(err) = crate::common::system::set_hostname(Path::new("/"), &hostname_clone) {
+            self.message = Some(format!("Network applied, hostname failed: {err}"));
+            return;
+        }
+        self.failed = false;
 
         self.message = Some("Saved. Check IP. Restart controller via F5 if IP changed.".to_string());
     }
@@ -186,7 +193,11 @@ impl Dialog {
         // If there's a result message, any key dismisses it
         if self.message.is_some() {
             self.message = None;
-            return DialogResult::Close;
+            return if self.failed && key.code != KeyCode::Esc {
+                DialogResult::Continue
+            } else {
+                DialogResult::Close
+            };
         }
 
         match key.code {
@@ -241,8 +252,8 @@ impl Dialog {
         block.render(popup, buf);
 
         if let Some(msg) = &self.message {
-            Paragraph::new(msg.as_str())
-                .style(Style::default().fg(Color::Green))
+            Paragraph::new(format!("{}\n\n{}", msg, if self.failed { "[Enter] Edit  [Esc] Close" } else { "[Enter] Close" }))
+                .style(Style::default().fg(if self.failed { Color::Red } else { Color::Green }))
                 .wrap(ratatui::widgets::Wrap { trim: true })
                 .render(inner, buf);
             return;
@@ -251,20 +262,20 @@ impl Dialog {
         let dhcp = self.is_dhcp();
         let constraints = if dhcp {
             vec![
-                Constraint::Length(4), // iface
-                Constraint::Length(4), // mode
-                Constraint::Length(4), // hostname
+                Constraint::Length(3), // iface
+                Constraint::Length(3), // mode
+                Constraint::Length(3), // hostname
                 Constraint::Min(1),    // spacer
                 Constraint::Length(1), // help
             ]
         } else {
             vec![
-                Constraint::Length(4), // iface
-                Constraint::Length(4), // mode
-                Constraint::Length(4), // address
-                Constraint::Length(4), // gateway
-                Constraint::Length(4), // dns
-                Constraint::Length(4), // hostname
+                Constraint::Length(3), // iface
+                Constraint::Length(3), // mode
+                Constraint::Length(3), // address
+                Constraint::Length(3), // gateway
+                Constraint::Length(3), // dns
+                Constraint::Length(3), // hostname
                 Constraint::Min(1),    // spacer
                 Constraint::Length(1), // help
             ]
@@ -279,7 +290,7 @@ impl Dialog {
             self.iface_list.render(chunks[0], buf);
             self.mode_list.render(chunks[1], buf);
             self.hostname.render(chunks[2], buf);
-            Paragraph::new("[Tab] Next  [Enter] Save  [Esc] Cancel")
+            Paragraph::new("[Tab] Next  [Enter on Hostname] Save  [Esc] Cancel")
                 .style(Style::default().fg(Color::DarkGray))
                 .render(chunks[4], buf);
         } else {

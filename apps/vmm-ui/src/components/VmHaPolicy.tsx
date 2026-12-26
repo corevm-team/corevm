@@ -10,6 +10,7 @@ interface Policy {
   mode: 'off' | 'restart' | 'ram_mirror' | null
   cluster_ha_enabled: boolean
   host_monitoring: boolean
+  recovery_needs_review?: boolean
   blockers: string[]
   ram_mirror: { available: boolean; blockers: string[] }
 }
@@ -53,17 +54,17 @@ export default function VmHaPolicy({ id }: { id: string }) {
       ['Cluster HA', policy.cluster_ha_enabled ? 'Enabled' : 'Disabled'],
       ['Host monitoring', policy.host_monitoring ? 'Enabled' : 'Disabled'],
     ]} />
-    {!!policy.blockers.length && <p className="text-vmm-warning">{policy.blockers.join(' · ')}</p>}
+    {!!policy.blockers.length && <p role={policy.recovery_needs_review ? 'alert' : 'status'} className="text-vmm-warning">{policy.blockers.join(' · ')}</p>}
     <div className="flex flex-wrap gap-3 items-end">
       <label>Change policy
-        <select className="block mt-1 p-2 rounded-md bg-vmm-surface border border-vmm-border" disabled={busy}
+        <select className="block mt-1 p-2 rounded-md bg-vmm-surface border border-vmm-border" disabled={busy || policy.recovery_needs_review}
           value={choice} onChange={e => { setChoice(e.target.value); setMessage('') }}>
           <option value="">Select a mode…</option>
           <option value="off">Off</option>
           <option value="restart">Restart</option>
         </select>
       </label>
-      <Button disabled={busy || !choice || choice === policy.mode} onClick={save}>{busy ? 'Saving…' : 'Save policy'}</Button>
+      <Button disabled={busy || policy.recovery_needs_review || !choice || choice === policy.mode} onClick={save}>{busy ? 'Saving…' : 'Save policy'}</Button>
     </div>
     {message && <p role="status">{message}</p>}
     <details className="text-vmm-text-dim"><summary className="cursor-pointer">RAM mirroring prerequisites</summary>

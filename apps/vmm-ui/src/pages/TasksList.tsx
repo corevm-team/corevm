@@ -47,6 +47,7 @@ function TaskResults({ id }: { id: string }) {
   return (
     <div className="space-y-5">
       <h1 className="text-2xl">Tasks</h1>
+      {!id && <p className="text-sm text-vmm-text-dim">Latest 50 tasks. Open a task to follow its progress or copy its link.</p>}
       {id && <button className="text-sm text-vmm-accent" onClick={() => setParams({})}>Show all recent tasks</button>}
       {task && <p className="text-sm text-vmm-text-dim wrap-anywhere">Task ID {task.id}</p>}
       {task?.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Check the source and destination hosts before retrying this operation.</p>}
@@ -58,7 +59,9 @@ function TaskResults({ id }: { id: string }) {
           ['Task', t => <div><span className="flex items-center gap-2 capitalize"><ListChecks size={16} /><Link title={t.id} to={`/operations/tasks?id=${encodeURIComponent(t.id)}`}>{taskLabel(t.task_type)}</Link></span>
             {t.error && <div className="text-vmm-danger text-xs font-normal mt-1">{t.error}</div>}</div>],
           ['Status', t => <StateLabel value={t.status} />],
-          ['Target', t => <span>{t.target_type} · {t.target_id || '—'}</span>],
+          ['Target', t => t.target_type === 'vm' && t.target_id
+            ? <Link className="text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}`}>VM · {t.target_id}</Link>
+            : <span>{t.target_type} · {t.target_id || '—'}</span>],
           ['Progress', t => t.status === 'running' ? <div>{t.progress_pct}%
             <progress className="block w-24 h-2 accent-vmm-accent" value={t.progress_pct} max={100} /></div> : '—'],
           ['Created', t => localTime(t.created_at)],

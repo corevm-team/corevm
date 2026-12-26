@@ -94,6 +94,9 @@ impl PortsState {
 
     pub fn handle_key(&mut self, key: KeyEvent, config: &mut InstallConfig) -> ScreenResult {
         let show_cluster = Self::show_cluster(config);
+        if !show_cluster && self.focus == Field::ClusterPort {
+            self.set_focus(Field::ServerPort);
+        }
         match key.code {
             KeyCode::Esc => return ScreenResult::Prev,
             KeyCode::Tab => {

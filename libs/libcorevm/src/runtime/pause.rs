@@ -19,14 +19,23 @@ struct State {
     // can both be reused, so compare allocation identity instead.
     backend: Option<(Arc<AtomicBool>, u32)>,
     manual: bool,
-    leased: bool,
+    lease: Lease,
     parked: u32,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Lease {
+    #[default]
+    Idle,
+    Waiting,
+    Aborted,
+    Granted,
 }
 
 impl State {
     fn held(&self) -> bool {
         self.manual
-            || self.leased
+            || matches!(self.lease, Lease::Waiting | Lease::Granted)
             || self
                 .backend
                 .as_ref()
@@ -39,6 +48,7 @@ pub enum PauseError {
     Busy,
     Stopped,
     Timeout,
+    Aborted,
     InvalidCpuCount,
 }
 
@@ -51,7 +61,7 @@ impl Drop for VcpuPause {
     fn drop(&mut self) {
         let barrier = &self.0.pause;
         let mut state = barrier.state.lock().unwrap();
-        state.leased = false;
+        state.lease = Lease::Idle;
         barrier.publish(&state);
     }
 }
@@ -69,7 +79,7 @@ impl VcpuPause {
         let state = self.0.pause.state.lock().unwrap();
         let (bound, workers) = state.backend.as_ref()?;
         if !Arc::ptr_eq(bound, identity)
-            || !state.leased
+            || state.lease != Lease::Granted
             || count == 0
             || count != *workers
             || state.parked != count
@@ -110,10 +120,40 @@ impl Barrier {
     }
 }
 
+/// Also runs on worker unwind, including an event handler panic.
+pub(super) struct WorkerExit<'a>(pub(super) &'a RuntimeControl);
+
+impl Drop for WorkerExit<'_> {
+    fn drop(&mut self) {
+        // Stop retrying kicks even if the owner delays calling wait().
+        if self.0.workers_left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.cancel_done.store(true, Ordering::Release);
+        }
+        self.0.stop_all();
+    }
+}
+
 impl RuntimeControl {
+    pub(super) fn wake_cancel(&self) {
+        if let Some(thread) = self.cancel_worker.get() {
+            thread.unpark();
+        }
+    }
+
+    pub(super) fn request_manual_pause(&self) {
+        self.pause.set_manual(true);
+        self.wake_cancel();
+    }
+
+    pub(super) fn mark_exited(&self) {
+        self.stop_all();
+        self.exited.store(true, Ordering::Release);
+    }
+
     pub(super) fn stop_all(&self) {
         let _state = self.pause.state.lock().unwrap();
         self.stop.store(true, Ordering::Release);
+        self.wake_cancel();
         self.pause.changed.notify_all();
     }
 
@@ -130,11 +170,25 @@ impl RuntimeControl {
             state = self.pause.changed.wait(state).unwrap();
         }
         state.parked -= 1;
+        self.pause.changed.notify_all();
         true
     }
 }
 
 impl VmControlHandle {
+    /// Abort a pending rendezvous. A granted lease belongs to its guard
+    /// and cannot be revoked by another control handle.
+    pub fn abort_pending_pause(&self) -> bool {
+        let barrier = &self.control.pause;
+        let mut state = barrier.state.lock().unwrap();
+        if state.lease != Lease::Waiting {
+            return false;
+        }
+        state.lease = Lease::Aborted;
+        barrier.publish(&state);
+        true
+    }
+
     /// Wait for BSP and all APs to leave KVM_RUN and finish dispatch.
     /// On timeout only the temporary pause request is withdrawn.
     pub fn pause_vcpus(&self, timeout: Duration) -> Result<VcpuPause, PauseError> {
@@ -144,25 +198,34 @@ impl VmControlHandle {
         let control = &self.control;
         let barrier = &control.pause;
         let mut state = barrier.state.lock().unwrap();
-        if state.leased {
+        if control.stop.load(Ordering::Acquire) || control.exited.load(Ordering::Acquire) {
+            return Err(PauseError::Stopped);
+        }
+        if state.lease != Lease::Idle {
             return Err(PauseError::Busy);
         }
-        state.leased = true;
+        state.lease = Lease::Waiting;
         barrier.publish(&state);
+        control.wake_cancel();
         let stopped =
             || control.stop.load(Ordering::Acquire) || control.exited.load(Ordering::Acquire);
         let (mut state, _) = barrier
             .changed
-            .wait_timeout_while(state, timeout, |s| !stopped() && s.parked != self.num_cpus)
+            .wait_timeout_while(state, timeout, |s| {
+                !stopped() && s.lease == Lease::Waiting && s.parked != self.num_cpus
+            })
             .unwrap();
         let error = if stopped() {
             PauseError::Stopped
+        } else if state.lease == Lease::Aborted {
+            PauseError::Aborted
         } else if state.parked != self.num_cpus {
             PauseError::Timeout
         } else {
+            state.lease = Lease::Granted;
             return Ok(VcpuPause(control.clone()));
         };
-        state.leased = false;
+        state.lease = Lease::Idle;
         barrier.publish(&state);
         Err(error)
     }
@@ -174,7 +237,7 @@ mod tests {
     use std::thread;
 
     fn handle(n: u32) -> VmControlHandle {
-        VmControlHandle::new(Arc::new(RuntimeControl::new()), 0, n)
+        VmControlHandle::new(Arc::new(RuntimeControl::new(n)), 0, n)
     }
 
     fn worker(h: &VmControlHandle) -> thread::JoinHandle<()> {
@@ -260,5 +323,71 @@ mod tests {
         h.control.stop_all();
         assert_eq!(next.with_parked(&identity, 1, || ()), None);
         bsp.join().unwrap();
+    }
+
+    fn wait_state(h: &VmControlHandle, ready: impl Fn(&State) -> bool) {
+        let b = &h.control.pause;
+        let (state, _) = b
+            .changed
+            .wait_timeout_while(b.state.lock().unwrap(), Duration::from_secs(2), |s| {
+                !ready(s)
+            })
+            .unwrap();
+        assert!(ready(&state));
+    }
+
+    fn pending(h: &VmControlHandle) -> thread::JoinHandle<Result<VcpuPause, PauseError>> {
+        let control = h.clone();
+        let waiter = thread::spawn(move || control.pause_vcpus(Duration::from_secs(10)));
+        wait_state(h, |s| s.lease == Lease::Waiting && s.parked == 2);
+        waiter
+    }
+
+    #[test]
+    fn abort_partial_smp_pause_preserves_manual_pause_and_allows_retry() {
+        let h = handle(3);
+        let bsp = worker(&h);
+        let ap = worker(&h);
+        let first = pending(&h);
+        assert!(h.abort_pending_pause());
+        assert!(matches!(first.join().unwrap(), Err(PauseError::Aborted)));
+        wait_state(&h, |s| s.parked == 0 && s.lease == Lease::Idle);
+        assert!(!h.control.pause.requested());
+
+        h.request_pause();
+        let second = pending(&h);
+        assert!(h.abort_pending_pause());
+        assert!(matches!(second.join().unwrap(), Err(PauseError::Aborted)));
+        assert!(h.control.pause.all_parked(2));
+        h.request_resume();
+        let ap2 = worker(&h);
+        let guard = h.pause_vcpus(Duration::from_secs(2)).unwrap();
+        assert!(!h.abort_pending_pause());
+        assert!(h.control.pause.all_parked(3));
+        h.request_stop();
+        for t in [bsp, ap, ap2] {
+            t.join().unwrap();
+        }
+        drop(guard);
+    }
+
+    #[test]
+    fn stop_exit_or_worker_loss_wakes_partial_smp_pause() {
+        for reason in 0..3 {
+            let h = handle(3);
+            let bsp = worker(&h);
+            let ap = worker(&h);
+            let request = pending(&h);
+            match reason {
+                0 => h.request_stop(),
+                1 => h.set_exited(),
+                _ => drop(WorkerExit(&h.control)),
+            }
+            wait_state(&h, |s| s.parked == 0 && s.lease == Lease::Idle);
+            assert!(matches!(request.join().unwrap(), Err(PauseError::Stopped)));
+            assert!(!h.abort_pending_pause());
+            bsp.join().unwrap();
+            ap.join().unwrap();
+        }
     }
 }

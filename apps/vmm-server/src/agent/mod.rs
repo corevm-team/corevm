@@ -25,6 +25,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/agent/hardware", get(handlers::hardware))
         .route("/agent/vms", get(handlers::list_vms))
         .route("/agent/vms/{id}/screenshot", get(handlers::screenshot))
+        .route("/agent/vms/{id}/migration/status", get(handlers::migration_status))
         .route("/agent/storage/pools", get(handlers::list_storage_pools))
         // VM lifecycle commands (Cluster sends these)
         .route("/agent/vms/provision", post(handlers::provision_vm))

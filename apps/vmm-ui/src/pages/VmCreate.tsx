@@ -128,7 +128,8 @@ export default function VmCreate() {
   useEffect(() => {
     if (isEdit) {
       api.get<VmDetail>(`/api/vms/${id}`).then(({ data }) => {
-        setForm(data.config)
+        if (!data.config) throw new Error('Missing configuration')
+        setForm(current => ({ ...current, ...data.config, disk_images: data.config.disk_images ?? [] }))
         setLoading(false)
       }).catch(() => {
         setConfigFailed(true)
@@ -165,6 +166,7 @@ export default function VmCreate() {
   function validate(tab: string) {
     if (tab === 'general') {
       if (!form.name.trim()) return 'Enter a machine name.'
+      if (isCluster && !isEdit && placement === 'loading') return 'Wait for placement options to load.'
       if (isCluster && !isEdit && (!selectedClusterId || !clusterHosts.length)) return 'Select a cluster with an online host.'
       if (isCluster && selectedHostId && !selectedHost) return 'Choose an available host.'
     }
@@ -197,7 +199,7 @@ export default function VmCreate() {
   }
 
   const handleSave = async () => {
-    if (saving || !operator) return
+    if (saving || !operator || (guided && activeTab !== 'review')) return
     for (const tab of tabs) {
       const problem = validate(tab.id)
       if (problem) {
@@ -297,7 +299,7 @@ export default function VmCreate() {
               </div>
               {selectedClusterId && clusterHosts.length === 0 && (
                 <div className="mt-3 bg-yellow-500/10 border border-yellow-500/30 text-yellow-400 rounded-lg p-3 text-xs">
-                  No online hosts in this cluster. Add hosts before creating VMs.
+                  No online hosts in this cluster. <Link className="underline" to="/cluster/hosts">Check hosts</Link> before creating VMs.
                 </div>
               )}
             </SectionCard>

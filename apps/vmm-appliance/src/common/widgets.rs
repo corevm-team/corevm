@@ -51,8 +51,8 @@ pub fn render_installer_frame(
     let header_bg_block = Block::default().style(Style::default().bg(HEADER_BG));
     header_bg_block.render(chunks[0], buf);
 
-    let step_text = if let Some((cur, total)) = step {
-        format!(" Step {}/{}", cur, total)
+    let step_text = if let Some((cur, _total)) = step {
+        if cur == 8 { " F10 Cancel".into() } else { format!(" Step {cur}  F10 Cancel") }
     } else {
         String::new()
     };
@@ -199,11 +199,7 @@ impl TextInput {
         let chars: Vec<char> = display.chars().collect();
 
         // Scroll the view so cursor is always visible
-        let scroll_offset = if self.cursor > inner_width {
-            self.cursor - inner_width
-        } else {
-            0
-        };
+        let scroll_offset = self.cursor.saturating_sub(inner_width.saturating_sub(1)).min(chars.len());
 
         let block = Block::default()
             .borders(Borders::ALL)
@@ -213,8 +209,13 @@ impl TextInput {
                 Style::default().fg(Color::DarkGray)
             });
 
-        let inner = block.inner(input_area);
-        block.render(input_area, buf);
+        let inner = if input_area.height < 3 {
+            Rect { width: input_area.width.saturating_sub(2), x: input_area.x + 1, ..input_area }
+        } else {
+            let inner = block.inner(input_area);
+            block.render(input_area, buf);
+            inner
+        };
 
         // Render characters with cursor highlight
         let mut x = inner.x;
@@ -367,7 +368,12 @@ impl SelectList {
         let mut state = ListState::default();
         state.select(Some(self.selected));
 
-        let list = List::new(list_items).block(block);
+        let mut list = List::new(list_items);
+        if list_area.height >= 4 {
+            list = list.block(block);
+        } else if self.focused {
+            list = list.highlight_symbol("> ");
+        }
         StatefulWidget::render(list, list_area, buf, &mut state);
     }
 }
@@ -389,15 +395,15 @@ impl ConfirmDialog {
             title: title.to_string(),
             message: message.to_string(),
             confirmed: None,
-            selected_yes: true,
+            selected_yes: false,
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Left | KeyCode::Right => {
-                self.selected_yes = !self.selected_yes;
-            }
+            KeyCode::Left => self.selected_yes = true,
+            KeyCode::Right => self.selected_yes = false,
+            KeyCode::Tab | KeyCode::BackTab => self.selected_yes = !self.selected_yes,
             KeyCode::Enter => {
                 self.confirmed = Some(self.selected_yes);
             }
@@ -410,8 +416,8 @@ impl ConfirmDialog {
 
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
         // Calculate centered popup dimensions
-        let popup_width = (area.width / 2).max(40).min(area.width);
-        let popup_height = 7u16.min(area.height);
+        let popup_width = area.width.min(68);
+        let popup_height = (self.message.lines().count() as u16 + 7).min(area.height);
         let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
         let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
         let popup_area = Rect {
@@ -460,7 +466,9 @@ impl ConfirmDialog {
 
         let yes_text = Span::styled(" [ Yes ] ", yes_style);
         let no_text = Span::styled(" [ No ] ", no_style);
-        let buttons = Line::from(vec![yes_text, Span::raw("  "), no_text]);
+        let buttons = Line::from(vec![
+            yes_text, Span::raw("  "), no_text, Span::raw("  Tab: select  Enter: confirm  Esc: cancel")
+        ]);
         let buttons_area = Rect {
             y: buttons_y,
             height: 1,

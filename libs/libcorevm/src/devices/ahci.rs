@@ -1643,3 +1643,39 @@ pub fn create_ahci_pci_device(mmio_base: u32) -> crate::devices::bus::PciDevice 
     // guest masks IRQ 11 in IOAPIC when MSI is enabled.
     dev
 }
+
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn failed_flush_sets_task_file_error_and_completes_slot() {
+    struct Fault;
+    impl DiskIoBackend for Fault {
+        fn flush(&self) -> std::io::Result<()> {
+            Err(std::io::Error::other("flush rejected"))
+        }
+        fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<()> { unreachable!() }
+        fn read_at(&self, _: &mut [u8], _: u64) -> std::io::Result<usize> { unreachable!() }
+    }
+    let mut guest = [0u8; 512];
+    let mut controller = Ahci::new(1);
+    controller.set_guest_memory(guest.as_mut_ptr(), guest.len());
+    controller.ghc |= GHC_IE;
+    let port = &mut controller.ports[0];
+    port.ie = PORT_IS_TFES;
+    port.fb = 128;
+    port.cmd |= PORT_CMD_FRE;
+    port.ci = 1;
+    port.deferred_ci = 1;
+    let mut io = DeferredIo {
+        fd: -1, disk_offset: 0, buf: Vec::new(), is_write: false,
+        is_flush: true, failed: false, port_idx: 0, slot: 0,
+        cmd_hdr_addr: 32, prdt_base: 0, prdtl: 0, total: 0, io_backend: Some(&Fault),
+    };
+    io.execute();
+    controller.complete_io(&io);
+    let port = &controller.ports[0];
+    assert!(controller.irq_raised());
+    assert_ne!(port.is & PORT_IS_TFES, 0);
+    assert_eq!(port.ci | port.deferred_ci, 0);
+    assert_eq!(guest[128 + 0x40 + 2] & 1, 1);
+    assert_eq!(guest[128 + 0x40 + 3], 0x04);
+}

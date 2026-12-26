@@ -1,4 +1,5 @@
-import { useEffect } from 'react'
+import { useCallback } from 'react'
+import useInventoryRefresh from '../hooks/useInventoryRefresh'
 import { useClusterStore } from '../stores/clusterStore'
 import { useVmStore } from '../stores/vmStore'
 import TreeNode from './TreeNode'
@@ -6,6 +7,7 @@ import { Monitor, HardDrive, Network, Server, Workflow, Boxes, Database, Disc } 
 import type { Host, VmSummary } from '../api/types'
 
 function hostStatus(h: Host): 'green' | 'yellow' | 'red' | 'gray' {
+  if (h.maintenance_mode) return 'yellow'
   if (h.status === 'online') return 'green'
   if (h.status === 'maintenance') return 'yellow'
   if (h.status === 'offline' || h.status === 'error') return 'red'
@@ -14,7 +16,7 @@ function hostStatus(h: Host): 'green' | 'yellow' | 'red' | 'gray' {
 
 function vmStatus(v: VmSummary): 'green' | 'yellow' | 'red' | 'gray' {
   if (v.state === 'running') return 'green'
-  if (v.state === 'paused' || v.state === 'stopping') return 'yellow'
+  if (v.state === 'paused' || v.state === 'starting' || v.state === 'stopping') return 'yellow'
   return 'gray'
 }
 
@@ -27,12 +29,15 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
   const { vms, fetchVms } = useVmStore()
   const isCluster = backendMode === 'cluster'
 
-  useEffect(() => {
-    fetchVms().catch(() => {})
-    if (isCluster) {
-      Promise.allSettled([fetchHosts(), fetchClusters(), fetchDatastores()])
-    }
+  const load = useCallback(async () => {
+    const requests = [fetchVms()]
+    if (isCluster) requests.push(fetchHosts(), fetchClusters(), fetchDatastores())
+    await Promise.all(requests)
   }, [isCluster, fetchVms, fetchHosts, fetchClusters, fetchDatastores])
+  const state = useInventoryRefresh(load, 30000)
+  const notice = state === 'error'
+    ? <p role="status" className="text-xs px-2 text-vmm-warning">Inventory incomplete. Retrying…</p>
+    : state === 'loading' ? <p role="status" className="text-xs px-2 text-vmm-text-muted">Loading inventory…</p> : null
 
   const hostIds = new Set(hosts.map(host => host.id))
   const clusterIds = new Set(clusters.map(cluster => cluster.id))
@@ -68,6 +73,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
   if (!isCluster) {
     return (
       <div className="py-1 space-y-px">
+      {notice}
         <TreeNode icon={Server} label="Local Server" defaultExpanded onNavigate={onNavigate} depth={0}>
           <TreeNode icon={Monitor} label="Virtual Machines" to="/machines/list" defaultExpanded onNavigate={onNavigate} depth={1} count={vms.length}>
             {vms.map(vm => (
@@ -92,6 +98,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
   // ── Cluster mode ──
   return (
     <div className="py-1 space-y-px">
+      {notice}
       <TreeNode icon={Workflow} label={clusterName || 'CoreVM Cluster'} defaultExpanded onNavigate={onNavigate} depth={0}>
 
         {/* Clusters → Hosts → VMs */}

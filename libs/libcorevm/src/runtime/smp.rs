@@ -33,6 +33,7 @@ pub(crate) fn spawn_ap_threads(
         let h = thread::Builder::new()
             .name(format!("vcpu-{}", cpu_id))
             .spawn(move || {
+                let _exit = super::pause::WorkerExit(&ctrl);
                 ap_loop(handle, cpu_id, &ctrl);
             })
             .expect("failed to spawn AP thread");

@@ -6,7 +6,7 @@ import type { SystemInfoExtended } from '../api/types'
 
 export default function StatusBar() {
   const [info, setInfo] = useState<SystemInfoExtended | null>(null)
-  const [connected, setConnected] = useState(false)
+  const [connected, setConnected] = useState<boolean | null>(null)
   const { backendMode } = useClusterStore()
 
   useEffect(() => {
@@ -25,8 +25,8 @@ export default function StatusBar() {
   return (
     <footer className="h-8 bg-vmm-sidebar border-t border-vmm-border flex items-center px-3 sm:px-4 gap-3 sm:gap-6 text-[10px] sm:text-[11px] text-vmm-text-muted overflow-x-auto">
       <span className="flex items-center gap-1.5 flex-shrink-0">
-        <Circle size={6} className={connected ? 'fill-vmm-success text-vmm-success' : 'fill-vmm-danger text-vmm-danger'} />
-        <span className="hidden sm:inline">{isCluster ? 'Cluster:' : 'Server:'}</span> {connected ? 'Connected' : 'Offline'}
+        <Circle size={6} className={connected === null ? 'text-vmm-text-muted' : connected ? 'fill-vmm-success text-vmm-success' : 'fill-vmm-danger text-vmm-danger'} />
+        <span className="hidden sm:inline">{isCluster ? 'Cluster:' : 'Server:'}</span> {connected === null ? 'Connecting…' : connected ? 'Connected' : 'Offline'}
       </span>
       {info && (
         <>

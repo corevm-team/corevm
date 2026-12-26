@@ -504,7 +504,7 @@ pub fn reboot() -> Result<()> {
 }
 
 pub fn get_ram_bytes() -> u64 {
-    let mut sys = System::new_all();
+    let mut sys = System::new();
     sys.refresh_memory();
     sys.total_memory()
 }

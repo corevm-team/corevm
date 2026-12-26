@@ -25,15 +25,15 @@ pub fn spawn(state: Arc<CoreSanState>) {
 }
 
 #[derive(PartialEq)]
-pub(super) struct Sample {
-    generation: Generation,
+pub(crate) struct Sample {
+    pub(crate) generation: Generation,
     backend: String,
     root: String,
     synced_at: Option<String>,
 }
 
 impl Sample {
-    pub(super) fn load(
+    pub(crate) fn load(
         db: &Connection,
         node: &str,
         id: i64,
@@ -47,8 +47,20 @@ impl Sample {
             })).map_err(|e|e.to_string())
     }
 
+    pub(crate) async fn read(&self) -> (Option<Vec<u8>>, String) {
+        let g = &self.generation;
+        let Ok(path) = g.path(&self.root) else {
+            return (None, "UNVERIFIABLE".into());
+        };
+        let Ok(bytes) = tokio::fs::read(path).await else {
+            return (None, "MISSING".into());
+        };
+        let actual = format!("{:x}", Sha256::digest(&bytes));
+        (g.matches(bytes.len(), &actual).then_some(bytes), actual)
+    }
+
     /// The file may have been replaced, repaired or deduplicated during read.
-    pub(super) fn record(
+    pub(crate) fn record(
         &self,
         state: &CoreSanState,
         actual: &str,
@@ -95,15 +107,9 @@ pub(super) async fn scan(state: &CoreSanState, startup: bool) -> Result<(u64, u6
             continue;
         };
         let g = &sample.generation;
-        let bytes = match g.path(&sample.root) {
-            Ok(path) => tokio::fs::read(path).await.ok(),
-            Err(_) => None,
-        };
-        let actual = bytes
-            .as_ref()
-            .map(|b| format!("{:x}", Sha256::digest(b)))
-            .unwrap_or_else(|| "MISSING OR UNVERIFIABLE".into());
-        let valid = bytes.as_ref().is_some_and(|b| g.matches(b.len(), &actual));
+        let (data, actual) = sample.read().await;
+        let valid = data.is_some();
+        drop(data);
         if !sample.record(state, &actual, valid)? {
             continue;
         }

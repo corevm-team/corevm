@@ -571,18 +571,33 @@ pub async fn migration_status(
     use crate::state::VmState;
     use rusqlite::OptionalExtension;
 
-    let node = state.managed_config.lock().map_err(|_| conflict("Managed config lock"))?
-        .as_ref().filter(|m| m.managed && !m.node_id.trim().is_empty())
-        .map(|m| m.node_id.clone()).ok_or_else(|| conflict("Missing managed node"))?;
+    let node = state
+        .managed_config
+        .lock()
+        .map_err(|_| conflict("Managed config lock"))?
+        .as_ref()
+        .filter(|m| m.managed && !m.node_id.trim().is_empty())
+        .map(|m| m.node_id.clone())
+        .ok_or_else(|| conflict("Missing managed node"))?;
     let db = state.db.lock().map_err(|_| conflict("DB lock"))?;
-    let defined: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM vms WHERE id=?1)",
-        [&id], |r| r.get(0)).map_err(db_error)?;
+    let defined: bool = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM vms WHERE id=?1)", [&id], |r| {
+            r.get(0)
+        })
+        .map_err(db_error)?;
     let table: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='migration_fences')",
         [], |r| r.get(0)).map_err(db_error)?;
     let fence = if table {
-        match db.query_row("SELECT task FROM main.migration_fences WHERE vm_id=?1",
-            [&id], |r| r.get::<_, String>(0)).optional().map_err(db_error)? {
+        match db
+            .query_row(
+                "SELECT task FROM main.migration_fences WHERE vm_id=?1",
+                [&id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_error)?
+        {
             Some(task) if !task.trim().is_empty() => ColdFence::Held { task },
             Some(_) => ColdFence::Unknown,
             None => ColdFence::Clear,
@@ -601,8 +616,16 @@ pub async fn migration_status(
             _ => ColdRuntime::Unknown,
         },
     };
-    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")],
-        Json(ColdStatus { node, vm: id, defined, runtime, fence })))
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ColdStatus {
+            node,
+            vm: id,
+            defined,
+            runtime,
+            fence,
+        }),
+    ))
 }
 
 fn check_images(cmd: &ColdCommand) -> Result<(), AppError> {
@@ -1203,6 +1226,97 @@ mod migration_tests {
                 node_id: "source".into(),
             })),
         })
+    }
+
+    #[tokio::test]
+    async fn migration_status_is_authenticated_and_never_creates_or_removes_fences() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+            routing::get,
+            Router,
+        };
+        use tower::ServiceExt;
+        let state = test_source();
+        state
+            .managed_config
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .agent_token = "private-token".into();
+        let app = Router::new()
+            .route("/agent/vms/{id}/migration/status", get(migration_status))
+            .with_state(state.clone());
+        let path = "/agent/vms/vm/migration/status";
+        let anonymous = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        let cmd = command();
+        for (stage, expected) in [
+            (0, ColdFence::Unknown),
+            (1, ColdFence::Clear),
+            (
+                2,
+                ColdFence::Held {
+                    task: "task".into(),
+                },
+            ),
+        ] {
+            match stage {
+                1 => assert!(install_vm(&state, &cmd.vm, cmd.config.clone()).is_ok()),
+                2 => assert!(source_action(&state, &cmd).is_ok()),
+                _ => {}
+            }
+            state
+                .db
+                .lock()
+                .unwrap()
+                .execute_batch("PRAGMA query_only=ON")
+                .unwrap();
+            let req = Request::get(path)
+                .header("X-Agent-Token", "private-token")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            let result: ColdStatus = serde_json::from_slice(&body).unwrap();
+            assert_eq!(result.node, "source");
+            assert_eq!(result.vm, "vm");
+            assert_eq!(result.defined, stage != 0);
+            assert_eq!(
+                result.runtime,
+                if stage == 0 {
+                    ColdRuntime::Absent
+                } else {
+                    ColdRuntime::Stopped
+                }
+            );
+            assert_eq!(result.fence, expected);
+            state
+                .db
+                .lock()
+                .unwrap()
+                .execute_batch("PRAGMA query_only=OFF")
+                .unwrap();
+        }
+        let db = state.db.lock().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT task FROM migration_fences WHERE vm_id='vm'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "task"
+        );
+        assert!(ensure_stopped(&state.vms.get("vm").unwrap()).is_ok());
     }
 
     #[tokio::test]

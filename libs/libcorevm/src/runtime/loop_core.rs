@@ -316,7 +316,7 @@ pub(crate) fn bsp_loop(
         // Check stop flag.
         if control.stop.load(Ordering::Relaxed) {
             eprintln!("[bsp] STOP flag detected at iter {} — exiting loop", bsp_iterations);
-            control.exited.store(true, Ordering::Relaxed);
+            control.mark_exited();
             break;
         }
 
@@ -383,7 +383,7 @@ pub(crate) fn bsp_loop(
                 handler.on_event(VmEvent::Error {
                     message: format!("Too many consecutive run_vcpu errors ({})", consecutive_errors),
                 });
-                control.exited.store(true, Ordering::Relaxed);
+                control.mark_exited();
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -430,7 +430,7 @@ pub(crate) fn bsp_loop(
             ExitAction::Shutdown => {
                 corevm_ahci_flush_caches(handle);
                 handler.on_event(VmEvent::Shutdown);
-                control.exited.store(true, Ordering::Relaxed);
+                control.mark_exited();
                 break;
             }
             ExitAction::Error => {
@@ -438,14 +438,14 @@ pub(crate) fn bsp_loop(
                 handler.on_event(VmEvent::Error {
                     message: String::from("VM error exit (emulation failure)"),
                 });
-                control.exited.store(true, Ordering::Relaxed);
+                control.mark_exited();
                 break;
             }
             ExitAction::Reboot => {
                 corevm_ahci_flush_caches(handle);
                 handler.on_event(VmEvent::RebootRequested);
                 control.reboot_requested.store(true, Ordering::Relaxed);
-                control.exited.store(true, Ordering::Relaxed);
+                control.mark_exited();
                 break;
             }
         }
@@ -501,7 +501,7 @@ pub(crate) fn bsp_loop(
             corevm_ahci_flush_caches(handle);
             handler.on_event(VmEvent::RebootRequested);
             control.reboot_requested.store(true, Ordering::Relaxed);
-            control.exited.store(true, Ordering::Relaxed);
+            control.mark_exited();
             break;
         }
 
@@ -509,7 +509,7 @@ pub(crate) fn bsp_loop(
         if corevm_check_acpi_shutdown(handle) != 0 {
             corevm_ahci_flush_caches(handle);
             handler.on_event(VmEvent::Shutdown);
-            control.exited.store(true, Ordering::Relaxed);
+            control.mark_exited();
             break;
         }
 

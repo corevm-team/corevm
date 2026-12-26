@@ -73,13 +73,19 @@ fn status(id: &str, p: &Policy) -> Json<Value> {
     {
         blockers.push("VM protection state disagrees with HA mode".into());
     }
-    if p.busy {
+    if p.recovery_needs_review {
+        blockers.push(
+            "HA activation uncertain. Verify both hosts and storage ownership before retrying."
+                .into(),
+        );
+    } else if p.busy {
         blockers.push("VM operation pending, running or awaiting review".into())
     }
     Json(json!({
         "vm_id":id,"mode":p.mode,"updated_at":p.updated_at,
         "source":if p.updated_at.is_some() {"policy"}else{"legacy"},
         "ha_protected":p.protected,"cluster_ha_enabled":p.cluster_enabled,"host_monitoring":p.monitoring,
+        "recovery_needs_review":p.recovery_needs_review,
         "blockers":blockers,"ram_mirror":{"available":mirror.is_empty(),"blockers":mirror},
     }))
 }

@@ -43,6 +43,7 @@ pub(crate) struct Policy {
     pub cluster_enabled: bool,
     pub monitoring: bool,
     pub busy: bool,
+    pub recovery_needs_review: bool,
     pub config: Value,
 }
 
@@ -54,7 +55,9 @@ impl Policy {
                 EXISTS(SELECT 1 FROM tasks WHERE target_type='vm' AND target_id=v.id
                     AND status IN ('queued','pending','running','needs_review'))
                 OR EXISTS(SELECT 1 FROM migrations WHERE vm_id=v.id
-                    AND status IN ('pending','in_progress','needs_review'))
+                    AND status IN ('pending','in_progress','needs_review')),
+                EXISTS(SELECT 1 FROM tasks WHERE target_type='vm' AND target_id=v.id
+                    AND task_type IN ('vm.ha_restart','vm.ha_restore') AND status='needs_review')
              FROM vms v LEFT JOIN vm_ha_policy p ON p.vm_id=v.id
              LEFT JOIN clusters c ON c.id=v.cluster_id WHERE v.id=?1",
             [id],
@@ -79,6 +82,7 @@ impl Policy {
                     cluster_enabled: row.get(4)?,
                     monitoring: row.get(5)?,
                     busy: row.get(6)?,
+                    recovery_needs_review: row.get(7)?,
                     config,
                 })
             },

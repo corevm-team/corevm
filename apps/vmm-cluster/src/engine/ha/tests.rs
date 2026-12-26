@@ -193,6 +193,11 @@ impl RestartAgent for &MockAgent<'_> {
             ("old_install", 1) | ("old_running", 2) => 1,
             _ => 120,
         };
+        let reported_node = if self.fault == "wrong_agent" && phase == 2 {
+            "b"
+        } else {
+            "c"
+        };
         let guest_age = if self.fault == "old_guest" && phase == 2 {
             60
         } else {
@@ -233,7 +238,7 @@ impl RestartAgent for &MockAgent<'_> {
                 json!({"id":"vm","state":state,"cpu_usage_pct":0,"ram_used_mb":0,"uptime_secs":guest_age}),
             );
         }
-        serde_json::from_value(json!({"node_id":"c","hostname":"c","version":"1","uptime_secs":uptime,
+        serde_json::from_value(json!({"node_id":reported_node,"hostname":"c","version":"1","uptime_secs":uptime,
             "hardware":{"cpu_model":"test","cpu_cores":2,"cpu_threads":2,"total_ram_mb":4096,"hw_virtualization":true},
             "free_ram_mb":2048,"cpu_usage_pct":0,"vms":vms,
             "datastores":[{"datastore_id":"ds","mount_path":"/shared","mounted":self.fault!="unmounted","total_bytes":100,"free_bytes":50}]}))
@@ -276,6 +281,7 @@ async fn restart_requires_running_confirmation_and_reserves_uncertain_start() {
         ("old_install", 1, "failed"),
         ("old_running", 2, "needs_review"),
         ("old_guest", 2, "needs_review"),
+        ("wrong_agent", 2, "needs_review"),
         ("late_disconnect", 2, "needs_review"),
         ("rotated", 2, "needs_review"),
         ("source_flap", 2, "needs_review"),
@@ -332,7 +338,7 @@ fn persisted_policy_is_authoritative_and_never_defaults_on_errors() {
 }
 
 fn return_source(state: &ClusterState) {
-    let report:HostStatus=serde_json::from_value(json!({
+    let report: HostStatus = serde_json::from_value(json!({
         "node_id":"a","hostname":"a","version":"1","uptime_secs":180,
         "hardware":{"cpu_model":"test","cpu_cores":2,"cpu_threads":2,"total_ram_mb":8192,"hw_virtualization":true},
         "free_ram_mb":4096,"cpu_usage_pct":0,"vms":[],"datastores":[]
@@ -406,6 +412,21 @@ async fn uncertain_activation_survives_reconnect_and_controller_guard_release() 
         assert_eq!(heartbeat(&state, host, "stopped"), 0);
     }
     assert!(crate::operations::VmOperation::acquire(&state, &vm.id).is_err());
+    let state = Arc::new(state);
+    let status = crate::api::ha::get(
+        axum::extract::State(state.clone()),
+        crate::auth::middleware::AuthUser {
+            id: 1,
+            username: "admin".into(),
+            role: "admin".into(),
+        },
+        axum::extract::Path("vm".into()),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{}", e.1))
+    .0;
+    assert_eq!(status["recovery_needs_review"], true);
+    assert!(status["blockers"].to_string().contains("both hosts"));
     let db = state.db.lock().unwrap();
     assert_eq!(
         VmService::get(&db, "vm").unwrap().host_id.as_deref(),

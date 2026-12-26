@@ -280,3 +280,50 @@ async fn write_during_peer_fetch_preserves_new_generation() {
     assert_eq!(status(&state, g.id, "b"), "synced");
     assert_eq!(Generation::load(&state.db.read(), g.id).unwrap().version, 2);
 }
+
+#[tokio::test]
+async fn evacuation_keeps_shared_content_until_last_reference_moves() {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"originaloriginal");
+    age(&state);
+    dedup::consolidate_sha256(&state, "v", &g.sha)
+        .await
+        .unwrap();
+    let other = dir.0.join("other");
+    let root = other.to_str().unwrap();
+    let shared = chunk::dedup_chunk_path(dir.0.to_str().unwrap(), "v", &g.sha);
+    let dst = chunk::dedup_chunk_path(root, "v", &g.sha);
+    {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('m','local',?1)",
+            [root],
+        )
+        .unwrap();
+        db.execute("UPDATE backends SET status='draining' WHERE id='b'", [])
+            .unwrap();
+    }
+    // Fail exactly one move. Its sibling must not delete the shared source.
+    chunk::FAIL_SYNC.with(|f| f.set(Some("file")));
+    rebalancer::run_rebalance(&state);
+    let refs = |backend: &str| {
+        state
+            .db
+            .read()
+            .query_row(
+                "SELECT ref_count FROM dedup_store WHERE backend_id=?1",
+                [backend],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!((refs("b"), refs("m")), (1, 1));
+    assert_eq!(fs::read(&shared).unwrap(), b"original");
+    assert_eq!(fs::read(&dst).unwrap(), b"original");
+    rebalancer::run_rebalance(&state);
+    assert_eq!((refs("b"), refs("m")), (0, 2));
+    assert_eq!(
+        chunk::read_chunk_data(&state.db.read(), g.file, 0, 16, "v", "local", 8).unwrap(),
+        b"originaloriginal"
+    );
+}

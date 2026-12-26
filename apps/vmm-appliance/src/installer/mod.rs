@@ -46,7 +46,7 @@ pub struct InstallConfig {
 // Screen enum
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Screen {
     Welcome,
     Disk,
@@ -241,57 +241,134 @@ pub fn run() -> anyhow::Result<()> {
     result
 }
 
-fn run_inner(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
-    let mut config = InstallConfig::default();
-    let mut current_screen = Screen::Welcome;
-    let mut state = ScreenState::for_screen(&current_screen);
+struct Wizard {
+    config: InstallConfig,
+    screen: Screen,
+    state: ScreenState,
+    saved: std::collections::HashMap<Screen, ScreenState>,
+    expert: bool,
+    cancel: Option<crate::common::widgets::ConfirmDialog>,
+    cancelled: bool,
+}
 
+impl Wizard {
+    fn new() -> Self {
+        Self {
+            config: InstallConfig {
+                server_port: 8443,
+                cluster_port: 9443,
+                cli_access_enabled: true,
+                self_signed_cert: true,
+                ..InstallConfig::default()
+            },
+            screen: Screen::Welcome,
+            state: ScreenState::for_screen(&Screen::Welcome),
+            saved: Default::default(),
+            expert: false,
+            cancel: None,
+            cancelled: false,
+        }
+    }
+
+    fn go(&mut self, screen: Screen) {
+        let next = self.saved.remove(&screen).unwrap_or_else(|| ScreenState::for_screen(&screen));
+        let old = std::mem::replace(&mut self.state, next);
+        if screen == Screen::Progress {
+            self.saved.clear();
+        } else if self.screen != Screen::Summary {
+            self.saved.insert(self.screen, old);
+        }
+        self.screen = screen;
+    }
+
+    fn navigate(&mut self, result: ScreenResult) {
+        let target = match result {
+            ScreenResult::Next if self.screen == Screen::Users && !self.expert => Some(Screen::Summary),
+            ScreenResult::Prev if self.screen == Screen::Summary && !self.expert => Some(Screen::Users),
+            ScreenResult::Next => self.screen.next(),
+            ScreenResult::Prev => self.screen.prev(),
+            ScreenResult::Quit => {
+                self.cancel = Some(crate::common::widgets::ConfirmDialog::new(
+                    " Cancel installation? ",
+                    "Discard all entries and return to the start?\nNo disk has been written. Live network changes may remain.",
+                ));
+                None
+            }
+            ScreenResult::Continue => None,
+        };
+        if let Some(screen) = target {
+            self.go(screen);
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        if self.cancelled {
+            if key.code == KeyCode::Enter { self.cancelled = false; }
+            return;
+        }
+        if let Some(dialog) = &mut self.cancel {
+            dialog.handle_key(key);
+            match dialog.confirmed {
+                Some(true) => {
+                    *self = Self::new();
+                    self.cancelled = true;
+                }
+                Some(false) => self.cancel = None,
+                None => {}
+            }
+            return;
+        }
+        if key.code == KeyCode::F(10) && self.screen != Screen::Progress {
+            self.navigate(ScreenResult::Quit);
+            return;
+        }
+        if key.code == KeyCode::F(2) && matches!(&self.state, ScreenState::Summary(s) if s.reviewing()) {
+            self.expert = true;
+            self.go(Screen::Ports);
+            return;
+        }
+        let result = self.state.handle_key(key, &mut self.config);
+        self.navigate(result);
+    }
+
+    fn render(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        if self.cancelled {
+            use ratatui::widgets::{Paragraph, Widget};
+            Paragraph::new("Installation cancelled. Entries discarded. No disk written.\n[Enter] Start again or power off the machine.")
+                .render(area, frame.buffer_mut());
+            return;
+        }
+        self.state.render(frame, &self.config);
+        if let Some(dialog) = &self.cancel {
+            dialog.render(area, frame.buffer_mut());
+        }
+    }
+}
+
+fn run_inner(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
+    let mut wizard = Wizard::new();
     loop {
-        // Poll background tasks (network verification, install progress)
-        if let Some(result) = state.tick(&mut config) {
-            match result {
-                ScreenResult::Next => {
-                    if let Some(next) = current_screen.next() {
-                        current_screen = next;
-                        state = ScreenState::for_screen(&current_screen);
-                    }
-                }
-                ScreenResult::Prev => {
-                    if let Some(prev) = current_screen.prev() {
-                        current_screen = prev;
-                        state = ScreenState::for_screen(&current_screen);
-                    }
-                }
-                ScreenResult::Quit => break,
-                ScreenResult::Continue => {}
+        if wizard.cancel.is_none() {
+            if let Some(result) = wizard.state.tick(&mut wizard.config) {
+                wizard.navigate(result);
             }
         }
-
+        let size = terminal.size()?;
+        let small = (size.width < 80 || size.height < 24) && wizard.screen != Screen::Progress;
         terminal.draw(|frame| {
-            state.render(frame, &config);
+            if small {
+                frame.render_widget(ratatui::widgets::Paragraph::new("Resize terminal to at least 80 x 24."), frame.area());
+            } else {
+                wizard.render(frame);
+            }
         })?;
-
         if event::poll(Duration::from_millis(200))? {
             if let Event::Key(key) = event::read()? {
-                match state.handle_key(key, &mut config) {
-                    ScreenResult::Continue => {}
-                    ScreenResult::Next => {
-                        if let Some(next) = current_screen.next() {
-                            current_screen = next;
-                            state = ScreenState::for_screen(&current_screen);
-                        }
-                    }
-                    ScreenResult::Prev => {
-                        if let Some(prev) = current_screen.prev() {
-                            current_screen = prev;
-                            state = ScreenState::for_screen(&current_screen);
-                        }
-                    }
-                    ScreenResult::Quit => break,
+                if !small && key.kind == crossterm::event::KeyEventKind::Press {
+                    wizard.key(key);
                 }
             }
         }
     }
-
-    Ok(())
 }

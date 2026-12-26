@@ -228,12 +228,12 @@ impl TimezoneState {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(6),   // 0: continent
-                Constraint::Length(1),   // 1: gap
-                Constraint::Length(8),   // 2: city
-                Constraint::Length(1),   // 3: gap
+                Constraint::Length(5),   // 0: continent
+                Constraint::Length(0),   // 1: gap
+                Constraint::Length(5),   // 2: city
+                Constraint::Length(0),   // 3: gap
                 Constraint::Length(4),   // 4: ntp toggle
-                Constraint::Length(4),   // 5: ntp server
+                Constraint::Length(3),   // 5: ntp server
                 Constraint::Min(0),      // 6: spacer
             ])
             .split(content);

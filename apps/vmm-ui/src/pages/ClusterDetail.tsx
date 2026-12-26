@@ -1,5 +1,5 @@
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
-import { useEffect } from 'react'
+import { useCallback } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
 import { ArrowLeft, Server, Monitor, Shield, Activity, HardDrive, Circle, MemoryStick, Cpu } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
@@ -19,11 +19,13 @@ export default function ClusterDetail() {
   const { vms, fetchVms } = useVmStore()
   const cluster = clusters.find(item => item.id === id)
 
-  useEffect(() => { Promise.allSettled([fetchHosts(), fetchDatastores(), fetchVms()]) }, [fetchHosts, fetchDatastores, fetchVms])
-
-  const state = useInventoryRefresh(fetchClusters, 15000)
+  const load = useCallback(async () => {
+    await Promise.all([fetchClusters(), fetchHosts(), fetchDatastores(), fetchVms()])
+  }, [fetchClusters, fetchHosts, fetchDatastores, fetchVms])
+  const state = useInventoryRefresh(load, 15000)
   if (state === 'error') return <p role="alert">Cannot load cluster. Retrying…</p>
-  if (!cluster) return <p role="status">{state === 'loading' ? 'Loading cluster…' : 'Cluster not found.'}</p>
+  if (state === 'loading') return <p role="status">Loading cluster…</p>
+  if (!cluster) return <p role="status">Cluster not found.</p>
 
   const clusterHosts = hosts.filter(h => h.cluster_id === id)
   const clusterVms = vms.filter(v => v.cluster_id === id)

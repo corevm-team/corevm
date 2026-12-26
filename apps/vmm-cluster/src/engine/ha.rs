@@ -100,7 +100,7 @@ fn plan(
         return Err("Source no longer offline".into());
     }
     let task = expected.map(|(_, id)| id);
-    let source_heartbeat:String = db.query_row(
+    let source_heartbeat: String = db.query_row(
         "SELECT h.last_heartbeat FROM vms v JOIN clusters c ON c.id=v.cluster_id
          JOIN hosts h ON h.id=v.host_id AND h.cluster_id=c.id
          WHERE v.id=?1 AND v.host_id=?2 AND c.id=?3 AND v.state='running'
@@ -113,10 +113,11 @@ fn plan(
              AND status IN ('queued','pending','running','needs_review') AND id IS NOT ?4)
          AND (?4 IS NULL OR EXISTS(SELECT 1 FROM tasks WHERE id=?4 AND status='running'
              AND target_type='vm' AND target_id=v.id))",
-        params![vm.id,source,vm.cluster_id,task,source_node.address,source_node.agent_token], |row| row.get(0)
+        params![vm.id, source, vm.cluster_id, task, source_node.address, source_node.agent_token],
+        |row| row.get(0),
     ).map_err(|e| match e {
         rusqlite::Error::QueryReturnedNoRows => "HA disabled, source changed or VM busy".into(),
-        other=>other.to_string(),
+        other => other.to_string(),
     })?;
     if expected.is_some_and(|(p, _)| {
         p.source_heartbeat != source_heartbeat

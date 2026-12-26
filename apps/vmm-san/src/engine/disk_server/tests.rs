@@ -440,6 +440,17 @@ async fn loopback_retries_remote_placeholder_after_writer_closes() {
     );
     assert_eq!(push().await.unwrap(), 2);
     assert_eq!(push().await.unwrap(), 0);
+    assert_eq!(
+        client
+            .pull_chunk(&address, "v", disk.file_id, 0, 1)
+            .await
+            .unwrap(),
+        b"abcdefgh"
+    );
+    assert!(client
+        .pull_chunk(&address, "v", disk.file_id, 0, 2)
+        .await
+        .is_err());
     let mut writer = open(&remote);
     assert_eq!(writer.read(&remote, 6, 4).unwrap(), b"ghAB");
     disk.write(&state, 8, b"xy").unwrap();

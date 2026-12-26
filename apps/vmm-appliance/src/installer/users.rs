@@ -54,7 +54,7 @@ impl UsersState {
         Self {
             root_password,
             root_confirm: PasswordInput::new("Confirm Root Password:"),
-            username: TextInput::new("Username:"),
+            username: TextInput::new("Optional Linux username:"),
             user_password: PasswordInput::new("User Password:"),
             user_confirm: PasswordInput::new("Confirm User Password:"),
             focus: Field::RootPassword,
@@ -88,7 +88,15 @@ impl UsersState {
         }
         // User account is optional — only validate if username is provided
         let username = self.username.value.trim();
+        if username.is_empty() && (!self.user_password.value().is_empty() || !self.user_confirm.value().is_empty()) {
+            return Err("Enter a username or clear both optional password fields.".into());
+        }
         if !username.is_empty() {
+            if username == "root" || username.len() > 32
+                || !username.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                || !username.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c)) {
+                return Err("Use a non-root Linux name: a-z, digits, _ or -, starting with a-z or _.".into());
+            }
             if self.user_password.value().is_empty() {
                 return Err("User password must not be empty when username is set.".to_string());
             }
@@ -143,7 +151,7 @@ impl UsersState {
         let content = render_installer_frame(
             area, buf,
             "Root Password",
-            "[Tab] Next field  [Enter] Continue  [Esc] Back",
+            "[Tab] Next  [Shift+Tab] Previous  [Enter] Review  [Esc] Back",
             Some((4, 8)),
         );
 
@@ -154,18 +162,18 @@ impl UsersState {
             .constraints([
                 Constraint::Length(1),   // 0: info text
                 Constraint::Length(1),   // 1: gap
-                Constraint::Length(4),   // 2: root password
-                Constraint::Length(4),   // 3: root confirm
+                Constraint::Length(3),   // 2: root password
+                Constraint::Length(3),   // 3: root confirm
                 Constraint::Length(1),   // 4: gap
-                Constraint::Length(4),   // 5: username (optional)
-                Constraint::Length(4),   // 6: user password
-                Constraint::Length(4),   // 7: user confirm
+                Constraint::Length(3),   // 5: username (optional)
+                Constraint::Length(3),   // 6: user password
+                Constraint::Length(3),   // 7: user confirm
                 Constraint::Min(0),      // 8: spacer
                 Constraint::Length(1),   // 9: error
             ])
             .split(content);
 
-        Paragraph::new("Set the root password. Additional user account is optional.")
+        Paragraph::new("Linux root password required. Optional user gets sudo. Web login is separate.")
             .style(Style::default().fg(Color::Gray))
             .alignment(Alignment::Center)
             .render(chunks[0], buf);

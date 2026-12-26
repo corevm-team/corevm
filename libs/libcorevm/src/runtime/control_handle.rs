@@ -29,15 +29,11 @@ impl VmControlHandle {
         eprintln!("[control] request_stop called: setting stop=true, cancelling {} vCPUs (handle={})",
             self.num_cpus, self.handle);
         self.control.stop_all();
-        for cpu_id in 0..self.num_cpus {
-            let rc = crate::ffi::corevm_cancel_vcpu(self.handle, cpu_id);
-            eprintln!("[control] cancel_vcpu({}) = {}", cpu_id, rc);
-        }
     }
 
     /// Pause VM execution.
     pub fn request_pause(&self) {
-        self.control.pause.set_manual(true);
+        self.control.request_manual_pause();
     }
 
     /// Resume VM execution.
@@ -69,7 +65,7 @@ impl VmControlHandle {
 
     /// Mark the VM as exited.
     pub fn set_exited(&self) {
-        self.control.exited.store(true, Ordering::Relaxed);
+        self.control.mark_exited();
     }
 
     /// Mark a reboot as requested.

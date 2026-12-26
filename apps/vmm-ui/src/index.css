@@ -148,3 +148,9 @@ main progress::-webkit-progress-value { background: var(--color-vmm-accent); }
 main progress::-moz-progress-bar { background: var(--color-vmm-accent); }
 .inventory td a, .inventory td span { overflow-wrap: anywhere; }
 .inventory [data-label="Actions"] :is(button,a) { flex-shrink: 0; }
+main :is(input, select) { min-width: 0; }
+main :is(input, select):focus-visible { outline: 2px solid var(--color-vmm-accent); outline-offset: 2px; }
+@media (max-width: 640px) {
+  button[role="switch"] { min-height: 24px; }
+  .inventory td:nth-child(2) { max-width: 44vw; }
+}

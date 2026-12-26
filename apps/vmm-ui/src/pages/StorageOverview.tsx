@@ -23,6 +23,7 @@ export default function Storage() {
   const managePools = isCluster ? operator : admin
   const [pools, setPools] = useState<StoragePool[]>([])
   const [stats, setStats] = useState<StorageStats | null>(null)
+  const [imageError, setImageError] = useState(false)
   const [images, setImages] = useState<DiskImage[]>([])
   const [isos, setIsos] = useState<Iso[]>([])
   const [addPoolOpen, setAddPoolOpen] = useState(false)
@@ -57,7 +58,7 @@ export default function Storage() {
       })
       .catch(() => { if (request === poolRequest.current) setPoolError(true) })
     api.get<StorageStats>('/api/storage/stats').then(({ data }) => setStats(data)).catch(() => {})
-    api.get<DiskImage[]>('/api/storage/images').then(({ data }) => setImages(data)).catch(() => {})
+    api.get<DiskImage[]>('/api/storage/images').then(({ data }) => { setImages(data); setImageError(false) }).catch(() => setImageError(true))
     api.get<Iso[]>('/api/storage/isos').then(({ data }) => setIsos(data)).catch(() => {})
     // Fetch CoreSAN status — use cluster proxy in cluster mode, direct in standalone
     const sanUrl = isCluster ? '/api/san/status' : `${window.location.protocol}//${window.location.hostname}:7443/api/status`
@@ -283,7 +284,8 @@ export default function Storage() {
       </div>
       <div>
         <h2 className="text-lg font-semibold mb-3">Disk Images</h2>
-        <InventoryTable label="disk images" items={images}
+        {imageError ? <p role="alert">Cannot load disk images. <button className="text-vmm-accent" onClick={refresh}>Retry</button></p>
+          : <InventoryTable label="disk images" items={images}
           status={img => img.vm_id ? 'attached' : 'orphaned'}
           search={img => [img.name, img.vm_name, img.format, img.path].join(' ')}
           columns={[
@@ -293,7 +295,7 @@ export default function Storage() {
             ['Size', img => formatBytes(img.size_bytes)],
             ['Virtual machine', img => img.vm_id ? <Link to={`/vms/${img.vm_id}`}>{img.vm_name || img.vm_id}</Link> : '—'],
             !isCluster && operator && ['Actions', img => <button title="Delete image" onClick={() => setDeleteImage(img)}><Trash2 size={15} /></button>],
-          ]} />
+          ]} />}
       </div>
       {isos.length > 0 && <div>
         <h2 className="text-lg font-semibold mb-3">ISO Library</h2>

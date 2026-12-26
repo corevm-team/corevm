@@ -14,6 +14,7 @@ import { useUiStore } from '../stores/uiStore'
 
 export default function Dashboard() {
   const { vms, fetchVms } = useVmStore()
+  const [vmError, setVmError] = useState(false)
   const [stats, setStats] = useState<DashboardStats | null>(null)
   const [netStats, setNetStats] = useState<NetworkStats | null>(null)
   const [activities, setActivities] = useState<AuditEntry[]>([])
@@ -22,7 +23,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     const refresh = () => Promise.allSettled([
-      fetchVms(),
+      fetchVms().then(() => setVmError(false)).catch(() => setVmError(true)),
       api.get<DashboardStats>('/api/system/stats').then(({ data }) => setStats(data)),
       api.get<NetworkStats>('/api/network/stats').then(({ data }) => setNetStats(data)),
       api.get<AuditEntry[]>('/api/system/activity?limit=8').then(({ data }) => setActivities(data)),
@@ -60,7 +61,7 @@ export default function Dashboard() {
           </h2>
           <button onClick={() => navigate('/machines/list')} className="text-sm text-vmm-accent">Manage machines →</button>
         </div>
-        <VmTable items={vms} />
+        {vmError ? <p role="alert">Cannot load machines. Retrying…</p> : <VmTable items={vms} />}
       </div>
       <div>
         {/* System Journal */}

@@ -8,7 +8,7 @@ import { formatRam } from '../utils/format'
 import { Review, StepHeading } from './Guide'
 import Button from './Button'
 
-export default function ColdMigration({ vm, onClose }: { vm: VmDetail; onClose: () => void }) {
+export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; stale: boolean; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const { hosts, fetchHosts, migrateVm } = useClusterStore()
   const state = useInventoryRefresh(fetchHosts, 10000)
@@ -25,7 +25,7 @@ export default function ColdMigration({ vm, onClose }: { vm: VmDetail; onClose: 
   const candidates = hosts.filter(h => h.id !== vm.host_id && h.cluster_id === vm.cluster_id &&
     h.status === 'online' && !h.maintenance_mode && h.free_ram_mb >= vm.config.ram_mb && h.cpu_cores >= vm.config.cpu_cores)
   const target = candidates.find(host => host.id === targetId)
-  const valid = state === 'ready' && source && ['online', 'maintenance'].includes(source.status) &&
+  const valid = !stale && state === 'ready' && source && ['online', 'maintenance'].includes(source.status) &&
     source.cluster_id === vm.cluster_id && ['running', 'stopped'].includes(vm.state)
   const summary = review || expert
 

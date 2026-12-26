@@ -3,20 +3,12 @@ use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 
 use crate::common::system::{detect_disks, is_efi_booted, get_ram_bytes, swap_gib, DiskInfo};
-use crate::common::widgets::{SelectList, ConfirmDialog, render_installer_frame};
+use crate::common::widgets::{SelectList, render_installer_frame};
 use super::{InstallConfig, ScreenResult};
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum DiskFocus {
-    List,
-    Confirm,
-}
 
 pub struct DiskState {
     disks: Vec<DiskInfo>,
     list: SelectList,
-    confirm: Option<ConfirmDialog>,
-    focus: DiskFocus,
     error: Option<String>,
 }
 
@@ -30,26 +22,11 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-fn build_partition_preview(disk_path: &str, disk_size_bytes: u64, efi: bool) -> String {
-    let ram_gib = get_ram_bytes() / (1024 * 1024 * 1024);
-    let swap_gb = swap_gib(disk_size_bytes, efi, ram_gib).expect("filtered disk");
-
-    let mut lines = Vec::new();
-    if efi {
-        lines.push("  /boot/efi  — 256 MiB  (EFI System)".to_string());
-    } else {
-        lines.push("  BIOS boot  — 1 MiB".to_string());
-    }
-    lines.push("  /boot      — 512 MiB".to_string());
-    lines.push(format!("  swap       — {} GiB", swap_gb));
-    lines.push("  /          — 8 GiB".to_string());
-    lines.push("  /var/lib/vmm — remainder".to_string());
-
-    format!(
-        "ALL DATA on {} will be ERASED!\n\nPartition layout:\n{}",
-        disk_path,
-        lines.join("\n")
-    )
+pub(super) fn partition_preview(bytes: u64) -> String {
+    let efi = is_efi_booted();
+    let boot = if efi { "EFI 256 MiB" } else { "BIOS 1 MiB" };
+    let swap = swap_gib(bytes, efi, get_ram_bytes() >> 30).unwrap_or_default();
+    format!("{boot}, boot 512 MiB, swap {swap} GiB, root 8 GiB, rest VM data")
 }
 
 impl DiskState {
@@ -79,54 +56,21 @@ impl DiskState {
         Self {
             disks,
             list,
-            confirm: None,
-            focus: DiskFocus::List,
             error,
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, config: &mut InstallConfig) -> ScreenResult {
-        match self.focus {
-            DiskFocus::Confirm => {
-                if let Some(dialog) = self.confirm.as_mut() {
-                    dialog.handle_key(key);
-                    if let Some(confirmed) = dialog.confirmed {
-                        if confirmed {
-                            let disk = &self.disks[self.list.selected];
-                            config.disk = Some(disk.clone());
-                            self.confirm = None;
-                            self.focus = DiskFocus::List;
-                            return ScreenResult::Next;
-                        } else {
-                            self.confirm = None;
-                            self.focus = DiskFocus::List;
-                            self.list.focused = true;
-                        }
-                    }
+        match key.code {
+            KeyCode::Esc => return ScreenResult::Prev,
+            KeyCode::F(5) => *self = Self::new(),
+            KeyCode::Enter => {
+                if let Some(disk) = self.disks.get(self.list.selected) {
+                    config.disk = Some(disk.clone());
+                    return ScreenResult::Next;
                 }
             }
-            DiskFocus::List => {
-                match key.code {
-                    KeyCode::Esc => return ScreenResult::Prev,
-                    KeyCode::Enter => {
-                        if !self.disks.is_empty() {
-                            let disk = &self.disks[self.list.selected];
-                            let path_str = disk.path.display().to_string();
-                            let efi = is_efi_booted();
-                            let msg = build_partition_preview(&path_str, disk.size_bytes, efi);
-                            self.confirm = Some(ConfirmDialog::new(
-                                " Confirm Disk Erasure ",
-                                &msg,
-                            ));
-                            self.focus = DiskFocus::Confirm;
-                            self.list.focused = false;
-                        }
-                    }
-                    _ => {
-                        self.list.handle_key(key);
-                    }
-                }
-            }
+            _ => self.list.handle_key(key),
         }
         ScreenResult::Continue
     }
@@ -138,7 +82,7 @@ impl DiskState {
         let content = render_installer_frame(
             area, buf,
             "Disk Selection",
-            "[↑↓] Select disk  [Enter] Confirm  [Esc] Back",
+            "[↑↓] Select  [F5] Rescan  [Enter] Continue without writing  [Esc] Back",
             Some((1, 8)),
         );
 
@@ -147,11 +91,11 @@ impl DiskState {
             .constraints([
                 Constraint::Min(5),      // 0: disk list
                 Constraint::Length(1),   // 1: gap
-                Constraint::Length(1),   // 2: error or blank
+                Constraint::Length(4),   // 2: details
             ])
             .split(content);
 
-        let list_area = centered_horizontal(chunks[0], 70);
+        let list_area = centered_horizontal(chunks[0], 100);
         self.list.render(list_area, buf);
 
         if let Some(err) = &self.error {
@@ -161,8 +105,13 @@ impl DiskState {
                 .render(chunks[2], buf);
         }
 
-        if let Some(dialog) = &self.confirm {
-            dialog.render(area, buf);
+        if let Some(disk) = self.disks.get(self.list.selected) {
+            let serial = disk.serial.as_deref().unwrap_or("unavailable");
+            let state = if disk.blank { "blank" } else { "contains data or partitions" };
+            Paragraph::new(format!(
+                "Serial {serial} ({state})\n{}\nThe entire disk will be erased only after final confirmation.",
+                partition_preview(disk.size_bytes)
+            )).style(Style::default().fg(Color::Yellow)).render(chunks[2], buf);
         }
     }
 }

@@ -90,13 +90,27 @@ impl NodeClient {
             return Err("invalid_identity");
         }
         let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| "invalid_endpoint")?;
-        url.path_segments_mut().map_err(|_| "invalid_endpoint")?
-            .pop_if_empty().extend(["agent", "vms", vm, "migration", "status"]);
-        let resp = self.http.get(url)
+        url.path_segments_mut()
+            .map_err(|_| "invalid_endpoint")?
+            .pop_if_empty()
+            .extend(["agent", "vms", vm, "migration", "status"]);
+        let resp = self
+            .http
+            .get(url)
             .header("X-Agent-Token", &self.agent_token)
             .header("Cache-Control", "no-cache")
             .timeout(std::time::Duration::from_secs(5))
-            .send().await.map_err(|_| "unreachable")?;
+            .send()
+            .await
+            .map_err(|_| "unreachable")?;
+        Self::check_cold_status(node, vm, resp).await
+    }
+
+    async fn check_cold_status(
+        node: &str,
+        vm: &str,
+        resp: reqwest::Response,
+    ) -> Result<ColdStatus, &'static str> {
         if resp.status() != reqwest::StatusCode::OK {
             return Err("agent_status_unavailable");
         }
@@ -272,6 +286,33 @@ impl NodeClient {
 mod cold_v1_tests {
     use super::*;
     use vmm_core::cluster::ColdAction;
+
+    #[tokio::test]
+    async fn cold_status_requires_the_requested_node_and_vm() {
+        let reply = || -> reqwest::Response {
+            axum::http::Response::builder().status(200)
+                .body(r#"{"node":"a","vm":"v","defined":false,"runtime":"absent","fence":{"state":"unknown"}}"#)
+                .unwrap().into()
+        };
+        assert!(NodeClient::check_cold_status("a", "v", reply())
+            .await
+            .is_ok());
+        for (node, vm) in [("b", "v"), ("a", "other")] {
+            assert_eq!(
+                NodeClient::check_cold_status(node, vm, reply()).await,
+                Err("identity_mismatch")
+            );
+        }
+        let incomplete = axum::http::Response::builder()
+            .status(200)
+            .body(r#"{"node":"a","vm":"v","defined":true,"runtime":"stopped"}"#)
+            .unwrap()
+            .into();
+        assert_eq!(
+            NodeClient::check_cold_status("a", "v", incomplete).await,
+            Err("invalid_response")
+        );
+    }
 
     #[tokio::test]
     async fn cold_v1_requires_http_success_and_exact_ack() {
