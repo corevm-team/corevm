@@ -42,6 +42,14 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
   const hostIds = new Set(hosts.map(host => host.id))
   const clusterIds = new Set(clusters.map(cluster => cluster.id))
 
+  const names = new Set<string>()
+  const duplicates = new Set<string>()
+  for (const vm of vms) {
+    if (names.has(vm.name)) duplicates.add(vm.name)
+    names.add(vm.name)
+  }
+  const vmLabel = (vm: VmSummary) => duplicates.has(vm.name) ? `${vm.name} · ${vm.id}` : vm.name
+
   // Group VMs by host
   const vmsByHost = new Map<string, VmSummary[]>()
   const unassignedVms: VmSummary[] = []
@@ -80,7 +88,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
               <TreeNode
                 key={vm.id}
                 icon={Monitor}
-                label={vm.name}
+                label={vmLabel(vm)}
                 to={`/vms/${vm.id}`}
                 statusDot={vmStatus(vm)}
                 onNavigate={onNavigate}
@@ -133,7 +141,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
                       <TreeNode
                         key={vm.id}
                         icon={Monitor}
-                        label={vm.name}
+                        label={vmLabel(vm)}
                         to={`/vms/${vm.id}`}
                         statusDot={vmStatus(vm)}
                         onNavigate={onNavigate}
@@ -164,7 +172,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
                   <TreeNode
                     key={vm.id}
                     icon={Monitor}
-                    label={vm.name}
+                    label={vmLabel(vm)}
                     to={`/vms/${vm.id}`}
                     statusDot={vmStatus(vm)}
                     onNavigate={onNavigate}
@@ -183,7 +191,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
               <TreeNode
                 key={vm.id}
                 icon={Monitor}
-                label={vm.name}
+                label={vmLabel(vm)}
                 to={`/vms/${vm.id}`}
                 statusDot={vmStatus(vm)}
                 onNavigate={onNavigate}

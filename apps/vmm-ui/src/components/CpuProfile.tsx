@@ -102,7 +102,7 @@ function Picker({ vm }: { vm: VmDetail }) {
 export function CpuProfilePicker({ vm }: { vm: VmDetail }) {
   const [open, setOpen] = useState(false)
   return <div className="space-y-3 text-sm wrap-anywhere">
-    <Button type="button" variant="outline" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>CPU profile diagnosis</Button>
+    <Button type="button" variant="outline" size="sm" data-vm-id={vm.id} aria-expanded={open} onClick={() => setOpen(!open)}>CPU profile diagnosis</Button>
     {open && <Picker vm={vm} />}
   </div>
 }

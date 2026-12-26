@@ -64,7 +64,9 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    if (['--vm-confirm', '--cpu-profile', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag)) && req.method() !== 'GET') {
+    const readOnly = ['--vm-confirm', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
+    if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
       return route.abort()
     }
@@ -96,7 +98,7 @@ async function exercise(page, mode) {
         storagePosts.push([key, req.postDataJSON()])
         return respond(...overrides.get(key + ':post'))
       }
-      if (key.endsWith('/allocate-disk') && overrides.has(key)) {
+      if (diskFixture) {
         storagePosts.push([key, req.method(), Object.fromEntries(new URL(req.url()).searchParams), req.postDataJSON()])
         return respond(...overrides.get(key))
       }
@@ -332,6 +334,79 @@ async function exercise(page, mode) {
     assert.deepEqual(storagePosts, [])
     assert.deepEqual(errors, [])
     console.log(width, 'CoreSAN picker, temporary inventory failure, removed host and no allocation')
+    return
+  }
+  if (cluster && process.argv.includes('--cpu-route')) {
+    role = 'viewer'
+    const twins = ['vm0', 'vm1'].map(id => ({ ...vms[0], id, state: 'paused' }))
+    const detail = vm => [{ vm, config: { ...vm, disk_images: ['/vmm/san/archive/' + vm.id + '.raw'] } }]
+    overrides.set('vms', [twins])
+    for (const vm of twins) overrides.set('vms/' + vm.id, detail(vm))
+    const boot = ['a0b1c2d3-1111-4333-8111-0123456789ab', 'a0b1c2d3-1111-4333-8111-0123456789ac']
+    const key = i => 'vms/vm' + i + '/migration/cpu-profile'
+    const reply = i => [{ vm_id: twins[i].id, source_host_id: 'h0', target_host_id: 'h1',
+      vm_start_id: boot[i], cpu_profile: 'unavailable', error: 'Snapshot for vm' + i }]
+    const main = page.locator('main')
+    const destination = page.getByLabel('CPU comparison destination')
+    const check = button('Check CPU profile')
+    const calls = []
+    page.on('request', req => {
+      if (req.url().includes('/migration/cpu-profile')) calls.push(req.url().slice(origin.length))
+    })
+    async function navigate(i) {
+      if (width < 1024) await button('Open navigation').press('Enter')
+      if (await button('Inventory').getAttribute('aria-pressed') === 'false') await button('Inventory').press('Enter')
+      const link = page.locator('aside').getByRole('link', { name: 'billing-db · vm' + i, exact: true })
+      assert.equal(await link.getAttribute('href'), '/vms/vm' + i)
+      await link.press('Enter')
+      await page.waitForURL(origin + '/vms/vm' + i)
+    }
+    async function inspect(i) {
+      // The URL may change before React replaces the previous VM's open picker.
+      const picker = button('CPU profile diagnosis').and(main.locator('[data-vm-id="vm' + i + '"]'))
+      await picker.waitFor()
+      assert.equal(await picker.getAttribute('aria-expanded'), 'false')
+      assert.equal(await main.getByText(/VM start ·|Snapshot for/).count(), 0)
+      await picker.press('Enter')
+      await destination.waitFor()
+      assert.equal(await destination.inputValue(), '')
+      await destination.selectOption('h1')
+      await main.getByText('VM vm' + i + ' · Source h0 → Destination h1').waitFor()
+      overrides.set(key(i), reply(i))
+      await destination.focus()
+      await page.keyboard.press('Tab')
+      assert(await check.evaluate(el => el === document.activeElement))
+      await page.keyboard.press('Enter')
+      await main.getByText('VM start · ' + boot[i]).waitFor()
+      await checkWidth(page)
+    }
+    await visit('/vms/vm0')
+    await inspect(0)
+    let loadSecond
+    overrides.set('vms/vm1', new Promise(resolve => { loadSecond = resolve }))
+    await navigate(1)
+    await main.getByText('Loading machine…').waitFor()
+    assert.equal(await main.getByRole('region', { name: 'CPU profile diagnosis' }).count(), 0)
+    loadSecond(detail(twins[1]))
+    await inspect(1)
+    let release
+    overrides.set(key(1), new Promise(resolve => { release = resolve }))
+    const pending = page.waitForRequest(req => req.url().includes(key(1)))
+    await check.press('Enter')
+    const previous = await pending
+    await main.getByText(/Checking the VM start/).waitFor()
+    const aborted = page.waitForEvent('requestfailed', req => req === previous)
+    await navigate(0)
+    await inspect(0)
+    release(reply(1))
+    await aborted
+    await main.getByText('Snapshot for vm0').waitFor()
+    assert.equal(await main.getByText('Snapshot for vm1').count(), 0)
+    assert.deepEqual(calls, [0, 1, 1, 0].map((id, index) =>
+      '/api/' + key(id) + '?source_host_id=h0&target_host_id=h1' + (index === 2 ? '&vm_start_id=' + boot[1] : '')))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'CPU inventory route, identical VM names, cleared snapshot, aborted late GET and zero writes')
     return
   }
   if (cluster && process.argv.includes('--cpu-profile')) {
@@ -818,11 +893,11 @@ async function exercise(page, mode) {
     assert.deepEqual(writes, [])
     return
   }
-  if (cluster && (process.argv.includes('--disk-conflict') || !process.argv.slice(2).length)) {
+  if (cluster && (process.argv.includes('--disk-fields') || process.argv.includes('--disk-conflict') || !process.argv.slice(2).length)) {
     await diskConflictChecks(page, visit, button, overrides, storagePosts)
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
-    if (process.argv.includes('--disk-conflict')) return
+    if (process.argv.includes('--disk-fields') || process.argv.includes('--disk-conflict')) return
   }
   if (cluster && process.argv.includes('--close')) {
     await closeChecks(page, visit, button, overrides)
@@ -2644,7 +2719,8 @@ async function diskConflictChecks(page, visit, button, overrides, posts) {
     await submit.press('Enter')
     const notice = dialog.getByRole('alert').filter({ hasText: text })
     await notice.waitFor()
-    assert(await notice.evaluate(el => el === document.activeElement))
+    const focus = status === 409 && error === 'Disk already exists' ? input : notice
+    assert(await focus.evaluate(el => el === document.activeElement))
     assert(await submit.isDisabled())
     assert(await dialog.getByRole('radio').isChecked())
     assert.deepEqual(posts.splice(0), [[allocate, 'POST', scope, { path: 'existing/disk.raw', size_gb: 32 }]])
@@ -2652,7 +2728,43 @@ async function diskConflictChecks(page, visit, button, overrides, posts) {
   }
   await create.press('Enter')
   await dialog.getByRole('radio').waitFor()
+  if (process.argv.includes('--disk-fields')) {
+    const size = page.getByLabel('Disk size in GB')
+    await input.fill('custom.raw')
+    await size.fill('47')
+    async function reject(status, error, field, gb) {
+      overrides.set(allocate, [{ error }, status])
+      const send = button('Create ' + gb + ' GB Disk')
+      await send.press('Enter')
+      await dialog.getByRole('alert').waitFor()
+      assert(await field.evaluate(el => el === document.activeElement && el.getAttribute('aria-invalid') === 'true'
+        && document.getElementById(el.getAttribute('aria-describedby'))?.getAttribute('role') === 'alert'))
+      assert.equal(await input.inputValue(), 'custom.raw')
+      assert.equal(await size.inputValue(), String(gb))
+      assert(await dialog.getByRole('radio').isChecked())
+      assert(await send.isDisabled())
+      assert.deepEqual(posts.splice(0), [[allocate, 'POST', scope, { path: 'existing/custom.raw', size_gb: gb }]])
+      await checkWidth(page)
+    }
+    await reject(400, 'Volume size limit exceeded. Max: 40 GiB', size, 47)
+    await page.keyboard.press('Control+a')
+    await page.keyboard.type('27')
+    await dialog.getByRole('alert').waitFor({ state: 'hidden' })
+    await reject(409, 'Disk already exists', input, 27)
+    await page.keyboard.press('Control+a')
+    await page.keyboard.type('renamed.raw')
+    await dialog.getByRole('alert').waitFor({ state: 'hidden' })
+    assert.equal(await size.inputValue(), '27')
+    assert(await button('Create 27 GB Disk').isEnabled())
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+    assert.deepEqual(posts, [])
+    console.log(page.viewportSize().width, 'CoreSAN size and file rejection, field focus, preserved draft and no retries')
+    return
+  }
   await attempt(409, 'Disk already exists', /not overwritten/)
+  await page.keyboard.press('Tab')
+  assert(await page.getByLabel('Disk size in GB').evaluate(el => el === document.activeElement))
   await page.keyboard.press('Tab')
   assert(await browse.evaluate(el => el === document.activeElement))
   await page.keyboard.press('Enter')
@@ -3157,7 +3269,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--cpu-profile', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = focused || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]

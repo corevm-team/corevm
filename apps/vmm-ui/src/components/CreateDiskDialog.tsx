@@ -4,7 +4,7 @@ import { allocationConfirmed, allocationFailure, allocationMessages, type Alloca
 import { hostLostMessage, registeredVolumes, StorageHostLost } from '../api/registeredVolumes'
 import { pathPart, volumeQuery } from '../api/coreSan'
 import axios from 'axios'
-import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 import { Boxes, HardDrive } from 'lucide-react'
 import api from '../api/client'
 import type { Host, StoragePool, CoreSanVolume } from '../api/types'
@@ -53,7 +53,20 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
 
   const message = error || (issue && allocationMessages[issue])
   const locked = saving || checking || issue === 'unknown' || issue === 'registration'
-  useLayoutEffect(() => { if (message) notice.current?.focus() }, [message])
+  const fieldId = useId()
+  const rejected = issue === 'exists' ? 'name' : issue === 'capacity' ? 'size' : undefined
+  function fieldProps(field: 'name' | 'size') {
+    return {
+      id: fieldId + field,
+      'aria-invalid': rejected === field || undefined,
+      'aria-describedby': rejected === field ? fieldId + 'error' : undefined,
+    }
+  }
+  useLayoutEffect(() => {
+    if (!message || locked && rejected) return
+    const target = rejected ? document.getElementById(fieldId + rejected) : notice.current
+    target?.focus()
+  }, [message, rejected, fieldId, locked])
   function clearIssue() {
     setIssue(undefined)
     setChecked(false)
@@ -144,7 +157,7 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
 
   const handleCreate = async () => {
     const signal = lifetime.current?.signal
-    if (!signal || signal.aborted || locked || issue === 'exists') return
+    if (!signal || signal.aborted || locked || !!rejected) return
     if (!selected) { setError('Select a storage target'); return }
     if (sizeGb < 1 || sizeGb > 2048) { setError('Choose a size between 1 and 2048 GB'); return }
     if (clusterId && !validFile) { setError('Enter a .raw file name without folder separators.'); return }
@@ -251,13 +264,17 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
         </FormField>
 
         {clusterId && <FormField label="Disk file name">
-          <TextInput aria-label="Disk file name" disabled={locked} value={fileName}
-            onChange={event => { setFileName(event.target.value); clearIssue() }} />
+          <TextInput {...fieldProps('name')} aria-label="Disk file name" disabled={locked} value={fileName}
+            onChange={event => { setFileName(event.target.value); if (issue !== 'capacity') clearIssue() }} />
           <p className="mt-1 text-xs text-vmm-text-muted">Use a new .raw file name. Existing disks are never overwritten.</p>
         </FormField>}
         <FormField label="Disk Size (GB)">
-          <TextInput aria-label="Disk size in GB" disabled={locked} type="number" min={1} max={2048} value={sizeGb}
-            onChange={(e) => setSizeGb(parseInt(e.target.value) || 1)} />
+          <TextInput {...fieldProps('size')} aria-label="Disk size in GB" disabled={locked} type="number" min={1} max={2048} value={sizeGb}
+            onChange={e => {
+              const next = parseInt(e.target.value) || 1
+              setSizeGb(next)
+              if (issue === 'capacity' && next !== sizeGb) clearIssue()
+            }} />
           {freeBytes > 0 && sizeGb * 1024 * 1024 * 1024 > freeBytes && (
             <p className="text-[10px] text-vmm-warning mt-1">
               Warning: requested size exceeds available space ({formatBytes(freeBytes)} free)
@@ -270,7 +287,7 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
           <div className="text-sm text-vmm-text font-mono mt-1 wrap-anywhere">{previewPath}</div>
         </div>
 
-        {message && <div ref={notice} tabIndex={-1} role="alert" className="text-sm text-vmm-danger">{message}</div>}
+        {message && <div id={fieldId + 'error'} ref={notice} tabIndex={-1} role="alert" className="text-sm text-vmm-danger">{message}</div>}
         {checked && <p role="status">No entry found at this path. Review the name and size before creating the disk.</p>}
         {issue === 'unknown' && <Button disabled={checking} onClick={checkPath}>
           {checking ? 'Checking…' : 'Check disk path'}
@@ -281,7 +298,7 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
 
         <div className="flex flex-wrap justify-end gap-3 pt-2">
           <Button variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
-          <Button variant="primary" onClick={handleCreate} disabled={locked || issue === 'exists' || targets.length === 0}>
+          <Button variant="primary" onClick={handleCreate} disabled={locked || !!rejected || targets.length === 0}>
             {saving ? 'Creating...' : `Create ${sizeGb} GB Disk`}
           </Button>
         </div>

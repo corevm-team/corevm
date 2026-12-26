@@ -30,6 +30,20 @@ The [migration service](../apps/vmm-cluster/src/services/migration.rs) implement
 
 Before retrying a failed move, determine which agent can still start the VM. For `needs_review`, preserve both copies and identify the authoritative disk writer and registered owner first. A lost response after a start request can mean a running guest. The legacy direct disk upload has incompatible sender and receiver semantics and is disabled.
 
+### Checking a proposed destination
+
+Use the [CPU profile panel](../apps/vmm-ui/src/components/CpuProfile.tsx) on a VM to request a read-only comparison. Controllers that support this check expose `GET /api/vms/{id}/migration/cpu-profile` with `source_host_id`, `target_host_id` and an optional expected `vm_start_id`. An older controller may lack the route. Discard a result when the VM start, placement or host registration changes. A shared CPU model name alone cannot establish compatibility.
+
+| Report | Interpretation |
+|---|---|
+| `unavailable` | No verified source measurement for this start. |
+| `source_only` | A source measurement exists. The destination measurement is missing. |
+| `incompatible` | Both measurements exist and differ. |
+
+These are diagnostic results. None authorizes a live move. For a cold move, treat competing DRS recommendations for one VM as alternatives. If refreshing the list fails after a decision, follow the task ID and reload the recommendations without resending the action.
+
+A migration start must identify the exact stored intent, installed CoreSAN checkpoint and destination. Require independently verified writer authority before boot. Record the actual target start ID only after the running instance matches the reserved generation. A generic power response, a successful install or a later status read cannot prove which task started the VM.
+
 ## Storage and failure semantics
 
 Both registration paths call [the same CoreSAN service](../apps/vmm-cluster/src/services/storage_wizard.rs). It snapshots the selected cluster members, requests fresh status from their registered agents outside the DB lock and rechecks membership before committing. The inventory stores the volume UUID in `coresan://<uuid>`, the expected name in `/vmm/san/<name>` and the CoreSAN node ID for each host. The legacy `mounted` field represents a matching volume observation. Heartbeats invalidate mismatches. Capacity uses the smallest reported value across members. An operator cannot change the identity by editing the datastore label.
@@ -63,6 +77,8 @@ When an operator edits a stopped VM, the controller preserves the previous HA ch
 5. Ownership commits once. A missing acknowledgement requires reconciliation before either host resumes.
 
 A RAM-only restore or a successful QEMU transfer does not meet these criteria. Never silently replace a requested memory takeover with a reboot.
+
+For component tests, distinguish a frame accepted into local RAM from a verified register import and from a durable replica acknowledgement. Read the registers back on every parked vCPU for the same frame and target instance. Discard the local observation after a stop, replacement or change of pause. If a quorum check fails or is interrupted, invalidate pending acknowledgements for that attempt. Recheck authority before activating a newly reserved attempt.
 
 ## Diagnosing a blocked move
 
