@@ -22,7 +22,8 @@ pub(super) fn image_mounts(
     config: &serde_json::Value,
 ) -> Result<Vec<ColdMount>, String> {
     let mut stmt = db.prepare(
-        "SELECT d.mount_path, d.store_type, COALESCE(a.mounted,0), COALESCE(b.mounted,0), d.mount_source
+        "SELECT d.mount_path, d.store_type, COALESCE(d.status='online' AND a.mounted=1 AND a.mount_status='mounted',0),
+                COALESCE(b.mounted=1 AND b.mount_status='mounted',0), d.mount_source
          FROM datastores d
          LEFT JOIN datastore_hosts a ON a.datastore_id=d.id AND a.host_id=?2
          LEFT JOIN datastore_hosts b ON b.datastore_id=d.id AND b.host_id=?3
@@ -41,12 +42,13 @@ pub(super) fn image_mounts(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let mut roots = Vec::new();
-    for image in config["disk_images"]
+    for (slot,image) in config["disk_images"]
         .as_array()
-        .ok_or("Missing disk list")?
+        .ok_or("Missing disk list")?.iter().enumerate()
     {
         let path = image.as_str().ok_or("Invalid disk path")?;
         if !path.is_empty() {
+            if slot>=5 {return Err(format!("Unsupported disk slot {slot}"));}
             roots.push(check_image(path, &mounts)?);
         }
     }
@@ -93,10 +95,10 @@ fn check_image(
 #[test]
 fn placement_requires_every_image_on_both_hosts() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE datastores(id,cluster_id,mount_path,store_type,mount_source);
-        CREATE TABLE datastore_hosts(datastore_id,host_id,mounted);
-        INSERT INTO datastores VALUES(1,'c','/shared','nfs','server:/export'),(2,'c','/shared/private','nfs','server:/export');
-        INSERT INTO datastore_hosts VALUES(1,'a',1),(1,'b',1),(2,'a',1);").unwrap();
+    db.execute_batch("CREATE TABLE datastores(id,cluster_id,mount_path,store_type,mount_source,status DEFAULT 'online');
+        CREATE TABLE datastore_hosts(datastore_id,host_id,mounted,mount_status DEFAULT 'mounted');
+        INSERT INTO datastores(id,cluster_id,mount_path,store_type,mount_source) VALUES(1,'c','/shared','nfs','server:/export'),(2,'c','/shared/private','nfs','server:/export');
+        INSERT INTO datastore_hosts(datastore_id,host_id,mounted) VALUES(1,'a',1),(1,'b',1),(2,'a',1);").unwrap();
     let check = |images| {
         shared_storage(
             &db,
@@ -124,4 +126,11 @@ fn placement_requires_every_image_on_both_hosts() {
         &serde_json::json!({"disk_images":["/shared/a"],"iso_image":"/local/boot.iso"})
     )
     .is_err());
+    assert!(check(vec!["/shared/a","","","","","/shared/z"]).is_err());
+    db.execute_batch("UPDATE datastore_hosts SET mount_status='error' WHERE host_id='b'").unwrap();
+    assert!(check(vec!["/shared/a"]).is_err());
+    db.execute_batch("UPDATE datastore_hosts SET mount_status='mounted'; UPDATE datastores SET status='offline' WHERE id=2; UPDATE datastore_hosts SET mounted=1; INSERT INTO datastore_hosts(datastore_id,host_id,mounted) VALUES(2,'b',1)").unwrap();
+    assert!(check(vec!["/shared/private/a"]).is_err());
+    assert!(check(vec!["/shared/a"]).is_ok());
+
 }

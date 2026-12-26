@@ -66,6 +66,11 @@ fn status(id: &str, p: &Policy) -> Json<Value> {
     let mut blockers = match p.mode {
         None => vec!["Unknown HA policy, automatic recovery blocked".into()],
         Some(Mode::RamMirror) => mirror.clone(),
+        Some(Mode::Restart) => {
+            let mut reasons = p.blockers(Mode::Restart);
+            reasons.push(crate::engine::ha::fencing::UNAVAILABLE.into());
+            reasons
+        }
         Some(mode) => p.blockers(mode),
     };
     if p.mode
@@ -358,6 +363,16 @@ mod tests {
             assert_eq!(rejected["requested_mode"], "ram_mirror");
             let current = read_status(&state).await;
             assert_eq!(current["mode"], mode.name());
+            assert_eq!(body["blockers"], current["blockers"]);
+            if mode == Mode::Restart {
+                assert!(current["blockers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b == crate::engine::ha::fencing::UNAVAILABLE));
+            } else {
+                assert_eq!(current["blockers"], json!([]));
+            }
             assert_eq!(current["ram_mirror"]["available"], false);
             assert_eq!(current["ram_mirror"]["blockers"], rejected["blockers"]);
             for message in [

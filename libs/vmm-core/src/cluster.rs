@@ -372,6 +372,9 @@ pub struct ColdStatus {
     /// Absent means no in-memory instance. It does not confirm a stopped VM.
     pub runtime: ColdRuntime,
     pub fence: ColdFence,
+    /// Optional local history requested with receipt=v1. Never a controller ACK.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ColdAck>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

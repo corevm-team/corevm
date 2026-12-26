@@ -34,6 +34,129 @@ fn sql(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
+// Each action has a committed intent before dispatch and a separate receipt.
+// Only these two prefixes are valid. A stopped guest must never get a start.
+const RUNNING: &[&str] = &[
+    "reserved",
+    "target_absent",
+    "check_target_intent",
+    "target_checked",
+    "check_source_intent",
+    "source_checked",
+    "preflight_running",
+    "stop_intent",
+    "stop_accepted",
+    "source_stopped",
+    "fence_intent",
+    "source_fenced",
+    "install_intent",
+    "target_installed",
+    "target_assigned",
+    "start_intent",
+    "start_accepted",
+    "target_running",
+    "retire_intent",
+    "source_retired",
+];
+const STOPPED: &[&str] = &[
+    "reserved",
+    "target_absent",
+    "check_target_intent",
+    "target_checked",
+    "check_source_intent",
+    "source_checked",
+    "preflight_stopped",
+    "source_stopped",
+    "fence_intent",
+    "source_fenced",
+    "install_intent",
+    "target_installed",
+    "target_assigned",
+    "target_stopped",
+    "retire_intent",
+    "source_retired",
+];
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Receipt {
+    pub seq: usize,
+    pub step: &'static str,
+    pub recorded_at: String,
+}
+
+fn next_step(history: &[Receipt], step: &str) -> Result<&'static str, String> {
+    [RUNNING, STOPPED]
+        .into_iter()
+        .find_map(|path| {
+            let expected = *path.get(history.len())?;
+            (expected == step && history.iter().zip(path).all(|(r, s)| r.step == *s))
+                .then_some(expected)
+        })
+        .ok_or_else(|| format!("Invalid migration journal transition to {step}"))
+}
+
+pub(crate) fn read_journal(
+    db: &Connection,
+    id: i64,
+    vm: &str,
+    task: &str,
+    source: &str,
+    target: &str,
+) -> Result<Vec<Receipt>, String> {
+    let mut stmt=db.prepare(
+        "SELECT seq,step,recorded_at,vm_id=?2 AND task_id=?3 AND source_host_id=?4 AND target_host_id=?5
+         FROM migration_ack_journal WHERE migration_id=?1 ORDER BY seq"
+    ).map_err(sql)?;
+    let mut rows = stmt
+        .query(params![id, vm, task, source, target])
+        .map_err(sql)?;
+    let mut history = Vec::new();
+    while let Some(row) = rows.next().map_err(sql)? {
+        let seq: usize = row.get(0).map_err(sql)?;
+        if seq != history.len() + 1 || !row.get::<_, bool>(3).map_err(sql)? {
+            return Err("Migration journal identity or sequence mismatch".into());
+        }
+        let step = next_step(&history, &row.get::<_, String>(1).map_err(sql)?)?;
+        history.push(Receipt {
+            seq,
+            step,
+            recorded_at: row.get(2).map_err(sql)?,
+        });
+    }
+    Ok(history)
+}
+
+// A WAL commit with synchronous=NORMAL may disappear on power loss even
+// after an agent acted on it. Do not silently change the shared connection.
+fn require_durable_commits(db: &Connection) -> Result<(), String> {
+    let synchronous: i64 = db
+        .query_row("PRAGMA main.synchronous", [], |row| row.get(0))
+        .map_err(sql)?;
+    let mode: String = db
+        .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
+        .map_err(sql)?;
+    if synchronous < 2
+        || mode == "off"
+        || (mode == "memory" && db.path().is_some_and(|p| !p.is_empty()))
+    {
+        return Err(
+            "Migration requires durable SQLite journaling and synchronous=FULL or EXTRA".into(),
+        );
+    }
+    Ok(())
+}
+
+fn create_journal(db: &Connection) -> Result<(), String> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS migration_ack_journal(
+        migration_id INTEGER NOT NULL REFERENCES migrations(id),
+        seq INTEGER NOT NULL CHECK(seq>0),
+        vm_id TEXT NOT NULL, task_id TEXT NOT NULL,
+        source_host_id TEXT NOT NULL, target_host_id TEXT NOT NULL,
+        step TEXT NOT NULL, recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        PRIMARY KEY(migration_id,seq), UNIQUE(migration_id,step)
+    )").map_err(sql)
+}
+
 fn claim(
     db: &Connection,
     vm: &str,
@@ -45,7 +168,7 @@ fn claim(
 ) -> Result<i64, String> {
     let changed=db.execute("INSERT INTO migrations(vm_id,vm_name,source_host_id,target_host_id,migration_type,reason,status,initiated_by)
         SELECT ?1,?2,?3,?4,'cold',?5,'in_progress',?6 WHERE NOT EXISTS(
-        SELECT 1 FROM migrations WHERE vm_id=?1 AND status IN ('in_progress','needs_review'))",
+        SELECT 1 FROM migrations WHERE vm_id=?1 AND status IN ('pending','in_progress','needs_review'))",
         params![vm,name,source,target,reason,user]).map_err(sql)?;
     if changed != 1 {
         return Err("Migration active or awaiting review".into());
@@ -70,7 +193,7 @@ impl MigrationService {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM tasks WHERE target_type='vm' AND target_id=?1
              AND task_type IN ('vm.ha_restart','vm.ha_restore')
-             AND status IN ('pending','running','needs_review'))",
+             AND status IN ('queued','pending','running','needs_review'))",
                 [vm_id],
                 |r| r.get(0),
             )
@@ -155,7 +278,7 @@ impl MigrationService {
             }
         }
         let id = claim(&tx, vm_id, &vm.name, src, &target.node_id, reason, user)?;
-        let details = json!({"migration_id":id,"vm_name":vm.name,"source_host":src,"target_host":target.node_id,"reason":reason,"migration_type":"cold","drs_id":drs});
+        let details = json!({"ack_journal_version":1,"migration_id":id,"vm_name":vm.name,"source_host":src,"target_host":target.node_id,"reason":reason,"migration_type":"cold","drs_id":drs});
         let task = TaskService::create(
             &tx,
             "vm.migrate",
@@ -165,8 +288,8 @@ impl MigrationService {
             Some(&details.to_string()),
         )?;
         TaskService::start(&tx, &task)?;
-        tx.commit().map_err(sql)?;
-        Ok(Migration {
+        create_journal(&tx)?;
+        let job = Migration {
             _guard: guard,
             task,
             id,
@@ -178,7 +301,10 @@ impl MigrationService {
             roots,
             drs,
             review: false,
-        })
+        };
+        job.append(&tx, "reserved")?;
+        tx.commit().map_err(sql)?;
+        Ok(job)
     }
 }
 
@@ -203,6 +329,78 @@ fn finish_row(
 }
 
 impl Migration {
+    fn history(&self, db: &Connection) -> Result<Vec<Receipt>, String> {
+        read_journal(
+            db,
+            self.id,
+            &self.vm,
+            &self.task,
+            &self.source.node_id,
+            &self.target.node_id,
+        )
+    }
+
+    fn append(&self, tx: &rusqlite::Transaction<'_>, step: &str) -> Result<(), String> {
+        require_durable_commits(tx)?;
+        let history = self.history(tx)?;
+        let step = next_step(&history, step)?;
+        let assigned =
+            step == "target_assigned" || history.iter().any(|r| r.step == "target_assigned");
+        let owner = if assigned {
+            &self.target.node_id
+        } else {
+            &self.source.node_id
+        };
+        let changed=tx.execute(
+            "INSERT INTO migration_ack_journal(migration_id,seq,vm_id,task_id,source_host_id,target_host_id,step)
+             SELECT m.id,?2,m.vm_id,t.id,m.source_host_id,m.target_host_id,?7
+             FROM migrations m JOIN tasks t ON t.id=?4 AND t.target_id=m.vm_id
+             JOIN vms v ON v.id=m.vm_id AND v.host_id=?8 AND v.cluster_id=?9
+             WHERE m.id=?1 AND m.vm_id=?3 AND m.source_host_id=?5 AND m.target_host_id=?6
+             AND m.status='in_progress' AND t.task_type='vm.migrate' AND t.target_type='vm' AND t.status='running'",
+            params![self.id, history.len()+1,self.vm,self.task,self.source.node_id,self.target.node_id,step,owner,self.cluster]
+        ).map_err(sql)?;
+        if changed != 1 {
+            return Err(format!("Lost reservation or owner at {step}"));
+        }
+        Ok(())
+    }
+
+    fn record(&self, state: &ClusterState, step: &str) -> Result<(), String> {
+        let mut db = state.db.lock().map_err(|_| "DB lock")?;
+        let tx = db.transaction().map_err(sql)?;
+        match step {
+            "preflight_running" | "preflight_stopped" => {
+                self.validate(&tx)?;
+                TaskService::update_progress(&tx, &self.task, 20)?;
+            }
+            "source_stopped" => {
+                self.validate(&tx)?;
+                VmService::update_state(&tx, &self.vm, "stopped")?;
+                TaskService::update_progress(&tx, &self.task, 45)?;
+            }
+            "target_assigned" => {
+                self.validate(&tx)?;
+                VmService::assign_host(&tx, &self.vm, &self.target.node_id)?;
+                TaskService::update_progress(&tx, &self.task, 75)?;
+            }
+            "target_running" | "target_stopped" => {
+                VmService::update_state(
+                    &tx,
+                    &self.vm,
+                    if step == "target_running" {
+                        "running"
+                    } else {
+                        "stopped"
+                    },
+                )?;
+            }
+            _ => {}
+        }
+        self.append(&tx, step)?;
+        tx.commit().map_err(sql)
+    }
+
     pub async fn run(mut self, state: Arc<ClusterState>) -> Result<(), String> {
         let result = self.transfer(&state).await;
         self.finalize(&state, result)
@@ -247,6 +445,41 @@ impl Migration {
     ) -> Result<(), String> {
         let mut db = state.db.lock().map_err(|_| "DB lock")?;
         let tx = db.transaction().map_err(sql)?;
+        require_durable_commits(&tx)?;
+        let history = self.history(&tx)?;
+        let last = history.last().ok_or("Missing migration journal")?.step;
+        if status == "completed" {
+            if last != "source_retired" {
+                return Err("Cannot complete without durable retirement ACK".into());
+            }
+            let valid: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM vms v JOIN tasks t ON t.target_id=v.id
+                 JOIN migrations m ON m.vm_id=v.id
+                 WHERE v.id=?1 AND v.host_id=?2 AND t.id=?3 AND t.task_type='vm.migrate'
+                 AND t.target_type='vm' AND t.status='running' AND m.id=?4
+                 AND m.source_host_id=?5 AND m.target_host_id=v.host_id)",
+                    params![
+                        self.vm,
+                        self.target.node_id,
+                        self.task,
+                        self.id,
+                        self.source.node_id
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(sql)?;
+            if !valid {
+                return Err("Lost migration task or target ownership".into());
+            }
+        }
+        if status == "failed"
+            && history
+                .iter()
+                .any(|r| matches!(r.step, "stop_intent" | "fence_intent"))
+        {
+            return Err("Cannot release an unresolved migration".into());
+        }
         finish_row(
             &tx,
             self.id,
@@ -331,29 +564,41 @@ impl Migration {
         src: &impl Agent,
         dst: &impl Agent,
     ) -> Result<(), String> {
+        // A contradictory or missing agent reply must not free the VM for HA.
+        self.review = true;
         if dst.observed(self).await?.is_some() {
             return Err("Target already has VM".into());
         }
+        self.record(state, "target_absent")?;
+        self.record(state, "check_target_intent")?;
         dst.command(self, ColdAction::CheckTarget).await?;
+        self.record(state, "target_checked")?;
+        self.record(state, "check_source_intent")?;
         src.command(self, ColdAction::CheckSource).await?;
+        self.record(state, "source_checked")?;
         let running = match src.observed(self).await?.as_deref() {
             Some("running") => true,
             Some("stopped") => false,
             other => return Err(format!("Unsafe source state: {other:?}")),
         };
-        {
-            let db = state.db.lock().map_err(|_| "DB lock")?;
-            self.validate(&db)?;
-            TaskService::update_progress(&db, &self.task, 20)?;
-        }
+        self.record(
+            state,
+            if running {
+                "preflight_running"
+            } else {
+                "preflight_stopped"
+            },
+        )?;
         if running {
+            self.record(state, "stop_intent")?;
             let stop = src
                 .power(&self.vm, false)
                 .await
                 .map_err(|e| format!("Stop: {e}"))?;
-            if !stop.success {
-                return Err(format!("Stop rejected: {:?}", stop.error));
+            if !stop.success || stop.error.is_some() {
+                return Err(format!("Stop not acknowledged: {:?}", stop.error));
             }
+            self.record(state, "stop_accepted")?;
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     match src.observed(self).await?.as_deref() {
@@ -368,49 +613,43 @@ impl Migration {
             .await
             .map_err(|_| "Source stop timeout")??;
         }
-        {
-            let db = state.db.lock().map_err(|_| "DB lock")?;
-            self.validate(&db)?;
-            VmService::update_state(&db, &self.vm, "stopped")?;
-            TaskService::update_progress(&db, &self.task, 45)?;
-        }
-        // From here even a timeout may mean the agent committed the action.
-        // Never retry a start, undo ownership or delete an unconfirmed copy.
-        self.review = true;
+        self.record(state, "source_stopped")?;
+        self.record(state, "fence_intent")?;
         src.command(self, ColdAction::Fence).await?;
+        self.record(state, "source_fenced")?;
+        self.record(state, "install_intent")?;
         dst.command(self, ColdAction::Install).await?;
+        self.record(state, "target_installed")?;
         if dst.observed(self).await?.as_deref() != Some("stopped") {
             return Err("Target installation not confirmed".into());
         }
-        {
-            let mut db = state.db.lock().map_err(|_| "DB lock")?;
-            let tx = db.transaction().map_err(sql)?;
-            self.validate(&tx)?;
-            VmService::assign_host(&tx, &self.vm, &self.target.node_id)?;
-            TaskService::update_progress(&tx, &self.task, 75)?;
-            tx.commit().map_err(sql)?;
-        }
+        self.record(state, "target_assigned")?;
         if running {
+            self.record(state, "start_intent")?;
             let start = dst
                 .power(&self.vm, true)
                 .await
                 .map_err(|e| format!("Start: {e}"))?;
-            if !start.success {
-                return Err(format!("Start rejected: {:?}", start.error));
+            if !start.success || start.error.is_some() {
+                return Err(format!("Start not acknowledged: {:?}", start.error));
             }
+            self.record(state, "start_accepted")?;
         }
         let expected = if running { "running" } else { "stopped" };
         if dst.observed(self).await?.as_deref() != Some(expected) {
             return Err(format!("Target did not confirm {expected}"));
         }
-        {
-            let db = state.db.lock().map_err(|_| "DB lock")?;
-            if VmService::get(&db, &self.vm)?.host_id.as_deref() != Some(&self.target.node_id) {
-                return Err("Target ownership changed".into());
-            }
-            VmService::update_state(&db, &self.vm, expected)?;
-        }
-        src.command(self, ColdAction::Retire).await
+        self.record(
+            state,
+            if running {
+                "target_running"
+            } else {
+                "target_stopped"
+            },
+        )?;
+        self.record(state, "retire_intent")?;
+        src.command(self, ColdAction::Retire).await?;
+        self.record(state, "source_retired")
     }
 }
 
@@ -444,11 +683,7 @@ impl Agent for Remote {
         vm: &str,
         start: bool,
     ) -> Result<vmm_core::cluster::AgentResponse, String> {
-        if start {
-            self.client.start_vm(vm).await
-        } else {
-            self.client.stop_vm(vm).await
-        }
+        self.client.cold_power(vm, start).await
     }
     async fn command(&self, job: &Migration, action: ColdAction) -> Result<(), String> {
         self.client
@@ -501,7 +736,7 @@ mod tests {
                 ('v','vm','c','a','{"disk_images":["/shared/1","/shared/2"],"iso_image":"/shared/boot"}');
             INSERT INTO datastores(id,name,store_type,mount_source,mount_path,cluster_id,status)
                 VALUES('d','testds','nfs','server:/export','/shared','c','online');
-            INSERT INTO datastore_hosts(datastore_id,host_id,mounted) VALUES('d','a',1),('d','b',1);
+            INSERT INTO datastore_hosts(datastore_id,host_id,mounted,mount_status) VALUES('d','a',1,'mounted'),('d','b',1,'mounted');
             INSERT INTO drs_recommendations(id,cluster_id,vm_id,source_host_id,target_host_id,reason)
                 VALUES(1,'c','v','a','b','test');
         "#).unwrap();
@@ -560,10 +795,18 @@ mod tests {
         async fn power(&self, _: &str, start: bool) -> Result<AgentResponse, String> {
             let next = self.next();
             assert_eq!(
-                next.trim_start_matches('!'),
+                next.trim_start_matches(['!', '?', '~']),
                 if start { "start" } else { "stop" }
             );
-            Ok(if next.starts_with('!') {
+            if next.starts_with('~') {
+                return Err("agent timeout".into());
+            }
+            Ok(if next.starts_with('?') {
+                AgentResponse {
+                    success: true,
+                    error: Some("ambiguous response".into()),
+                }
+            } else if next.starts_with('!') {
                 AgentResponse::err("rejected")
             } else {
                 AgentResponse::ok()
@@ -576,10 +819,10 @@ mod tests {
         let cases = [
             ("absent check_target check_source stopped fence install stopped stopped retire","completed","b"),
             ("absent check_target check_source running stop stopped fence install stopped start running retire","completed","b"),
-            ("running","failed","a"),
-            ("absent !check_target","failed","a"),
-            ("absent check_target check_source running !stop","failed","a"),
-            ("absent check_target check_source running stop absent","failed","a"),
+            ("running","needs_review","a"),
+            ("absent !check_target","needs_review","a"),
+            ("absent check_target check_source running !stop","needs_review","a"),
+            ("absent check_target check_source running stop absent","needs_review","a"),
             ("absent check_target check_source stopped !fence","needs_review","a"),
             ("absent check_target check_source stopped fence !install","needs_review","a"),
             ("absent check_target check_source running stop stopped fence install stopped !start","needs_review","b"),
@@ -621,6 +864,266 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_journal_reopens_at_every_committed_boundary() {
+        let mut state = fixture();
+        let base = state.db.get_mut().unwrap();
+        let template =
+            std::env::temp_dir().join(format!("corevm-migration-{}.db", uuid::Uuid::new_v4()));
+        base.execute("VACUUM INTO ?1", [template.to_str().unwrap()])
+            .unwrap();
+        let routes=[
+            (RUNNING,"absent check_target check_source running stop stopped fence install stopped start running retire"),
+            (STOPPED,"absent check_target check_source stopped fence install stopped stopped retire")
+        ];
+        for (path, steps) in routes {
+            for cut in 1..=path.len() {
+                let file = template.with_extension(format!("{cut}.sqlite"));
+                std::fs::copy(&template, &file).unwrap();
+                let db = Connection::open(&file).unwrap();
+                db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+                    .unwrap();
+                *state.db.get_mut().unwrap() = db;
+                let mut job =
+                    MigrationService::reserve(&state, "v", Some("b"), None, None, None).unwrap();
+                // Simulate process loss during the next commit. Even if the RPC
+                // succeeded, its ACK and any associated DB updates must roll back.
+                state
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute_batch(&format!(
+                        "CREATE TEMP TRIGGER crash BEFORE INSERT ON migration_ack_journal
+                     WHEN NEW.seq>{cut} BEGIN SELECT RAISE(ABORT,'simulated crash'); END;"
+                    ))
+                    .unwrap();
+                let script = Script(RefCell::new(steps.split_whitespace().collect()));
+                let result = job.handoff(&state, &script, &script).await;
+                if cut < path.len() {
+                    assert!(result.unwrap_err().contains("simulated crash"));
+                } else {
+                    result.unwrap();
+                }
+                let task = job.task.clone();
+                let id = job.id;
+                drop(job); // no finalizer, as with a lost controller
+                *state.db.get_mut().unwrap() = Connection::open_in_memory().unwrap();
+                *state.db.get_mut().unwrap() = Connection::open(&file).unwrap();
+                assert!(state.active_vms.is_empty());
+                assert!(VmOperation::acquire(&state, "v").is_err());
+                assert!(
+                    MigrationService::reserve(&state, "v", Some("b"), None, None, None).is_err()
+                );
+                let db = state.db.get_mut().unwrap();
+                assert!(
+                    crate::engine::ha::policy::Policy::load(db, "v")
+                        .unwrap()
+                        .unwrap()
+                        .busy
+                );
+                let history = read_journal(db, id, "v", &task, "a", "b").unwrap();
+                assert_eq!(
+                    history.iter().map(|e| e.step).collect::<Vec<_>>(),
+                    path[..cut]
+                );
+                let owner = if path[..cut].contains(&"target_assigned") {
+                    "b"
+                } else {
+                    "a"
+                };
+                assert_eq!(
+                    VmService::get(db, "v").unwrap().host_id.as_deref(),
+                    Some(owner)
+                );
+                assert_eq!(
+                    db.query_row("SELECT status FROM migrations WHERE id=?1", [id], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .unwrap(),
+                    "in_progress"
+                );
+                assert_eq!(
+                    db.query_row("SELECT status FROM tasks WHERE id=?1", [&task], |r| r
+                        .get::<_, String>(0))
+                        .unwrap(),
+                    "running"
+                );
+                *db = Connection::open_in_memory().unwrap();
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        std::fs::remove_file(template).unwrap();
+    }
+
+    #[tokio::test]
+    async fn contradictory_or_lost_reply_never_becomes_an_ack() {
+        let replies = [
+            ("absent check_target check_source running ?stop","stop"),
+            ("absent check_target check_source running ~stop","stop"),
+            ("absent check_target check_source stopped !fence","fence"),
+            ("absent check_target check_source stopped fence !install","install"),
+            ("absent check_target check_source running stop stopped fence install stopped ?start","start"),
+            ("absent check_target check_source running stop stopped fence install stopped ~start","start"),
+            ("absent check_target check_source stopped fence install stopped stopped !retire","retire"),
+        ];
+        for (steps, pending) in replies {
+            let state = fixture();
+            let mut job =
+                MigrationService::reserve(&state, "v", Some("b"), None, None, None).unwrap();
+            let script = Script(RefCell::new(steps.split_whitespace().collect()));
+            let outcome = job.handoff(&state, &script, &script).await;
+            assert!(outcome.is_err());
+            assert!(job.finalize(&state, outcome).is_err());
+            let db = state.db.lock().unwrap();
+            assert!(
+                crate::engine::ha::policy::Policy::load(&db, "v")
+                    .unwrap()
+                    .unwrap()
+                    .busy
+            );
+            let history = job.history(&db).unwrap();
+            assert_eq!(history.last().unwrap().step, format!("{pending}_intent"));
+            assert_eq!(
+                db.query_row("SELECT status FROM migrations", [], |r| r
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "needs_review"
+            );
+            drop(db);
+            drop(job);
+            assert!(VmOperation::acquire(&state, "v").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnosis_uses_receipts_and_never_promotes_an_intent() {
+        use axum::{
+            extract::{Path, State},
+            response::IntoResponse,
+        };
+        let state = Arc::new(fixture());
+        let mut job = MigrationService::reserve(&state, "v", Some("b"), None, None, None).unwrap();
+        let script = Script(RefCell::new(
+            "absent check_target check_source stopped fence !install"
+                .split_whitespace()
+                .collect(),
+        ));
+        let outcome = job.handoff(&state, &script, &script).await;
+        assert!(job.finalize(&state, outcome).is_err());
+        drop(job);
+        state.nodes.clear();
+        for intact in [true, false] {
+            if !intact {
+                state
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM migration_ack_journal WHERE seq=2", [])
+                    .unwrap();
+            }
+            let user = crate::auth::middleware::AuthUser {
+                id: 1,
+                username: "test".into(),
+                role: "operator".into(),
+            };
+            let response =
+                crate::api::migration::status(State(state.clone()), user, Path("v".into()))
+                    .await
+                    .unwrap_or_else(|e| panic!("{}", e.1))
+                    .into_response();
+            let body = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap();
+            let data: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(data["migration_blocked"], true);
+            assert_eq!(data["task"]["progress_pct"], 45);
+            if intact {
+                assert_eq!(data["last_confirmed_step"], "source_fenced");
+                assert_eq!(data["pending_step"], "install");
+                assert_eq!(data["ack_journal"]["format"], "v1");
+            } else {
+                assert!(data["last_confirmed_step"].is_null());
+                assert_eq!(data["ack_journal"]["format"], "unavailable");
+            }
+        }
+    }
+
+    #[test]
+    fn weak_sqlite_durability_rolls_back_reservation() {
+        let state = fixture();
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA synchronous=NORMAL")
+            .unwrap();
+        let err = MigrationService::reserve(&state, "v", Some("b"), None, None, Some(1))
+            .err()
+            .unwrap();
+        assert!(err.contains("synchronous"));
+        let db = state.db.lock().unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM migrations", [], |row| row
+                .get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT status FROM drs_recommendations WHERE id=1",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_owner_after_retire_blocks_finalization() {
+        let state = fixture();
+        let mut job = MigrationService::reserve(&state, "v", Some("b"), None, None, None).unwrap();
+        let script = Script(RefCell::new(
+            "absent check_target check_source stopped fence install stopped stopped retire"
+                .split_whitespace()
+                .collect(),
+        ));
+        job.handoff(&state, &script, &script).await.unwrap();
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE vms SET host_id='x' WHERE id='v'", [])
+            .unwrap();
+        assert!(job.finalize(&state, Ok(())).is_err());
+        drop(job);
+        assert!(VmOperation::acquire(&state, "v").is_err());
+    }
+
+    #[test]
+    fn inconsistent_or_incomplete_journal_never_unlocks() {
+        let state = fixture();
+        let job = MigrationService::reserve(&state, "v", Some("b"), None, None, None).unwrap();
+        assert!(job.record(&state, "source_retired").is_err());
+        assert!(job.finalize(&state, Ok(())).is_err());
+        job.record(&state, "target_absent").unwrap();
+        assert!(job.record(&state, "target_absent").is_err());
+        let db = state.db.lock().unwrap();
+        db.execute(
+            "UPDATE migration_ack_journal SET task_id='foreign' WHERE seq=2",
+            [],
+        )
+        .unwrap();
+        assert!(job.history(&db).is_err());
+        db.execute("DELETE FROM migration_ack_journal WHERE seq=1", [])
+            .unwrap();
+        assert!(job.history(&db).is_err());
+        drop(db);
+        assert!(job.finalize(&state, Err("broken".into())).is_err());
+        drop(job);
+        assert!(VmOperation::acquire(&state, "v").is_err());
     }
 
     #[test]

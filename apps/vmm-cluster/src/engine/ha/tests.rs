@@ -121,7 +121,7 @@ async fn busy_or_migrating_vm_never_creates_ha_task() {
     let guard = crate::operations::VmOperation::acquire(&state, &vm.id).unwrap();
     assert!(recover(&state, &vm, "a").await.is_err());
     drop(guard);
-    for status in ["in_progress", "needs_review"] {
+    for status in ["pending", "in_progress", "needs_review"] {
         state
             .db
             .lock()
@@ -255,8 +255,20 @@ impl RestartAgent for &MockAgent<'_> {
             error: None,
         })
     }
-    async fn start_vm(&self, id: &str) -> Result<AgentResponse, String> {
-        assert!(self.state.active_vms.contains(id));
+    async fn writer_proof<'a>(
+        &self,
+        request: &fencing::Attempt<'a>,
+    ) -> Result<fencing::Proof<'a>, String> {
+        let mut original = request.clone();
+        if self.fault == "replay" {
+            original.operation = "another-task"
+        }
+        Ok(fencing::fixture(&original, std::time::Instant::now()))
+    }
+
+    async fn start_once(&self, permit: fencing::Permit<'_>) -> Result<fencing::Receipt, String> {
+        permit.check_live(std::time::Instant::now())?;
+        assert!(self.state.active_vms.contains("vm"));
         assert_eq!(self.phase.replace(2), 1);
         if self.fault == "race" {
             tokio::task::yield_now().await;
@@ -264,10 +276,31 @@ impl RestartAgent for &MockAgent<'_> {
         if self.fault == "late_reconnect" {
             self.state.nodes.get_mut("a").unwrap().status = NodeStatus::Online;
         }
+        if self.fault == "crash" {
+            std::future::pending::<()>().await;
+        }
+        let sql = match self.fault {
+            "superseded" => "UPDATE ha_writer_history SET epoch=6,operation='other'",
+            "future" => "UPDATE hosts SET last_heartbeat=datetime('now','+1 hour') WHERE id='c'",
+            "rollback" => {
+                "UPDATE hosts SET last_heartbeat=datetime('now','-15 seconds') WHERE id='c'"
+            }
+            "reviewed" => "UPDATE tasks SET status='failed',error='resolved'",
+            "partition" => {
+                self.state.nodes.get_mut("a").unwrap().missed_heartbeats = 3;
+                ""
+            }
+            _ => "",
+        };
+        self.state.db.lock().unwrap().execute_batch(sql).unwrap();
         if self.fault == "timeout" {
             return Err("Timeout".into());
         }
-        Ok(AgentResponse::ok())
+        let mut permit = permit;
+        if self.fault == "wrong_receipt" {
+            permit.bind_checkpoint(fencing::Checkpoint {manifest:"unrelated".into(),generation:1,disks:Default::default()});
+        }
+        Ok(permit.pending().simulated_reply())
     }
 }
 
@@ -277,20 +310,30 @@ async fn restart_requires_running_confirmation_and_reserves_uncertain_start() {
         ("", 2, "completed"),
         ("unconfirmed", 2, "needs_review"),
         ("timeout", 2, "needs_review"),
+        ("superseded", 2, "needs_review"),
+        ("future", 2, "needs_review"),
+        ("rollback", 2, "needs_review"),
+        ("partition", 2, "needs_review"),
+        ("reviewed", 2, "failed"),
         ("late_reconnect", 2, "needs_review"),
         ("old_install", 1, "failed"),
         ("old_running", 2, "needs_review"),
         ("old_guest", 2, "needs_review"),
         ("wrong_agent", 2, "needs_review"),
+        ("wrong_receipt", 2, "needs_review"),
         ("late_disconnect", 2, "needs_review"),
         ("rotated", 2, "needs_review"),
         ("source_flap", 2, "needs_review"),
         ("consumed", 2, "completed"),
         ("reconnected", 1, "failed"),
+        ("replay", 0, "failed"),
         ("duplicate", 0, "failed"),
         ("unmounted", 0, "failed"),
     ] {
         let (state, vm) = fixture();
+        if fault == "partition" {
+            state.nodes.get_mut("a").unwrap().missed_heartbeats = 7;
+        }
         let agent = MockAgent {
             state: &state,
             phase: 0.into(),
@@ -299,7 +342,7 @@ async fn restart_requires_running_confirmation_and_reserves_uncertain_start() {
         let result = recover_with(&state, &vm, "a", |_| Ok(&agent)).await;
         assert_eq!(result.is_ok(), status == "completed", "{fault}: {result:?}");
         assert!(state.active_vms.is_empty());
-        if phase == 2 {
+        if phase == 2 && fault != "reviewed" {
             assert!(recover_with(&state, &vm, "a", |_| Ok(&agent))
                 .await
                 .is_err());
@@ -514,4 +557,93 @@ fn legacy_policy_is_frozen_before_config_replacement() {
         Policy::load(&db, "vm").unwrap().unwrap().mode,
         Some(Mode::RamMirror)
     );
+}
+
+#[tokio::test]
+async fn heartbeat_loss_with_shared_storage_and_local_fence_never_grants_write_access() {
+    let (state, vm) = fixture();
+    {
+        let db = state.db.lock().unwrap();
+        db.execute_batch("UPDATE datastores SET store_type='coresan';
+            UPDATE hosts SET san_enabled=1;
+            INSERT INTO vm_ha_policy(vm_id,mode) VALUES('vm','restart');
+            UPDATE vms SET config_json=json_set(config_json,'$.fenced',1,'$.writer_epoch',9,'$.quorum',1);
+            INSERT INTO migrations(vm_id,vm_name,source_host_id,target_host_id,status)
+            VALUES('vm','guest','c','a','completed')").unwrap();
+    }
+    // Production adapter fails before even asking the target for its status.
+    assert_eq!(
+        recover(&state, &vm, "a").await.unwrap_err(),
+        fencing::UNAVAILABLE
+    );
+    let db = state.db.lock().unwrap();
+    let tasks = TaskService::list(&db, 10).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, "failed");
+    assert_eq!(tasks[0].error.as_deref(), Some(fencing::UNAVAILABLE));
+    assert_eq!(
+        VmService::get(&db, "vm").unwrap().host_id.as_deref(),
+        Some("a")
+    );
+}
+
+#[tokio::test]
+async fn restarted_controller_rejects_reissued_epoch_even_after_task_cleanup() {
+    let (state, vm) = fixture();
+    let agent = MockAgent {
+        state: &state,
+        phase: 0.into(),
+        fault: "unmounted",
+    };
+    assert!(recover_with(&state, &vm, "a", |_| Ok(&agent))
+        .await
+        .unwrap_err()
+        .contains("mount"));
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("DELETE FROM tasks")
+        .unwrap();
+    let (mut fresh, _) = fixture();
+    fresh.db = state.db;
+    let retry = MockAgent {
+        state: &fresh,
+        phase: 0.into(),
+        fault: "",
+    };
+    let error = recover_with(&fresh, &vm, "a", |_| Ok(&retry))
+        .await
+        .unwrap_err();
+    assert!(error.contains("writer transition"), "{error}");
+    assert_eq!(retry.phase.get(), 0);
+}
+
+#[tokio::test]
+async fn lost_controller_during_start_blocks_rejoining_source_and_retry() {
+    let (state, vm) = fixture();
+    let agent = MockAgent {
+        state: &state,
+        phase: 0.into(),
+        fault: "crash",
+    };
+    tokio::select! {
+        biased;
+        _ = recover_with(&state,&vm,"a", |_| Ok(&agent)) => panic!("expected pending ACK"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(agent.phase.get(), 2);
+    let (mut fresh, _) = fixture();
+    fresh.db = state.db;
+    assert!(fresh.active_vms.is_empty());
+    assert!(recover(&fresh, &vm, "a").await.is_err());
+    return_source(&fresh);
+    for host in ["a", "c"] {
+        assert_eq!(heartbeat(&fresh, host, "running"), 0);
+    }
+    assert!(crate::operations::VmOperation::acquire(&fresh, "vm").is_err());
+    let db = fresh.db.lock().unwrap();
+    let tasks = TaskService::list(&db, 10).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, "running");
 }

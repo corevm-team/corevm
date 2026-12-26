@@ -71,7 +71,7 @@ impl NodeClient {
         resp: reqwest::Response,
     ) -> Result<(), String> {
         let action = cmd.action;
-        if !resp.status().is_success() {
+        if resp.status() != reqwest::StatusCode::OK {
             return Err(format!(
                 "{action:?}: {} {}",
                 resp.status(),
@@ -85,6 +85,45 @@ impl NodeClient {
         cmd.verify_ack(&ack).map_err(|e| format!("{action:?}: {e}"))
     }
 
+    /// Legacy lifecycle replies carry no migration ID. They can acknowledge
+    /// acceptance only. A separate VM observation is required before handoff.
+    pub async fn cold_power(&self, vm: &str, start: bool) -> Result<AgentResponse, String> {
+        let action = if start { "start" } else { "stop" };
+        if vm.is_empty() || matches!(vm, "." | "..") {
+            return Err("Invalid VM identity".into());
+        }
+        let mut url = reqwest::Url::parse(&self.base_url).map_err(|e| e.to_string())?;
+        url.path_segments_mut()
+            .map_err(|_| "Invalid agent endpoint")?
+            .pop_if_empty()
+            .extend(["agent", "vms", vm, action]);
+        let resp = self
+            .http
+            .post(url)
+            .header("X-Agent-Token", &self.agent_token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::check_cold_power(resp).await
+    }
+
+    async fn check_cold_power(resp: reqwest::Response) -> Result<AgentResponse, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PowerReply {
+            success: bool,
+            error: Option<String>,
+        }
+        if resp.status() != reqwest::StatusCode::OK {
+            return Err(format!("Unconfirmed power request: {}", resp.status()));
+        }
+        let reply: PowerReply = resp.json().await.map_err(|e| e.to_string())?;
+        if !reply.success || reply.error.is_some() {
+            return Err("Unconfirmed power request".into());
+        }
+        Ok(AgentResponse::ok())
+    }
+
     /// Read-only cold_v1 probe. Never forward a raw agent response or URL to the API.
     pub async fn cold_status(&self, node: &str, vm: &str) -> Result<ColdStatus, &'static str> {
         if vm.is_empty() || matches!(vm, "." | "..") || node.trim().is_empty() {
@@ -95,6 +134,7 @@ impl NodeClient {
             .map_err(|_| "invalid_endpoint")?
             .pop_if_empty()
             .extend(["agent", "vms", vm, "migration", "status"]);
+        url.query_pairs_mut().append_pair("receipt", "v1");
         let resp = self
             .http
             .get(url)
@@ -118,6 +158,19 @@ impl NodeClient {
         let status: ColdStatus = resp.json().await.map_err(|_| "invalid_response")?;
         if status.node != node || status.vm != vm {
             return Err("identity_mismatch");
+        }
+        if let Some(receipt) = &status.receipt {
+            use vmm_core::cluster::ColdAction::{Fence, Install, Retire};
+            if receipt.vm != vm || receipt.node != node {
+                return Err("identity_mismatch");
+            }
+            if !matches!(receipt.cold_v1, Fence | Install | Retire)
+                || receipt.task.is_empty()
+                || receipt.task.trim() != receipt.task
+                || receipt.task.chars().any(char::is_control)
+            {
+                return Err("invalid_response");
+            }
         }
         Ok(status)
     }
@@ -304,6 +357,26 @@ mod cold_v1_tests {
                 Err("identity_mismatch")
             );
         }
+        for (node, vm, task, action, error) in [
+            ("b", "v", "t", "install", "identity_mismatch"),
+            ("a", "w", "t", "install", "identity_mismatch"),
+            ("a", "v", " ", "retire", "invalid_response"),
+            ("a", "v", "t", "check_target", "invalid_response"),
+        ] {
+            let body = serde_json::json!({
+                "node":"a","vm":"v","defined":false,"runtime":"absent","fence":{"state":"clear"},
+                "receipt":{"node":node,"vm":vm,"task":task,"cold_v1":action}
+            });
+            let response = axum::http::Response::builder()
+                .status(200)
+                .body(body.to_string())
+                .unwrap()
+                .into();
+            assert_eq!(
+                NodeClient::check_cold_status("a", "v", response).await,
+                Err(error)
+            );
+        }
         let incomplete = axum::http::Response::builder()
             .status(200)
             .body(r#"{"node":"a","vm":"v","defined":true,"runtime":"stopped"}"#)
@@ -313,6 +386,27 @@ mod cold_v1_tests {
             NodeClient::check_cold_status("a", "v", incomplete).await,
             Err("invalid_response")
         );
+    }
+
+    #[tokio::test]
+    async fn cold_power_refuses_ambiguous_acceptance() {
+        for (code, body, accepted) in [
+            (200, r#"{"success":true}"#, true),
+            (202, r#"{"success":true}"#, false),
+            (200, r#"{"success":true,"error":"not started"}"#, false),
+            (200, r#"{"success":true,"vm":"other"}"#, false),
+            (200, r#"{"success":false,"success":true}"#, false),
+        ] {
+            let response = axum::http::Response::builder()
+                .status(code)
+                .body(body)
+                .unwrap()
+                .into();
+            assert_eq!(
+                NodeClient::check_cold_power(response).await.is_ok(),
+                accepted
+            );
+        }
     }
 
     #[tokio::test]
@@ -336,6 +430,9 @@ mod cold_v1_tests {
         assert!(NodeClient::check_cold_response(&cmd, response(200, valid))
             .await
             .is_ok());
+        assert!(NodeClient::check_cold_response(&cmd, response(202, valid))
+            .await
+            .is_err());
         assert!(NodeClient::check_cold_response(&cmd, response(409, valid))
             .await
             .is_err());

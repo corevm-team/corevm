@@ -2,6 +2,7 @@
 
 use crate::auth::middleware::{require_operator, AppError, AuthUser};
 use crate::services::audit::AuditService;
+use crate::services::migration::{read_journal, Receipt};
 use crate::state::ClusterState;
 use axum::http::StatusCode;
 use axum::{
@@ -72,6 +73,7 @@ fn live_requests_never_fall_back_to_cold() {
 
 #[derive(Deserialize)]
 struct TaskLink {
+    ack_journal_version: Option<u32>,
     migration_id: i64,
     migration_type: String,
     source_host: String,
@@ -85,6 +87,23 @@ struct Checkpoint {
     progress_pct: i32,
 }
 
+#[derive(PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "format", rename_all = "snake_case")]
+enum Journal {
+    Legacy,
+    Unavailable,
+    V1 { entries: Vec<Receipt> },
+}
+
+impl Journal {
+    fn pending_step(&self) -> Option<&'static str> {
+        match self {
+            Self::V1 { entries } => entries.last()?.step.strip_suffix("_intent"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct Snapshot {
     id: i64,
@@ -95,14 +114,27 @@ struct Snapshot {
     cluster: String,
     active: bool,
     open_count: i64,
+    ha_blocked: bool,
     task: Option<Checkpoint>,
+    journal: Journal,
 }
 
 impl Snapshot {
-    // These are durable checkpoints from Migration::handoff, not estimates
-    // based on the current hosts, task error strings or elapsed time.
+    // A dispatched request is not an acknowledgement. Progress percentages
+    // are used only for legacy jobs which never had an ACK journal.
     fn last_confirmed_step(&self) -> Option<&'static str> {
         let task = self.task.as_ref()?;
+        match &self.journal {
+            Journal::Unavailable => return None,
+            Journal::V1 { entries } => {
+                return entries
+                    .iter()
+                    .rev()
+                    .find(|r| !r.step.ends_with("_intent"))
+                    .map(|r| r.step);
+            }
+            Journal::Legacy => {}
+        }
         match (self.status.as_str(), task.task_status.as_str()) {
             ("completed", "completed") if task.progress_pct == 100 => {
                 return Some("source_retired")
@@ -132,7 +164,10 @@ fn snapshot(state: &ClusterState, vm: &str) -> Result<Snapshot, AppError> {
     let db = state.db.lock().map_err(db_unavailable)?;
     let sql = "SELECT m.id,m.status,m.source_host_id,m.target_host_id,v.host_id,v.cluster_id,
                       (SELECT count(*) FROM migrations WHERE vm_id=?1
-                       AND status IN ('pending','in_progress','needs_review'))
+                       AND status IN ('pending','in_progress','needs_review')),
+                      EXISTS(SELECT 1 FROM tasks WHERE target_id=?1
+                        AND task_type IN ('vm.ha_restart','vm.ha_restore')
+                        AND status IN ('queued','pending','running','needs_review'))
                FROM migrations m JOIN vms v ON v.id=m.vm_id
                WHERE m.vm_id=?1 AND m.migration_type='cold'
                ORDER BY (m.status IN ('pending','in_progress','needs_review')) DESC, m.id DESC
@@ -148,7 +183,9 @@ fn snapshot(state: &ClusterState, vm: &str) -> Result<Snapshot, AppError> {
                 cluster: r.get(5)?,
                 active: state.active_vms.contains(vm),
                 open_count: r.get(6)?,
+                ha_blocked: r.get(7)?,
                 task: None,
+                journal: Journal::Unavailable,
             })
         })
         .optional()
@@ -189,10 +226,28 @@ fn snapshot(state: &ClusterState, vm: &str) -> Result<Snapshot, AppError> {
             || link.migration_type != "cold"
         {
             record.task = None;
+            record.journal = Journal::Unavailable;
             break;
         }
+        let task_id: String = row.get(0).map_err(db_unavailable)?;
+        record.journal = match link.ack_journal_version {
+            None => Journal::Legacy,
+            Some(1) => {
+                match read_journal(&db, record.id, vm, &task_id, &record.source, &record.target) {
+                    Ok(entries)
+                        if !entries.is_empty()
+                            && (record.status != "completed"
+                                || entries.last().is_some_and(|e| e.step == "source_retired")) =>
+                    {
+                        Journal::V1 { entries }
+                    }
+                    _ => Journal::Unavailable,
+                }
+            }
+            Some(_) => Journal::Unavailable,
+        };
         record.task = Some(Checkpoint {
-            task_id: row.get(0).map_err(db_unavailable)?,
+            task_id,
             task_status: row.get(1).map_err(db_unavailable)?,
             progress_pct: row.get(2).map_err(db_unavailable)?,
         });
@@ -226,25 +281,164 @@ async fn probe(
     client.cold_status(node, vm).await
 }
 
-fn side(
-    host: &str,
-    task: Option<&Checkpoint>,
-    result: Result<vmm_core::cluster::ColdStatus, &'static str>,
-) -> serde_json::Value {
-    use serde_json::json;
-    use vmm_core::cluster::ColdFence;
-    match result {
-        Err(error) => {
-            json!({"host_id":host,"observation":null,"error":error,"fence_matches_task":null})
+use vmm_core::cluster::{ColdAction, ColdFence, ColdRuntime, ColdStatus};
+
+type Observation = Result<ColdStatus, &'static str>;
+
+// Local start eligibility describes the agent interlock only. Neither an
+// absent agent nor a stopped VM after restart proves storage exclusivity.
+fn local_start(obs: &Observation) -> &'static str {
+    let Ok(o) = obs else { return "unknown" };
+    match (&o.fence, o.defined, o.runtime) {
+        (ColdFence::Held { .. }, _, _) => "fenced",
+        (_, false, ColdRuntime::Absent) => "undefined",
+        (_, true, ColdRuntime::Running | ColdRuntime::Paused | ColdRuntime::Stopping) => "active",
+        (ColdFence::Clear, true, ColdRuntime::Stopped) => "possible",
+        _ => "unknown",
+    }
+}
+
+fn side(host: &str, task: Option<&Checkpoint>, result: &Observation) -> serde_json::Value {
+    let observation = result.as_ref().ok();
+    let matches = match (observation.map(|o| &o.fence), task) {
+        (Some(ColdFence::Held { task }), Some(link)) => Some(*task == link.task_id),
+        _ => None,
+    };
+    let receipt_matches = observation
+        .and_then(|o| o.receipt.as_ref())
+        .zip(task)
+        .map(|(r, t)| r.task == t.task_id);
+    serde_json::json!({"host_id":host,"observation":observation,"error":result.as_ref().err(),
+        "fence_matches_task":matches,"receipt_matches_task":receipt_matches,"local_start":local_start(result)})
+}
+
+fn recovery(record: &Snapshot, source: &Observation, target: &Observation) -> serde_json::Value {
+    use ColdRuntime::*;
+    let mut checks = Vec::new();
+    let mut check = |code: &str, host: Option<&str>| {
+        checks.push(serde_json::json!({"code":code,"host_id":host}))
+    };
+    let unresolved = record.open_count > 0;
+    let task = record.task.as_ref().map(|t| t.task_id.as_str());
+    let confirmed = |step: &str| matches!(&record.journal,Journal::V1{entries} if entries.iter().any(|e|e.step==step));
+    let assigned = confirmed("target_assigned");
+    let retired = confirmed("source_retired");
+    let expected_owner = if assigned {
+        &record.target
+    } else {
+        &record.source
+    };
+    if record.active {
+        check("wait_for_vm_operation", None);
+    }
+    if record.ha_blocked {
+        check("inspect_ha_task", None);
+    }
+    if unresolved {
+        check("verify_storage_writer_exclusion", None);
+        check("verify_all_image_mounts", Some(&record.target));
+    }
+    if !matches!(record.journal, Journal::V1 { .. }) || task.is_none() {
+        check("inspect_task_and_journal", None);
+    } else if record.owner.as_ref() != Some(expected_owner) {
+        check("reconcile_owner_with_journal", None);
+    }
+    if let Some(step) = record.journal.pending_step() {
+        let (code, host) = match step {
+            "install" => ("verify_install_receipt", &record.target),
+            "retire" => ("verify_retire_receipt", &record.source),
+            "fence" => ("verify_fence_receipt", &record.source),
+            "start" => ("verify_target_runtime", &record.target),
+            "stop" => ("verify_source_runtime", &record.source),
+            "check_target" => ("verify_target_preflight", &record.target),
+            _ => ("verify_source_preflight", &record.source),
+        };
+        check(code, Some(host));
+    }
+    let mut writers = 0;
+    for (host, result, is_source) in [
+        (&record.source, source, true),
+        (&record.target, target, false),
+    ] {
+        let host = Some(host.as_str());
+        let Ok(o) = result else {
+            check("restore_agent_observation", host);
+            continue;
+        };
+        let active = matches!(o.runtime, Running | Paused | Stopping);
+        let possible = local_start(result) == "possible";
+        if active || possible {
+            writers += 1;
+            if host != record.owner.as_deref() {
+                check("inspect_non_owner_start_risk", host);
+            }
         }
-        Ok(observation) => {
-            let matches = match (&observation.fence, task) {
-                (ColdFence::Held { task }, Some(link)) => Some(*task == link.task_id),
-                _ => None,
+        if o.defined == (o.runtime == Absent) || o.runtime == Unknown {
+            check("compare_definition_and_runtime", host);
+        }
+        match &o.fence {
+            ColdFence::Unknown => check("verify_local_interlock", host),
+            ColdFence::Held { task: id }
+                if !is_source || task != Some(id.as_str()) || active || !o.defined =>
+            {
+                check("inspect_fence_conflict", host)
+            }
+            ColdFence::Clear if is_source && confirmed("source_fenced") && !retired => {
+                check("verify_source_fence_or_retirement", host)
+            }
+            _ => {}
+        }
+        if let Some(r) = &o.receipt {
+            let consistent = match r.cold_v1 {
+                ColdAction::Install => {
+                    !is_source
+                        && o.defined
+                        && o.fence == ColdFence::Clear
+                        && confirmed("install_intent")
+                }
+                ColdAction::Fence => {
+                    is_source
+                        && o.defined
+                        && o.runtime == Stopped
+                        && matches!(&o.fence,ColdFence::Held{task} if *task==r.task)
+                        && confirmed("fence_intent")
+                }
+                ColdAction::Retire => {
+                    is_source
+                        && !o.defined
+                        && o.runtime == Absent
+                        && o.fence == ColdFence::Clear
+                        && confirmed("retire_intent")
+                }
+                _ => false,
             };
-            json!({"host_id":host,"observation":observation,"error":null,"fence_matches_task":matches})
+            if Some(r.task.as_str()) != task || !consistent {
+                check("inspect_receipt_conflict", host);
+            }
+        } else if (is_source && confirmed("source_fenced"))
+            || (!is_source && confirmed("target_installed"))
+        {
+            check("locate_agent_receipt", host);
+        }
+        if is_source && retired && (o.defined || o.runtime != Absent) {
+            check("verify_source_retirement", host);
+        }
+        if !is_source && confirmed("target_installed") && (!o.defined || o.runtime == Absent) {
+            check("verify_target_definition", host);
+        }
+        if unresolved
+            && !is_source
+            && ((confirmed("target_running") && o.runtime != Running)
+                || (confirmed("preflight_stopped") && active))
+        {
+            check("verify_target_runtime", host);
         }
     }
+    if writers > 1 {
+        check("investigate_dual_writer_risk", None);
+    }
+    serde_json::json!({"cluster_start_blocked":unresolved || record.active || record.ha_blocked,
+        "ha_blocked":record.ha_blocked,"next_checks":checks})
 }
 
 /// GET /api/vms/{id}/migration/status. Observation must remain possible
@@ -271,8 +465,10 @@ pub async fn status(
         "status":record.status,"owner_host_id":record.owner,
         "migration_blocked":record.open_count>0,"vm_operation_active":record.active,
         "task":record.task,"last_confirmed_step":record.last_confirmed_step(),
-        "source":side(&record.source,record.task.as_ref(),source),
-        "target":side(&record.target,record.task.as_ref(),target),
+        "ack_journal":record.journal,"pending_step":record.journal.pending_step(),
+        "recovery":recovery(&record,&source,&target),
+        "source":side(&record.source,record.task.as_ref(),&source),
+        "target":side(&record.target,record.task.as_ref(),&target),
     });
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -370,6 +566,13 @@ mod diagnosis_tests {
             assert_eq!(data["owner_host_id"], "b");
             assert_eq!(data["last_confirmed_step"], "target_assigned");
             assert_eq!(data["migration_blocked"], true);
+            assert_eq!(data["recovery"]["cluster_start_blocked"], true);
+            assert_eq!(data["source"]["local_start"], "unknown");
+            assert!(data["recovery"]["next_checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["code"] == "restore_agent_observation" && c["host_id"] == "b"));
             assert_eq!(data["vm_operation_active"], true);
             for host in ["source", "target"] {
                 assert!(data[host]["observation"].is_null());
@@ -436,10 +639,61 @@ mod diagnosis_tests {
                 defined: true,
                 runtime: ColdRuntime::Stopped,
                 fence,
+                receipt: None,
             };
-            let source = side("a", Some(&task), Ok(observation));
+            let source = side("a", Some(&task), &Ok(observation));
             assert_eq!(source["fence_matches_task"], expected);
             assert_eq!(source["observation"]["runtime"], "stopped");
         }
     }
+    #[test]
+    fn lost_receipt_observations_never_advance_the_journal_or_authorize_start(){
+        use vmm_core::cluster::ColdAck;
+        let state=fixture();
+        let mut record=snapshot(&state,"v").unwrap_or_else(|e|panic!("{}",e.1));
+        record.owner=Some("a".into());
+        let journal=|steps:&[&'static str]|Journal::V1{entries:steps.iter().enumerate().map(|(i,step)|Receipt{seq:i+1,step,recorded_at:"utc".into()}).collect()};
+        record.journal=journal(&["fence_intent","source_fenced","install_intent"]);
+        let observation=|node:&str,action,fence| ColdStatus{
+            node:node.into(),vm:"v".into(),defined:true,runtime:ColdRuntime::Stopped,fence,
+            receipt:Some(ColdAck{node:node.into(),vm:"v".into(),task:"task".into(),cold_v1:action})
+        };
+        let mut src=observation("a",ColdAction::Fence,ColdFence::Held{task:"task".into()});
+        let mut dst=observation("b",ColdAction::Install,ColdFence::Clear);
+        let inspect=|r:&Snapshot,a:&ColdStatus,b:&ColdStatus| {
+            let value=recovery(r,&Ok(a.clone()),&Ok(b.clone()));
+            assert_eq!(value["cluster_start_blocked"],true);
+            value["next_checks"].as_array().unwrap().iter().map(|v|v["code"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        let checks=inspect(&record,&src,&dst);
+        assert!(checks.contains(&"verify_install_receipt".into()));
+        assert!(checks.contains(&"inspect_non_owner_start_risk".into()));
+        assert_eq!(record.last_confirmed_step(),Some("source_fenced"));
+        assert_eq!(local_start(&Ok(src.clone())),"fenced");
+        assert_eq!(local_start(&Ok(dst.clone())),"possible");
+        src.fence=ColdFence::Clear;
+        assert!(inspect(&record,&src,&dst).contains(&"investigate_dual_writer_risk".into()));
+        src.runtime=ColdRuntime::Running;
+        src.fence=ColdFence::Held{task:"other".into()};
+        dst.runtime=ColdRuntime::Running;
+        dst.receipt.as_mut().unwrap().task="old".into();
+        let checks=inspect(&record,&src,&dst);
+        for code in ["inspect_fence_conflict","inspect_receipt_conflict","investigate_dual_writer_risk"]{
+            assert!(checks.contains(&code.into()));
+        }
+        src.defined=false;
+        src.runtime=ColdRuntime::Absent;
+        src.fence=ColdFence::Clear;
+        src.receipt.as_mut().unwrap().cold_v1=ColdAction::Retire;
+        dst.receipt.as_mut().unwrap().task="task".into();
+        record.owner=Some("b".into());
+        record.journal=journal(&["source_fenced","install_intent","target_installed","target_assigned","target_running","retire_intent"]);
+        assert!(inspect(&record,&src,&dst).contains(&"verify_retire_receipt".into()));
+        assert_eq!(record.last_confirmed_step(),Some("target_running"));
+        assert_eq!(record.journal.pending_step(),Some("retire"));
+        record.open_count=0;
+        record.ha_blocked=true;
+        assert!(inspect(&record,&src,&dst).contains(&"inspect_ha_task".into()));
+    }
+
 }

@@ -2,26 +2,27 @@
 //! construct these receipts. Never deserialize them from VM config, heartbeat,
 //! mount metadata, a successful FLUSH or the health dashboard.
 
-use super::{ClusterVm, Plan, Value};
-use std::{collections::BTreeSet, time::Instant};
+mod receipts;
 
-#[derive(PartialEq, Debug, Clone)]
-struct Attempt<'a> {
-    cluster: &'a str,
-    vm: &'a str,
-    source: &'a str,
-    target: &'a str,
-    operation: &'a str,
-    config: &'a Value,
-}
+use super::{
+    fencing::{self, Attempt, Permit},
+    Value,
+};
+use std::time::Instant;
 
 // All components must refer to the same committed final barrier. The adapter
 // checks format/profile compatibility, complete vCPU/device inventory, DMA and
 // I/O quiescence, layout, hashes and gap-free deltas before issuing a receipt.
-#[derive(PartialEq, Debug, Clone)]
 struct DiskPoint {
     volume: String,
     file: String,
+    rel_path: String,
+    file_version: i64,
+    local_epoch: i64,
+    flush_id: String,
+    size_bytes: u64,
+    chunk_size: u64,
+    pinned_receipt: Vec<u8>,
     chunk_manifest: String,
     generation: u64,
 }
@@ -36,34 +37,24 @@ struct PausedRestore {
     disks: Vec<(usize, DiskPoint)>, // slot and exact image at barrier
 }
 
-// A quorum-issued exclusive grant for one volume. Voters must be authenticated
-// members of the independently resolved current SAN membership, attesting the
-// same operation, manifest, fenced source, lease and durable replica.
-struct VolumeGrant {
+// Independent latest committed point. A v1 receipt alone does not establish
+// that the pinned checkpoint remains the most recent committed generation.
+struct CommittedDisk {
+    checkpoint: String,
     slot: usize,
-    image: String,
-    durable: DiskPoint,
-    durable_node: String,
-    committed_generation: u64,
-    fenced_epoch: u64,
-    writer_epoch: u64,
-    writer: String,
-    voters: BTreeSet<String>,
-    lease: String,
-    expires: Instant,
+    volume: String,
+    file: String,
+    digest: String,
+    file_version: i64,
+    generation: u64,
 }
 
 struct Evidence<'a> {
-    attempt: Attempt<'a>,
-    members: BTreeSet<String>,
-    source_san: String,
-    target_san: String,
-    fenced_host: String,
-    fence_receipt: String,
+    fencing: fencing::Proof<'a>,
     current_manifest: String,
     current_generation: u64,
     paused: PausedRestore,
-    grants: Vec<VolumeGrant>,
+    committed: Vec<CommittedDisk>,
 }
 
 fn images(config: &Value) -> Result<Vec<(usize, &str)>, String> {
@@ -73,26 +64,7 @@ fn images(config: &Value) -> Result<Vec<(usize, &str)>, String> {
     {
         return Err("Attached media unsupported for RAM HA".into());
     }
-    let mut disks = Vec::new();
-    for (slot, raw) in config["disk_images"]
-        .as_array()
-        .ok_or("Missing disk inventory")?
-        .iter()
-        .enumerate()
-    {
-        let path = raw.as_str().ok_or("Invalid disk")?;
-        if path.is_empty() {
-            continue;
-        } // unused slot
-        if path.trim().is_empty() || disks.iter().any(|&(_, p)| p == path) {
-            return Err("Ambiguous disk".into());
-        }
-        disks.push((slot, path));
-    }
-    if disks.is_empty() {
-        return Err("No CoreSAN disks".into());
-    }
-    Ok(disks)
+    fencing::disks(config)
 }
 
 // These are missing provider guarantees, not capabilities supplied by a caller.
@@ -115,6 +87,7 @@ pub(super) fn blockers(config: &Value) -> Vec<String> {
             "No cluster-wide exclusive target writer lease and epoch",
             "Source host and previous writer fencing not confirmed",
             "No durable remote generation and complete chunk manifest for every disk",
+            "Missing pinned CoreSAN v1 receipts and authenticated target re-verification",
             "No consistent paused checkpoint with RAM, CPU, devices, runtime and disk generations",
             "Atomic single-use resume under valid fencing and leases unavailable",
         ]
@@ -123,28 +96,15 @@ pub(super) fn blockers(config: &Value) -> Vec<String> {
     missing
 }
 
-fn validate(request: &Attempt, proof: &Evidence, now: Instant) -> Result<(), String> {
-    if &proof.attempt != request
-        || request.source == request.target
-        || [
-            request.cluster,
-            request.vm,
-            request.source,
-            request.target,
-            request.operation,
-        ]
-        .iter()
-        .any(|s| s.trim().is_empty())
-        || proof.fenced_host != request.source
-        || proof.fence_receipt.trim().is_empty()
-        || proof.source_san == proof.target_san
-        || proof.members.len() < 2
-        || proof.members.iter().any(|s| s.trim().is_empty())
-        || !proof.members.contains(&proof.source_san)
-        || !proof.members.contains(&proof.target_san)
-    {
-        return Err("Invalid takeover identity, membership or fencing".into());
+fn validate<'a>(
+    request: &Attempt,
+    proof: Evidence<'a>,
+    now: Instant,
+) -> Result<(Permit<'a>, PausedRestore), String> {
+    if request.mode != super::Mode::RamMirror {
+        return Err("Checkpoint verification requires RAM mirror policy".into());
     }
+    let mut permit = fencing::authorize(request, proof.fencing, now)?;
     let restore = &proof.paused;
     if proof.current_manifest.trim().is_empty()
         || restore.manifest != proof.current_manifest
@@ -157,55 +117,53 @@ fn validate(request: &Attempt, proof: &Evidence, now: Instant) -> Result<(), Str
         return Err("Incomplete or stale paused checkpoint".into());
     }
     let disks = images(request.config)?;
-    if disks.len() != restore.disks.len() || disks.len() != proof.grants.len() {
+    if disks.len() != restore.disks.len() || disks.len() != proof.committed.len() {
         return Err("Incomplete CoreSAN coverage".into());
     }
-    let mut seen = BTreeSet::new();
-    let mut writers = std::collections::BTreeMap::new();
-    for (((slot, image), grant), (index, disk)) in
-        disks.into_iter().zip(&proof.grants).zip(&restore.disks)
+    for (((slot, _), replica), (index, disk)) in
+        disks.into_iter().zip(&proof.committed).zip(&restore.disks)
     {
-        if slot != grant.slot
+        if slot != replica.slot
             || slot != *index
-            || image != grant.image
-            || disk != &grant.durable
-            || disk.volume.trim().is_empty()
-            || disk.file.trim().is_empty()
+            || !permit.covers(slot, &disk.volume, &disk.file)
+            || disk.volume != replica.volume
+            || disk.file != replica.file
+            || disk.chunk_manifest != replica.digest
+            || disk.file_version != replica.file_version
             || disk.chunk_manifest.trim().is_empty()
-            || !seen.insert((&disk.volume, &disk.file))
         {
             return Err("CoreSAN volume mapping mismatch".into());
         }
-        let lease = (grant.fenced_epoch, grant.writer_epoch, &grant.lease);
-        if writers
-            .insert(&disk.volume, lease)
-            .is_some_and(|old| old != lease)
-        {
-            return Err("Conflicting writer grants for the same volume".into());
-        }
-        if grant.voters.len() <= proof.members.len() / 2
-            || !grant.voters.is_subset(&proof.members)
-            || grant.fenced_epoch == 0
-            || grant.writer_epoch <= grant.fenced_epoch
-            || grant.writer != proof.target_san
-            || grant.lease.trim().is_empty()
-            || grant.expires <= now
-        {
-            return Err("Missing quorum, writer lease or fencing epoch".into());
-        }
-        if disk.generation == 0
-            || grant.durable_node != proof.target_san
-            || grant.committed_generation != disk.generation
+        if replica.checkpoint != restore.manifest
+            || disk.generation == 0
+            || replica.generation != disk.generation
         {
             return Err("Remote durable generation does not match checkpoint".into());
         }
     }
-    Ok(())
+    permit.bind_checkpoint(fencing::Checkpoint {
+        manifest: restore.manifest.clone(),
+        generation: restore.generation,
+        disks: restore.disks.iter().map(|(_, disk)| ((disk.volume.clone(),disk.file.clone()),(disk.generation,disk.chunk_manifest.clone()))).collect(),
+    });
+    Ok((permit, proof.paused))
 }
 
-// Production endpoints do not exist yet. Keep the two transport operations
-// deliberately unavailable until their atomicity and authentication are real.
-async fn prepare<'a>(request: &Attempt<'a>) -> Result<Evidence<'a>, String> {
+async fn verify_takeover<'a>(
+    request: &Attempt<'_>,
+    proof: Evidence<'a>,
+    target: &impl receipts::Verifier,
+    reserve: impl FnOnce(&Permit<'_>) -> Result<(), String>,
+) -> Result<(Permit<'a>, receipts::Verified), String> {
+    let (permit, restore) = validate(request, proof, Instant::now())?;
+    reserve(&permit)?;
+    let verified = receipts::verify_all(&permit, restore, target).await?;
+    Ok((permit, verified))
+}
+
+// CoreSAN /verify exists. Loading a trusted checkpoint, fencing proof,
+// paused restore and authenticated target registration is still unavailable.
+async fn prepare<'a>(request: &Attempt<'a>) -> Result<(Evidence<'a>, receipts::Target), String> {
     Err(format!(
         "RAM HA blocked: {}",
         blockers(request.config).join(", ")
@@ -214,32 +172,28 @@ async fn prepare<'a>(request: &Attempt<'a>) -> Result<Evidence<'a>, String> {
 
 // Must revalidate current quorum, fencing, manifest and every lease atomically
 // with single-use resume and confirm the running operation on the target.
-async fn resume_once(_proof: Evidence<'_>) -> Result<(), String> {
+async fn resume_once(
+    _permit: Permit<'_>,
+    _restore: receipts::Verified,
+) -> Result<fencing::Receipt, String> {
     Err("Atomic fenced resume unavailable".into())
 }
 
 pub(super) async fn takeover(
-    vm: &ClusterVm,
-    source: &str,
-    p: &Plan,
-    task: &str,
-    recheck: impl Fn() -> Result<(), String>,
+    request: &Attempt<'_>,
+    reserve: impl FnOnce(&Permit<'_>) -> Result<(), String>,
+    recheck: impl Fn(&fencing::Pending) -> Result<(), String>,
     sent: &mut bool,
-) -> Result<(), String> {
-    let request = Attempt {
-        cluster: &vm.cluster_id,
-        vm: &vm.id,
-        source,
-        target: &p.node.node_id,
-        operation: task,
-        config: &p.config,
-    };
+) -> Result<fencing::Pending, String> {
     images(request.config)?;
-    let proof = prepare(&request).await?;
-    recheck()?;
-    validate(&request, &proof, Instant::now())?;
+    let (proof, target) = prepare(request).await?;
+    let (permit, restore) = verify_takeover(request, proof, &target, reserve).await?;
+    let pending = permit.pending();
+    recheck(&pending)?;
+    permit.check_live(Instant::now())?;
     *sent = true;
-    resume_once(proof).await
+    let receipt = resume_once(permit, restore).await?;
+    pending.confirm(receipt, Instant::now())
 }
 
 #[cfg(test)]
@@ -247,37 +201,38 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn request(config: &Value) -> Attempt<'_> {
+        Attempt {
+            cluster: "c",
+            vm: "vm",
+            source: "src",
+            target: "dst",
+            operation: "op",
+            config,
+            mode: super::super::Mode::RamMirror,
+        }
+    }
+
     fn fixture<'a>(request: &Attempt<'a>, now: Instant) -> Evidence<'a> {
-        let grants = images(request.config)
+        let disks: Vec<_> = images(request.config)
             .unwrap()
             .into_iter()
-            .map(|(slot, path)| VolumeGrant {
-                slot,
-                image: path.into(),
-                durable: DiskPoint {
-                    volume: "vol".into(),
-                    file: format!("file-{slot}"),
-                    chunk_manifest: format!("chunks-{slot}"),
-                    generation: 9,
-                },
-                durable_node: "b".into(),
-                committed_generation: 9,
-                fenced_epoch: 4,
-                writer_epoch: 5,
-                writer: "b".into(),
-                voters: ["b".into(), "c".into()].into(),
-                lease: "lease".into(),
-                expires: now + Duration::from_secs(5),
+            .map(|(slot, _)| (slot, receipts::test_disk(slot)))
+            .collect();
+        let committed = disks
+            .iter()
+            .map(|(slot, d)| CommittedDisk {
+                checkpoint: "checkpoint".into(),
+                slot: *slot,
+                volume: d.volume.clone(),
+                file: d.file.clone(),
+                digest: d.chunk_manifest.clone(),
+                file_version: d.file_version,
+                generation: d.generation,
             })
-            .collect::<Vec<_>>();
-        let disks = grants.iter().map(|g| (g.slot, g.durable.clone())).collect();
+            .collect();
         Evidence {
-            attempt: request.clone(),
-            members: ["a".into(), "b".into(), "c".into()].into(),
-            source_san: "a".into(),
-            target_san: "b".into(),
-            fenced_host: "src".into(),
-            fence_receipt: "fence".into(),
+            fencing: fencing::fixture(request, now),
             current_manifest: "checkpoint".into(),
             current_generation: 6,
             paused: PausedRestore {
@@ -289,62 +244,252 @@ mod tests {
                 runtime: 6,
                 disks,
             },
-            grants,
+            committed,
         }
     }
 
     #[test]
     fn exact_checkpoint_and_every_disk_are_required() {
         let config = serde_json::json!({"disk_images":["one","","two"]});
-        let request = Attempt {
-            cluster: "c",
-            vm: "vm",
-            source: "src",
-            target: "dst",
-            operation: "op",
-            config: &config,
-        };
+        let request = request(&config);
         let now = Instant::now();
         let valid = fixture(&request, now);
-        assert!(validate(&request, &valid, now).is_ok());
-        assert!(validate(&request, &valid, now + Duration::from_secs(5)).is_err());
+        assert!(validate(&request, valid, now).is_ok());
+        assert!(validate(
+            &request,
+            fixture(&request, now),
+            now + Duration::from_secs(5)
+        )
+        .is_err());
         let faults: &[fn(&mut Evidence)] = &[
-            |p| p.attempt.operation = "old",
-            |p| p.attempt.vm = "other",
-            |p| p.fenced_host = "dst".into(),
-            |p| p.fence_receipt.clear(),
-            |p| p.target_san = "a".into(),
             |p| p.current_generation = 7,
             |p| p.paused.cpu = 0,
             |p| p.paused.devices = 5,
             |p| p.paused.ram = 7,
             |p| p.paused.runtime = 0,
             |p| p.paused.manifest = "old".into(),
-            |p| p.grants.truncate(1),
+            |p| p.committed.truncate(1),
+            |p| p.committed[1].checkpoint = "other".into(),
             |p| p.paused.disks.truncate(1),
-            |p| p.grants[1].image = "other".into(),
-            |p| p.grants[1].slot = 1,
-            |p| p.grants[1].durable.volume.clear(),
-            |p| p.grants[1].durable.file = "other".into(),
-            |p| p.grants[1].durable.chunk_manifest.clear(),
-            |p| p.grants[1].durable.generation = 8,
-            |p| p.grants[1].committed_generation = 10,
-            |p| p.grants[1].durable_node = "a".into(),
-            |p| p.grants[1].writer = "a".into(),
-            |p| p.grants[1].lease.clear(),
-            |p| p.grants[1].writer_epoch = 4,
-            |p| p.grants[1].writer_epoch = 6,
-            |p| p.grants[1].fenced_epoch = 0,
-            |p| p.grants[1].voters = ["b".into()].into(),
-            |p| p.grants[1].voters = ["b".into(), "unknown".into()].into(),
+            |p| p.committed[1].slot = 1,
+            |p| p.committed[1].volume.clear(),
+            |p| p.committed[1].file = "other".into(),
+            |p| p.committed[1].digest.clear(),
+            |p| p.committed[1].generation = 8,
+            |p| p.committed[1].file_version = 10,
+            |p| {
+                p.committed[1].file = "other".into();
+                p.paused.disks[1].1.file = "other".into();
+            },
         ];
         for (i, fault) in faults.iter().enumerate() {
             let mut proof = fixture(&request, now);
             fault(&mut proof);
             assert!(
-                validate(&request, &proof, now).is_err(),
+                validate(&request, proof, now).is_err(),
                 "accepted fault {i}"
             );
+        }
+    }
+
+    struct TargetMock<'a> {
+        expected: Vec<Vec<u8>>,
+        calls: std::cell::Cell<usize>,
+        fault: &'a str,
+    }
+
+    impl<'a> TargetMock<'a> {
+        fn new(proof: &Evidence, fault: &'a str) -> Self {
+            Self {
+                expected: proof
+                    .paused
+                    .disks
+                    .iter()
+                    .map(|(_, d)| d.pinned_receipt.clone())
+                    .collect(),
+                calls: 0.into(),
+                fault,
+            }
+        }
+    }
+
+    impl receipts::Verifier for TargetMock<'_> {
+        async fn post(
+            &self,
+            target: &str,
+            path: &str,
+            pinned: &[u8],
+        ) -> Result<receipts::Response, String> {
+            assert_eq!(path, "/api/replication/v1/verify");
+            assert_eq!(target, "b");
+            let index = self.calls.get();
+            self.calls.set(index + 1);
+            assert_eq!(pinned, self.expected[index]);
+            let mut reply = receipts::Response {
+                peer: target.into(),
+                status: 200,
+                body: pinned.to_vec(),
+            };
+            // The first disk succeeds even in partial-failure scenarios.
+            if index == 1 {
+                let mut wire: Value = serde_json::from_slice(pinned).unwrap();
+                match self.fault {
+                    "timeout" => return Err("timeout".into()),
+                    "wrong-peer" => reply.peer = "a".into(),
+                    "conflict" => reply.status = 409,
+                    "redirect" => reply.status = 307,
+                    "accepted" => reply.status = 202,
+                    "empty" => wire = Value::Null,
+                    "other-disk" => wire = serde_json::from_slice(&self.expected[0]).unwrap(),
+                    "epoch" => wire["target_epoch"] = 1.into(),
+                    "tick" => wire["target_tick"] = 1.into(),
+                    "superseded" => wire["receipt_id"] = uuid::Uuid::new_v4().to_string().into(),
+                    "reflush" => {
+                        wire["manifest"]["flush_id"] = uuid::Uuid::new_v4().to_string().into()
+                    }
+                    "changed-version" => wire["manifest"]["version"] = 18.into(),
+                    "extra" => wire["approved"] = true.into(),
+                    "" => {}
+                    _ => panic!("unexpected call"),
+                }
+                reply.body = serde_json::to_vec_pretty(&wire).unwrap();
+            }
+            Ok(reply)
+        }
+    }
+
+    #[tokio::test]
+    async fn only_exact_fresh_verify_for_every_pinned_disk_passes() {
+        let config = serde_json::json!({"disk_images":["one","","two"]});
+        let request = request(&config);
+        for fault in [
+            "",
+            "timeout",
+            "wrong-peer",
+            "conflict",
+            "redirect",
+            "accepted",
+            "empty",
+            "other-disk",
+            "epoch",
+            "tick",
+            "superseded",
+            "reflush",
+            "changed-version",
+            "extra",
+        ] {
+            let proof = fixture(&request, Instant::now());
+            let target = TargetMock::new(&proof, fault);
+            let result = verify_takeover(&request, proof, &target, |_| Ok(())).await;
+            assert_eq!(result.is_ok(), fault.is_empty(), "{fault}");
+            assert_eq!(target.calls.get(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_receipts_cannot_replace_fencing_or_atomic_resume() {
+        let config = serde_json::json!({"disk_images":["one","","two"]});
+        let request = request(&config);
+        let mut stale = request.clone();
+        stale.operation = "old";
+        let proof = fixture(&stale, Instant::now());
+        let target = TargetMock::new(&proof, "unexpected");
+        assert!(verify_takeover(&request, proof, &target, |_| Ok(()))
+            .await
+            .is_err());
+        assert_eq!(target.calls.get(), 0);
+
+        let proof = fixture(&request, Instant::now());
+        let target = TargetMock::new(&proof, "");
+        let (permit, verified) = verify_takeover(&request, proof, &target, |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(target.calls.get(), 2);
+        assert!(resume_once(permit, verified).await.is_err());
+        let mut sent = false;
+        assert!(takeover(&request, |_| Ok(()), |_| Ok(()), &mut sent)
+            .await
+            .is_err());
+        assert!(!sent);
+    }
+
+    #[tokio::test]
+    async fn invalid_pins_or_missing_native_state_block_before_any_target_request() {
+        use serde_json::json;
+        let config = json!({"disk_images":["one","","two"]});
+        let request = request(&config);
+        for (field, invalid) in [
+            ("/manifest/request/checkpoint_id", json!("old")),
+            ("/manifest/request/source_node", json!("c")),
+            ("/manifest/request/target_node", json!("a")),
+            (
+                "/manifest/request/file_id",
+                json!(fencing::test_file_id(2) - 1),
+            ),
+            ("/manifest/request/file_id", json!("6111195053846939903")),
+            ("/manifest/request/volume_id", json!("other")),
+            ("/manifest/request/rel_path", json!("disk-0")),
+            ("/manifest/format", json!(2)),
+            ("/manifest/version", json!(18)),
+            ("/manifest/writer_epoch", json!(4)),
+            (
+                "/manifest/flush_id",
+                json!(uuid::Uuid::new_v4().to_string()),
+            ),
+            ("/manifest/size_bytes", json!(4098)),
+            ("/manifest/chunk_size", json!(0)),
+            ("/manifest/chunk_count", json!(1)),
+            ("/manifest/manifest_sha256", json!("a".repeat(64))),
+            ("/manifest/manifest_sha256", json!("z".repeat(64))),
+            ("/receipt_id", json!("not-a-uuid")),
+            ("/target_tick", json!(-1)),
+            ("/target_epoch", json!(-1)),
+        ] {
+            let mut proof = fixture(&request, Instant::now());
+            let body = &mut proof.paused.disks[1].1.pinned_receipt;
+            let mut wire: Value = serde_json::from_slice(body).unwrap();
+            *wire.pointer_mut(field).unwrap() = invalid;
+            *body = serde_json::to_vec(&wire).unwrap();
+            let target = TargetMock::new(&proof, "unexpected");
+            assert!(
+                verify_takeover(&request, proof, &target, |_| Ok(()))
+                    .await
+                    .is_err(),
+                "{field}"
+            );
+            assert_eq!(target.calls.get(), 0, "{field}");
+        }
+        let faults: &[fn(&mut Evidence)] = &[
+            |p| p.paused.cpu = 0,
+            |p| p.paused.devices = 0,
+            |p| p.current_generation += 1,
+            |p| p.committed[1].generation += 1,
+            |p| p.paused.disks[1].1.pinned_receipt.clear(),
+            |p| p.paused.disks[1].1.pinned_receipt = p.paused.disks[0].1.pinned_receipt.clone(),
+            |p| {
+                let first: Value =
+                    serde_json::from_slice(&p.paused.disks[0].1.pinned_receipt).unwrap();
+                let second = &mut p.paused.disks[1].1.pinned_receipt;
+                let mut wire: Value = serde_json::from_slice(second).unwrap();
+                wire["receipt_id"] = first["receipt_id"].clone();
+                *second = serde_json::to_vec(&wire).unwrap();
+            },
+            |p| {
+                let disk = &mut p.paused.disks[1].1;
+                disk.rel_path = "other".into();
+                let mut wire: Value = serde_json::from_slice(&disk.pinned_receipt).unwrap();
+                wire["manifest"]["request"]["rel_path"] = "other".into();
+                disk.pinned_receipt = serde_json::to_vec(&wire).unwrap();
+            },
+        ];
+        for fault in faults {
+            let mut proof = fixture(&request, Instant::now());
+            fault(&mut proof);
+            let target = TargetMock::new(&proof, "unexpected");
+            assert!(verify_takeover(&request, proof, &target, |_| Ok(()))
+                .await
+                .is_err());
+            assert_eq!(target.calls.get(), 0);
         }
     }
 

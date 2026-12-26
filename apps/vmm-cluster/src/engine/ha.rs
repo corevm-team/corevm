@@ -1,6 +1,7 @@
 //! Restart HA and checkpoint takeover have distinct admission and execution paths.
 //! Missing heartbeats indicate suspected failure. They are never a fencing receipt.
 
+pub(crate) mod fencing;
 mod mirror;
 pub(crate) mod policy;
 use policy::{Mode, Policy};
@@ -20,7 +21,7 @@ use crate::{
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use vmm_core::cluster::{AgentResponse, HostStatus, ProvisionVmRequest, ProvisionVmResponse};
+use vmm_core::cluster::{HostStatus, ProvisionVmRequest, ProvisionVmResponse};
 
 pub async fn handle_host_failure(state: &Arc<ClusterState>, source: &str) {
     let mut vms = {
@@ -57,7 +58,9 @@ pub async fn handle_host_failure(state: &Arc<ClusterState>, source: &str) {
 }
 
 struct Plan {
+    target_heartbeat: i64,
     source_heartbeat: String,
+    missed: u32,
     source_address: String,
     source_token: String,
     node: NodeConnection,
@@ -121,6 +124,7 @@ fn plan(
     })?;
     if expected.is_some_and(|(p, _)| {
         p.source_heartbeat != source_heartbeat
+            || source_node.missed_heartbeats < p.missed
             || p.source_address != source_node.address
             || p.source_token != source_node.agent_token
     }) {
@@ -153,7 +157,7 @@ fn plan(
     }
     let mut stmt = db
         .prepare(
-            "SELECT id,address,agent_token FROM hosts WHERE cluster_id=?1 AND id<>?2
+            "SELECT id,address,agent_token,unixepoch(last_heartbeat) FROM hosts WHERE cluster_id=?1 AND id<>?2
          AND status='online' AND maintenance_mode=0 AND connection_state='connected'
          AND unixepoch('now')-unixepoch(last_heartbeat) BETWEEN 0 AND 30
          AND free_ram_mb BETWEEN ?3 AND total_ram_mb
@@ -174,6 +178,7 @@ fn plan(
         let Some(node) = state.nodes.try_get(&id).try_unwrap().map(|n| n.clone()) else {
             continue;
         };
+        let target_heartbeat: i64 = row.get(3).map_err(|e| e.to_string())?;
         if node.status != NodeStatus::Online
             || node.missed_heartbeats != 0
             || node.node_id != id
@@ -182,7 +187,8 @@ fn plan(
             || row.get::<_, String>(1).as_ref() != Ok(&node.address)
             || row.get::<_, String>(2).as_ref() != Ok(&node.agent_token)
             || expected.is_some_and(|(p, _)| {
-                p.node.node_id != id
+                target_heartbeat < p.target_heartbeat
+                    || p.node.node_id != id
                     || p.node.address != node.address
                     || p.node.agent_token != node.agent_token
             })
@@ -195,7 +201,9 @@ fn plan(
             continue;
         }
         return Ok(Plan {
+            target_heartbeat,
             source_heartbeat,
+            missed: source_node.missed_heartbeats,
             source_address: source_node.address,
             source_token: source_node.agent_token,
             node,
@@ -237,20 +245,46 @@ async fn recover_with<A: RestartAgent>(
         tx.commit().map_err(|e| e.to_string())?;
         (p, task)
     };
-    let recheck = || {
+    let reserve = |permit: &fencing::Permit<'_>| {
         let db = state.db.lock().map_err(|_| "DB unavailable")?;
-        plan(state, &db, vm, source, Stage::BeforeStart(&p, &task)).map(|_| ())
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        plan(state, &tx, vm, source, Stage::BeforeStart(&p, &task))?;
+        permit.reserve(&tx)?;
+        permit.check_live(std::time::Instant::now())?;
+        tx.commit().map_err(|e| e.to_string())
+    };
+    let recheck = |pending: &fencing::Pending| {
+        let db = state.db.lock().map_err(|_| "DB unavailable")?;
+        plan(state, &db, vm, source, Stage::BeforeStart(&p, &task))?;
+        pending.check_current(&db)
+    };
+    let request = fencing::Attempt {
+        cluster: &vm.cluster_id,
+        vm: &vm.id,
+        source,
+        target: &p.node.node_id,
+        operation: &task,
+        config: &p.config,
+        mode: p.mode,
     };
     let mut activation_sent = false;
     let result = match p.mode {
         Mode::Off => Err("HA disabled".into()),
-        Mode::Restart => restart(vm, &p, connect(&p.node), recheck, &mut activation_sent).await,
-        Mode::RamMirror => {
-            mirror::takeover(vm, source, &p, &task, recheck, &mut activation_sent).await
+        Mode::Restart => {
+            restart(
+                &request,
+                &p,
+                connect(&p.node),
+                reserve,
+                recheck,
+                &mut activation_sent,
+            )
+            .await
         }
+        Mode::RamMirror => mirror::takeover(&request, reserve, recheck, &mut activation_sent).await,
     };
     let db = state.db.lock().map_err(|_| "DB unavailable")?;
-    let result = result.and_then(|_| {
+    let result = result.and_then(|pending| {
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
         plan(state, &tx, vm, source, Stage::Confirm(&p, &task))?;
         let changed = tx
@@ -273,6 +307,7 @@ async fn recover_with<A: RestartAgent>(
             Some(&vm.id),
             Some(&p.node.node_id),
         );
+        pending.check_current(&tx)?;
         tx.commit().map_err(|e| e.to_string())
     });
     if let Err(e) = result {
@@ -284,13 +319,18 @@ async fn recover_with<A: RestartAgent>(
                 p.node.node_id
             );
             db.execute(
-                "UPDATE tasks SET status='needs_review',error=?1 WHERE id=?2",
-                params![reason, task],
+                "UPDATE tasks SET status='needs_review',error=?1 WHERE id=?2 AND status='running' AND target_type='vm' AND target_id=?3",
+                params![reason, task, vm.id],
             )
             .map_err(|e| e.to_string())?;
             return Err(reason);
         }
-        TaskService::fail(&db, &task, &e)?;
+        db.execute(
+            "UPDATE tasks SET status='failed',error=?1,completed_at=datetime('now')
+                 WHERE id=?2 AND status='running' AND target_type='vm' AND target_id=?3",
+            params![e, task, vm.id],
+        )
+        .map_err(|e| e.to_string())?;
         return Err(e);
     }
     Ok(())
@@ -370,7 +410,20 @@ fn verify_target(
 trait RestartAgent {
     async fn get_status(&self) -> Result<HostStatus, String>;
     async fn provision_vm(&self, req: &ProvisionVmRequest) -> Result<ProvisionVmResponse, String>;
-    async fn start_vm(&self, id: &str) -> Result<AgentResponse, String>;
+    // No production issuer exists. Never substitute GET status, cold_v1
+    // fence, a local lease or a successful flush for this authorization.
+    async fn writer_proof<'a>(
+        &self,
+        _request: &fencing::Attempt<'a>,
+    ) -> Result<fencing::Proof<'a>, String> {
+        Err(fencing::UNAVAILABLE.into())
+    }
+
+    // Only an atomic, idempotent activation bound to these grants may succeed.
+    // The existing agent start_vm endpoint cannot enforce this contract.
+    async fn start_once(&self, _permit: fencing::Permit<'_>) -> Result<fencing::Receipt, String> {
+        Err("Fenced start unavailable".into())
+    }
 }
 
 impl RestartAgent for NodeClient {
@@ -380,55 +433,56 @@ impl RestartAgent for NodeClient {
     async fn provision_vm(&self, req: &ProvisionVmRequest) -> Result<ProvisionVmResponse, String> {
         NodeClient::provision_vm(self, req).await
     }
-    async fn start_vm(&self, id: &str) -> Result<AgentResponse, String> {
-        NodeClient::start_vm(self, id).await
-    }
 }
 
 async fn restart(
-    vm: &ClusterVm,
+    request: &fencing::Attempt<'_>,
     p: &Plan,
     client: Result<impl RestartAgent, String>,
-    recheck: impl Fn() -> Result<(), String>,
+    reserve: impl FnOnce(&fencing::Permit<'_>) -> Result<(), String>,
+    recheck: impl Fn(&fencing::Pending) -> Result<(), String>,
     sent: &mut bool,
-) -> Result<(), String> {
+) -> Result<fencing::Pending, String> {
     let client = client?;
+    let proof = client.writer_proof(request).await?;
+    let permit = fencing::authorize(request, proof, std::time::Instant::now())?;
+    reserve(&permit)?;
+    let pending = permit.pending();
     let initial = client.get_status().await?;
-    verify_target(p, &vm.id, &initial, None)?;
-    recheck()?;
+    verify_target(p, request.vm, &initial, None)?;
+    recheck(&pending)?;
+    permit.check_live(std::time::Instant::now())?;
     let reply = client
         .provision_vm(&ProvisionVmRequest {
-            vm_id: vm.id.clone(),
+            vm_id: request.vm.to_owned(),
             config: p.config.clone(),
         })
         .await?;
-    if !reply.success || reply.vm_id != vm.id || reply.error.is_some() {
+    if !reply.success || reply.vm_id != request.vm || reply.error.is_some() {
         return Err(reply
             .error
             .unwrap_or_else(|| "Provision not confirmed".into()));
     }
     let installed = client.get_status().await?;
-    verify_target(p, &vm.id, &installed, Some("stopped"))?;
+    verify_target(p, request.vm, &installed, Some("stopped"))?;
     if installed.uptime_secs < initial.uptime_secs {
         return Err("Target agent restarted or returned an older status".into());
     }
-    recheck()?;
+    recheck(&pending)?;
+    permit.check_live(std::time::Instant::now())?;
     let start_time = std::time::Instant::now();
     *sent = true;
-    let reply = client.start_vm(&vm.id).await?;
-    if !reply.success || reply.error.is_some() {
-        return Err(reply.error.unwrap_or_else(|| "Start not confirmed".into()));
-    }
+    let receipt = client.start_once(permit).await?;
     let running = client.get_status().await?;
-    verify_target(p, &vm.id, &running, Some("running"))?;
+    verify_target(p, request.vm, &running, Some("running"))?;
     // Uptime can disprove a reply, but cannot prove an operation identity.
     if running.uptime_secs < installed.uptime_secs
         || running
             .vms
             .iter()
-            .any(|v| v.id == vm.id && v.uptime_secs > start_time.elapsed().as_secs())
+            .any(|v| v.id == request.vm && v.uptime_secs > start_time.elapsed().as_secs())
     {
         return Err("Running status predates this activation or agent restarted".into());
     }
-    Ok(())
+    pending.confirm(receipt, std::time::Instant::now())
 }
