@@ -16,17 +16,19 @@ const api = {
     total_ram_mb:65536,free_ram_mb:16384*i,san_enabled:true,cluster_id:'lab'})),
   '/api/vms': ['Debian 12','Windows 11','Debian Build'].map((name,i)=>({name,id:'vm'+i,host_name:'compute-0'+(i%2+1),
     host_id:'h'+(i%2+1),guest_os:i===1?'windows':'linux',ram_mb:4096,cpu_cores:4,state:i===1?'stopped':'running'})),
-  '/api/storage/datastores': ['CoreSAN','NFS'].map((name,i)=>({name,id:'ds'+i,status:'online',store_type:name,
-    host_mounts:[{mounted:true},{mounted:true}],mount_path:'/mnt/'+name,mount_source:'lab-storage',
+  '/api/storage/datastores': ['Archive','Machines'].map((name,i)=>({
+    name,id:'ds'+i,cluster_id:'lab',status:'online',store_type:'coresan',
+    host_mounts:['h1','h2'].map(host_id=>({host_id,mounted:true,mount_status:'mounted'})),
+    mount_path:'/vmm/san/'+name,mount_source:'coresan://d3961f91-b279-4ee9-aaae-c3743cb2ffc'+i,
     total_bytes:2**40,free_bytes:2**38})),
-  '/api/tasks': ['vm.migrate','vm.start','vm.provision'].map((task_type,i)=>({id:i,task_type,
+  '/api/tasks': ['vm.migrate','vm.start','vm.provision'].map((task_type,i)=>({id:String(i),task_type,
     target_type:'vm',target_id:'vm'+i,status:i?'completed':'running',progress_pct:i?100:67,
     created_at:new Date().toISOString()}))
 }
 const checks = [
   ['/cluster/hosts','hosts','compute-02','Hosts'],
   ['/machines/list','virtual machines','Debian Build','Virtuelle Maschinen'],
-  ['/cluster/datastores','datastores','CoreSAN','Datenspeicher'],
+  ['/cluster/datastores','datastores','Archive','Datenspeicher'],
   ['/operations/tasks','tasks','vm.migrate','Aufgaben']
 ]
 async function run(browser, mobile) {
@@ -84,6 +86,6 @@ async function run(browser, mobile) {
 async function main(){
   fs.mkdirSync(root,{recursive:true})
   const browser=await chromium.launch({executablePath:process.env.CHROME||'/usr/bin/google-chrome'})
-  try {await Promise.all([run(browser,false),run(browser,true)])} finally {await browser.close()}
+  try {await run(browser,false); await run(browser,true)} finally {await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1})
