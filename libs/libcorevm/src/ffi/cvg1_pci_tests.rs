@@ -558,18 +558,18 @@ fn q35_gpu_intx_mask_preserves_pending_isr_until_ack() {
     let mut bus = PciBus::new();
     bus.add_device(virtio_gpu_pci_device(cs));
     let mut gpu = VirtioGpu::new(16);
-    assert_eq!(bus.mmcfg_read(0, slot, 0, 0x3c, 2), 0x0109);
+    assert_eq!(bus.mmcfg_read(0, slot, 0, 0x3c, 2), 0x0110);
     gpu.isr_status = 1;
     config(&mut bus, 4);
     for (command, level) in [(0x103, true), (0x503, false), (0x103, true)] {
         bus.write(0xcfc, 2, command).unwrap();
-        assert_eq!(bus.intx_level(slot, irq, gpu.isr_status != 0), (9, level));
+        assert_eq!(bus.intx_level(slot, irq, gpu.isr_status != 0), (16, level));
     }
     bus.mmcfg_write(0, slot, 0, 5, 1, 5);
-    assert_eq!(bus.intx_level(slot, irq, gpu.isr_status != 0), (9, false));
+    assert_eq!(bus.intx_level(slot, irq, gpu.isr_status != 0), (16, false));
     assert_eq!(gpu.read(0x2000, 1).unwrap(), 1);
     bus.mmcfg_write(0, slot, 0, 5, 1, 1);
-    assert_eq!(bus.intx_level(slot, irq, gpu.isr_status != 0), (9, false));
+    assert_eq!(bus.intx_level(slot, irq, gpu.isr_status != 0), (16, false));
 }
 
 #[test]
@@ -579,6 +579,11 @@ fn q35_gpu_interrupt_line_is_writable_but_pin_is_fixed() {
     config(&mut bus, 0x3c);
     bus.write(0xcfc, 4, 0x0000_ff0a).unwrap();
     assert_eq!(bus.mmcfg_read(0, 6, 0, 0x3c, 2), 0x010a);
+    assert_eq!(
+        bus.intx_level(6, Q35_CONFIG.irqs.virtio_gpu, true),
+        (16, true)
+    );
+    // Legacy PIC routing still honors the programmable line.
     assert_eq!(bus.intx_level(6, 9, true), (10, true));
     bus.mmcfg_write(0, 6, 0, 0x3c, 2, 0x0009);
     bus.mmcfg_write(0, 6, 0, 0x3d, 1, 4);
@@ -616,4 +621,92 @@ fn q35_gpu_intx_reroute_retries_the_actual_line_before_raising_another() {
             (9, true)
         ]
     );
+}
+
+#[test]
+fn gpu_intx_has_a_dedicated_ioapic_route_on_both_chipsets() {
+    use crate::devices::{
+        acpi_tables::{generate_acpi_tables_configured, AcpiDeviceConfig},
+        chipset::I440FX_CONFIG,
+    };
+
+    // Parse the actual fw_cfg table stream before firmware relocation.
+    fn table<'a>(mut stream: &'a [u8], name: &[u8; 4]) -> &'a [u8] {
+        loop {
+            let len = u32::from_le_bytes(stream[4..8].try_into().unwrap()) as usize;
+            assert!(len >= 8);
+            let (current, rest) = stream.split_at(len);
+            if &current[..4] == name {
+                return current;
+            }
+            stream = rest;
+        }
+    }
+
+    for cs in [&Q35_CONFIG, &I440FX_CONFIG] {
+        let slot = cs.slots.virtio_gpu;
+        for populated in [false, true] {
+            let mut bus = PciBus::new();
+            bus.add_device(virtio_gpu_pci_device(cs));
+            let devices = AcpiDeviceConfig {
+                slots: cs.slots,
+                irqs: cs.irqs,
+                pci_mmio_start: cs.mmio.pci_mmio_start,
+                pci_mmio_end: cs.mmio.pci_mmio_end,
+                has_virtio_gpu: true,
+                has_virtio_net: populated,
+                has_virtio_input: populated,
+                has_e1000: populated,
+                has_ac97: populated,
+                has_uhci: populated,
+                ..Default::default()
+            };
+            let (_, tables, _) = generate_acpi_tables_configured(false, 1, &devices);
+            let sci = u16::from_le_bytes(table(&tables, b"FACP")[46..48].try_into().unwrap());
+            assert_eq!(sci, 9);
+            let line = bus.mmcfg_read(0, slot, 0, 0x3c, 1) as u8;
+            assert_eq!(bus.mmcfg_read(0, slot, 0, 0x3d, 1), 1);
+            let mut entries = &table(&tables, b"APIC")[44..];
+            let mut ioapic = false;
+            let mut overrides = Vec::new();
+            while !entries.is_empty() {
+                let (entry, rest) = entries.split_at(entries[1] as usize);
+                match entry[0] {
+                    1 => ioapic = entry[8..12] == [0; 4],
+                    2 => overrides.push((
+                        entry[3],
+                        u32::from_le_bytes(entry[4..8].try_into().unwrap()),
+                        u16::from_le_bytes(entry[8..10].try_into().unwrap()),
+                    )),
+                    _ => {}
+                }
+                entries = rest;
+            }
+            assert!(ioapic);
+            assert!(overrides.contains(&(9, 9, 0x000d)));
+            let dsdt = table(&tables, b"DSDT");
+            let routes: Vec<_> = dsdt
+                .windows(13)
+                .filter(|r| r[..6] == [0x12, 12, 4, 12, 0xff, 0xff] && r[10..12] == [0, 10])
+                .collect();
+            assert_eq!(routes.len(), if populated { 9 } else { 3 });
+            assert!(routes
+                .iter()
+                .any(|r| r[6] == slot && r[9] == 0 && r[12] == line));
+            eprintln!("GPU slot={slot} INTA line={line} SCI={sci} ISO={overrides:?}");
+            assert_ne!(u16::from(line), sci);
+            assert!((16..24).contains(&line));
+            assert!(overrides.iter().all(|&(_, gsi, _)| gsi != u32::from(line)));
+            assert_eq!(routes.iter().filter(|r| r[12] == line).count(), 1);
+
+            // A BIOS legacy line hint must not move the fixed ACPI route.
+            for hint in [9, 11, 0xff] {
+                bus.mmcfg_write(0, slot, 0, 0x3c, 1, hint);
+                assert_eq!(
+                    bus.intx_level(slot, cs.irqs.virtio_gpu, true),
+                    (line.into(), true)
+                );
+            }
+        }
+    }
 }

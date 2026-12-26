@@ -6,6 +6,11 @@
 //! All platform-specific values are centralised here so that vm.rs, ffi.rs,
 //! and acpi_tables.rs read from a single source of truth.
 
+// KVM provides IOAPIC pins 16..23 outside the ISA overrides. PCI INTx
+// must not reuse the active-high SCI on GSI 9. Keep the legacy PIC route
+// on platforms without the Linux backend.
+const VIRTIO_GPU_IRQ: u8 = if cfg!(feature = "linux") { 16 } else { 9 };
+
 /// Chipset / machine type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChipsetType {
@@ -117,7 +122,7 @@ pub static I440FX_CONFIG: ChipsetConfig = ChipsetConfig {
         e1000: 10,
         ac97: 5,
         uhci: 5,
-        virtio_gpu: 9,
+        virtio_gpu: VIRTIO_GPU_IRQ,
         virtio_net: 11,
         virtio_input: 10,
     },
@@ -163,7 +168,7 @@ pub static Q35_CONFIG: ChipsetConfig = ChipsetConfig {
         e1000: 10,
         ac97: 5,
         uhci: 5,
-        virtio_gpu: 9,
+        virtio_gpu: VIRTIO_GPU_IRQ,
         virtio_net: 11,
         virtio_input: 10,
     },

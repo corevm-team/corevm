@@ -365,11 +365,19 @@ impl PciBus {
 
     /// Sample the guest's INTx mask without consuming the device ISR.
     /// Keep the route available to lower a previously asserted line.
-    pub(crate) fn intx_level(&mut self, slot: u8, fallback: u8, pending: bool) -> (u32, bool) {
+    pub(crate) fn intx_level(&mut self, slot: u8, route: u8, pending: bool) -> (u32, bool) {
         const INTX_DISABLE: u64 = 1 << 10;
         let command = self.mmcfg_read(0, slot, 0, 4, 2);
-        let line = self.mmcfg_read(0, slot, 0, 0x3c, 1) as u8;
-        let irq = if matches!(line, 0 | 0xff) { fallback } else { line };
+        // A direct IOAPIC route in _PRT is fixed. SeaBIOS can still write
+        // a legacy Interrupt Line hint, which only applies to PIC routes.
+        let irq = if route >= 16 {
+            route
+        } else {
+            match self.mmcfg_read(0, slot, 0, 0x3c, 1) as u8 {
+                0 | 0xff => route,
+                line => line,
+            }
+        };
         (irq.into(), pending && command & INTX_DISABLE == 0)
     }
 
