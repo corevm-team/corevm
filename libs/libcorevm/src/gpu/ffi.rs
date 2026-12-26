@@ -10,6 +10,7 @@ use std::os::{fd::RawFd, unix::net::UnixStream};
 
 pub mod broker;
 mod socket;
+pub use socket::peer as check_worker_peer;
 
 /// Stable C return codes. Zero confirms only the local transport attachment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

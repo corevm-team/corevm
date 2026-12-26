@@ -59,7 +59,8 @@ pub(super) fn duplicate(fd: RawFd) -> Result<UnixStream, Error> {
     Ok(UnixStream::from(owned))
 }
 
-fn peer(stream: &UnixStream, pid: i32) -> Result<(), Error> {
+/// Check the peer of an owned worker socket against the unreaped child.
+pub fn peer(stream: &UnixStream, pid: i32) -> Result<(), Error> {
     stream.peer_addr().map_err(|_| Error::WrongSocket)?;
     let mut cred = libc::ucred {
         pid: 0,

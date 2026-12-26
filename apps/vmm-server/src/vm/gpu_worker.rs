@@ -7,7 +7,9 @@ use libcorevm::gpu::booking::{
     Binding, Event, Reader, Record, Snapshot,
 };
 use std::io::{self, BufReader};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+
+pub(crate) mod control;
 
 #[derive(Debug)]
 pub(crate) struct ExitEvidence {
@@ -101,6 +103,28 @@ pub(crate) fn supervise(
     binding: Binding,
     keys: &[Key],
 ) -> io::Result<ExitEvidence> {
+    run(command, binding, keys, |_| Ok(None))
+}
+
+// Keep the PID reserved until the socket handshake has finished. Only the
+// child launched here may be terminated if startup or the callback fails.
+struct OwnedWorker(Child);
+
+impl Drop for OwnedWorker {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn run(
+    command: &mut Command,
+    binding: Binding,
+    keys: &[Key],
+    connect: impl FnOnce(u32) -> io::Result<Option<control::Control>>,
+) -> io::Result<ExitEvidence> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid CVG1 launch binding");
     if keys.is_empty()
         || keys.iter().enumerate().any(|(i, k)| {
@@ -119,24 +143,36 @@ pub(crate) fn supervise(
         .map(|&k| Session::new(k).map_err(|_| invalid()))
         .collect::<io::Result<Vec<_>>>()?;
     let mut reader = Reader::new(binding).map_err(|_| invalid())?;
-    let mut child = command
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut pipe = BufReader::new(child.stderr.take().expect("piped stderr"));
-    let releases = read_sessions(&mut reader, &mut pipe, &mut sessions);
-    // Keep draining even if a record was rejected. A full pipe must not
-    // prevent the worker from finishing and the parent from reaping it.
-    if releases.is_none() {
-        let _ = io::copy(&mut pipe, &mut io::sink());
-    }
-    drop(pipe);
-    let status = child.wait()?;
-    Ok(ExitEvidence {
-        status,
-        last_booking: reader.last_booking().cloned(),
-        releases: if status.success() { releases } else { None },
+    std::thread::scope(move |scope| {
+        let mut child = OwnedWorker(child);
+        let mut pipe = BufReader::new(child.0.stderr.take().expect("piped stderr"));
+        // Consume stderr concurrently with updates. Otherwise a full pipe can
+        // block the same worker that must send the control acknowledgement.
+        let observer = scope.spawn(move || {
+            let releases = read_sessions(&mut reader, &mut pipe, &mut sessions);
+            if releases.is_none() {
+                let _ = io::copy(&mut pipe, &mut io::sink());
+            }
+            (reader.last_booking().cloned(), releases)
+        });
+        let control = connect(child.0.id())?;
+        let status = child.0.wait()?;
+        let (last_booking, releases) = observer
+            .join()
+            .map_err(|_| io::Error::other("CVG1 observation failed"))?;
+        let releases = releases.filter(|reports| {
+            status.success() && control.as_ref().is_none_or(|c| c.matches(reports))
+        });
+        Ok(ExitEvidence {
+            status,
+            last_booking,
+            releases,
+        })
     })
 }
 
@@ -278,6 +314,128 @@ mod tests {
             assert_eq!(
                 (r.percent, r.limit_bytes, r.delivered, r.discarded),
                 (percent, bytes, frames, 0)
+            );
+        }
+    }
+
+    pub(super) fn sample_report() -> Release {
+        emit(&[START, OPEN, FINISH, RELEASE], "0").releases.unwrap()[0]
+    }
+
+    struct Lab(std::path::PathBuf);
+    impl Lab {
+        fn listener() -> (Self, std::os::unix::net::UnixListener) {
+            use std::os::unix::fs::DirBuilderExt;
+            let dir = std::env::temp_dir().join(format!("cvb1-{}", uuid::Uuid::new_v4()));
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let lab = Self(dir);
+            let socket = std::os::unix::net::UnixListener::bind(lab.0.join("ctl")).unwrap();
+            (lab, socket)
+        }
+    }
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("ctl"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn other_process_cannot_supply_a_control_socket() {
+        let (lab, socket) = Lab::listener();
+        let _foreign = std::os::unix::net::UnixStream::connect(lab.0.join("ctl")).unwrap();
+        let error = control::supervise_controlled(
+            &mut Command::new("/bin/true"),
+            binding(),
+            &[FIRST],
+            socket,
+            std::time::Duration::from_secs(2),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    #[ignore = "requires a reviewed CVB1 CPU test binary, no GPU"]
+    fn controlled_child_confirms_independent_limits_and_refuses_overbooking() {
+        use libcorevm::gpu::cvb1::{Error, Rejection};
+        let (lab, listener) = Lab::listener();
+        let mut cmd = Command::new(std::env::var_os("COREVM_CVB1_WORKER_TEST").unwrap());
+        cmd.args([
+            "--ignored",
+            "--exact",
+            "worker::tests::cvb1::external_cpu_worker",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("COREVM_CVB1_SOCKET", lab.0.join("ctl"));
+        let second = Key {
+            vm: 2,
+            vm_generation: 42,
+            ..FIRST
+        };
+        let result = control::supervise_controlled(
+            &mut cmd,
+            binding(),
+            &[FIRST, second],
+            listener,
+            std::time::Duration::from_secs(5),
+            |control| {
+                let one = Booking {
+                    percent: 20,
+                    bytes: 3 * GIB,
+                };
+                let two = Booking {
+                    percent: 80,
+                    bytes: 2 * GIB,
+                };
+                for key in [
+                    Key {
+                        process: 18,
+                        ..FIRST
+                    },
+                    Key {
+                        generation: 2,
+                        ..FIRST
+                    },
+                    Key {
+                        vm_generation: 40,
+                        ..FIRST
+                    },
+                ] {
+                    assert_eq!(control.update(key, one), Err(Error::InvalidInput));
+                }
+                for (percent, bytes, reject) in [
+                    (41, 4 * GIB, Rejection::WeightExceeded),
+                    (20, 4 * GIB + 1, Rejection::PoolExceeded),
+                ] {
+                    assert_eq!(
+                        control.update(FIRST, Booking { percent, bytes }),
+                        Err(Error::Rejected(reject))
+                    );
+                }
+                assert_eq!(control.update(FIRST, one), Ok(()));
+                assert_eq!(control.update(second, two), Ok(()));
+            },
+        )
+        .unwrap();
+        assert!(result.status.success());
+        let last = result.last_booking.unwrap();
+        assert_eq!(
+            (last.seq, last.booked.percent, last.booked.bytes),
+            (7, 100, 5 * GIB)
+        );
+        let reports = result.releases.unwrap();
+        assert_eq!(reports.len(), 2);
+        for (r, (key, percent, bytes)) in reports
+            .iter()
+            .zip([(FIRST, 20, 3 * GIB), (second, 80, 2 * GIB)])
+        {
+            assert_eq!(
+                (r.key, r.percent, r.limit_bytes, r.delivered, r.discarded),
+                (key, percent, bytes, 2, 0)
             );
         }
     }

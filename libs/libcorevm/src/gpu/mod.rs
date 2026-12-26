@@ -9,6 +9,8 @@ mod linux;
 #[cfg(all(feature = "linux", target_os = "linux"))]
 pub mod booking;
 #[cfg(all(feature = "linux", target_os = "linux"))]
+pub mod cvb1;
+#[cfg(all(feature = "linux", target_os = "linux"))]
 pub mod ffi;
 pub mod scheduler;
 

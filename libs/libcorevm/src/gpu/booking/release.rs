@@ -27,7 +27,7 @@ pub struct Key {
 }
 
 impl Key {
-    fn check(self) -> Result<Self, Error> {
+    pub(crate) fn check(self) -> Result<Self, Error> {
         // --reconnect accepts a u16 count in addition to the first stream.
         if self.process == 0
             || self.vm == 0
