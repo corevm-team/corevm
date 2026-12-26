@@ -85,9 +85,12 @@ impl Dialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {
-        if self.message.is_some() {
-            self.message = None;
-            return DialogResult::Close;
+        if let Some((_, failed)) = self.message.take() {
+            return if failed && key.code != KeyCode::Esc {
+                DialogResult::Continue
+            } else {
+                DialogResult::Close
+            };
         }
 
         match key.code {
@@ -139,7 +142,7 @@ impl Dialog {
         Clear.render(popup, buf);
 
         let block = Block::default()
-            .title(" Change Password (F2) ")
+            .title(" Change Linux Password (F2) ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Cyan))
             .title_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
@@ -149,7 +152,11 @@ impl Dialog {
 
         if let Some((msg, is_err)) = &self.message {
             let color = if *is_err { Color::Red } else { Color::Green };
-            Paragraph::new(msg.as_str())
+            Paragraph::new(format!("{}\n\n{}", msg, if *is_err {
+                "[Enter] Edit  [Esc] Cancel"
+            } else {
+                "[Enter] Close"
+            }))
                 .style(Style::default().fg(color))
                 .wrap(ratatui::widgets::Wrap { trim: true })
                 .render(inner, buf);
@@ -194,7 +201,8 @@ fn load_users() -> Vec<String> {
 }
 
 fn run_chpasswd(user: &str, password: &str) -> anyhow::Result<()> {
-    let input = format!("{}:{}", user, password);
+    anyhow::ensure!(!password.contains(['\n', '\r']), "Invalid password");
+    let input = format!("{}:{}\n", user, password);
     let mut child = Command::new("chpasswd")
         .stdin(Stdio::piped())
         .spawn()

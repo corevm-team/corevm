@@ -1,0 +1,14 @@
+[Unit]
+Description=CoreVM Server
+Wants=systemd-networkd.service vmm-san.service systemd-resolved.service
+After=network.target systemd-networkd.service systemd-resolved.service nftables.service vmm-san.service
+
+[Service]
+Type=simple
+ExecStartPre=/opt/vmm/vmm-appliance --mode check-storage
+ExecStart=/opt/vmm/vmm-server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -4,6 +4,10 @@ pub mod system;
 pub mod network;
 pub mod firewall;
 pub mod certs;
+pub mod time;
+pub mod media;
+pub mod san;
+pub mod storage;
 
 #[cfg(test)]
 pub(crate) mod fixtures {
@@ -46,4 +50,14 @@ pub(crate) mod fixtures {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn terminal_text(draw: impl FnOnce(&mut ratatui::Frame)) -> String {
+    let backend = ratatui::backend::TestBackend::new(80, 24);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(draw).unwrap();
+    terminal.backend().buffer().content().chunks(80)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>().join("\n")
 }

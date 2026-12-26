@@ -13,6 +13,33 @@ pub struct FirewallConfig {
     pub vmm_s3gw_port: Option<u16>,
 }
 
+pub fn validate_service_port(port: u16) -> Result<()> {
+    if matches!(port, 0 | 22 | 7443 | 7444 | 9000) {
+        bail!("TCP port {port} is invalid or reserved by an appliance service");
+    }
+    Ok(())
+}
+
+impl FirewallConfig {
+    pub fn appliance(server: u16, controller: Option<u16>) -> Result<Self> {
+        for port in [Some(server), controller].into_iter().flatten() {
+            validate_service_port(port)?;
+        }
+        if controller == Some(server) {
+            bail!("Server and controller TCP ports must differ");
+        }
+        Ok(Self {
+            ssh_port: 22,
+            vmm_server_port: Some(server),
+            vmm_cluster_port: controller,
+            vmm_san_port: Some(7443),
+            vmm_san_peer_port: Some(7444),
+            discovery_port: Some(7445),
+            vmm_s3gw_port: Some(9000),
+        })
+    }
+}
+
 pub fn write_nftables_config(target: &Path, config: &FirewallConfig) -> Result<()> {
     let mut accept_rules = String::new();
 

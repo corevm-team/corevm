@@ -29,6 +29,10 @@ impl SummaryState {
             KeyCode::Down => self.offset = (self.offset + 1).min(self.max_offset),
             KeyCode::Up => self.offset = self.offset.saturating_sub(1),
             KeyCode::Enter => match &self.confirmation {
+                _ if self.offset < self.max_offset => self.error = Some("Scroll down to review all settings first.".into()),
+                _ if config.role == Some(ApplianceRole::Cluster) && config.server_port == config.cluster_port => {
+                    self.error = Some("Port conflict. Use F2 to set distinct server and controller ports.".into());
+                }
                 None if config.disk.is_none() => self.error = Some("Select a disk first.".into()),
                 None => self.confirmation = Some(String::new()),
                 Some(word) if word == "ERASE" && config.disk.is_some() => return ScreenResult::Next,
@@ -110,6 +114,10 @@ fn review_lines(config: &InstallConfig, width: usize) -> Vec<String> {
     }
     rows.push(format!("Timezone: {}    NTP: {}", config.timezone,
         if config.ntp_enabled { config.ntp_server.as_str() } else { "disabled" }));
+    if config.ntp_enabled && config.ntp_server.parse::<std::net::IpAddr>().is_err()
+        && config.network.as_ref().is_some_and(|net| !net.dhcp && net.dns.is_empty()) {
+        rows.push("NTP needs DNS. Set DNS, use an NTP IP, or disable NTP.".into());
+    }
     rows.push(format!("Linux root password: {}    Additional user: {}",
         if config.root_password.is_empty() { "missing" } else { "set" },
         if config.username.is_empty() { "none" } else { &config.username }));
@@ -137,4 +145,38 @@ fn review_lines(config: &InstallConfig, width: usize) -> Vec<String> {
         lines.push(line);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{system::DiskInfo, terminal_text};
+
+    #[test]
+    fn long_review_requires_scrolling_and_keeps_target_visible() {
+        let mut config = InstallConfig {
+            disk: Some(DiskInfo {
+                path: "/dev/vda".into(),
+                serial: Some("review-disk".into()),
+                size_bytes: 16 << 30,
+                sequence: 1,
+                model: "fixture".into(),
+                blank: true,
+            }),
+            cert_path: Some(format!("/{}end.pem", "long/".repeat(220)).into()),
+            ..Default::default()
+        };
+        let mut review = SummaryState::new();
+        let top = terminal_text(|f| review.render(f, &config));
+        assert!(top.contains("More settings below"));
+        review.handle_key(KeyCode::Enter.into(), &mut config);
+        assert!(review.reviewing());
+        for _ in 0..review.max_offset {
+            review.handle_key(KeyCode::Down.into(), &mut config);
+        }
+        let bottom = terminal_text(|f| review.render(f, &config));
+        assert!(bottom.contains("review-disk") && bottom.contains("HTTP is unencrypted"), "{bottom}");
+        review.handle_key(KeyCode::Enter.into(), &mut config);
+        assert!(!review.reviewing());
+    }
 }

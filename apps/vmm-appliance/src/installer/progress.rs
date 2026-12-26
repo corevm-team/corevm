@@ -13,7 +13,7 @@ use crate::common::{
     certs::{generate_management_cert, import_certificates},
     config::{ApplianceConfig, ApplianceRole, write_vmm_cluster_config, write_vmm_server_config_full},
     firewall::{write_nftables_config, FirewallConfig},
-    network::write_networkd_config,
+    network::{detect_interfaces, management_mac, write_management},
     system::{
         configure_chrony, configure_fstab, create_user, enable_service, extract_rootfs,
         format_partitions, install_grub, is_efi_booted, mount_target, partition_disk, reboot,
@@ -23,6 +23,16 @@ use crate::common::{
 };
 
 use super::{InstallConfig, ScreenResult};
+
+pub(super) fn write_service_configs(
+    target: &Path, server: u16, controller: Option<u16>, cli_access: bool,
+) -> anyhow::Result<()> {
+    write_vmm_server_config_full(target, server, "/var/lib/vmm", "/var/log/vmm/vmm-server.log", cli_access)?;
+    if let Some(port) = controller {
+        write_vmm_cluster_config(target, port, "/var/lib/vmm-cluster", "/var/log/vmm/vmm-cluster.log")?;
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Info slides shown during installation
@@ -51,11 +61,11 @@ const INFO_SLIDES: &[(&str, &str)] = &[
          networking, and monitor system health.",
     ),
     (
-        "Storage Options",
-        "CoreVM supports local storage, NFS shared storage,\n\
-         GlusterFS distributed volumes, and Ceph for\n\
-         highly available block storage. Scale your\n\
-         infrastructure as your needs grow.",
+        "CoreSAN cluster storage",
+        "Use CoreSAN on every participating host.\n\
+         Configure matching peer credentials, then check\n\
+         peer reachability and quorum. VM disks require\n\
+         an online volume with a local CoreSAN socket.",
     ),
     (
         "Clustering",
@@ -94,6 +104,7 @@ const SLIDE_INTERVAL_SECS: u64 = 8;
 // ---------------------------------------------------------------------------
 
 enum ProgressMsg {
+    FirstDiskWrite,
     Update(f64, String),
     Done(String),
     Error(String),
@@ -108,10 +119,20 @@ pub struct ProgressState {
     status_text: String,
     rx: Option<mpsc::Receiver<ProgressMsg>>,
     started: bool,
+    writes_started: bool,
     start_time: Instant,
     done: bool,
     done_url: String,
     error: Option<String>,
+}
+
+fn recovery_error(reason: &str, writes_started: bool) -> String {
+    let next = if writes_started {
+        "Disk may be partially overwritten. Do not boot it. Preserve logs, remove fw_cfg and inspect the target before a fresh install."
+    } else {
+        "No target disk writes. Check the disk and ISO, then restart the installer."
+    };
+    format!("{next}\n\n{reason}")
 }
 
 impl ProgressState {
@@ -121,6 +142,7 @@ impl ProgressState {
             status_text: String::new(),
             rx: None,
             started: false,
+            writes_started: false,
             start_time: Instant::now(),
             done: false,
             done_url: String::new(),
@@ -141,7 +163,7 @@ impl ProgressState {
         self.rx = Some(rx);
 
         let Some(selected) = config.disk.clone() else {
-            self.error = Some("Missing installation disk".into());
+            self.error = Some(recovery_error("Missing installation disk", false));
             return;
         };
         let disk = selected.path.clone();
@@ -153,7 +175,7 @@ impl ProgressState {
         let username = config.username.clone();
         let user_password = config.user_password.clone();
         let server_port = config.server_port;
-        let cluster_port = config.cluster_port;
+        let controller = config.controller_port();
         let cli_access_enabled = config.cli_access_enabled;
         let self_signed_cert = config.self_signed_cert;
         let cert_path = config.cert_path.clone();
@@ -162,8 +184,12 @@ impl ProgressState {
         let role = config.role.clone().unwrap_or(ApplianceRole::Server);
 
         thread::spawn(move || {
+            let writes_started = std::cell::Cell::new(false);
             let send = |msg: ProgressMsg| {
-                let _ = tx.send(msg);
+                let _ = tx.send(match msg {
+                    ProgressMsg::Error(err) => ProgressMsg::Error(recovery_error(&err, writes_started.get())),
+                    other => other,
+                });
             };
 
             let target = Path::new("/mnt/target");
@@ -173,22 +199,44 @@ impl ProgressState {
                 send(ProgressMsg::Error("Missing management network".into()));
                 return;
             };
-            if let Err(err) = net.validate() {
-                send(ProgressMsg::Error(format!("Invalid management network: {err}")));
-                return;
-            }
+            // Resolve the selected NIC and both service ports before touching the disk.
+            let mac = match detect_interfaces().and_then(|nics| management_mac(net, &nics).map(str::to_owned)) {
+                Ok(mac) => mac,
+                Err(err) => {
+                    send(ProgressMsg::Error(format!("Invalid management network: {err}")));
+                    return;
+                }
+            };
+            let fw_config = match FirewallConfig::appliance(server_port, controller) {
+                Ok(config) => config,
+                Err(err) => {
+                    send(ProgressMsg::Error(format!("Invalid service ports: {err}")));
+                    return;
+                }
+            };
             let static_ip = net.address.as_deref()
                 .and_then(|cidr| crate::common::network::validate_cidr(cidr).ok());
-            let archive = Path::new("/opt/vmm/rootfs.tar.gz");
-            send(ProgressMsg::Update(0.01, "Verifying installation media...".into()));
-            if let Err(err) = crate::common::system::verify_media(archive, target) {
-                send(ProgressMsg::Error(format!("Preflight failed: {err:#}")));
+            let tz = if timezone.is_empty() { "UTC".to_string() } else { timezone };
+            if let Err(err) = crate::common::time::check_zone(Path::new("/"), &tz) {
+                send(ProgressMsg::Error(format!("Invalid or missing timezone {tz}: {err}")));
                 return;
             }
+            let archive = Path::new("/opt/vmm/rootfs.tar.gz");
+            send(ProgressMsg::Update(0.01, "Verifying installation media...".into()));
+            let space = match crate::common::media::verify_media(archive, target) {
+                Ok(space) => space,
+                Err(err) => {
+                    send(ProgressMsg::Error(format!("Preflight failed: {err:#}")));
+                    return;
+                }
+            };
 
             // 1. Partition disk
-            send(ProgressMsg::Update(0.05, "Partitioning disk...".into()));
-            if let Err(e) = partition_disk(&selected, efi) {
+            if let Err(e) = partition_disk(&selected, efi, || {
+                writes_started.set(true);
+                send(ProgressMsg::FirstDiskWrite);
+                send(ProgressMsg::Update(0.05, "Partitioning disk...".into()));
+            }) {
                 send(ProgressMsg::Error(format!("Partition failed: {:#}", e)));
                 return;
             }
@@ -210,6 +258,11 @@ impl ProgressState {
                 }
             };
 
+            if let Err(err) = space.check_mounted(target) {
+                send(ProgressMsg::Error(format!("Target space check failed: {err:#}")));
+                return;
+            }
+
             // 4. Extract rootfs
             send(ProgressMsg::Update(0.20, "Extracting system files...".into()));
             if let Err(e) = extract_rootfs(archive, target) {
@@ -219,11 +272,7 @@ impl ProgressState {
 
             // 5. Configure system
             send(ProgressMsg::Update(0.50, "Configuring system...".into()));
-            let hostname = if let Some(net) = &network {
-                net.hostname.clone()
-            } else {
-                "corevm".to_string()
-            };
+            let hostname = net.hostname.clone();
             if let Err(e) = set_hostname(target, &hostname) {
                 send(ProgressMsg::Error(format!("set_hostname failed: {:#}", e)));
                 return;
@@ -233,7 +282,6 @@ impl ProgressState {
                 send(ProgressMsg::Error(format!("set_locale failed: {:#}", e)));
                 return;
             }
-            let tz = if timezone.is_empty() { "UTC".to_string() } else { timezone };
             if let Err(e) = set_timezone(target, &tz) {
                 send(ProgressMsg::Error(format!("set_timezone failed: {:#}", e)));
                 return;
@@ -245,11 +293,9 @@ impl ProgressState {
 
             // 6. Configure network
             send(ProgressMsg::Update(0.55, "Configuring network...".into()));
-            if let Some(net_config) = &network {
-                if let Err(e) = write_networkd_config(target, net_config) {
-                    send(ProgressMsg::Error(format!("write_networkd_config failed: {:#}", e)));
-                    return;
-                }
+            if let Err(e) = write_management(target, net, &mac) {
+                send(ProgressMsg::Error(format!("Writing management network failed: {e:#}")));
+                return;
             }
 
             // 7. Configure NTP
@@ -289,27 +335,12 @@ impl ProgressState {
 
             // 10. Service config
             send(ProgressMsg::Update(0.75, "Writing service configuration...".into()));
-            let data_dir = "/var/lib/vmm";
-
-            // vmm-server config is always written (every node runs vmm-server)
-            let server_log = "/var/log/vmm/vmm-server.log";
-            if let Err(e) = write_vmm_server_config_full(target, server_port, data_dir, server_log, cli_access_enabled) {
-                send(ProgressMsg::Error(format!("write_vmm_server_config failed: {:#}", e)));
+            if let Err(e) = write_service_configs(target, server_port, controller, cli_access_enabled) {
+                send(ProgressMsg::Error(format!("Writing service configuration failed: {e:#}")));
                 return;
             }
-
             let host = static_ip.map(|ip| ip.to_string()).unwrap_or_else(|| hostname.clone());
-            let web_url = match &role {
-                ApplianceRole::Server => format!("http://{}:{}", host, server_port),
-                ApplianceRole::Cluster => {
-                    let cluster_log = "/var/log/vmm/vmm-cluster.log";
-                    if let Err(e) = write_vmm_cluster_config(target, cluster_port, "/var/lib/vmm-cluster", cluster_log) {
-                        send(ProgressMsg::Error(format!("write_vmm_cluster_config failed: {:#}", e)));
-                        return;
-                    }
-                    format!("http://{}:{}", host, cluster_port)
-                }
-            };
+            let web_url = format!("http://{host}:{}", controller.unwrap_or(server_port));
             let appliance_config = ApplianceConfig {
                 role: role.clone(),
                 language: locale.clone(),
@@ -339,15 +370,6 @@ impl ProgressState {
 
             // 11. Firewall
             send(ProgressMsg::Update(0.80, "Configuring firewall...".into()));
-            let fw_config = FirewallConfig {
-                ssh_port: 22,
-                vmm_server_port: Some(server_port),
-                vmm_cluster_port: if matches!(role, ApplianceRole::Cluster) { Some(cluster_port) } else { None },
-                vmm_san_port: Some(7443),
-                vmm_san_peer_port: Some(7444),
-                discovery_port: Some(7445),
-                vmm_s3gw_port: Some(9000),
-            };
             if let Err(e) = write_nftables_config(target, &fw_config) {
                 send(ProgressMsg::Error(format!("write_nftables_config failed: {:#}", e)));
                 return;
@@ -392,8 +414,10 @@ impl ProgressState {
             anyhow::bail!("{err}");
         }
         let rx = state.rx.unwrap();
+        let mut writes_started = false;
         for msg in &rx {
             match msg {
+                ProgressMsg::FirstDiskWrite => writes_started = true,
                 ProgressMsg::Update(_, status) => println!("{status}"),
                 ProgressMsg::Error(err) => {
                     // Wait for the worker's mount guards before exiting the live service.
@@ -406,7 +430,7 @@ impl ProgressState {
                 }
             }
         }
-        anyhow::bail!("Installation worker stopped unexpectedly")
+        anyhow::bail!("{}", recovery_error("Installation worker stopped unexpectedly", writes_started))
     }
 
     pub fn tick(&mut self) {
@@ -417,12 +441,13 @@ impl ProgressState {
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if !self.done && self.error.is_none() {
-                        self.error = Some("Installer stopped unexpectedly. Do not boot a partial installation.".into());
+                        self.error = Some(recovery_error("Installer stopped unexpectedly.", self.writes_started));
                     }
                     break;
                 }
             };
             match msg {
+                ProgressMsg::FirstDiskWrite => self.writes_started = true,
                 ProgressMsg::Update(progress, status) => {
                     self.progress = progress.clamp(0.0, 1.0);
                     self.status_text = status;
@@ -611,6 +636,22 @@ fn centered_horizontal(area: Rect, width: u16) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_guidance_distinguishes_before_and_after_first_write() {
+        for (started, expected) in [(false, "No target disk writes"), (true, "Do not boot it")] {
+            let mut state = ProgressState::new();
+            state.started = true;
+            let (tx, rx) = mpsc::channel();
+            state.rx = Some(rx);
+            tx.send(ProgressMsg::Update(0.01, "testing".into())).unwrap();
+            if started { tx.send(ProgressMsg::FirstDiskWrite).unwrap(); }
+            drop(tx);
+            let text = crate::common::terminal_text(|frame| state.render(frame, &InstallConfig::default()));
+            assert!(text.contains(expected), "{text}");
+            assert!(!state.done);
+        }
+    }
 
     #[test]
     fn stopped_worker_never_reports_success_or_hangs() {

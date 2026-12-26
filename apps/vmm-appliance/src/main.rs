@@ -16,6 +16,8 @@ enum Mode {
     Installer,
     Dcui,
     PrepareController,
+    CheckSan,
+    CheckStorage,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -23,6 +25,8 @@ fn main() -> anyhow::Result<()> {
     match cli.mode {
         Mode::Installer => installer::run()?,
         Mode::PrepareController => common::config::prepare_controller()?,
+        Mode::CheckSan => common::san::check_start(std::path::Path::new("/"))?,
+        Mode::CheckStorage => common::storage::check_server(std::path::Path::new("/"))?,
         Mode::Dcui => dcui::run()?,
     }
     Ok(())

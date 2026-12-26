@@ -17,6 +17,11 @@ struct Request {
     confirm_erase: String,
     root_password: String,
     address: Option<String>,
+    gateway: Option<String>,
+    #[serde(default)]
+    dns: Vec<String>,
+    timezone: Option<String>,
+    ntp_server: Option<String>,
 }
 
 impl Request {
@@ -32,13 +37,7 @@ impl Request {
                 && disk.serial.as_ref() == Some(&self.disk_serial),
             "Disk confirmation or serial mismatch"
         );
-        ensure!(
-            (1..=63).contains(&self.hostname.len())
-                && !self.hostname.starts_with('-')
-                && !self.hostname.ends_with('-')
-                && self.hostname.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
-            "Invalid hostname"
-        );
+        crate::common::network::validate_hostname(&self.hostname)?;
         ensure!(
             self.root_password.len() >= 12 && !self.root_password.chars().any(char::is_control),
             "Invalid root password"
@@ -49,17 +48,31 @@ impl Request {
             let ip = ip.parse::<Ipv4Addr>()?;
             ensure!(ip.is_private() && (1..=30).contains(&bits.parse::<u8>()?), "Expected private IPv4 subnet");
         }
+        ensure!(self.address.is_some() || (self.gateway.is_none() && self.dns.is_empty()),
+            "DHCP obtains its own gateway and DNS servers");
+        let network = NetworkConfig {
+            interface,
+            hostname: self.hostname,
+            dhcp: self.address.is_none(),
+            address: self.address,
+            gateway: self.gateway,
+            dns: self.dns,
+        };
+        network.validate()?;
+        let timezone = self.timezone.unwrap_or_else(|| "UTC".into());
+        crate::common::time::check_zone(Path::new("/"), &timezone)?;
+        if let Some(server) = self.ntp_server.as_deref() {
+            ensure!(crate::common::time::valid_ntp_server(server), "Invalid NTP source");
+            ensure!(network.dhcp || !network.dns.is_empty() || server.parse::<std::net::IpAddr>().is_ok(),
+                "Static networking needs DNS for an NTP hostname. Use an IP instead");
+        }
         Ok(InstallConfig {
             role: Some(self.role),
             disk: Some(disk.clone()),
-            network: Some(NetworkConfig {
-                interface,
-                hostname: self.hostname,
-                dhcp: self.address.is_none(),
-                address: self.address,
-                gateway: None,
-                dns: vec![],
-            }),
+            network: Some(network),
+            timezone,
+            ntp_enabled: self.ntp_server.is_some(),
+            ntp_server: self.ntp_server.unwrap_or_default(),
             root_password: self.root_password,
             self_signed_cert: true,
             cli_access_enabled: true,
@@ -136,3 +149,6 @@ mod tests {
         assert!(build(dhcp, disks).unwrap().network.unwrap().dhcp);
     }
 }
+
+#[cfg(test)]
+mod lab;

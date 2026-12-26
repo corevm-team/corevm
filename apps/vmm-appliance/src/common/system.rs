@@ -1,3 +1,4 @@
+use super::media::{BOOT_MIB, ROOT_MIB};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::fs;
@@ -72,7 +73,7 @@ impl LsblkDevice {
 
 // Reserve 1 MiB at both ends for alignment and GPT metadata.
 pub fn swap_gib(bytes: u64, efi: bool, ram_gib: u64) -> Option<u64> {
-    let fixed = 2 + if efi { 256 } else { 1 } + 512 + 8192 + 1024;
+    let fixed = 2 + if efi { 256 } else { 1 } + BOOT_MIB + ROOT_MIB + 1024;
     let available = (bytes / (1024 * 1024)).checked_sub(fixed)? / 1024;
     (available > 0).then(|| ram_gib.clamp(1, 8).min(available))
 }
@@ -111,7 +112,7 @@ fn part_path(disk: &Path, num: u32) -> String {
     }
 }
 
-pub fn partition_disk(selected: &DiskInfo, efi: bool) -> Result<()> {
+pub fn partition_disk(selected: &DiskInfo, efi: bool, before_write: impl FnOnce()) -> Result<()> {
     let disk_str = selected.path.to_str().context("Invalid disk path")?;
     let ram_gib = get_ram_bytes() / (1024 * 1024 * 1024);
     let swap_gib = swap_gib(selected.size_bytes, efi, ram_gib).context("Disk too small")?;
@@ -119,6 +120,7 @@ pub fn partition_disk(selected: &DiskInfo, efi: bool) -> Result<()> {
         bail!("Selected disk changed or is in use");
     }
 
+    before_write();
     write_gpt(disk_str, efi, swap_gib)?;
     run_cmd("partprobe", &[disk_str])?;
     run_cmd("udevadm", &["settle"])?;
@@ -160,7 +162,7 @@ fn write_gpt(disk_str: &str, efi: bool, swap_gib: u64) -> Result<()> {
     }
 
     // boot (512 MiB)
-    let boot_end = offset_mib + 512;
+    let boot_end = offset_mib + BOOT_MIB;
     run_cmd("parted", &[
         "-s", disk_str,
         "mkpart", "boot", "ext4",
@@ -182,7 +184,7 @@ fn write_gpt(disk_str: &str, efi: bool, swap_gib: u64) -> Result<()> {
     offset_mib = swap_end;
 
     // root (8 GiB)
-    let root_end = offset_mib + 8 * 1024;
+    let root_end = offset_mib + ROOT_MIB;
     run_cmd("parted", &[
         "-s", disk_str,
         "mkpart", "root", "ext4",
@@ -405,19 +407,28 @@ pub fn set_root_password(target: &Path, password: &str) -> Result<()> {
 }
 
 pub fn set_hostname(target: &Path, hostname: &str) -> Result<()> {
-    let path = target.join("etc/hostname");
-    fs::create_dir_all(path.parent().unwrap()).ok();
-    fs::write(&path, format!("{}\n", hostname)).context("Failed to write /etc/hostname")?;
+    super::network::validate_hostname(hostname)?;
     let hosts = target.join("etc/hosts");
     let content = fs::read_to_string(&hosts)?;
-    let updated = content.lines().map(|line| {
+    let names = match hostname.split_once('.') {
+        Some((short, _)) => format!("{hostname} {short}"),
+        None => hostname.to_owned(),
+    };
+    let mut updated = Vec::new();
+    let mut found = false;
+    for line in content.lines() {
         if line.split_whitespace().next() == Some("127.0.1.1") {
-            format!("127.0.1.1\t{hostname}")
+            if !found {
+                updated.push(format!("127.0.1.1\t{names}"));
+                found = true;
+            }
         } else {
-            line.to_owned()
+            updated.push(line.to_owned());
         }
-    }).collect::<Vec<_>>().join("\n");
-    fs::write(hosts, format!("{updated}\n")).context("Failed to write /etc/hosts")
+    }
+    if !found { updated.push(format!("127.0.1.1\t{names}")); }
+    fs::write(target.join("etc/hostname"), format!("{hostname}\n")).context("Failed to write /etc/hostname")?;
+    fs::write(hosts, format!("{}\n", updated.join("\n"))).context("Failed to write /etc/hosts")
 }
 
 pub fn set_locale(target: &Path, locale: &str) -> Result<()> {
@@ -450,6 +461,9 @@ pub fn set_locale(target: &Path, locale: &str) -> Result<()> {
 }
 
 pub fn configure_chrony(target: &Path, ntp_enabled: bool, ntp_server: &str) -> Result<()> {
+    if ntp_enabled && !super::time::valid_ntp_server(ntp_server) {
+        bail!("Invalid NTP hostname or IP address");
+    }
     let chrony_dir = target.join("etc/chrony");
     fs::create_dir_all(&chrony_dir).context("Failed to create chrony config dir")?;
 
@@ -477,10 +491,12 @@ pub fn configure_chrony(target: &Path, ntp_enabled: bool, ntp_server: &str) -> R
 }
 
 pub fn set_timezone(target: &Path, timezone: &str) -> Result<()> {
-    let target_str = target.to_str().context("Invalid target path")?;
-    let tz_link = format!("/usr/share/zoneinfo/{}", timezone);
-    run_cmd("chroot", &[target_str, "ln", "-sf", &tz_link, "/etc/localtime"])
-        .context("Failed to set timezone symlink")?;
+    super::time::check_zone(target, timezone)?;
+    let link = target.join("etc/localtime");
+    let staged = link.with_file_name(".localtime.corevm");
+    if staged.is_symlink() { fs::remove_file(&staged)?; }
+    std::os::unix::fs::symlink(format!("/usr/share/zoneinfo/{timezone}"), &staged)?;
+    fs::rename(staged, link).context("Failed to set timezone symlink")?;
     let tz_path = target.join("etc/timezone");
     fs::write(&tz_path, format!("{}\n", timezone)).context("Failed to write /etc/timezone")
 }
@@ -507,18 +523,6 @@ pub fn get_ram_bytes() -> u64 {
     let mut sys = System::new();
     sys.refresh_memory();
     sys.total_memory()
-}
-
-pub fn verify_media(archive: &Path, target: &Path) -> Result<()> {
-    if target.try_exists()? {
-        bail!("Target directory already exists: {}", target.display());
-    }
-    run_cmd("tar", &[
-        "tzf", archive.to_str().context("Invalid archive path")?,
-        "./opt/vmm/vmm-appliance", "./opt/vmm/vmm-server", "./opt/vmm/vmm-cluster",
-        "./opt/vmm/vmm-san", "./opt/vmm/vmm-s3gw", "./opt/vmm/ui/index.html",
-        "./usr/sbin/grub-install",
-    ])
 }
 
 #[cfg(test)]
@@ -552,28 +556,6 @@ mod disk_tests {
             assert!(layout.contains(if efi { "esp" } else { "bios_grub" }));
             assert!(layout.lines().any(|l| l.starts_with("5:") && l.contains("data")));
         }
-        Ok(())
-    }
-
-    #[test]
-    fn preflight_checks_archive_before_partitioning() -> Result<()> {
-        let dir = crate::common::fixtures::TestDir::new();
-        let root = dir.join("root");
-        let archive = dir.join("rootfs.tar.gz");
-        let target = dir.join("target");
-        fs::create_dir_all(root.join("opt/vmm/ui"))?;
-        fs::create_dir_all(root.join("usr/sbin"))?;
-        for bin in ["vmm-appliance", "vmm-server", "vmm-cluster", "vmm-san", "vmm-s3gw", "ui/index.html"] {
-            fs::write(root.join("opt/vmm").join(bin), b"fixture")?;
-        }
-        let pack = || run_cmd("tar", &["czf", archive.to_str().unwrap(), "-C", root.to_str().unwrap(), "."]);
-        pack()?;
-        assert!(verify_media(&archive, &target).is_err());
-        fs::write(root.join("usr/sbin/grub-install"), b"fixture")?;
-        pack()?;
-        verify_media(&archive, &target)?;
-        fs::create_dir(&target)?;
-        assert!(verify_media(&archive, &target).is_err());
         Ok(())
     }
 

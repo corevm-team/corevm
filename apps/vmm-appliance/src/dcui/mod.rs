@@ -135,13 +135,24 @@ pub fn run() -> anyhow::Result<()> {
 
 fn run_inner(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
     let mut status_bar = StatusBar::new();
-    let mut active_dialog = ActiveDialog::None;
+    let mut active_dialog = network::Dialog::recover_on_start()
+        .map(ActiveDialog::Network).unwrap_or(ActiveDialog::None);
 
     loop {
-        status_bar.refresh();
+        if let ActiveDialog::Network(dialog) = &mut active_dialog {
+            dialog.tick(std::time::Instant::now(), None);
+        } else {
+            status_bar.refresh();
+        }
 
+        let size = terminal.size()?;
+        let small = size.width < 80 || size.height < 24;
         terminal.draw(|frame| {
             let area = frame.area();
+            if small {
+                frame.render_widget(Paragraph::new("Resize terminal to at least 80 x 24."), area);
+                return;
+            }
 
             // Layout: status (dynamic) + spacer (1) + menu (min 14) + help (1)
             let status_height = status_bar.height();
@@ -182,6 +193,9 @@ fn run_inner(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
 
         if event::poll(Duration::from_millis(200))? {
             if let Event::Key(key) = event::read()? {
+                if small || key.kind != crossterm::event::KeyEventKind::Press {
+                    continue;
+                }
                 if !active_dialog.is_none() {
                     let result = active_dialog.handle_key(key);
                     if result == DialogResult::Close {
@@ -207,7 +221,6 @@ fn run_inner(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
                         KeyCode::F(11) => active_dialog = ActiveDialog::Reboot(reboot::Dialog::new()),
                         KeyCode::F(12) => active_dialog = ActiveDialog::Diagnostics(diagnostics::Dialog::new()),
                         KeyCode::Char('r') => active_dialog = ActiveDialog::Reset(reset::Dialog::new()),
-                        KeyCode::Char('q') | KeyCode::Esc => break,
                         _ => {}
                     }
                 }
@@ -231,16 +244,16 @@ struct MenuEntry {
 fn menu_entries() -> Vec<MenuEntry> {
     vec![
         MenuEntry { key: "F1",  label: "Network",     color: Color::Cyan },
-        MenuEntry { key: "F2",  label: "Passwords",   color: Color::Cyan },
+        MenuEntry { key: "F2",  label: "Linux passwords",   color: Color::Cyan },
         MenuEntry { key: "F3",  label: "Ports",       color: Color::Cyan },
-        MenuEntry { key: "F4",  label: "Certs",       color: Color::Cyan },
+        MenuEntry { key: "F4",  label: "Store certificates",       color: Color::Cyan },
         MenuEntry { key: "F5",  label: "Services",    color: Color::Cyan },
         MenuEntry { key: "F6",  label: "Time/NTP",    color: Color::Cyan },
         MenuEntry { key: "F7",  label: "Logs",        color: Color::Cyan },
         MenuEntry { key: "F8",  label: "Update",      color: Color::Cyan },
-        MenuEntry { key: "F9",  label: "API Access",  color: Color::Cyan },
-        MenuEntry { key: "F10", label: "Shell",       color: Color::Yellow },
-        MenuEntry { key: "F11", label: "Reboot",      color: Color::Yellow },
+        MenuEntry { key: "F9",  label: "Server CLI access",  color: Color::Cyan },
+        MenuEntry { key: "F10", label: "Expert shell",       color: Color::Yellow },
+        MenuEntry { key: "F11", label: "Reboot or shut down",      color: Color::Yellow },
         MenuEntry { key: "F12", label: "Diagnostics", color: Color::Green },
     ]
 }
@@ -254,6 +267,9 @@ fn render_menu(area: Rect, buf: &mut Buffer) {
     let inner = block.inner(area);
     block.render(area, buf);
 
+    let hint = Rect { y: inner.bottom().saturating_sub(2), height: 1, ..inner };
+    Paragraph::new("Function key: open   Tab / Shift+Tab: move   Esc: cancel dialog")
+        .style(Style::default().fg(Color::Gray)).alignment(ratatui::layout::Alignment::Center).render(hint, buf);
     let entries = menu_entries();
     // Two columns
     let col_width = inner.width / 2;

@@ -55,7 +55,7 @@ echo "ROOT:      $ROOT"
 echo "BUILD_DIR: $BUILD_DIR"
 
 # Refuse inherited mounts and symlinked work directories before touching caches.
-for path in "$ROOT/dist" "$BUILD_DIR" "$BUILD_DIR"/{rootfs,live-root,iso-staging}; do
+for path in "$ROOT/dist" "$BUILD_DIR" "$BUILD_DIR"/{rootfs,rootfs-coresan,live-root,iso-staging}; do
     [[ ! -L "$path" ]] || { echo "Refusing symlink: $path"; exit 1; }
 done
 mkdir -p "$ROOT/dist"
@@ -115,7 +115,8 @@ fi
 echo "Building CoreVM Appliance v${COREVM_VERSION} (${BUILD_TIMESTAMP})"
 
 if [[ " $* " == *" --reset "* || " $* " == *" --clean "* ]]; then
-    rm -rf --one-file-system "$BUILD_DIR"
+    # Only reset this builder's generated trees. Never delete older rootfs caches.
+    rm -rf --one-file-system "$BUILD_DIR"/{rootfs-coresan,live-root,iso-staging}
 fi
 mkdir -p "$BUILD_DIR"
 
@@ -152,7 +153,9 @@ npm ci --no-audit --no-fund
 cd "$ROOT"
 
 # Step 2: Build installable root-FS
-ROOTFS_DIR="$BUILD_DIR/rootfs"
+# Do not repack storage servers or exports from pre-CoreSAN caches.
+# Leave the previous rootfs intact, including operator configuration.
+ROOTFS_DIR="$BUILD_DIR/rootfs-coresan"
 if cached_tree "$ROOTFS_DIR"; then
     echo "[2/9] Reusing existing root filesystem (use --clean to rebuild)"
 else
@@ -163,13 +166,15 @@ openssh-server,openssl,chrony,parted,\
 plymouth,plymouth-themes,\
 e2fsprogs,dosfstools,iproute2,sudo,ca-certificates,\
 util-linux,pciutils,nftables,locales,\
-nfs-common,nfs-kernel-server,\
-glusterfs-server,glusterfs-client,\
-ceph-common,ceph-fuse,\
 fuse3,\
 curl,gcc,libc6-dev,pkg-config,libssl-dev,make \
     bookworm "$ROOTFS_DIR" https://deb.debian.org/debian
 fi
+
+# A cached target points to the runtime resolver stub, unavailable inside the chroot.
+# Use the builder's resolver only during package installation, never in the image.
+rm -f "$ROOTFS_DIR/etc/resolv.conf"
+cp -L /etc/resolv.conf "$ROOTFS_DIR/etc/resolv.conf"
 
 # Step 3: Build Rust binaries inside chroot (ensures glibc compatibility)
 echo "[3/9] Building Rust binaries in Debian 12 chroot..."
@@ -310,28 +315,17 @@ Restart=always
 WantedBy=multi-user.target
 DCUI_SVC
 
-tee "$ROOTFS_DIR/etc/systemd/system/vmm-server.service" > /dev/null <<'SERVER_SVC'
-[Unit]
-Description=CoreVM Server
-Wants=systemd-networkd.service
-After=network.target systemd-networkd.service nftables.service
-
-[Service]
-Type=simple
-ExecStart=/opt/vmm/vmm-server
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-SERVER_SVC
+# Refresh both units on every build, including cached Debian trees.
+for service in vmm-server vmm-san; do
+    install -m 0644 "$SCRIPT_DIR/iso/$service.service" "$ROOTFS_DIR/etc/systemd/system/$service.service"
+done
 
 tee "$ROOTFS_DIR/etc/systemd/system/vmm-cluster.service" > /dev/null <<'CLUSTER_SVC'
 [Unit]
 Description=CoreVM Cluster Controller
 StartLimitIntervalSec=0
-Wants=systemd-networkd.service
-After=network.target systemd-networkd.service nftables.service
+Wants=systemd-networkd.service systemd-resolved.service
+After=network.target systemd-networkd.service systemd-resolved.service nftables.service
 
 [Service]
 Type=simple
@@ -345,23 +339,6 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 CLUSTER_SVC
-
-tee "$ROOTFS_DIR/etc/systemd/system/vmm-san.service" > /dev/null <<'SAN_SVC'
-[Unit]
-Description=CoreSAN Software-Defined Storage
-Wants=systemd-networkd.service
-After=network.target systemd-networkd.service nftables.service
-Before=vmm-server.service
-
-[Service]
-Type=simple
-ExecStart=/opt/vmm/vmm-san
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-SAN_SVC
 
 tee "$ROOTFS_DIR/etc/systemd/system/vmm-s3gw.service" > /dev/null <<'S3GW_SVC'
 [Unit]
@@ -388,36 +365,7 @@ echo "fuse" > "$ROOTFS_DIR/etc/modules-load.d/corevm.conf"
 
 # Create default CoreSAN config
 mkdir -p "$ROOTFS_DIR/etc/vmm"
-tee "$ROOTFS_DIR/etc/vmm/vmm-san.toml" > /dev/null <<'SAN_CONF'
-[server]
-bind = "0.0.0.0"
-port = 7443
-
-[data]
-data_dir = "/var/lib/vmm-san"
-fuse_root = "/vmm/san"
-
-[peer]
-port = 7444
-secret = ""
-
-[replication]
-sync_mode = "async"
-
-[benchmark]
-enabled = true
-interval_secs = 300
-bandwidth_test_size_mb = 64
-
-[integrity]
-enabled = true
-interval_secs = 3600
-repair_interval_secs = 60
-
-[logging]
-level = "info"
-log_file = "/var/log/vmm/vmm-san.log"
-SAN_CONF
+install -m 0600 "$SCRIPT_DIR/iso/vmm-san.toml" "$ROOTFS_DIR/etc/vmm/vmm-san.toml"
 
 # Create default vmm-s3gw config
 tee "$ROOTFS_DIR/etc/vmm/vmm-s3gw.toml" > /dev/null <<'S3GW_CONF'
@@ -498,11 +446,6 @@ ln -sf /usr/lib/systemd/system/systemd-networkd.socket \
 # Disable getty on tty1 (DCUI takes over)
 systemctl --root="$ROOTFS_DIR" mask getty@tty1.service
 
-# DNS: use static resolv.conf (systemd-resolved not available in Debian 12 minbase)
-rm -f "$ROOTFS_DIR/etc/resolv.conf"
-echo "nameserver 8.8.8.8" > "$ROOTFS_DIR/etc/resolv.conf"
-echo "nameserver 1.1.1.1" >> "$ROOTFS_DIR/etc/resolv.conf"
-
 # Build initramfs in chroot
 bind_system "$ROOTFS_DIR"
 chroot "$ROOTFS_DIR" update-initramfs -u
@@ -510,9 +453,20 @@ cleanup_mounts
 
 # Remove build tools from rootfs (not needed on the appliance)
 bind_system "$ROOTFS_DIR"
+# Install after the build so the stub cannot interrupt downloads in the chroot.
+# Refresh runtime dependencies even for a reused rootfs. Mark them as
+# explicit installs so autoremove cannot drop the FUSE ABI with libfuse3-dev.
+runtime_packages=(systemd-resolved tzdata chrony python3 fuse3 libfuse3-3 iproute2)
+chroot "$ROOTFS_DIR" apt-get --download-only install -y --no-install-recommends "${runtime_packages[@]}"
+# Keep the host resolver out of any package-generated backup.
+rm -f "$ROOTFS_DIR/etc/resolv.conf"
+chroot "$ROOTFS_DIR" env DEBIAN_FRONTEND=noninteractive apt-get --no-download install -y --no-install-recommends "${runtime_packages[@]}"
+chroot "$ROOTFS_DIR" apt-mark manual "${runtime_packages[@]}"
 chroot "$ROOTFS_DIR" apt-get purge -y gcc libc6-dev pkg-config libssl-dev libfuse3-dev make cpp cmake g++
 chroot "$ROOTFS_DIR" apt-get autoremove -y
 chroot "$ROOTFS_DIR" apt-get clean
+chroot "$ROOTFS_DIR" python3 -IB -c 'import sqlite3, uuid'
+chroot "$ROOTFS_DIR" sh -ec 'command -v ss && command -v fusermount3 && command -v resolvectl'
 for bin in vmm-appliance vmm-server vmm-cluster vmm-san vmm-s3gw; do
     chroot "$ROOTFS_DIR" ldd "/opt/vmm/$bin" > "$BUILD_DIR/$bin.ldd"
     if grep -F 'not found' "$BUILD_DIR/$bin.ldd"; then
@@ -522,9 +476,25 @@ for bin in vmm-appliance vmm-server vmm-cluster vmm-san vmm-s3gw; do
 done
 cleanup_mounts
 
+# Use the management link's static or DHCP DNS, without public fallback servers.
+systemctl --root="$ROOTFS_DIR" --force enable systemd-resolved.service chrony.service
+mkdir -p "$ROOTFS_DIR/etc/systemd/resolved.conf.d"
+printf '[Resolve]\nFallbackDNS=\n' > "$ROOTFS_DIR/etc/systemd/resolved.conf.d/10-corevm.conf"
+rm -f "$ROOTFS_DIR/etc/resolv.conf" "$ROOTFS_DIR/etc/resolv.conf.bak"
+ln -s /run/systemd/resolve/stub-resolv.conf "$ROOTFS_DIR/etc/resolv.conf"
+test -x "$ROOTFS_DIR/usr/lib/systemd/systemd-resolved"
+test -s "$ROOTFS_DIR/usr/share/zoneinfo/zone.tab"
+
 # Per-install identities: ssh-keygen -A in the installer, systemd on first boot.
 rm -f "$ROOTFS_DIR"/etc/ssh/ssh_host_* "$ROOTFS_DIR/var/lib/dbus/machine-id"
 : > "$ROOTFS_DIR/etc/machine-id"
+
+# Never publish a cached node identity or a partially initialized database.
+san_data="$ROOTFS_DIR/var/lib/vmm-san"
+if [[ -L "$san_data" || ! -d "$san_data" ]] || ! first_entry=$(find "$san_data" -mindepth 1 -print -quit) || [[ -n "$first_entry" ]]; then
+    echo "Expected an empty CoreSAN data directory. Preserve the cache and build in a fresh copy." >&2
+    exit 1
+fi
 
 # Pack rootfs tarball
 echo "[4/9] Packing rootfs tarball..."
@@ -714,4 +684,4 @@ ls -lh "$ISO_OUTPUT"
 echo "Cleaning up staging directory..."
 rm -rf "$ISO_STAGING"
 rm -f "$BUILD_DIR/rootfs.tar.gz"
-echo "Cached rootfs and live-root kept in $BUILD_DIR (use --reset to purge)"
+echo "Cached rootfs-coresan and live-root kept in $BUILD_DIR (use --reset to purge)"

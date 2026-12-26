@@ -144,3 +144,35 @@ fn reset(role: &ApplianceRole, delete_images: bool) -> Result<()> {
     }
     service_action("start")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::terminal_text;
+
+    #[test]
+    fn reset_escape_always_cancels_even_with_delete_selected() {
+        let mut dialog = Dialog::for_role(Ok(ApplianceRole::Server));
+        dialog.handle_key(KeyCode::Down.into());
+        dialog.handle_key(KeyCode::Enter.into());
+        let review = terminal_text(|f| dialog.render(f));
+        assert!(review.contains("DELETE ALL") && review.contains("/var/lib/vmm/images/"), "{review}");
+        assert!(review.contains("vmm-server") && review.contains("Esc: cancel"));
+        dialog.handle_key(KeyCode::Left.into());
+        assert!(matches!(dialog.handle_key(KeyCode::Esc.into()), DialogResult::Close));
+        assert!(dialog.result.is_none());
+    }
+
+    #[test]
+    fn reset_review_defaults_to_keep_and_no() {
+        let mut dialog = Dialog::for_role(Ok(ApplianceRole::Cluster));
+        dialog.handle_key(KeyCode::Enter.into());
+        let review = terminal_text(|f| dialog.render(f));
+        assert!(review.contains("Keep /var/lib/vmm/images/") && review.contains("vmm-cluster"), "{review}");
+        dialog.handle_key(KeyCode::Backspace.into());
+        assert!(dialog.review.is_none());
+        dialog.handle_key(KeyCode::Enter.into());
+        assert!(matches!(dialog.handle_key(KeyCode::Enter.into()), DialogResult::Close));
+        assert!(dialog.result.is_none());
+    }
+}

@@ -9,67 +9,7 @@ use super::{InstallConfig, ScreenResult};
 // Continent / city data
 // ---------------------------------------------------------------------------
 
-const CONTINENTS: &[&str] = &[
-    "Africa",
-    "America",
-    "Antarctica",
-    "Asia",
-    "Atlantic",
-    "Australia",
-    "Europe",
-    "Pacific",
-];
-
-fn cities_for(continent: &str) -> Vec<String> {
-    let list: &[&str] = match continent {
-        "Africa" => &[
-            "Abidjan", "Accra", "Cairo", "Casablanca", "Johannesburg",
-            "Khartoum", "Lagos", "Nairobi", "Tripoli", "Tunis",
-        ],
-        "America" => &[
-            "Anchorage", "Argentina/Buenos_Aires", "Bogota", "Chicago",
-            "Denver", "Halifax", "Los_Angeles", "Mexico_City",
-            "New_York", "Phoenix", "Santiago", "Sao_Paulo",
-            "Toronto", "Vancouver",
-        ],
-        "Antarctica" => &[
-            "Casey", "Davis", "DumontDUrville", "Mawson", "McMurdo",
-            "Palmer", "Rothera", "South_Pole", "Syowa", "Troll",
-        ],
-        "Asia" => &[
-            "Bangkok", "Dhaka", "Dubai", "Hong_Kong", "Jakarta",
-            "Jerusalem", "Karachi", "Kolkata", "Kuala_Lumpur",
-            "Manila", "Riyadh", "Seoul", "Shanghai", "Singapore",
-            "Taipei", "Tehran", "Tokyo",
-        ],
-        "Atlantic" => &[
-            "Azores", "Bermuda", "Canary", "Cape_Verde", "Faroe",
-            "Madeira", "Reykjavik", "South_Georgia", "St_Helena",
-        ],
-        "Australia" => &[
-            "Adelaide", "Brisbane", "Darwin", "Hobart", "Lord_Howe",
-            "Melbourne", "Perth", "Sydney",
-        ],
-        "Europe" => &[
-            "Amsterdam", "Athens", "Belgrade", "Berlin", "Brussels",
-            "Bucharest", "Budapest", "Copenhagen", "Dublin",
-            "Helsinki", "Istanbul", "Lisbon", "London", "Madrid",
-            "Moscow", "Oslo", "Paris", "Rome", "Stockholm",
-            "Vienna", "Warsaw", "Zurich",
-        ],
-        "Pacific" => &[
-            "Auckland", "Fiji", "Guam", "Honolulu", "Midway",
-            "Noumea", "Pago_Pago", "Port_Moresby", "Tahiti",
-            "Tarawa", "Tongatapu",
-        ],
-        _ => &[],
-    };
-    list.iter().map(|s| s.to_string()).collect()
-}
-
-// ---------------------------------------------------------------------------
-// Focus enum
-// ---------------------------------------------------------------------------
+use crate::common::time::{cities_for, valid_ntp_server, CONTINENTS};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Field {
@@ -109,6 +49,7 @@ pub struct TimezoneState {
     ntp_server: TextInput,
     focus: Field,
     current_continent_idx: usize,
+    invalid_ntp: bool,
 }
 
 impl TimezoneState {
@@ -122,7 +63,7 @@ impl TimezoneState {
 
         let city_items = cities_for(CONTINENTS[default_continent_idx]);
         let mut city_list = SelectList::new("City:", city_items);
-        // Default London
+        // Preserve the historical first city.
         city_list.selected = 0;
 
         let ntp_list = SelectList::new(
@@ -141,6 +82,7 @@ impl TimezoneState {
             ntp_server,
             focus: Field::Continent,
             current_continent_idx: default_continent_idx,
+            invalid_ntp: false,
         }
     }
 
@@ -155,12 +97,8 @@ impl TimezoneState {
 
     fn timezone_string(&self) -> String {
         let continent = CONTINENTS[self.continent_list.selected];
-        let cities = cities_for(continent);
-        if cities.is_empty() {
-            return continent.to_string();
-        }
-        let city = &cities[self.city_list.selected.min(cities.len().saturating_sub(1))];
-        format!("{}/{}", continent, city)
+        if continent == "UTC" { return "UTC".into(); }
+        format!("{continent}/{}", self.city_list.selected_item().unwrap_or(""))
     }
 
     fn set_focus(&mut self, field: Field) {
@@ -178,17 +116,24 @@ impl TimezoneState {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, config: &mut InstallConfig) -> ScreenResult {
+        self.invalid_ntp = false;
         match key.code {
             KeyCode::Esc => return ScreenResult::Prev,
             KeyCode::Tab => {
                 let next = self.focus.next();
-                self.set_focus(next);
+                self.set_focus(if next == Field::NtpServer && self.ntp_list.selected != 0 { Field::Continent } else { next });
             }
             KeyCode::BackTab => {
                 let prev = self.focus.prev();
-                self.set_focus(prev);
+                self.set_focus(if prev == Field::NtpServer && self.ntp_list.selected != 0 { Field::Ntp } else { prev });
             }
             KeyCode::Enter => {
+                let server = self.ntp_server.value.trim();
+                if self.ntp_list.selected == 0 && !server.is_empty() && !valid_ntp_server(server) {
+                    self.invalid_ntp = true;
+                    self.set_focus(Field::NtpServer);
+                    return ScreenResult::Continue;
+                }
                 config.timezone = self.timezone_string();
                 config.ntp_enabled = self.ntp_list.selected == 0;
                 config.ntp_server = self.ntp_server.value.trim().to_string();
@@ -247,12 +192,19 @@ impl TimezoneState {
         self.continent_list.render(col_rect!(chunks[0]), buf);
         self.city_list.render(col_rect!(chunks[2]), buf);
         self.ntp_list.render(col_rect!(chunks[4]), buf);
-        self.ntp_server.render(col_rect!(chunks[5]), buf);
+        if self.ntp_list.selected == 0 {
+            self.ntp_server.render(col_rect!(chunks[5]), buf);
+        }
 
         // Preview
         let tz = self.timezone_string();
-        Paragraph::new(format!("Selected timezone: {}", tz))
-            .style(Style::default().fg(Color::Green))
+        let (hint, color) = if self.invalid_ntp {
+            ("Enter one NTP hostname or IP address.".to_string(), Color::Red)
+        } else {
+            (format!("Selected timezone: {tz}"), Color::Green)
+        };
+        Paragraph::new(hint)
+            .style(Style::default().fg(color))
             .alignment(Alignment::Center)
             .render(chunks[6], buf);
     }
@@ -262,4 +214,26 @@ fn centered_horizontal(area: Rect, percent: u16) -> Rect {
     let width = (area.width * percent / 100).max(40).min(area.width);
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     Rect { x, width, ..area }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::terminal_text;
+
+    #[test]
+    fn invalid_ntp_stays_editable_but_disabled_ntp_is_skipped() {
+        let mut tz = TimezoneState::new();
+        let mut config = InstallConfig::default();
+        tz.ntp_server.value = "server with spaces".into();
+        assert_eq!(tz.handle_key(KeyCode::Enter.into(), &mut config), ScreenResult::Continue);
+        let text = terminal_text(|f| tz.render(f, &config));
+        assert!(text.contains("Enter one NTP hostname"), "{text}");
+        tz.set_focus(Field::Ntp);
+        tz.handle_key(KeyCode::Down.into(), &mut config);
+        tz.handle_key(KeyCode::Tab.into(), &mut config);
+        assert_eq!(tz.focus, Field::Continent);
+        assert_eq!(tz.handle_key(KeyCode::Enter.into(), &mut config), ScreenResult::Next);
+        assert!(!config.ntp_enabled);
+    }
 }

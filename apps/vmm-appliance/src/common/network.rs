@@ -112,24 +112,50 @@ pub fn validate_cidr(address: &str) -> Result<Ipv4Addr> {
     Ok(ip)
 }
 
+pub fn valid_dns_name(name: &str) -> bool {
+    name.len() <= 253 && name.split('.').all(|label|
+        (1..=63).contains(&label.len()) && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+        && !name.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+}
+
+pub fn validate_hostname(name: &str) -> Result<()> {
+    if name.len() > 63 || !valid_dns_name(name) {
+        bail!("Invalid hostname or FQDN (max 63 ASCII characters)");
+    }
+    Ok(())
+}
+
+pub fn resolved_link(path: &Path) -> bool {
+    fs::read_link(path).is_ok_and(|link| {
+        link == Path::new("/run/systemd/resolve/stub-resolv.conf")
+            || link == Path::new("/run/systemd/resolve/resolv.conf")
+    })
+}
+
 impl NetworkConfig {
     pub fn validate(&self) -> Result<()> {
         if self.interface.is_empty() || self.interface == "lo"
             || self.interface.chars().any(|c| c.is_whitespace() || "/=*?[]".contains(c)) {
             bail!("Invalid management interface");
         }
-        if self.hostname.len() > 63 || self.hostname.split('.').any(|label|
-            label.is_empty() || label.starts_with('-') || label.ends_with('-')
-                || !label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')) {
-            bail!("Invalid hostname");
-        }
+        validate_hostname(&self.hostname)?;
         if !self.dhcp {
-            validate_cidr(self.address.as_deref().context("Missing static IPv4 address")?)?;
+            let cidr = self.address.as_deref().context("Missing static IPv4 address")?;
+            let ip = validate_cidr(cidr)?;
             if let Some(gw) = &self.gateway {
-                gw.parse::<Ipv4Addr>().context("Invalid gateway")?;
+                let gateway = gw.parse::<Ipv4Addr>().context("Invalid gateway")?;
+                let prefix = cidr.split_once('/').unwrap().1.parse::<u8>()?;
+                validate_cidr(&format!("{gateway}/{prefix}")).context("Invalid gateway address")?;
+                if gateway == ip || (u32::from(ip) ^ u32::from(gateway)) & (u32::MAX << (32 - prefix)) != 0 {
+                    bail!("Gateway must be another host in the management subnet");
+                }
             }
             for dns in &self.dns {
-                dns.parse::<IpAddr>().context("Invalid DNS server")?;
+                let ip = dns.parse::<IpAddr>().context("Invalid DNS server")?;
+                if ip.is_unspecified() || ip.is_multicast() || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
+                    bail!("Invalid DNS server");
+                }
             }
         }
         Ok(())
@@ -139,24 +165,36 @@ impl NetworkConfig {
 pub fn management_interface(content: &str, interfaces: &[NetworkInterface]) -> Option<String> {
     let mac = content.lines().find_map(|s| s.strip_prefix("MACAddress="));
     let name = content.lines().find_map(|s| s.strip_prefix("Name="));
-    interfaces.iter().find(|nic| match mac {
-        Some(addr) => nic.mac.eq_ignore_ascii_case(addr),
+    let mut matches = interfaces.iter().filter(|nic| match mac {
+        Some(addr) => !addr.is_empty() && nic.mac.eq_ignore_ascii_case(addr),
         None => Some(nic.name.as_str()) == name,
-    }).map(|nic| nic.name.clone())
+    });
+    let selected = matches.next()?;
+    matches.next().is_none().then(|| selected.name.clone())
+}
+
+pub(crate) fn management_mac<'a>(config: &NetworkConfig, interfaces: &'a [NetworkInterface]) -> Result<&'a str> {
+    config.validate()?;
+    let nic = interfaces.iter().find(|nic| nic.name == config.interface)
+        .context("Selected management interface is missing")?;
+    let mac = nic.mac.as_str();
+    if mac.len() != 17 || mac.split(':').count() != 6
+        || mac.split(':').any(|part| part.len() != 2 || !part.bytes().all(|c| c.is_ascii_hexdigit()))
+        || mac == "00:00:00:00:00:00" || u8::from_str_radix(&mac[..2], 16)? & 1 != 0 {
+        bail!("Invalid management MAC address");
+    }
+    if interfaces.iter().filter(|other| other.mac.eq_ignore_ascii_case(mac)).count() != 1 {
+        bail!("Management MAC address {mac} is ambiguous");
+    }
+    Ok(mac)
 }
 
 pub fn write_networkd_config(target: &Path, config: &NetworkConfig) -> Result<()> {
-    config.validate()?;
-    let mac = fs::read_to_string(Path::new("/sys/class/net").join(&config.interface).join("address"))
-        .with_context(|| format!("Cannot identify interface {}", config.interface))?;
-    write_management(target, config, mac.trim())
+    write_management(target, config, management_mac(config, &detect_interfaces()?)?)
 }
 
-fn write_management(target: &Path, config: &NetworkConfig, mac: &str) -> Result<()> {
+pub(crate) fn write_management(target: &Path, config: &NetworkConfig, mac: &str) -> Result<()> {
     config.validate()?;
-    if mac.len() != 17 || mac.split(':').any(|part| part.len() != 2 || u8::from_str_radix(part, 16).is_err()) {
-        bail!("Invalid management MAC address");
-    }
     let network_dir = target.join("etc/systemd/network");
     fs::create_dir_all(&network_dir).context("Failed to create systemd/network dir")?;
     // PCI enumeration and predictable names can change when installation media is removed.
@@ -173,9 +211,18 @@ fn write_management(target: &Path, config: &NetworkConfig, mac: &str) -> Result<
             content.push_str(&format!("DNS={dns}\n"));
             resolv.push_str(&format!("nameserver {dns}\n"));
         }
-        // Bookworm minbase has no systemd-resolved. Never follow a target symlink.
+        // New appliances use resolved via networkd. Legacy installs use a regular file.
         let path = target.join("etc/resolv.conf");
-        if !path.is_symlink() && (target != Path::new("/") || !resolv.is_empty()) {
+        if !path.is_symlink() && (target != Path::new("/") || !resolv.is_empty() || target.join("etc/vmm/appliance.toml").exists()) {
+            // Keep site search domains and options on legacy appliances.
+            if path.try_exists()? {
+                for line in fs::read_to_string(&path)?.lines() {
+                    if line.split_whitespace().next() != Some("nameserver") {
+                        resolv.push_str(line);
+                        resolv.push('\n');
+                    }
+                }
+            }
             fs::write(path, resolv).context("Cannot write static DNS configuration")?;
         }
     }
@@ -324,14 +371,22 @@ struct IpAddrInfo {
     prefixlen: u8,
 }
 
-pub fn read_current_ip(interface: &str) -> Result<Option<String>> {
-    assigned_ipv4(interface, None)
+pub fn assigned_ipv4(interface: &str, expected: Option<&str>) -> Result<Option<String>> {
+    query_ipv4(interface, expected, false)
 }
 
-pub fn assigned_ipv4(interface: &str, expected: Option<&str>) -> Result<Option<String>> {
-    let output = Command::new("ip")
-        .args(["-j", "-4", "addr", "show", "dev", interface, "scope", "global"])
-        .output()
+pub fn trial_ipv4(cfg: &NetworkConfig) -> Result<Option<String>> {
+    query_ipv4(&cfg.interface, cfg.address.as_deref(), cfg.dhcp)
+}
+
+fn query_ipv4(interface: &str, expected: Option<&str>, dynamic: bool) -> Result<Option<String>> {
+    let mut command = Command::new("ip");
+    command.args(["-j", "-4", "addr", "show", "dev", interface, "scope", "global"]);
+    // When switching to DHCP, a previous static address may still be visible.
+    if dynamic {
+        command.arg("dynamic");
+    }
+    let output = command.output()
         .context("Failed to execute ip addr")?;
 
     if !output.status.success() {
@@ -361,7 +416,7 @@ fn matching_ipv4(json: &[u8], expected: Option<&str>) -> Result<Option<String>> 
 pub fn current_management() -> Result<(String, Option<String>)> {
     let settings = fs::read_to_string(MANAGEMENT_FILE)?;
     let interface = management_interface(&settings, &detect_interfaces()?)
-        .context("Management NIC missing. Check its MAC or reselect it in DCUI F1")?;
+        .context("Management NIC missing or ambiguous. Check its MAC or reselect it in DCUI F1")?;
     let expected = settings.lines().find_map(|s| s.strip_prefix("Address=")).map(str::to_owned);
     if expected.is_none() && !settings.lines().any(|s| matches!(s, "DHCP=yes" | "DHCP=ipv4")) {
         bail!("Missing management address or DHCP setting");
@@ -386,7 +441,10 @@ mod first_boot_tests {
 
     #[test]
     fn static_verification_requires_exact_ip_and_prefix() {
-        let json = br#"[{"addr_info":[{"family":"inet","local":"10.77.0.11","prefixlen":24}]}]"#;
+        let json = br#"[{"addr_info":[
+            {"family":"inet","local":"192.168.10.8","prefixlen":24},
+            {"family":"inet","local":"10.77.0.11","prefixlen":24}
+        ]}]"#;
         assert!(matching_ipv4(json, Some("10.77.0.12/24")).unwrap().is_none());
         assert!(matching_ipv4(json, Some("10.77.0.11/16")).unwrap().is_none());
         assert_eq!(matching_ipv4(json, Some("10.77.0.11/24")).unwrap().as_deref(), Some("10.77.0.11"));

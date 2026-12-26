@@ -33,6 +33,12 @@ impl ApplianceConfig {
     }
 }
 
+pub fn service_port(path: &str) -> Option<u16> {
+    let cfg = fs::read_to_string(path).ok()?.parse::<toml::Value>().ok()?;
+    let port = cfg.get("server")?.get("port")?.as_integer()?;
+    u16::try_from(port).ok().filter(|p| *p != 0)
+}
+
 pub fn write_vmm_server_config(
     target: &Path,
     port: u16,
@@ -243,7 +249,7 @@ pub fn prepare_controller() -> Result<()> {
     write_private_config(Path::new("/run/vmm-cluster/controller.toml"), &rendered)
 }
 
-fn controller_config(source: &str, ip: &str) -> Result<String> {
+pub(crate) fn controller_config(source: &str, ip: &str) -> Result<String> {
     let mut config: toml::Value = toml::from_str(source).map_err(|_| anyhow::anyhow!("Invalid controller TOML"))?;
     let server = config.get_mut("server").and_then(toml::Value::as_table_mut)
         .context("Missing [server] section")?;

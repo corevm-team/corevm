@@ -10,7 +10,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 use sysinfo::System;
 
 use crate::common::config::{ApplianceConfig, ApplianceRole};
-use crate::common::network::read_current_ip;
+use crate::common::network::{assigned_ipv4, current_management};
+use crate::common::config::service_port;
 
 /// CoreSAN status info — only populated when vmm-san has claimed disks.
 struct SanStatus {
@@ -40,7 +41,6 @@ pub struct StatusBar {
     cpu_pct: f32,
     ram_used: u64,
     ram_total: u64,
-    interface: String,
     san_status: Option<SanStatus>,
 }
 
@@ -56,11 +56,11 @@ impl StatusBar {
 
         let (role_str, service_name, port) = match cfg.role {
             ApplianceRole::Server => {
-                let port = read_port_from_toml("/etc/vmm/vmm-server.toml", "server").unwrap_or(8443);
+                let port = service_port("/etc/vmm/vmm-server.toml").unwrap_or(8443);
                 ("Server".to_string(), "vmm-server".to_string(), port)
             }
             ApplianceRole::Cluster => {
-                let port = read_port_from_toml("/etc/vmm/vmm-cluster.toml", "server").unwrap_or(9443);
+                let port = service_port("/etc/vmm/vmm-cluster.toml").unwrap_or(9443);
                 ("Cluster".to_string(), "vmm-cluster".to_string(), port)
             }
         };
@@ -88,7 +88,6 @@ impl StatusBar {
             cpu_pct: 0.0,
             ram_used: 0,
             ram_total: 0,
-            interface: detect_primary_interface(),
             san_status: None,
         };
         bar.refresh();
@@ -110,14 +109,13 @@ impl StatusBar {
             self.hostname = hostname_from_cmd();
         }
 
-        // IP
-        if let Ok((name, _)) = crate::common::network::current_management() {
-            self.interface = name;
+        // Follow the same NIC and static prefix as prepare-controller, even after F1.
+        self.ip = current_management()
+            .and_then(|(name, expected)| assigned_ipv4(&name, expected.as_deref()))
+            .ok().flatten().unwrap_or_else(|| "?.?.?.?".into());
+        if let Some(port) = service_port(&format!("/etc/vmm/{}.toml", self.service_name)) {
+            self.port = port;
         }
-        self.ip = read_current_ip(&self.interface)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "?.?.?.?".to_string());
 
         // Uptime
         self.uptime_secs = System::uptime();
@@ -384,19 +382,6 @@ fn hostname_from_cmd() -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
-fn detect_primary_interface() -> String {
-    // Read /sys/class/net looking for first non-lo interface
-    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name != "lo" {
-                return name;
-            }
-        }
-    }
-    "eth0".to_string()
-}
-
 /// Fetch CoreSAN status from the local vmm-san daemon.
 /// Returns None if vmm-san is not running or has no claimed disks.
 fn fetch_san_status() -> Option<SanStatus> {
@@ -428,7 +413,7 @@ fn fetch_san_status() -> Option<SanStatus> {
     }
 
     // Step 2: Determine the port
-    let san_port = read_port_from_toml("/etc/vmm/vmm-san.toml", "server").unwrap_or(7443);
+    let san_port = service_port("/etc/vmm/vmm-san.toml").unwrap_or(7443);
 
     // Step 3: Fetch /api/status via raw HTTP
     let json = match http_get_json(&format!("127.0.0.1:{}", san_port), "/api/status") {
@@ -521,29 +506,4 @@ fn http_get_json(host_port: &str, path: &str) -> Option<serde_json::Value> {
         .or_else(|| response.find("\n\n").map(|p| p + 2))?;
 
     serde_json::from_str(response[body_start..].trim()).ok()
-}
-
-fn read_port_from_toml(path: &str, section: &str) -> Option<u16> {
-    let content = std::fs::read_to_string(path).ok()?;
-    // Simple line-by-line scan inside the right section
-    let mut in_section = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == format!("[{}]", section) {
-            in_section = true;
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            in_section = false;
-        }
-        if in_section {
-            if let Some(rest) = trimmed.strip_prefix("port") {
-                let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
-                if let Ok(p) = rest.trim().parse::<u16>() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    None
 }

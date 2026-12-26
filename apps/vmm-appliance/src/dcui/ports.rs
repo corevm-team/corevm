@@ -8,6 +8,8 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::common::widgets::TextInput;
+use crate::common::config::service_port;
+use crate::common::firewall::{write_nftables_config, FirewallConfig, apply_nftables};
 
 pub enum DialogResult {
     Continue,
@@ -50,14 +52,30 @@ impl Dialog {
             }
         };
 
-        if matches!(port, 22 | 7443 | 7444 | 9000) ||
-            (self.is_cluster && port == read_port_from_toml("/etc/vmm/vmm-server.toml").unwrap_or(8443)) {
-            self.message = Some(("Port conflicts with another appliance service.".into(), true));
+        let role = crate::common::config::ApplianceConfig::load(Path::new("/etc/vmm/appliance.toml"));
+        if !role.is_ok_and(|cfg| (cfg.role == crate::common::config::ApplianceRole::Cluster) == self.is_cluster) {
+            self.message = Some(("Check appliance.toml and reopen F3. Cannot confirm appliance role.".into(), true));
             return;
         }
+        let server = if self.is_cluster {
+            let Some(server) = service_port("/etc/vmm/vmm-server.toml") else {
+                self.message = Some(("Cannot read server port. Check vmm-server.toml first.".into(), true));
+                return;
+            };
+            server
+        } else {
+            port
+        };
+        let fw_config = match FirewallConfig::appliance(server, self.is_cluster.then_some(port)) {
+            Ok(config) => config,
+            Err(err) => {
+                self.message = Some((err.to_string(), true));
+                return;
+            }
+        };
 
         // Read, modify, and write back the TOML file
-        match update_port_in_toml(&self.config_path, port, self.is_cluster) {
+        match update_port_in_toml(&self.config_path, port) {
             Err(e) => {
                 self.message = Some((format!("Failed to update config: {}", e), true));
                 return;
@@ -66,22 +84,10 @@ impl Dialog {
         }
 
         // Update nftables — regenerate full config with all service ports
-        use crate::common::firewall::{write_nftables_config, FirewallConfig, apply_nftables};
-        let fw_config = FirewallConfig {
-            ssh_port: 22,
-            vmm_server_port: Some(if self.is_cluster {
-                read_port_from_toml("/etc/vmm/vmm-server.toml").unwrap_or(8443)
-            } else {
-                port
-            }),
-            vmm_cluster_port: if self.is_cluster { Some(port) } else { None },
-            vmm_san_port: Some(7443),
-            vmm_san_peer_port: Some(7444),
-            discovery_port: Some(7445),
-            vmm_s3gw_port: Some(9000),
-        };
-        let _ = write_nftables_config(Path::new("/"), &fw_config);
-        let _ = apply_nftables();
+        if let Err(err) = write_nftables_config(Path::new("/"), &fw_config).and_then(|_| apply_nftables()) {
+            self.message = Some((format!("Port saved but firewall failed: {err}. Check F7 before restarting."), true));
+            return;
+        }
 
         // Restart service
         match Command::new("systemctl")
@@ -101,9 +107,12 @@ impl Dialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {
-        if self.message.is_some() {
-            self.message = None;
-            return DialogResult::Close;
+        if let Some((_, failed)) = self.message.take() {
+            return if failed && key.code != KeyCode::Esc {
+                DialogResult::Continue
+            } else {
+                DialogResult::Close
+            };
         }
 
         match key.code {
@@ -135,7 +144,11 @@ impl Dialog {
 
         if let Some((msg, is_err)) = &self.message {
             let color = if *is_err { Color::Red } else { Color::Green };
-            Paragraph::new(msg.as_str())
+            Paragraph::new(format!("{}\n\n{}", msg, if *is_err {
+                "[Enter] Edit  [Esc] Cancel"
+            } else {
+                "[Enter] Close"
+            }))
                 .style(Style::default().fg(color))
                 .wrap(ratatui::widgets::Wrap { trim: true })
                 .render(inner, buf);
@@ -164,48 +177,17 @@ fn detect_config() -> (String, String, bool, u16) {
 
     let cluster = crate::common::config::ApplianceConfig::load(Path::new("/etc/vmm/appliance.toml"))
         .is_ok_and(|cfg| cfg.role == crate::common::config::ApplianceRole::Cluster);
-    if !cluster && Path::new(server_path).exists() {
-        let port = read_port_from_toml(server_path).unwrap_or(8443);
-        (server_path.to_string(), "vmm-server".to_string(), false, port)
-    } else if Path::new(cluster_path).exists() {
-        let port = read_port_from_toml(cluster_path).unwrap_or(9443);
+    if cluster {
+        let port = service_port(cluster_path).unwrap_or(9443);
         (cluster_path.to_string(), "vmm-cluster".to_string(), true, port)
     } else {
-        (server_path.to_string(), "vmm-server".to_string(), false, 8443)
+        let port = service_port(server_path).unwrap_or(8443);
+        (server_path.to_string(), "vmm-server".to_string(), false, port)
     }
 }
 
-fn read_port_from_toml(path: &str) -> Option<u16> {
-    let content = fs::read_to_string(path).ok()?;
-    let section = "[server]";
-    let mut in_section = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == section {
-            in_section = true;
-            continue;
-        }
-        if in_section && trimmed.starts_with('[') {
-            break;
-        }
-        if in_section {
-            if let Some(v) = trimmed.strip_prefix("port") {
-                let v = v.trim().trim_start_matches('=').trim();
-                return v.parse().ok();
-            }
-        }
-    }
-    None
-}
-
-fn update_port_in_toml(path: &str, port: u16, is_cluster: bool) -> anyhow::Result<()> {
-    let content = fs::read_to_string(path)
-        .unwrap_or_else(|_| if is_cluster {
-            format!("[server]\nport = 9443\n")
-        } else {
-            format!("[server]\nport = 8443\n")
-        });
-
+fn update_port_in_toml(path: &str, port: u16) -> anyhow::Result<()> {
+    let content = fs::read_to_string(path)?;
     let section = "[server]";
     let mut in_section = false;
     let mut replaced = false;
@@ -220,7 +202,7 @@ fn update_port_in_toml(path: &str, port: u16, is_cluster: bool) -> anyhow::Resul
         if in_section && trimmed.starts_with('[') {
             in_section = false;
         }
-        if in_section && trimmed.starts_with("port") && trimmed.contains('=') {
+        if in_section && trimmed.split_once('=').is_some_and(|(key, _)| key.trim() == "port") {
             *line = format!("port = {}", port);
             replaced = true;
         }
@@ -244,10 +226,11 @@ fn update_port_in_toml(path: &str, port: u16, is_cluster: bool) -> anyhow::Resul
         lines = new_lines;
     }
 
-    if let Some(parent) = Path::new(path).parent() {
-        fs::create_dir_all(parent).ok();
-    }
-    fs::write(path, lines.join("\n") + "\n")
+    let updated = lines.join("\n") + "\n";
+    let parsed = updated.parse::<toml::Value>().map_err(|_| anyhow::anyhow!("Invalid service TOML"))?;
+    anyhow::ensure!(parsed.get("server").and_then(|s| s.get("port")).and_then(toml::Value::as_integer)
+        == Some(i64::from(port)), "Could not set service port");
+    fs::write(path, updated)
         .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", path, e))
 }
 
@@ -255,4 +238,30 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     Rect { x, y, width: width.min(area.width), height: height.min(area.height) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::fixtures::TestDir;
+
+    #[test]
+    fn port_edit_preserves_other_keys_and_rejects_malformed_toml() {
+        let dir = TestDir::new();
+        let file = dir.join("service.toml");
+        let path = file.to_str().unwrap();
+        fs::write(path, "[server]\nport = 18443 # custom\nport_range = 3\n[other]\nport = 2\n").unwrap();
+        assert_eq!(service_port(path), Some(18443));
+        update_port_in_toml(path, 19443).unwrap();
+        assert_eq!(service_port(path), Some(19443));
+        let parsed = fs::read_to_string(path).unwrap().parse::<toml::Value>().unwrap();
+        assert_eq!(parsed["server"]["port_range"].as_integer(), Some(3));
+        assert_eq!(parsed["other"]["port"].as_integer(), Some(2));
+
+        let invalid = "[server\nport = 8443\n";
+        fs::write(path, invalid).unwrap();
+        assert_eq!(service_port(path), None);
+        assert!(update_port_in_toml(path, 19443).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), invalid);
+    }
 }

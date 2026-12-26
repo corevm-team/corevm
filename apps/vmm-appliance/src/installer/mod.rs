@@ -42,6 +42,12 @@ pub struct InstallConfig {
     pub key_path: Option<PathBuf>,
 }
 
+impl InstallConfig {
+    fn controller_port(&self) -> Option<u16> {
+        (self.role == Some(ApplianceRole::Cluster)).then_some(self.cluster_port)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Screen enum
 // ---------------------------------------------------------------------------
@@ -67,7 +73,7 @@ impl Screen {
             Screen::Disk      => Some(Screen::Network),
             Screen::Network   => Some(Screen::Timezone),
             Screen::Timezone  => Some(Screen::Users),
-            Screen::Users     => Some(Screen::Ports),
+            Screen::Users     => Some(Screen::Summary),
             Screen::Ports     => Some(Screen::ApiAccess),
             Screen::ApiAccess => Some(Screen::Certs),
             Screen::Certs     => Some(Screen::Summary),
@@ -83,10 +89,10 @@ impl Screen {
             Screen::Network   => Some(Screen::Disk),
             Screen::Timezone  => Some(Screen::Network),
             Screen::Users     => Some(Screen::Timezone),
-            Screen::Ports     => Some(Screen::Users),
+            Screen::Ports     => Some(Screen::Summary),
             Screen::ApiAccess => Some(Screen::Ports),
             Screen::Certs     => Some(Screen::ApiAccess),
-            Screen::Summary   => Some(Screen::Certs),
+            Screen::Summary   => Some(Screen::Users),
             Screen::Progress  => Some(Screen::Summary),
         }
     }
@@ -190,7 +196,7 @@ mod tests {
         assert_eq!(Screen::Disk.next(),      Some(Screen::Network));
         assert_eq!(Screen::Network.next(),   Some(Screen::Timezone));
         assert_eq!(Screen::Timezone.next(),  Some(Screen::Users));
-        assert_eq!(Screen::Users.next(),     Some(Screen::Ports));
+        assert_eq!(Screen::Users.next(),     Some(Screen::Summary));
         assert_eq!(Screen::Ports.next(),     Some(Screen::ApiAccess));
         assert_eq!(Screen::ApiAccess.next(), Some(Screen::Certs));
         assert_eq!(Screen::Certs.next(),     Some(Screen::Summary));
@@ -205,10 +211,10 @@ mod tests {
         assert_eq!(Screen::Network.prev(),   Some(Screen::Disk));
         assert_eq!(Screen::Timezone.prev(),  Some(Screen::Network));
         assert_eq!(Screen::Users.prev(),     Some(Screen::Timezone));
-        assert_eq!(Screen::Ports.prev(),     Some(Screen::Users));
+        assert_eq!(Screen::Ports.prev(),     Some(Screen::Summary));
         assert_eq!(Screen::ApiAccess.prev(), Some(Screen::Ports));
         assert_eq!(Screen::Certs.prev(),     Some(Screen::ApiAccess));
-        assert_eq!(Screen::Summary.prev(),   Some(Screen::Certs));
+        assert_eq!(Screen::Summary.prev(),   Some(Screen::Users));
         assert_eq!(Screen::Progress.prev(),  Some(Screen::Summary));
     }
 
@@ -217,7 +223,7 @@ mod tests {
         let mut screen = Some(Screen::Welcome);
         let expected = vec![
             Screen::Welcome, Screen::Disk, Screen::Network, Screen::Timezone,
-            Screen::Users, Screen::Ports, Screen::ApiAccess, Screen::Certs,
+            Screen::Users,
             Screen::Summary, Screen::Progress,
         ];
         let mut visited = Vec::new();
@@ -246,7 +252,6 @@ struct Wizard {
     screen: Screen,
     state: ScreenState,
     saved: std::collections::HashMap<Screen, ScreenState>,
-    expert: bool,
     cancel: Option<crate::common::widgets::ConfirmDialog>,
     cancelled: bool,
 }
@@ -264,7 +269,6 @@ impl Wizard {
             screen: Screen::Welcome,
             state: ScreenState::for_screen(&Screen::Welcome),
             saved: Default::default(),
-            expert: false,
             cancel: None,
             cancelled: false,
         }
@@ -283,8 +287,6 @@ impl Wizard {
 
     fn navigate(&mut self, result: ScreenResult) {
         let target = match result {
-            ScreenResult::Next if self.screen == Screen::Users && !self.expert => Some(Screen::Summary),
-            ScreenResult::Prev if self.screen == Screen::Summary && !self.expert => Some(Screen::Users),
             ScreenResult::Next => self.screen.next(),
             ScreenResult::Prev => self.screen.prev(),
             ScreenResult::Quit => {
@@ -318,12 +320,12 @@ impl Wizard {
             }
             return;
         }
-        if key.code == KeyCode::F(10) && self.screen != Screen::Progress {
+        if self.screen != Screen::Progress && (key.code == KeyCode::F(10)
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(event::KeyModifiers::CONTROL))) {
             self.navigate(ScreenResult::Quit);
             return;
         }
         if key.code == KeyCode::F(2) && matches!(&self.state, ScreenState::Summary(s) if s.reviewing()) {
-            self.expert = true;
             self.go(Screen::Ports);
             return;
         }
@@ -370,5 +372,135 @@ fn run_inner(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+    use crate::common::{network::NetworkConfig, system::DiskInfo, terminal_text};
+    use crossterm::event::KeyCode::*;
+
+    fn key(wizard: &mut Wizard, code: KeyCode) {
+        wizard.key(KeyEvent::from(code));
+    }
+
+    fn type_text(wizard: &mut Wizard, text: &str) {
+        for c in text.chars() {
+            key(wizard, Char(c));
+        }
+    }
+
+    fn at_users() -> Wizard {
+        let mut wizard = Wizard::new();
+        wizard.config.role = Some(ApplianceRole::Cluster);
+        wizard.config.disk = Some(DiskInfo {
+            path: "/dev/vda".into(), size_bytes: 16 << 30,
+            model: "Test disk".into(), serial: Some("fixture-17".into()),
+            sequence: 17, blank: true,
+        });
+        wizard.config.network = Some(NetworkConfig {
+            interface: "ens3".into(), hostname: "controller".into(),
+            address: Some("10.77.0.13/24".into()), gateway: None,
+            dns: Vec::new(), dhcp: false,
+        });
+        wizard.go(Screen::Users);
+        type_text(&mut wizard, "private-fixture");
+        key(&mut wizard, Tab);
+        type_text(&mut wizard, "private-fixture");
+        wizard
+    }
+
+    #[test]
+    fn back_preserves_password_fields_and_review_hides_secrets() {
+        let mut w = at_users();
+        let users = terminal_text(|frame| w.render(frame));
+        assert!(users.contains("Confirm User Password") && users.contains("*****"), "{users}");
+        assert!(!users.contains("private-fixture"));
+        key(&mut w, Enter);
+        assert_eq!(w.screen, Screen::Summary);
+        let text = terminal_text(|frame| w.render(frame));
+        for label in ["ALL DATA ON /dev/vda", "fixture-17", "Test disk", "16.0 GiB", "10.77.0.13/24", "9443", "F2", "F10"] {
+            assert!(text.contains(label), "missing {label} in {text}");
+        }
+        assert!(!text.contains("private-fixture"));
+        key(&mut w, Esc);
+        assert_eq!(w.screen, Screen::Users);
+        key(&mut w, Enter);
+        assert_eq!(w.screen, Screen::Summary);
+    }
+
+    #[test]
+    fn expert_settings_are_optional_and_reversible() {
+        let mut w = at_users();
+        key(&mut w, Enter);
+        key(&mut w, F(2));
+        assert_eq!(w.screen, Screen::Ports);
+        key(&mut w, Backspace);
+        key(&mut w, Char('8'));
+        key(&mut w, Enter);
+        assert_eq!(w.config.server_port, 8448);
+        key(&mut w, Esc);
+        let ports = terminal_text(|frame| w.render(frame));
+        assert!(ports.contains("8448"), "{ports}");
+        for _ in 0..3 {
+            key(&mut w, Enter);
+        }
+        assert_eq!(w.screen, Screen::Summary);
+        assert!(w.config.self_signed_cert && w.config.cli_access_enabled);
+        key(&mut w, F(2));
+        key(&mut w, Esc);
+        assert_eq!(w.screen, Screen::Summary);
+        key(&mut w, Esc);
+        assert_eq!(w.screen, Screen::Users);
+    }
+
+    #[test]
+    fn repeated_enter_and_wrong_word_never_start_installation() {
+        let mut w = at_users();
+        for _ in 0..5 { key(&mut w, Enter); }
+        assert_eq!(w.screen, Screen::Summary);
+        type_text(&mut w, "erase");
+        key(&mut w, Enter);
+        let text = terminal_text(|frame| w.render(frame));
+        assert!(text.contains("did not match"), "{text}");
+        key(&mut w, Esc);
+        key(&mut w, Enter);
+        type_text(&mut w, "ERASE");
+        key(&mut w, Esc);
+        assert_eq!(w.screen, Screen::Summary);
+        key(&mut w, Enter);
+        type_text(&mut w, "ERASE");
+        key(&mut w, Enter);
+        // Never render Progress in a test. It starts the real installer.
+        assert_eq!(w.screen, Screen::Progress);
+    }
+
+    #[test]
+    fn cancellation_defaults_to_no_and_clears_input_on_yes() {
+        let mut w = at_users();
+        key(&mut w, F(10));
+        assert!(terminal_text(|frame| w.render(frame)).contains("Discard all entries"));
+        key(&mut w, Enter);
+        assert_eq!(w.screen, Screen::Users);
+        key(&mut w, Enter);
+        key(&mut w, F(10));
+        key(&mut w, Left);
+        key(&mut w, Enter);
+        assert!(w.cancelled && w.config.root_password.is_empty() && w.saved.is_empty());
+        assert!(terminal_text(|frame| w.render(frame)).contains("Installation cancelled"));
+        key(&mut w, Enter);
+        let welcome = terminal_text(|frame| w.render(frame));
+        assert!(welcome.contains("Standalone Server") && welcome.contains("Deutsch"), "{welcome}");
+    }
+
+    #[test]
+    fn invalid_optional_user_keeps_form_editable() {
+        let mut w = at_users();
+        key(&mut w, Tab);
+        type_text(&mut w, "-bad");
+        key(&mut w, Enter);
+        let text = terminal_text(|frame| w.render(frame));
+        assert!(text.contains("non-root Linux name") && text.contains("-bad"), "{text}");
     }
 }

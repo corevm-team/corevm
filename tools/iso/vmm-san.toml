@@ -1,0 +1,29 @@
+[server]
+bind = "0.0.0.0"
+port = 7443
+
+[data]
+data_dir = "/var/lib/vmm-san"
+fuse_root = "/vmm/san"
+
+[peer]
+port = 7444
+# Provision a matching private secret on participating nodes before peer setup.
+secret = ""
+
+[replication]
+sync_mode = "async"
+
+[benchmark]
+enabled = true
+interval_secs = 300
+bandwidth_test_size_mb = 64
+
+[integrity]
+enabled = true
+interval_secs = 3600
+repair_interval_secs = 60
+
+[logging]
+level = "info"
+log_file = "/var/log/vmm/vmm-san.log"

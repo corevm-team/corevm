@@ -167,27 +167,30 @@ impl NetworkState {
 
     pub fn tick(&mut self, config: &mut InstallConfig) -> Option<ScreenResult> {
         if let Some(rx) = &self.verify_rx {
-            if let Ok(result) = rx.try_recv() {
-                self.verifying = false;
-                self.verify_rx = None;
-                match result {
-                    Ok((cfg, ip)) => {
-                        self.verify_status = Some(format!("IP acquired: {}", ip));
-                        config.network = Some(cfg);
-                        return Some(ScreenResult::Next);
-                    }
-                    Err(e) => {
-                        self.error = Some(e);
-                        self.verify_status = None;
-                    }
+            let result = match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => Err("Network check stopped. Retry or go back.".into()),
+                Ok(result) => result,
+            };
+            self.verifying = false;
+            self.verify_rx = None;
+            match result {
+                Ok((cfg, ip)) => {
+                    self.verify_status = Some(format!("IP acquired: {}", ip));
+                    config.network = Some(cfg);
+                    return Some(ScreenResult::Next);
+                }
+                Err(e) => {
+                    self.error = Some(e);
+                    self.verify_status = None;
                 }
             }
         }
         None
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent, config: &mut InstallConfig) -> ScreenResult {
-        // Ignore input while verifying network
+    pub fn handle_key(&mut self, key: KeyEvent, _config: &mut InstallConfig) -> ScreenResult {
+        // Esc stops waiting. Changes already applied to the live system can remain.
         if self.verifying {
             if key.code == KeyCode::Esc {
                 self.verify_rx = None;
@@ -198,6 +201,7 @@ impl NetworkState {
             return ScreenResult::Continue;
         }
 
+        self.verify_status = None;
         match key.code {
             KeyCode::Esc => return ScreenResult::Prev,
             KeyCode::Tab => {
@@ -213,6 +217,10 @@ impl NetworkState {
             KeyCode::Enter => {
                 match self.validate() {
                     Ok(cfg) => {
+                        if let Err(err) = cfg.validate() {
+                            self.error = Some(err.to_string());
+                            return ScreenResult::Continue;
+                        }
                         self.error = None;
                         self.verifying = true;
                         let timeout = if cfg.dhcp { 15 } else { 5 };
@@ -353,4 +361,32 @@ fn centered_horizontal(area: Rect, percent: u16) -> Rect {
     let width = (area.width * percent / 100).max(40).min(area.width);
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     Rect { x, width, ..area }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::terminal_text;
+
+    #[test]
+    fn static_fields_and_errors_fit_the_console() {
+        let mut state = NetworkState::new();
+        state.interfaces = vec![NetworkInterface {
+            name: "ens3".into(), mac: "52:54:00:00:00:11".into(), has_link: true,
+        }];
+        state.iface_list.items = vec!["ens3".into()];
+        state.mode_list.selected = 1;
+        state.address.value = "10.77.0.255/24".into();
+        state.hostname.value = "node1".into();
+        let mut config = InstallConfig::default();
+        assert_eq!(state.handle_key(KeyCode::Enter.into(), &mut config), ScreenResult::Continue);
+        assert!(state.verify_rx.is_none());
+        let text = terminal_text(|f| state.render(f, &config));
+        for label in ["Static", "10.77.0.255/24", "Gateway (optional)", "Hostname", "node1", "broadcast"] {
+            assert!(text.contains(label), "missing {label} in {text}");
+        }
+        state.address.value = "10.77.0.11/24".into();
+        let valid = state.validate().unwrap();
+        assert!(valid.gateway.is_none() && valid.validate().is_ok());
+    }
 }

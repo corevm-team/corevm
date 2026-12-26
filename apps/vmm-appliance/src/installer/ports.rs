@@ -71,11 +71,9 @@ impl PortsState {
             .parse::<u16>()
             .map_err(|_| format!("{} must be a number between 1 and 65535.", name))
             .and_then(|p| {
-                match p {
-                    0 => Err(format!("{} must be > 0.", name)),
-                    22 | 7443 | 7444 | 9000 => Err(format!("{} conflicts with an appliance service.", name)),
-                    _ => Ok(p),
-                }
+                crate::common::firewall::validate_service_port(p)
+                    .map_err(|err| format!("{name}: {err}"))?;
+                Ok(p)
             })
     }
 

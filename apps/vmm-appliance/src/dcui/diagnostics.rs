@@ -57,7 +57,7 @@ impl Dialog {
         Clear.render(popup, buf);
 
         let block = Block::default()
-            .title(" Diagnostics (F11) ")
+            .title(" Diagnostics (F12) ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Green))
             .title_style(Style::default().fg(Color::Green).add_modifier(Modifier::BOLD));
@@ -105,6 +105,9 @@ fn cmd_output(program: &str, args: &[&str]) -> String {
 
 fn collect_diagnostics() -> Vec<String> {
     let mut lines = Vec::new();
+
+    lines.extend(crate::common::san::diagnostics(std::path::Path::new("/")));
+    lines.push(String::new());
 
     // System info header
     lines.push("=== System Information ===".to_string());
@@ -155,7 +158,7 @@ fn collect_diagnostics() -> Vec<String> {
     lines.push(String::new());
     lines.push("=== Service Status ===".to_string());
 
-    for svc in &["vmm-server", "vmm-cluster", "nftables", "chronyd", "systemd-networkd"] {
+    for svc in &["vmm-server", "vmm-cluster", "vmm-san", "nftables", "chrony", "systemd-networkd", "systemd-resolved"] {
         let status = cmd_output("systemctl", &["is-active", svc]);
         lines.push(format!("{:20} {}", svc, status));
     }
@@ -173,17 +176,9 @@ fn collect_diagnostics() -> Vec<String> {
         lines.push("Ping gateway: no gateway found".to_string());
     }
 
-    // DNS resolution
-    let dns_out = cmd_output("host", &["google.com"]);
-    let dns_ok = if dns_out.contains("has address") || dns_out.contains("has IPv6") {
-        "OK"
-    } else {
-        "FAIL"
-    };
-    lines.push(format!("DNS resolution (google.com): {}", dns_ok));
-    if dns_ok == "FAIL" {
-        lines.push(format!("  ({})", dns_out.lines().next().unwrap_or("")));
-    }
+    // Display local resolver state without querying a public DNS name.
+    let dns = cmd_output("resolvectl", &["dns"]);
+    lines.push(format!("DNS settings: {}", if dns.is_empty() { "check /etc/resolv.conf" } else { &dns }));
 
     lines
 }
@@ -207,4 +202,24 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     Rect { x, y, width: width.min(area.width), height: height.min(area.height) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{fixtures::TestDir, san, terminal_text};
+
+    #[test]
+    fn first_screen_shows_storage_recovery_before_system_details() {
+        let root = TestDir::new();
+        std::fs::create_dir_all(root.join("etc/vmm")).unwrap();
+        std::fs::write(root.join("etc/vmm/vmm-server.toml"), "[storage]\niso_pool='/mnt/legacy'").unwrap();
+        std::fs::write(root.join("etc/vmm/vmm-san.toml"), "[data]\ndata_dir='/var/lib/vmm-san'").unwrap();
+        let dialog = Dialog { lines: san::diagnostics(&root), scroll: 0 };
+        let text = terminal_text(|frame| dialog.render(frame));
+        for message in ["Diagnostics (F12)", "iso_pool", "online CoreSAN volume", "Missing CoreSAN data directory", "No management UDS", "journalctl"] {
+            assert!(text.contains(message), "{text}");
+        }
+        assert!(!root.join("var/lib/vmm-san").exists());
+    }
 }
