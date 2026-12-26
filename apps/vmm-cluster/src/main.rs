@@ -96,8 +96,7 @@ async fn main() {
         eprintln!("Cannot open database: {}", e);
         std::process::exit(1);
     });
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
-        .expect("Failed to set PRAGMA");
+    db::configure_connection(&conn).expect("Failed to configure the controller journal");
 
     db::init(&conn).unwrap_or_else(|e| {
         eprintln!("Database init failed: {}", e);

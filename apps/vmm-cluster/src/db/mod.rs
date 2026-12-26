@@ -5,6 +5,41 @@
 
 use rusqlite::Connection;
 
+/// Apply the durability policy on every controller connection, before any
+/// schema or recovery work. SQLite persists WAL mode but not synchronous.
+pub fn configure_connection(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    let level: i64 = db.query_row("PRAGMA main.synchronous", [], |row| row.get(0))?;
+    if level < 2 {
+        db.execute_batch("PRAGMA main.synchronous=FULL")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    #[test]
+    fn controller_commits_are_durable_on_open_and_reopen() {
+        let path = std::env::temp_dir().join(format!("corevm-controller-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("journal.db");
+        for (initial, expected) in [("NORMAL", 2), ("OFF", 2), ("EXTRA", 3)] {
+            let db = Connection::open(&file).unwrap();
+            db.pragma_update(None, "synchronous", initial).unwrap();
+            configure_connection(&db).unwrap();
+            let mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
+            assert_eq!(mode, "wal");
+            let read = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+            assert_eq!(read("PRAGMA main.synchronous"), expected);
+            assert_eq!(read("PRAGMA foreign_keys"), 1);
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    }
+}
+
 /// Full database schema — all tables the cluster authority needs.
 const SCHEMA: &str = r#"
 -- ═══════════════════════════════════════════════════════════════

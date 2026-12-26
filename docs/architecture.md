@@ -20,6 +20,8 @@ Both HTTP servers use [the shared static router](../apps/portal_static.rs). Dire
 
 ## Who may change a VM?
 
+The [controller database](../apps/vmm-cluster/src/db/mod.rs) enables WAL, foreign keys and at least `synchronous=FULL` before schema initialization or recovery. Set the synchronization level on every new connection. SQLite persists WAL mode across restarts but the synchronization level is connection-specific. This protects local journal commits. A durable local record alone cannot prove exclusive access to a CoreSAN volume.
+
 [VmOperation](../apps/vmm-cluster/src/operations.rs) reserves one VM per controller process before the caller reads placement. The guard spans the network request. No SQLite mutex is held during the await. Dropping the guard releases the local reservation. Active or unresolved migration and HA records continue to block operations after restart. A second controller would require distributed coordination and enforced writer fencing.
 
 Heartbeat reports update only VMs assigned to the reporting host. Reconciliation checks ownership under the same reservation. A database lookup failure cannot justify stopping an unknown VM. An unresolved handover requires inspection of both agents, the task history and the actual storage writer. Do not clear the row or boot a second copy to make the dashboard green.
