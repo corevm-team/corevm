@@ -235,3 +235,168 @@ async fn allocate_disk_commit_failure_rolls_back_without_replication() {
     assert_eq!(events.try_recv().unwrap().rel_path, "retry");
     assert!(events.try_recv().is_err());
 }
+
+#[test]
+fn allocate_disk_serializes_distinct_names_at_quota_and_preserves_partial_tail() {
+    use std::sync::Barrier;
+    let (_dir, state, mut events) = fixture();
+    const GIB: u64 = 1 << 30;
+    const CHUNK: u64 = 3072;
+    state
+        .db
+        .write()
+        .execute_batch(
+            "
+        UPDATE volumes SET max_size_bytes=2147483648,chunk_size_bytes=3072;
+        UPDATE file_map SET size_bytes=1073741824;
+        UPDATE backends SET claimed_disk_id='fixture',free_bytes=4294967296;
+    ",
+        )
+        .unwrap();
+
+    // Each request fits alone. Only one can fit alongside the existing disk.
+    let gate = Barrier::new(2);
+    let create = |path: &'static str| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        gate.wait();
+        runtime.block_on(allocate(
+            &state,
+            "v",
+            json!({
+                "path":path,"size_gb":1,"expected_volume_name":"test"
+            }),
+        ))
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| create("one.raw"));
+        let b = create("two.raw");
+        (worker.join().unwrap(), b)
+    });
+    let winner = match (a, b) {
+        (Ok(_), Err(StatusCode::BAD_REQUEST)) => "one.raw",
+        (Err(StatusCode::BAD_REQUEST), Ok(_)) => "two.raw",
+        other => panic!("unexpected allocation results: {other:?}"),
+    };
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.rel_path, winner);
+    assert!(events.try_recv().is_err());
+    let id = chunk::deterministic_file_id("v", winner);
+    let db = state.db.write();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*),SUM(size_bytes) FROM file_map WHERE volume_id='v'",
+            [],
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u64>(1)?))
+        )
+        .unwrap(),
+        (2, 2 * GIB)
+    );
+    assert_eq!(
+        db.query_row("SELECT chunk_count FROM file_map WHERE id=?1", [id], |r| {
+            r.get::<_, u64>(0)
+        })
+        .unwrap(),
+        GIB.div_ceil(CHUNK)
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM file_chunks", [], |r| r
+            .get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+
+    // Touch only the last byte. The physical buffer is padded, the logical
+    // tail must stop at EOF and no intervening sparse chunks are materialized.
+    chunk::write_chunk_data(&db, id, GIB - 1, b"x", "v", "local", CHUNK, "stripe").unwrap();
+    let tail = db
+        .query_row(
+            "SELECT fc.chunk_index,fc.offset_bytes,fc.size_bytes,f.size_bytes
+        FROM file_chunks fc JOIN file_map f ON f.id=fc.file_id WHERE f.id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, u64>(2)?,
+                    r.get::<_, u64>(3)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(tail, (GIB / CHUNK, GIB - GIB % CHUNK, GIB % CHUNK, GIB));
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM file_chunks", [], |r| r
+            .get::<_, u64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        chunk::read_chunk_data(&db, id, GIB - 2, 2, "v", "local", CHUNK).unwrap(),
+        b"\0x"
+    );
+}
+
+#[test]
+fn allocate_disk_concurrent_retries_after_lost_response_preserve_disk() {
+    use axum::response::IntoResponse;
+    use std::sync::Barrier;
+
+    let (_dir, state, mut events) = fixture();
+    state
+        .db
+        .write()
+        .execute_batch(
+            "UPDATE volumes SET chunk_size_bytes=4194304, max_size_bytes=1073741824;
+         UPDATE backends SET claimed_disk_id='fixture', free_bytes=1073741824;",
+        )
+        .unwrap();
+    let gate = Barrier::new(2);
+    let send = |name: &str, concurrent: bool| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let body = serde_json::from_value(json!({
+                "path":"retry.raw", "size_gb":1, "expected_volume_name":name
+            }))
+            .unwrap();
+            if concurrent {
+                gate.wait();
+            }
+            let response = crate::api::files::allocate_disk(
+                State(state.clone()),
+                Path("v".into()),
+                Json(body),
+            )
+            .await
+            .into_response();
+            let status = response.status();
+            // The first allocation committed, but its response never reached the caller.
+            if status.is_success() {
+                return (status, None);
+            }
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            (status, Some(body))
+        })
+    };
+    assert_eq!(send("test", false), (StatusCode::OK, None));
+    assert_eq!(events.try_recv().unwrap().rel_path, "retry.raw");
+    let before = state.db.write().total_changes();
+    let replies = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| send("test", true));
+        [send("test", true), worker.join().unwrap()]
+    });
+    for (status, body) in replies {
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body.unwrap().as_ref(), b"Disk already exists");
+    }
+    let (status, body) = send("former", false);
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body.unwrap().as_ref(), b"Volume name changed");
+    assert_eq!(state.db.write().total_changes(), before);
+    assert!(events.try_recv().is_err());
+}
