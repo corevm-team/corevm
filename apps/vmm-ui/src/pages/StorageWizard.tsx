@@ -20,7 +20,7 @@ interface Props {
 
 export function CoreSanRegistration({ guided = false, onCancel, onRegistered }: Props) {
   const { clusters, hosts, fetchClusters, fetchHosts } = useClusterStore()
-  const [params] = useSearchParams()
+  const [params, setParams] = useSearchParams()
   const [clusterId, setClusterId] = useState(params.get('cluster') || '')
   const [volumes, setVolumes] = useState<CoreSanVolume[]>([])
   const [volumeState, setVolumeState] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -97,17 +97,22 @@ export function CoreSanRegistration({ guided = false, onCancel, onRegistered }: 
     {load === 'loading' && <p role="status">Loading clusters and hosts…</p>}
     {load === 'error' && <div role="alert">Cannot verify the CoreSAN inventory. <Button type="button" onClick={() => { setLoad('loading'); setAttempt(n => n + 1) }}>Retry</Button></div>}
     {load === 'ready' && (review ? <div className="space-y-2">
-      <p>Datastore · {name.trim()}</p><p>Cluster · {cluster?.name}</p>
+      <p>Datastore · {name.trim()}</p><p>Cluster · {cluster?.name} · {clusterId}</p>
       <p>Hosts · {targets.map(h => h.hostname + ' (' + h.id + ')').join(', ')}</p>
       {!valid && <p role="alert">The selected hosts or cluster changed. Go back and check the selection.</p>}
     </div> : <fieldset disabled={saving} className="min-w-0 space-y-3">
       <label className="block">Datastore name<input className={field} value={name} onChange={e => setName(e.target.value)} required /></label>
       <label className="block">Cluster<select className={field} value={cluster?.id || ''} onChange={e => {
+        const next = new URLSearchParams(params)
+        if (e.target.value) next.set('cluster', e.target.value)
+        else next.delete('cluster')
+        setParams(next, { replace: true })
         setClusterId(e.target.value); setVolumes([]); setVolumeState('loading'); setSelected([]); setVolumeId(''); setError('')
       }} required>
         <option value="">Select a cluster</option>
-        {clusters.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+        {clusters.map(c => <option key={c.id} value={c.id}>{c.name} · {c.id}</option>)}
       </select></label>
+      {clusterId && !cluster && <p role="alert">Cluster {clusterId} is unavailable. Select another cluster explicitly.</p>}
       {!clusters.length && <p>No clusters available. Check access or create a cluster first.</p>}
       <label className="block">CoreSAN volume<select className={field} disabled={!cluster || volumeState !== 'ready'} required value={volumeId} onChange={e => setVolumeId(e.target.value)}>
         <option value="">Select an existing volume</option>
@@ -132,7 +137,7 @@ export function CoreSanRegistration({ guided = false, onCancel, onRegistered }: 
         {!distinct && <p role="alert">Choose hosts with distinct CoreSAN node IDs.</p>}
       </fieldset>}
     </fieldset>)}
-    {volume && <div className="space-y-1 bg-vmm-bg p-3 rounded-lg"><p>Volume · {volume.name}</p><p>UUID · {volume.id}</p><p>Inventory path · {path}</p></div>}
+    {cluster && volume && <div className="space-y-1 bg-vmm-bg p-3 rounded-lg"><p>Volume · {volume.name}</p><p>UUID · {volume.id}</p><p>Inventory path · {path}</p></div>}
     <p className="text-vmm-text-muted">Inventory and mount paths cannot prove disk identity. Migration requires verified CoreSAN identity for every disk slot and exclusive write access.</p>
     {error && <p role="alert" className="text-vmm-danger">{error}</p>}
     <div className="flex flex-wrap gap-2">

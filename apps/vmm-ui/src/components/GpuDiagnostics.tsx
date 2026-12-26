@@ -1,3 +1,4 @@
+import VgpuPlanner from './VgpuPlanner'
 import axios from 'axios'
 import { useCallback, useId, useState } from 'react'
 import api from '../api/client'
@@ -109,6 +110,7 @@ function GpuCard({ gpu, endpoint }: { gpu: Device, endpoint: string }) {
         <h3 className="text-base font-semibold">{gpu.model || 'GPU'} · {gpu.bdf}</h3>
         <p className="text-vmm-text-muted">PCI ID {gpu.vendor}:{gpu.device} · Driver {gpu.driver || 'unknown'} · VRAM {gpu.vram_bytes == null ? 'unknown' : (gpu.vram_bytes / GiB).toLocaleString() + ' GiB'}</p>
       </div>
+      <VgpuPlanner endpoint={endpoint} bdf={gpu.bdf} />
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 border-t border-vmm-border pt-4">
         <section className="space-y-2 min-w-0">
           <h4 className="font-semibold">Manufacturer profiles</h4>
@@ -176,7 +178,7 @@ export default function GpuDiagnostics({ hostId }: { hostId?: string }) {
       <h3 className="font-semibold">CoreVM vGPU · Experimental</h3>
       <p className="text-vmm-text-dim">CoreVM’s own scheduler plans GPU time and video memory, including for consumer GPUs. It is independent of manufacturer profiles. CoreVM vGPU is not yet available inside guests.</p>
     </div>
-    <GpuList key={revision} endpoint={endpoint} />
+    <GpuList key={endpoint + revision} endpoint={endpoint} />
   </section>
 }
 

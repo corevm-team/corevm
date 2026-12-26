@@ -1,3 +1,4 @@
+import ClusterIdentity from './coresan/ClusterIdentity'
 import { registeredVolumes } from '../api/registeredVolumes'
 import { pathPart, volumeQuery } from '../api/coreSan'
 import { useEffect, useState } from 'react'
@@ -118,6 +119,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
   return (
     <Dialog open={open} onClose={onClose} title={title || 'Browse Storage'} width="max-w-2xl">
       <div className="space-y-4">
+        {isCluster && <ClusterIdentity id={clusterId} />}
         {/* Source selector */}
         <Select aria-label="Storage volume"
           options={sources.map((s, i) => ({

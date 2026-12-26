@@ -1,3 +1,4 @@
+import ClusterIdentity from '../components/coresan/ClusterIdentity'
 import VolumeScope from '../components/coresan/VolumeScope'
 import Dialog from '../components/Dialog'
 import { adminVolumeUrl, pathPart, volumeUuid } from '../api/coreSan'
@@ -38,7 +39,7 @@ export default function StorageCoresan() {
 function VolumeInventory({ clusterId }: { clusterId: string }) {
   const [query, setQuery] = useSearchParams()
   const navigate = useNavigate()
-  const { backendMode, hosts, fetchHosts } = useClusterStore()
+  const { backendMode, hosts, fetchHosts, fetchClusters } = useClusterStore()
   const isCluster = backendMode === 'cluster'
 
   const [status, setStatus] = useState<CoreSanStatus | null>(null)
@@ -148,6 +149,18 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
 
   // ── Data fetching ────────────────────────────────────────────
 
+  async function reloadInventory() {
+    if (isCluster) {
+      try {
+        await fetchClusters()
+        if (!useClusterStore.getState().clusters.some(c => c.id === clusterId)) return
+      } catch {
+        setSanAvailable(false)
+        return
+      }
+    }
+    await refresh()
+  }
   const currentRequest = useRef(0)
   const refresh = useCallback(async () => {
     const request = ++currentRequest.current
@@ -508,7 +521,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
             <p className="text-sm text-vmm-text-dim text-center max-w-md">
               Cannot reach CoreSAN. Check the service and access permissions before managing volumes.
             </p>
-            <Button onClick={refresh}>Retry</Button>
+            <Button onClick={reloadInventory}>Retry</Button>
           </div>
         </Card>
       </div>
@@ -534,7 +547,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="ghost" aria-label="Refresh CoreSAN" onClick={refresh}><RefreshCw size={14} /></Button>
+          <Button variant="ghost" aria-label="Refresh CoreSAN" onClick={reloadInventory}><RefreshCw size={14} /></Button>
           <Button variant="outline" onClick={openAutoClaim} disabled={!sanAvailable}>
             <Disc size={14} /> Auto-Claim
           </Button>
@@ -1177,7 +1190,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
 
       {/* ── Dialogs ───────────────────────────────────────────── */}
 
-      <CreateVolumeDialog
+      <CreateVolumeDialog clusterId={clusterId}
         open={createVolumeOpen}
         onClose={() => { setCreateVolumeOpen(false); setNewVolError('') }}
         onSubmit={handleCreateVolume}
@@ -1218,6 +1231,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
         title="Delete Volume"
         message={deleteVolume ? (
           <div className="space-y-3">
+            <ClusterIdentity id={clusterId} />
             {deleteError && <p role="alert">{deleteError}</p>}
             <p>Are you sure you want to delete volume "{deleteVolume.name}"?</p>
             {!isCluster && <label className="flex items-center gap-2 text-sm cursor-pointer">
@@ -1243,7 +1257,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
       <ConfirmDialog
         open={!!deleteBackend && deleteBackend.volume_id === selectedVolume}
         title="Remove Backend"
-        message={deleteBackend ? `Remove backend "${deleteBackend.path}"? If it contains data, it will be drained to other backends first.` : ''}
+        message={deleteBackend && <><ClusterIdentity id={clusterId} />Remove backend "{deleteBackend.path}"? Any data will be drained to other backends first.</>}
         confirmLabel="Remove"
         danger
         onConfirm={handleDeleteBackend}
@@ -1260,7 +1274,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
         onCancel={() => setResetDisk(null)}
       />
 
-      {browseVolume && browseVolume.id === selectedVolume && <VolumeBrowser
+      {browseVolume && browseVolume.id === selectedVolume && <VolumeBrowser clusterId={clusterId}
         open
         beforeWrite={verifySelection}
         onClose={() => { activeCheck.current?.abort(); setBrowseVolume(null) }}
@@ -1310,6 +1324,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
       {editVolumeOpen && sel && (
         <Dialog open title={'Edit Volume · ' + sel.name} width="max-w-md"
           onClose={() => { if (!editSaving) setEditVolumeOpen(false) }}>
+            <ClusterIdentity id={clusterId} />
             <div className="mb-3 text-xs">UUID · {sel.id}</div>
             <div className="space-y-4">
               <div>

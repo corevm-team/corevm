@@ -4,7 +4,7 @@ export function allocationFailure(status: number | undefined, body: unknown): Al
   const reason = typeof body === 'string' ? body :
     body && typeof body === 'object' && 'error' in body && typeof body.error === 'string' ? body.error : ''
   if (status === 409) return reason.trim() === 'Disk already exists' ? 'exists' : 'registration'
-  if (status === 400 && /not enough disk space|quota exceeded/i.test(reason)) return 'capacity'
+  if (status === 400 && /not enough disk space|quota exceeded|volume size limit exceeded/i.test(reason)) return 'capacity'
   return 'unknown'
 }
 

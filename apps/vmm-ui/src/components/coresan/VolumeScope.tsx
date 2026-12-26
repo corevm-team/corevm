@@ -1,5 +1,6 @@
+import ClusterIdentity from './ClusterIdentity'
 import { Fragment, useEffect, useState, type ReactNode } from 'react'
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useClusterStore } from '../../stores/clusterStore'
 import Select from '../Select'
 import Button from '../Button'
@@ -16,14 +17,19 @@ export default function VolumeScope({ children, picker, inherited }: Props) {
   const { volumeId } = useParams()
   const navigate = useNavigate()
   const [query, setQuery] = useSearchParams()
-  const [local, setLocal] = useState('')
+  const [local, setLocal] = useState<string>()
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [attempt, retry] = useState(0)
   useEffect(() => {
     if (backendMode !== 'cluster') return
     let active = true
-    fetchClusters().then(() => { if (active) setState('ready') })
-      .catch(() => { if (active) setState('error') })
+    fetchClusters().then(() => {
+      if (!active) return
+      const available = useClusterStore.getState().clusters
+      // Pin the initial single choice. Never recompute it from the remaining clusters.
+      if (available.length) setLocal(current => current ?? (available.length === 1 ? available[0].id : ''))
+      setState('ready')
+    }).catch(() => { if (active) setState('error') })
     return () => { active = false }
   }, [backendMode, fetchClusters, attempt])
 
@@ -33,8 +39,13 @@ export default function VolumeScope({ children, picker, inherited }: Props) {
     {state === 'error' ? 'Cannot load clusters.' : 'No clusters available.'}
     <Button onClick={() => { setState('loading'); retry(n => n + 1) }}>Retry</Button>
   </div>
+  if (!picker && !query.has('cluster_id') && local) {
+    const pinned = new URLSearchParams(query)
+    pinned.set('cluster_id', local)
+    return <Navigate replace to={{ search: pinned.toString() }} />
+  }
   const requested = picker ? inherited || local : query.get('cluster_id')
-  const selected = requested ? clusters.find(c => c.id === requested) : clusters.length === 1 ? clusters[0] : undefined
+  const selected = clusters.find(c => c.id === requested)
   return <>
     <label className="block text-sm max-w-lg mb-3">CoreSAN cluster
       <Select aria-label="CoreSAN cluster" value={selected?.id || ''} disabled={!!inherited}
@@ -42,12 +53,12 @@ export default function VolumeScope({ children, picker, inherited }: Props) {
         onChange={event => {
           const id = event.target.value
           if (picker) setLocal(id)
-          else if (volumeId && selected) navigate('/storage/coresan' + (id ? '?' + new URLSearchParams({ cluster_id: id }) : ''))
-          else setQuery(id ? { cluster_id: id } : {})
+          else if (volumeId) navigate('/storage/coresan?' + new URLSearchParams({ cluster_id: id }))
+          else setQuery({ cluster_id: id })
         }} />
     </label>
-    {selected ? <Fragment key={selected.id}>{children(selected.id)}</Fragment>
-      : requested ? <p role="alert">This cluster is unavailable. Check your access and the cluster selection.</p>
+    {selected ? <Fragment key={selected.id}><ClusterIdentity id={selected.id} />{children(selected.id)}</Fragment>
+      : requested ? <p role="alert" className="wrap-anywhere">Cluster {requested} is unavailable. Check your access and the cluster selection.</p>
       : <p role="status">Choose a cluster to load its CoreSAN volumes.</p>}
   </>
 }

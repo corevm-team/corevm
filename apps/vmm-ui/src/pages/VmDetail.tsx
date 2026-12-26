@@ -1,3 +1,4 @@
+import ClusterIdentity from '../components/coresan/ClusterIdentity'
 import PowerNotice from '../components/PowerNotice'
 import { startFailure } from '../api/startFailure'
 import { pathPart, volumeUuid } from '../api/coreSan'
@@ -178,7 +179,7 @@ export default function VmDetail() {
     <div className="space-y-6">
       {state === 'error' && <p role="alert">Machine data may be out of date. Retrying…</p>}
       {powerError && <PowerNotice message={powerError} cluster={isCluster} />}
-      {isCluster && backToVolume && <Link className="text-sm text-vmm-accent wrap-anywhere" to={backToVolume}>Return to CoreSAN · {name}</Link>}
+      {isCluster && backToVolume && <Link className="text-sm text-vmm-accent wrap-anywhere" to={backToVolume}>Return to CoreSAN · {name}<ClusterIdentity id={volumeCluster} /></Link>}
       {/* ── VM Header ─────────────────────────────────────────────── */}
       <div className="flex flex-col xl:flex-row xl:items-start xl:justify-between gap-3">
         <div className="flex items-center gap-3 sm:gap-4 min-w-0">

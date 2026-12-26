@@ -31,3 +31,10 @@ test('allocation must confirm the UUID, relative path and requested capacity', (
     assert.equal(allocationConfirmed(wrong, id, path, 32), false)
   }
 })
+
+test('actual CoreSAN volume size limit is a capacity refusal only with HTTP 400', () => {
+  const error = 'Volume size limit exceeded. Max: 4294967296 bytes, used: 3221225472 bytes, requested: 2147483648 bytes'
+  assert.equal(allocationFailure(400, { error }), 'capacity')
+  assert.equal(allocationFailure(400, error), 'capacity')
+  assert.equal(allocationFailure(502, { error }), 'unknown')
+})

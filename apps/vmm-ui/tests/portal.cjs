@@ -75,8 +75,8 @@ async function exercise(page, mode) {
     }
     if (key.endsWith('/migration/status')) diagnoses.push([role, key, req.method()])
     if (key.includes('/gpus')) gpuRequests.push([key, req.method()])
-    if (key === gpuKey + '/check' && req.method() === 'POST') {
-      if (overrides.has(key)) return respond(...overrides.get(key))
+    if ((key === gpuKey + '/check' || key === 'hosts/h1/gpus/check') && req.method() === 'POST') {
+      if (overrides.has(key)) return respond(...await overrides.get(key))
       return respond({ blockers: ['NoProfiles', 'ComputeGuaranteeMissing', 'VramGuaranteeMissing', 'GuestAssignmentUnavailable'] })
     }
     if (req.method() === 'POST' && ['clusters', 'hosts'].includes(key) && setupResponses.length) {
@@ -144,6 +144,26 @@ async function exercise(page, mode) {
     await navigationChecks(page, button)
     assert.deepEqual(errors, [])
     console.log(mode, width, 'navigation on VM creation')
+    return
+  }
+  if (cluster && process.argv.includes('--scope')) {
+    await clusterIdentityChecks(page, visit, button, overrides)
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    return
+  }
+  if (process.argv.includes('--vgpu')) {
+    await vgpuChecks(page, visit, button, overrides, gpuPath, gpuKey)
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    return
+  }
+  if (cluster && process.argv.includes('--firmware')) {
+    await firmwareChecks(page, visit, button, overrides)
+    assert(protectionRequests.every(([role, , method]) => role === 'admin' && method === 'GET'))
+    assert(diagnoses.every(([role, , method]) => role === 'admin' && method === 'GET'))
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
     return
   }
   if (cluster && (process.argv.includes('--disk-conflict') || !process.argv.slice(2).length)) {
@@ -569,6 +589,218 @@ async function navigationChecks(page, button) {
   await page.keyboard.press('Escape')
   await button('Close navigation').waitFor({ state: 'hidden' })
   await page.waitForFunction(() => document.activeElement === document.querySelector('header button[aria-label="Open navigation"]'))
+}
+
+async function clusterIdentityChecks(page, visit, button, overrides) {
+  const groups = [{ id: 'c1', name: 'Berlin' }, { id: 'c2', name: 'Berlin' }]
+  const volume = { id: datasets['storage/datastores'][0].mount_source.slice('coresan://'.length), name: 'archive',
+    status: 'online', total_bytes: 64 * GiB, free_bytes: 40 * GiB, ftt: 0, backend_count: 1, local_raid: 'stripe' }
+  const main = page.locator('main')
+  const selected = 'Cluster · Berlin · c1'
+  const choice = page.getByLabel('CoreSAN cluster')
+  const disk = 'Select volume archive ' + volume.id
+  const scopes = []
+  page.on('request', req => {
+    const url = new URL(req.url())
+    if (url.pathname === '/api/san/volumes') scopes.push(url.searchParams.get('cluster_id'))
+  })
+  overrides.set('clusters', [groups])
+  overrides.set('hosts', [hosts.map(h => ({ ...h, san_node_id: h.id, san_enabled: true }))])
+  overrides.set('san/status', [[{ running: true, volumes: [], node_id: 'h0', hostname: 'berlin-01', _host_id: 'h0' }]])
+  overrides.set('san/volumes:c1', [[volume]])
+  overrides.set('san/volumes:c2', [[]])
+  overrides.set('storage/images', [[{ ...datasets['storage/images'][0], pool_id: 'ds1', path: '/vmm/san/archive/billing.raw' }]])
+  await visit('/storage/wizard')
+  const form = main.locator('form')
+  await form.getByRole('combobox', { name: 'Cluster', exact: true }).selectOption({ label: 'Berlin · c1' })
+  await form.getByLabel('CoreSAN volume').selectOption(volume.id)
+  await form.getByLabel('Datastore name').fill('Archive')
+  await form.getByRole('checkbox', { name: /berlin-01/ }).press('Space')
+  await button('Review registration').press('Enter')
+  await form.getByText(selected).waitFor()
+  await button('Back').press('Enter')
+  await main.getByRole('link', { name: 'Open CoreSAN to manage volumes' }).press('Enter')
+  await button(disk).waitFor()
+  assert.equal(await choice.inputValue(), 'c1')
+  await button(disk).press('Enter')
+  await button('Edit Volume').press('Enter')
+  await page.getByRole('dialog').getByText(selected).waitFor()
+  await checkWidth(page)
+  await page.keyboard.press('Escape')
+  await main.getByRole('link', { name: 'billing-db · vm0' }).press('Enter')
+  const back = main.getByRole('link', { name: /Return to CoreSAN.*Berlin.*c1/ })
+  await back.press('Enter')
+  await button('Edit Volume').waitFor()
+  assert.equal(await choice.inputValue(), 'c1')
+  overrides.set('clusters', [[groups[1]]])
+  await button('Refresh CoreSAN').press('Enter')
+  await main.getByText(/Cluster c1 is unavailable/).waitFor()
+  assert.equal(await choice.inputValue(), '')
+  assert.equal(await button('Edit Volume').count(), 0)
+  assert(scopes.length && scopes.every(value => value === 'c1'))
+  await checkWidth(page)
+  overrides.set('clusters', [groups])
+  await visit('/vms/create')
+  await page.getByLabel('Machine Name').fill('scope')
+  const cluster = page.getByLabel('Cluster', { exact: true })
+  await cluster.locator('option[value=c1]').waitFor({ state: 'attached' })
+  assert.equal(await cluster.inputValue(), '')
+  await cluster.selectOption('c1')
+  for (let i = 0; i < 3; i++) await button('Next').press('Enter')
+  await button('Browse CoreSAN').press('Enter')
+  await page.getByRole('dialog').getByText(selected).waitFor()
+  await page.keyboard.press('Escape')
+  await button('Create SAN Disk').press('Enter')
+  await page.getByRole('dialog').getByText(selected).waitFor()
+  await checkWidth(page)
+  await page.keyboard.press('Escape')
+  await button('Next').press('Enter')
+  await main.getByText(/Berlin · c1 · Automatic/).waitFor()
+  console.log(page.viewportSize().width, 'identical cluster labels, wizard and picker context, removed selection')
+}
+
+async function vgpuChecks(page, visit, button, overrides, path, key) {
+  const bdf = '0000:01:00.0'
+  const gpu = { model: 'RTX 5090', bdf, vendor: '10de', device: '2b85', driver: 'nvidia', profiles: [],
+    vram_bytes: 32 * GiB, group_members: [], exclusive_blockers: [], iommu_group: null }
+  overrides.set(key, [{ devices: [gpu] }])
+  await visit(path)
+  await button('GPU diagnostics').press('Enter')
+  await page.getByText('No manufacturer profiles reported.').waitFor()
+  const plan = page.getByRole('form', { name: 'CoreVM vGPU budget' })
+  const field = name => plan.getByLabel(name, { exact: true })
+  const check = button('Check CoreVM budget')
+  const total = plan.getByText(/Plan total/)
+  const a = { vm_id: 'a', time_percent: 35, vram_bytes: 2 * GiB }
+  async function submit(assignments, blockers) {
+    const time = assignments.reduce((sum, item) => sum + item.time_percent, 0)
+    const memory = assignments.reduce((sum, item) => sum + item.vram_bytes, 0)
+    overrides.set(key + '/check', [{ planning_only: true, total_time_percent: time, total_vram_bytes: memory, blockers }])
+    const sent = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith(key + '/check'))
+    await check.press('Enter')
+    assert.deepEqual((await sent).postDataJSON(), { mode: 'corevm_vgpu', bdf, assignments })
+    await total.waitFor()
+    assert((await total.innerText()).includes(time + '% GPU time'))
+    assert.equal(await plan.getByText(/GPU time exceeds/).count(), Number(blockers.includes('TimeOverbooked')))
+    assert.equal(await plan.getByText(/exceeds the reported VRAM/).count(), Number(blockers.includes('VramOverbooked')))
+    await checkWidth(page)
+  }
+  assert(await check.isDisabled())
+  await field('VM ID 1').fill('a')
+  await field('Time limit 1 (%)').fill('35')
+  await field('Video memory 1').fill('2')
+  await submit([a], [])
+  await button('Add VM to plan').press('Enter')
+  assert(await field('VM ID 2').evaluate(el => el === document.activeElement))
+  assert.equal(await total.count(), 0)
+  await field('VM ID 2').fill('a')
+  await field('Time limit 2 (%)').fill('75')
+  await field('Video memory 2').fill('1536')
+  await field('Memory unit 2').selectOption('MiB')
+  assert(await check.isDisabled())
+  await field('VM ID 2').fill('b')
+  await submit([a, { vm_id: 'b', time_percent: 75, vram_bytes: 1.5 * GiB }], ['TimeOverbooked'])
+  await field('Memory unit 2').selectOption('GiB')
+  await field('Video memory 2').fill('31')
+  assert.equal(await total.count(), 0)
+  await submit([a, { vm_id: 'b', time_percent: 75, vram_bytes: 31 * GiB }], ['TimeOverbooked', 'VramOverbooked'])
+  await field('Time limit 2 (%)').fill('25')
+  await submit([a, { vm_id: 'b', time_percent: 25, vram_bytes: 31 * GiB }], ['VramOverbooked'])
+  await button('Remove VM 1').press('Enter')
+  assert.equal(await field('VM ID 1').inputValue(), 'b')
+  assert(await field('VM ID 1').evaluate(el => el === document.activeElement))
+  assert.equal(await total.count(), 0)
+  await submit([{ vm_id: 'b', time_percent: 25, vram_bytes: 31 * GiB }], [])
+  overrides.set(key + '/check', [{ planning_only: false, blockers: [] }])
+  await check.press('Enter')
+  await plan.getByText(/Plan unconfirmed/).waitFor()
+  assert.equal(await total.count(), 0)
+  if (key === 'hosts/h0/gpus') {
+    // Same PCI address on two hosts. Keep the first response pending through the transition.
+    const other = 'hosts/h1/gpus'
+    overrides.set(other, [{ devices: [{ ...gpu, model: 'Other host GPU', vram_bytes: 8 * GiB }] }])
+    await button('Add VM to plan').press('Enter')
+    await field('VM ID 2').fill('pending')
+    await field('Time limit 2 (%)').fill('10')
+    await field('Video memory 2').fill('1')
+    let release
+    overrides.set(key + '/check', new Promise(resolve => { release = resolve }))
+    const sent = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith(key + '/check'))
+    await check.press('Enter')
+    assert.equal((await sent).postDataJSON().assignments.length, 2)
+    if (page.viewportSize().width < 1024) await button('Open navigation').press('Enter')
+    await page.locator('aside').getByTitle('berlin-02', { exact: true }).press('Enter')
+    await page.waitForURL('**/cluster/hosts/h1')
+    // Layout keys the workspace by pathname. Each host opens on Overview.
+    await page.getByRole('heading', { name: 'berlin-02', exact: true }).waitFor()
+    assert.equal(await button('Overview').getAttribute('aria-pressed'), 'true')
+    assert.equal(await plan.count(), 0)
+    const inventory = page.waitForRequest(req => req.method() === 'GET' && req.url().endsWith('/api/' + other))
+    await button('GPU diagnostics').press('Enter')
+    await inventory
+    assert.equal(await button('GPU diagnostics').getAttribute('aria-pressed'), 'true')
+    await page.getByRole('heading', { name: 'Other host GPU · ' + bdf, exact: true }).waitFor()
+    release([{ planning_only: true, total_time_percent: 35, total_vram_bytes: 32 * GiB, blockers: [] }])
+    assert.equal(await field('VM ID 2').count(), 0)
+    for (const label of ['VM ID 1', 'Time limit 1 (%)', 'Video memory 1']) assert.equal(await field(label).inputValue(), '')
+    assert(await check.isDisabled())
+    assert.equal(await page.getByText(/RTX 5090/).count(), 0)
+    await field('VM ID 1').fill('fresh')
+    await field('Time limit 1 (%)').fill('60')
+    await field('Video memory 1').fill('3')
+    assert.equal(await total.count(), 0)
+    overrides.set(other + '/check', [{ planning_only: true, total_time_percent: 60, total_vram_bytes: 3 * GiB, blockers: [] }])
+    const fresh = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith(other + '/check'))
+    await check.press('Enter')
+    assert.deepEqual((await fresh).postDataJSON().assignments, [{ vm_id: 'fresh', time_percent: 60, vram_bytes: 3 * GiB }])
+    await plan.getByText('Plan total · 60% GPU time · 3 GiB').waitFor()
+    await checkWidth(page)
+  }
+  console.log(page.viewportSize().width, key, 'profile-independent vGPU planning, keyboard and both limits')
+}
+
+async function firmwareChecks(page, visit, button, overrides) {
+  const key = 'vms/vm0/ha'
+  const diagnosis = 'vms/vm0/migration/status'
+  const code = 'verify_persistent_firmware_state'
+  const side = host_id => ({ host_id, observation: null, error: 'not_connected' })
+  const gap = { code, role: 'target', host_id: 'h1' }
+  const main = page.locator('main')
+  const panel = main.getByRole('region', { name: 'Persistent firmware' })
+  const open = button('Open migration diagnosis')
+  overrides.set(key, [{ ...policy, blockers: ['Firmware type unavailable'] }])
+  await visit('/vms/vm0')
+  await button('HA policy').press('Enter')
+  await main.getByText('Firmware type unavailable').waitFor()
+  assert.equal(await panel.count(), 0)
+  assert.equal(await open.count(), 0)
+  for (const host_id of ['h1', null]) {
+    const evidence = [{ ...gap, host_id }]
+    overrides.set(key, [{ ...policy, mode: 'restart', missing_evidence: evidence,
+      ram_mirror: { missing_evidence: evidence } }])
+    const migrationHost = host_id ? 'historical-host' : 'h1'
+    overrides.set(diagnosis, [{ vm_id: 'vm0', migration_type: 'cold', migration_id: 3,
+      status: 'needs_review', migration_blocked: true, vm_operation_active: false,
+      owner_host_id: 'h0', task: null, source: side('h0'), target: side(migrationHost),
+      recovery: { cluster_start_blocked: true, ha_blocked: false,
+        next_checks: [{ code, host_id: host_id ? migrationHost : null }] } }])
+    await button('Refresh HA').press('Enter')
+    const expected = host_id ? 'berlin-02 (h1)' : 'Host unknown'
+    await panel.getByText('HA destination · ' + expected, { exact: true }).waitFor()
+    assert.equal(await main.getByText(/Unrecognized requirement/).count(), 0)
+    await checkWidth(page)
+    await open.press('Enter')
+    await page.waitForFunction(() => document.activeElement?.id === 'migration-diagnosis')
+    await main.getByText('HA firmware destination · ' + expected).waitFor()
+    await main.locator('li').filter({ hasText: 'Firmware destination · ' + (host_id ? migrationHost : 'Host unknown') }).waitFor()
+    assert.equal(await button('Power On').count(), 0)
+    await checkWidth(page)
+    await button('HA policy').press('Enter')
+    await panel.waitFor()
+  }
+  overrides.delete(key)
+  overrides.delete(diagnosis)
+  console.log(page.viewportSize().width, 'firmware destination, null host, older inventory and separate migration context')
 }
 
 async function closeChecks(page, visit, button, overrides) {
@@ -1685,9 +1917,9 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const modes = process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
+    const modes = process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

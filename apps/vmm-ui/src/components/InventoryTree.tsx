@@ -108,7 +108,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
             <TreeNode
               key={cluster.id}
               icon={Boxes}
-              label={cluster.name}
+              label={clusters.some(c => c.id !== cluster.id && c.name === cluster.name) ? cluster.name + ' · ' + cluster.id : cluster.name}
               to={`/cluster/detail/${cluster.id}`}
               defaultExpanded
               onNavigate={onNavigate}

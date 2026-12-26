@@ -1,0 +1,61 @@
+export const maxAssignments = 32
+export const GiB = 1024 ** 3
+// CVG1 broker REQUIRED_BYTES: two RGBA frames plus control data.
+const minimumBytes = 2 * 64 * 64 * 4 + 32
+export interface PlanRow {
+  key: number
+  vm: string
+  time: string
+  memory: string
+  unit: 'GiB' | 'MiB'
+}
+export interface Assignment {
+  vm_id: string
+  time_percent: number
+  vram_bytes: number
+}
+
+export function assignmentRows(rows: PlanRow[]) {
+  const ids = rows.map(row => row.vm.trim())
+  return rows.map(({ time, memory, unit }, i) => {
+    const vm_id = ids[i]
+    const time_percent = Number(time)
+    const vram_bytes = Math.round(Number(memory.replace(',', '.')) * (unit === 'GiB' ? GiB : 1024 ** 2))
+    const error = !vm_id || /\p{Cc}/u.test(vm_id) ? 'Enter a VM ID.'
+      : ids.indexOf(vm_id) !== ids.lastIndexOf(vm_id) ? 'Use each VM ID only once.'
+      : !/^\d+$/.test(time) || time_percent < 1 || time_percent > 100 ? 'Use a whole time percentage from 1 to 100.'
+      : !/^\d*([.,]\d+)?$/.test(memory) || !Number.isSafeInteger(vram_bytes) || vram_bytes <= 0
+        ? 'Enter a positive memory amount in the selected unit.'
+        : vram_bytes < minimumBytes ? 'Use at least 32,800 bytes per VM. Try 1 MiB or more.' : ''
+    return { assignment: { vm_id, time_percent, vram_bytes }, error }
+  })
+}
+
+export function planRequest(bdf: string, rows: PlanRow[]) {
+  if (!rows.length || rows.length > maxAssignments) return
+  const parsed = assignmentRows(rows)
+  if (parsed.some(item => item.error)) return
+  const assignments = parsed.map(item => item.assignment)
+  return { mode: 'corevm_vgpu', bdf, assignments }
+}
+
+export interface PlanResult {
+  planning_only: true
+  blockers: string[]
+  total_time_percent: number
+  total_vram_bytes: number
+}
+
+export function checkedPlan(result: PlanResult, assignments: Assignment[]): PlanResult {
+  if (result?.planning_only !== true || !Array.isArray(result.blockers) ||
+    !result.blockers.every(code => typeof code === 'string' && code.trim()) ||
+    ![result.total_time_percent, result.total_vram_bytes].every(n => Number.isSafeInteger(n) && n >= 0)) {
+    throw Error('Invalid planner response')
+  }
+  if ((!result.blockers.length && result.total_time_percent > 100) ||
+    result.total_time_percent !== assignments.reduce((sum, item) => sum + item.time_percent, 0) ||
+    result.total_vram_bytes !== assignments.reduce((sum, item) => sum + item.vram_bytes, 0)) {
+    throw Error('Inconsistent planner response')
+  }
+  return result
+}

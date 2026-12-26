@@ -42,7 +42,7 @@ export default function Storage() {
     if (isCluster) {
       api.get<Cluster[]>('/api/clusters').then(({ data }) => {
         setClusters(data)
-        setSelectedClusterId(current => current || data[0]?.id || '')
+        if (data.length === 1) setSelectedClusterId(current => current || data[0].id)
       }).catch(() => setPoolError(true))
     }
   }, [isCluster])
@@ -153,8 +153,9 @@ export default function Storage() {
             onChange={(e) => { setPools([]); setSanStatus(null); setSanUnavailable(false); setSelectedClusterId(e.target.value) }}
             className="bg-vmm-bg border border-vmm-border rounded-lg px-3 py-1.5 text-sm text-vmm-text min-w-0 flex-1 max-w-xs"
           >
+            <option value="">All clusters</option>
             {clusters.map(c => (
-              <option key={c.id} value={c.id}>{c.name} ({c.host_count} hosts)</option>
+              <option key={c.id} value={c.id}>{c.name} · {c.id} ({c.host_count} hosts)</option>
             ))}
           </select>
           <span className="text-xs text-vmm-text-muted">

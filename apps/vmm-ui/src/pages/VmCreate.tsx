@@ -166,7 +166,7 @@ export default function VmCreate() {
     Promise.all([api.get<Cluster[]>('/api/clusters'), api.get<Host[]>('/api/hosts')])
       .then(([groups, nodes]) => {
         setClusters(groups.data)
-        if (!isEdit) setSelectedClusterId(current => current || groups.data[0]?.id || '')
+        if (!isEdit && groups.data.length === 1) setSelectedClusterId(current => current || groups.data[0].id)
         setHosts(nodes.data)
         setPlacement('ready')
       }).catch(() => setPlacement('error'))
@@ -315,7 +315,7 @@ export default function VmCreate() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
                 <FormField label="Cluster">
                   <Select disabled={saving} aria-label="Cluster"
-                    options={clusters.map(c => ({ value: c.id, label: `${c.name} (${c.host_count} hosts, ${c.vm_count} VMs)` }))}
+                    options={[{ value: '', label: 'Choose a cluster' }, ...clusters.map(c => ({ value: c.id, label: `${c.name} · ${c.id} (${c.host_count} hosts, ${c.vm_count} VMs)` }))]}
                     value={selectedClusterId}
                     onChange={(e) => { setSelectedClusterId(e.target.value); setSelectedHostId('')
                       resetMedia('Cluster')
@@ -607,7 +607,7 @@ export default function VmCreate() {
       {guided && activeTab === 'review' && <>
         <Review rows={[
           ['Name', form.name],
-          ['Placement', isCluster ? `${clusters.find(c => c.id === selectedClusterId)?.name} · ${selectedHost?.hostname || 'Automatic'}` : 'Local server'],
+          ['Placement', isCluster ? `${clusters.find(c => c.id === selectedClusterId)?.name} · ${selectedClusterId} · ${selectedHost?.hostname || 'Automatic'}` : 'Local server'],
           ['Guest', `${guestOsLabel(form.guest_os)} · ${form.guest_arch} · ${form.bios_type}`],
           ['Resources', `${form.cpu_cores} vCPU · ${formatRam(form.ram_mb)}`],
           ['Network', form.net_enabled ? network : 'Disabled'],

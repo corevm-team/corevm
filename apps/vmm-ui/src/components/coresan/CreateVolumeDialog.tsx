@@ -1,3 +1,4 @@
+import ClusterIdentity from './ClusterIdentity'
 import { Server, AlertTriangle } from 'lucide-react'
 import type { CoreSanStatus, CoreSanVolume, Host } from '../../api/types'
 import { formatBytes } from '../../utils/format'
@@ -8,6 +9,7 @@ import Select from '../Select'
 import Button from '../Button'
 
 interface Props {
+  clusterId?: string
   open: boolean
   onClose: () => void
   onSubmit: () => void
@@ -33,7 +35,7 @@ interface Props {
 }
 
 export default function CreateVolumeDialog({
-  open, onClose, onSubmit, status, sanHosts, availableHosts,
+  clusterId, open, onClose, onSubmit, status, sanHosts, availableHosts,
   newVolName, setNewVolName, newVolSizeGb, setNewVolSizeGb, newVolFtt, setNewVolFtt, newVolRaid, setNewVolRaid,
   newVolSelectedHosts, setNewVolSelectedHosts, newVolProtocols, setNewVolProtocols, newVolDedup, setNewVolDedup, newVolError, volumes,
 }: Props) {
@@ -59,6 +61,7 @@ export default function CreateVolumeDialog({
   return (
     <Dialog open={open} title="Create Volume" onClose={onClose} width="max-w-xl">
       <div className="space-y-4">
+        <ClusterIdentity id={clusterId} />
         {newVolError && (
           <div role="alert" className="bg-vmm-danger/10 border border-vmm-danger/30 text-vmm-danger rounded-lg p-3 text-sm">
             {newVolError}

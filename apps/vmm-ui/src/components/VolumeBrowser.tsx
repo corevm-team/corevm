@@ -1,3 +1,4 @@
+import ClusterIdentity from './coresan/ClusterIdentity'
 import { useEffect, useState, useLayoutEffect, useRef } from 'react'
 import { Folder, File, ArrowLeft, Trash2, Upload, FolderPlus } from 'lucide-react'
 import Dialog from './Dialog'
@@ -13,6 +14,7 @@ interface BrowseEntry {
 }
 
 interface Props {
+  clusterId?: string
   open: boolean
   onClose: () => void
   volumeId: string
@@ -22,7 +24,7 @@ interface Props {
   sanFetch?: (url: string, init?: RequestInit) => Promise<Response>
 }
 
-export default function VolumeBrowser({ open, onClose, volumeId, volumeName, sanApi, sanFetch, beforeWrite }: Props) {
+export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volumeName, sanApi, sanFetch, beforeWrite }: Props) {
   const [writeError, setWriteError] = useState('')
   const mounted = useRef(false)
   useLayoutEffect(() => {
@@ -154,6 +156,7 @@ export default function VolumeBrowser({ open, onClose, volumeId, volumeName, san
   return (
     <Dialog open={open} onClose={uploading ? () => {} : onClose} title={`Browse: ${volumeName}`} width="max-w-4xl">
       <div className="space-y-3">
+        <ClusterIdentity id={clusterId} />
         {/* Breadcrumb + Actions */}
         <div className="flex flex-wrap gap-2 items-center justify-between">
           <div className="flex items-center gap-1 text-sm">

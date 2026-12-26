@@ -1,3 +1,4 @@
+import ClusterIdentity from './coresan/ClusterIdentity'
 import PoolBrowser from './PoolBrowser'
 import { allocationConfirmed, allocationFailure, allocationMessages, type AllocationIssue } from '../api/diskAllocation'
 import { registeredVolumes } from '../api/registeredVolumes'
@@ -196,6 +197,7 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
   return (<>
     <Dialog open={open} onClose={() => { if (!saving) onClose() }} title="Create VM Disk" width="max-w-lg">
       <div className="space-y-4">
+        <ClusterIdentity id={clusterId} />
         <FormField label="Storage Target">
           <div className="space-y-1.5 max-h-48 overflow-y-auto">
             {targets.length === 0 && (
