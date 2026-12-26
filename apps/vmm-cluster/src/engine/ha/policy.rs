@@ -1,0 +1,149 @@
+//! One policy lookup for the admin API and every HA decision. Only an absent
+//! row permits legacy interpretation. A database error never selects restart.
+
+use super::mirror;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+pub(crate) enum Mode {
+    Off,
+    Restart,
+    RamMirror,
+}
+
+impl TryFrom<String> for Mode {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "off" => Ok(Self::Off),
+            "restart" => Ok(Self::Restart),
+            "ram_mirror" => Ok(Self::RamMirror),
+            _ => Err("Expected off, restart or ram_mirror"),
+        }
+    }
+}
+
+impl Mode {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Restart => "restart",
+            Self::RamMirror => "ram_mirror",
+        }
+    }
+}
+
+pub(crate) struct Policy {
+    pub mode: Option<Mode>,
+    pub updated_at: Option<String>,
+    pub protected: bool,
+    pub cluster_enabled: bool,
+    pub monitoring: bool,
+    pub busy: bool,
+    pub config: Value,
+}
+
+impl Policy {
+    pub(crate) fn load(db: &Connection, id: &str) -> rusqlite::Result<Option<Self>> {
+        db.query_row(
+            "SELECT p.mode,p.updated_at,v.ha_protected,v.config_json,
+                c.ha_enabled IS 1,c.ha_host_monitoring IS 1,
+                EXISTS(SELECT 1 FROM tasks WHERE target_type='vm' AND target_id=v.id
+                    AND status IN ('queued','pending','running','needs_review'))
+                OR EXISTS(SELECT 1 FROM migrations WHERE vm_id=v.id
+                    AND status IN ('pending','in_progress','needs_review'))
+             FROM vms v LEFT JOIN vm_ha_policy p ON p.vm_id=v.id
+             LEFT JOIN clusters c ON c.id=v.cluster_id WHERE v.id=?1",
+            [id],
+            |row| {
+                let stored: Option<String> = row.get(0)?;
+                let protected: i64 = row.get(2)?;
+                let config: Value =
+                    serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or(Value::Null);
+                let mode = match stored {
+                    Some(raw) => Mode::try_from(raw).ok(),
+                    None if protected == 0 => Some(Mode::Off),
+                    None if protected == 1 && config.is_object() => match config.get("ha_mode") {
+                        None => Some(Mode::Restart),
+                        Some(raw) => serde_json::from_value(raw.clone()).ok(),
+                    },
+                    None => None,
+                };
+                Ok(Self {
+                    mode,
+                    updated_at: row.get(1)?,
+                    protected: protected == 1,
+                    cluster_enabled: row.get(4)?,
+                    monitoring: row.get(5)?,
+                    busy: row.get(6)?,
+                    config,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub(crate) fn blockers(&self, mode: Mode) -> Vec<String> {
+        if mode == Mode::Off {
+            return Vec::new();
+        }
+        let mut errors = Vec::new();
+        if !self.cluster_enabled {
+            errors.push("Cluster HA disabled or unavailable".into())
+        }
+        if !self.monitoring {
+            errors.push("Host monitoring disabled or unavailable".into())
+        }
+        if self.config["ram_mb"]
+            .as_u64()
+            .is_none_or(|n| n == 0 || n > u32::MAX as u64)
+        {
+            errors.push("Invalid VM RAM size".into())
+        }
+        if mode == Mode::RamMirror {
+            errors.extend(mirror::blockers(&self.config));
+        } else {
+            let disks = self.config["disk_images"].as_array();
+            if disks.is_none_or(|list| {
+                list.iter().any(|d| !d.is_string())
+                    || !list
+                        .iter()
+                        .any(|d| d.as_str().is_some_and(|s| !s.trim().is_empty()))
+            }) {
+                errors.push("Missing or invalid VM disk inventory".into())
+            }
+            if self
+                .config
+                .get("iso_image")
+                .is_some_and(|iso| !iso.is_string())
+            {
+                errors.push("Invalid ISO image".into())
+            }
+        }
+        errors
+    }
+}
+
+/// Call under VmOperation and the DB lock *before* replacing config_json.
+/// Copy only the previous policy, never a value from the incoming edit.
+/// Preserving a blocked mirror request cannot authorize a restore.
+pub(crate) fn preserve_legacy(db: &Connection, id: &str) -> Result<(), String> {
+    let current = Policy::load(db, id)
+        .map_err(|e| e.to_string())?
+        .ok_or("VM not found")?;
+    if current.updated_at.is_some() {
+        return Ok(());
+    }
+    let mode = current
+        .mode
+        .ok_or("Unknown legacy HA policy; resolve via the HA admin API before editing")?;
+    db.execute(
+        "INSERT INTO vm_ha_policy(vm_id,mode) VALUES(?1,?2)",
+        rusqlite::params![id, mode.name()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}

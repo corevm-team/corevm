@@ -39,6 +39,7 @@ pub struct DeferredIo {
     pub buf: Vec<u8>,
     pub is_write: bool,
     pub is_flush: bool,
+    pub failed: bool,
     pub port_idx: usize,
     pub slot: u32,
     pub cmd_hdr_addr: u64,
@@ -59,19 +60,22 @@ impl DeferredIo {
             let backend = unsafe { &*backend_ptr };
             if self.is_flush {
                 if let Err(e) = backend.flush() {
+                    self.failed = true;
                     eprintln!("[ahci] SAN FLUSH ERROR: {}", e);
                 }
             } else if self.is_write {
                 if let Err(e) = backend.write_at(&self.buf, self.disk_offset) {
+                    self.failed = true;
                     eprintln!("[ahci] SAN WRITE ERROR port={} offset=0x{:X} len={}: {}",
                         self.port_idx, self.disk_offset, self.buf.len(), e);
                 }
             } else {
                 match backend.read_at(&mut self.buf, self.disk_offset) {
                     Ok(done) => {
-                        if done < self.buf.len() { self.buf[done..].fill(0); }
+                        self.failed = done != self.buf.len();
                     }
                     Err(e) => {
+                        self.failed = true;
                         eprintln!("[ahci] SAN READ ERROR port={} offset=0x{:X} len={}: {}",
                             self.port_idx, self.disk_offset, self.buf.len(), e);
                         self.buf.fill(0);
@@ -85,7 +89,7 @@ impl DeferredIo {
         if self.fd < 0 { return; }
         let file = unsafe { AhciDrive::borrow_file(self.fd) };
         if self.is_flush {
-            let _ = file.sync_all();
+            self.failed = file.sync_all().is_err();
         } else if self.is_write {
             #[cfg(unix)]
             {
@@ -786,13 +790,18 @@ impl Ahci {
         let port = &mut self.ports[io.port_idx];
 
         // Write read data to guest memory
-        if !io.is_write && io.prdtl > 0 {
+        if !io.failed && !io.is_write && io.prdtl > 0 {
             dma.write_prdt(io.prdt_base, io.prdtl, &io.buf);
         }
-        dma.write_u32(io.cmd_hdr_addr + 4, io.total as u32);
+        dma.write_u32(io.cmd_hdr_addr + 4, if io.failed { 0 } else { io.total as u32 });
 
         // Set completion status
         port.tfd = TFD_STS_DRDY | TFD_STS_DSC;
+
+        if io.failed {
+            port.tfd |= (0x04 << 8) | 1; // ATA ABRT and ERR
+            port.is |= PORT_IS_TFES;
+        }
 
         // Post D2H FIS and set IS flag
         port.is |= PORT_IS_DHRS;
@@ -984,7 +993,7 @@ impl Ahci {
                         self.diag_deferred_cmds += 1;
                         self.pending_io.push(DeferredIo {
                             fd: port.drive.disk_fd, disk_offset: lba * ss as u64,
-                            buf: vec![0u8; total], is_write: false, is_flush: false,
+                            buf: vec![0u8; total], is_write: false, is_flush: false, failed: false,
                             port_idx, slot, cmd_hdr_addr, prdt_base, prdtl, total,
                             #[cfg(feature = "std")]
                             io_backend: port.drive.io_backend.as_deref().map(|b| b as *const dyn DiskIoBackend),
@@ -1015,7 +1024,7 @@ impl Ahci {
                         self.diag_deferred_cmds += 1;
                         self.pending_io.push(DeferredIo {
                             fd: port.drive.disk_fd, disk_offset: lba * ss as u64,
-                            buf, is_write: true, is_flush: false,
+                            buf, is_write: true, is_flush: false, failed: false,
                             port_idx, slot, cmd_hdr_addr, prdt_base, prdtl, total,
                             #[cfg(feature = "std")]
                             io_backend: port.drive.io_backend.as_deref().map(|b| b as *const dyn DiskIoBackend),
@@ -1034,7 +1043,7 @@ impl Ahci {
                         self.diag_deferred_cmds += 1;
                         self.pending_io.push(DeferredIo {
                             fd: port.drive.disk_fd, disk_offset: 0,
-                            buf: Vec::new(), is_write: false, is_flush: true,
+                            buf: Vec::new(), is_write: false, is_flush: true, failed: false,
                             port_idx, slot, cmd_hdr_addr, prdt_base, prdtl, total: 0,
                             #[cfg(feature = "std")]
                             io_backend: port.drive.io_backend.as_deref().map(|b| b as *const dyn DiskIoBackend),
@@ -1419,7 +1428,7 @@ fn process_atapi(port: &mut AhciPort, dma: &GuestDma, acmd: &[u8], prdt_base: u6
             if port.drive.has_deferred_io() {
                 return Some(DeferredIo {
                     fd: port.drive.disk_fd, disk_offset: lba * ss as u64,
-                    buf: vec![0u8; total], is_write: false, is_flush: false,
+                    buf: vec![0u8; total], is_write: false, is_flush: false, failed: false,
                     port_idx, slot, cmd_hdr_addr, prdt_base, prdtl, total,
                     #[cfg(feature = "std")]
                     io_backend: port.drive.io_backend.as_deref().map(|b| b as *const dyn DiskIoBackend),
@@ -1558,7 +1567,7 @@ fn process_atapi(port: &mut AhciPort, dma: &GuestDma, acmd: &[u8], prdt_base: u6
             if port.drive.has_deferred_io() {
                 return Some(DeferredIo {
                     fd: port.drive.disk_fd, disk_offset: lba * ss as u64,
-                    buf: vec![0u8; total], is_write: false, is_flush: false,
+                    buf: vec![0u8; total], is_write: false, is_flush: false, failed: false,
                     port_idx, slot, cmd_hdr_addr, prdt_base, prdtl, total,
                     #[cfg(feature = "std")]
                     io_backend: port.drive.io_backend.as_deref().map(|b| b as *const dyn DiskIoBackend),

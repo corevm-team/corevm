@@ -6,6 +6,7 @@
 
 mod config;
 mod state;
+mod operations;
 mod db;
 mod auth;
 mod api;
@@ -129,6 +130,7 @@ async fn main() {
     let discovery_store = std::sync::Arc::new(engine::discovery::DiscoveryStore::new());
 
     let state = Arc::new(ClusterState {
+        active_vms: Default::default(),
         nodes,
         db: Mutex::new(conn),
         jwt_secret,

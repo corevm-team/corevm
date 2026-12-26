@@ -248,6 +248,16 @@ CREATE TABLE IF NOT EXISTS migrations (
     error           TEXT
 );
 
+CREATE INDEX IF NOT EXISTS migrations_vm_status ON migrations(vm_id, status);
+
+CREATE INDEX IF NOT EXISTS tasks_vm_state ON tasks(target_id, task_type, status);
+
+CREATE TABLE IF NOT EXISTS vm_ha_policy (
+    vm_id TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL CHECK(mode IN ('off','restart','ram_mirror')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS ha_vm_overrides (
     vm_id           TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE,
     restart_priority TEXT,

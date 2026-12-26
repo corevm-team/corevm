@@ -75,6 +75,8 @@
 pub mod config;
 pub mod event;
 mod control_handle;
+mod pause;
+pub use pause::{PauseError, VcpuPause};
 pub(crate) mod loop_core;
 pub(crate) mod smp;
 pub(crate) mod cancel;
@@ -97,8 +99,8 @@ use alloc::vec::Vec;
 pub(crate) struct RuntimeControl {
     /// Signal all threads to stop.
     pub stop: AtomicBool,
-    /// Pause execution (BSP sleeps instead of running vCPU).
-    pub pause: AtomicBool,
+    /// Rendezvous for BSP and APs.
+    pause: pause::Barrier,
     /// Set when the VM has exited (shutdown, error, or reboot).
     pub exited: AtomicBool,
     /// Human-readable exit reason.
@@ -111,7 +113,7 @@ impl RuntimeControl {
     fn new() -> Self {
         Self {
             stop: AtomicBool::new(false),
-            pause: AtomicBool::new(false),
+            pause: pause::Barrier::default(),
             exited: AtomicBool::new(false),
             exit_reason: Mutex::new(String::new()),
             reboot_requested: AtomicBool::new(false),
@@ -184,6 +186,11 @@ impl VmRuntime {
             crate::ffi::corevm_sync_tsc(handle);
         }
 
+        #[cfg(feature = "linux")]
+        if let Some(vm) = crate::ffi::get_vm(handle) {
+            self.control.pause.bind(vm.backend.register_import.clone(), num_cpus);
+        }
+
         // Spawn cancel timer thread.
         self.cancel_thread = Some(cancel::spawn_cancel_thread(
             handle,
@@ -234,21 +241,21 @@ impl VmRuntime {
 
     /// Signal all threads to stop and exit the VM loop.
     pub fn request_stop(&self) {
-        self.control.stop.store(true, Ordering::Relaxed);
+        self.control.stop_all();
         // Kick vCPUs to wake them from KVM_RUN.
         for cpu_id in 0..self.config.num_cpus {
             crate::ffi::corevm_cancel_vcpu(self.config.handle, cpu_id);
         }
     }
 
-    /// Pause VM execution. The BSP thread sleeps instead of running the vCPU.
+    /// Request an asynchronous pause of all vCPUs.
     pub fn request_pause(&self) {
-        self.control.pause.store(true, Ordering::Relaxed);
+        self.control.pause.set_manual(true);
     }
 
     /// Resume VM execution after a pause.
     pub fn request_resume(&self) {
-        self.control.pause.store(false, Ordering::Relaxed);
+        self.control.pause.set_manual(false);
     }
 
     /// Block until all threads have exited, consuming the runtime.
@@ -259,11 +266,11 @@ impl VmRuntime {
         if let Some(t) = self.bsp_thread.take() {
             let _ = t.join();
         }
+        // A natural BSP exit must also release parked or halted APs.
+        self.request_stop();
         for t in self.ap_threads.drain(..) {
             let _ = t.join();
         }
-        // Stop cancel thread after vCPU threads are done.
-        self.control.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.cancel_thread.take() {
             let _ = t.join();
         }
@@ -336,10 +343,12 @@ impl VmRuntime {
 
 impl Drop for VmRuntime {
     fn drop(&mut self) {
-        // Ensure threads are stopped on drop.
-        self.control.stop.store(true, Ordering::Relaxed);
-        for cpu_id in 0..self.config.num_cpus {
-            crate::ffi::corevm_cancel_vcpu(self.config.handle, cpu_id);
+        self.request_stop();
+        // The cancel thread caches the KVM slot. Do not let a delayed
+        // final kick outlive this runtime and reach a reused slot.
+        if let Some(t) = self.cancel_thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
         }
     }
 }

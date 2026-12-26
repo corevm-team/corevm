@@ -31,6 +31,7 @@ pub enum NodeStatus {
 
 /// Central cluster state — shared across all request handlers and engine tasks.
 pub struct ClusterState {
+    pub active_vms: Arc<dashmap::DashSet<String>>,
     /// In-memory node connections indexed by node_id.
     pub nodes: DashMap<String, NodeConnection>,
     /// SQLite database (the authoritative store for everything).

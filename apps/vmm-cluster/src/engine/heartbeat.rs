@@ -8,7 +8,7 @@ use tokio::time::{interval, Duration};
 use crate::state::{ClusterState, NodeStatus};
 use crate::node_client::NodeClient;
 use crate::services::host::HostService;
-use crate::services::vm::VmService;
+
 use crate::services::event::EventService;
 
 const HEARTBEAT_INTERVAL_SECS: u64 = 10;
@@ -53,7 +53,11 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
 
                     // Sync VM states from agent report
                     for agent_vm in &status.vms {
-                        let _ = VmService::update_state(&db, &agent_vm.id, &agent_vm.state);
+                        if let Err(e) = crate::operations::record_heartbeat(
+                            &db, &state.active_vms, &node_id, &agent_vm.id, &agent_vm.state,
+                        ) {
+                            tracing::warn!("Heartbeat update for {} failed: {}", agent_vm.id, e);
+                        }
                     }
 
                     // Sync datastore mount status

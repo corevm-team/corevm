@@ -2,85 +2,32 @@
 
 use super::{CpuidEntry, DescriptorTable, SegmentReg, VcpuRegs, VcpuSregs, VmBackend, VmError, VmExitReason};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicU64, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
-// --- Per-VM thread-safe cancel support ---
-// Supports up to MAX_VMS concurrent VMs, each with up to 4 vCPUs.
-// Indexed as [vm_slot][vcpu_id].
-const MAX_VMS: usize = 8;
-const MAX_VCPUS: usize = 4;
+const MAX_VCPUS: usize = 32;
+pub(crate) mod slots;
+pub use slots::cancel_vcpu_kvm;
 
-/// Per-VM slot data for cancel and PIT support.
-struct VmSlotData {
-    cancel_kvm_run: [AtomicU64; MAX_VCPUS],
-    vcpu_tid: [AtomicI32; MAX_VCPUS],
-    vm_fd: AtomicI32,
+/// Device callbacks may outlive the backend's address in the FFI vector.
+pub(crate) fn pulse_irq_and_cancel(token: usize, irq: u32) {
+    slots::with_fd(token, |fd| {
+        let _ = KvmBackend::set_irq_on_fd(fd, irq, true);
+        let _ = KvmBackend::set_irq_on_fd(fd, irq, false);
+    });
+    cancel_vcpu_kvm(token, 0);
 }
-
-impl VmSlotData {
-    const fn new() -> Self {
-        Self {
-            cancel_kvm_run: [
-                AtomicU64::new(0), AtomicU64::new(0),
-                AtomicU64::new(0), AtomicU64::new(0),
-            ],
-            vcpu_tid: [
-                AtomicI32::new(0), AtomicI32::new(0),
-                AtomicI32::new(0), AtomicI32::new(0),
-            ],
-            vm_fd: AtomicI32::new(0),
-        }
-    }
-
-    fn clear(&self) {
-        self.vm_fd.store(0, Ordering::Relaxed);
-        for t in &self.vcpu_tid { t.store(0, Ordering::Relaxed); }
-        for c in &self.cancel_kvm_run { c.store(0, Ordering::Relaxed); }
-    }
-}
-
-static VM_SLOTS: [VmSlotData; MAX_VMS] = [
-    VmSlotData::new(), VmSlotData::new(), VmSlotData::new(), VmSlotData::new(),
-    VmSlotData::new(), VmSlotData::new(), VmSlotData::new(), VmSlotData::new(),
-];
-
-/// Allocates a VM slot index. Each KvmBackend gets a unique slot so
-/// multiple VMs don't interfere with each other's cancel/PIT state.
-static NEXT_VM_SLOT: AtomicU32 = AtomicU32::new(0);
-
-fn alloc_vm_slot() -> usize {
-    loop {
-        let cur = NEXT_VM_SLOT.load(Ordering::Relaxed);
-        let slot = cur as usize % MAX_VMS;
-        if NEXT_VM_SLOT.compare_exchange(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            return slot;
-        }
-    }
-}
-
-fn get_vm_slot(slot: usize) -> &'static VmSlotData {
-    &VM_SLOTS[slot % MAX_VMS]
-}
-
-// Thread-local storage for the current VM slot, used by PIT channel 2
-// callbacks which don't receive a handle parameter.
-// Set by run_vcpu() before entering KVM_RUN.
-static CURRENT_VM_SLOT: AtomicU32 = AtomicU32::new(0);
 
 /// Sync PIT channel 2 gate to in-kernel PIT.
 /// Called from Port61 write handler via gate_sync callback.
 /// Uses the current VM slot (set by run_vcpu) to find the correct VM fd.
 pub fn kvm_sync_pit_ch2_gate(gate: bool) {
-    let slot = CURRENT_VM_SLOT.load(Ordering::Relaxed) as usize;
-    let vm_fd = get_vm_slot(slot).vm_fd.load(Ordering::Relaxed);
-    if vm_fd <= 0 { return; }
-    unsafe {
+    slots::with_current(|vm_fd| unsafe {
         let mut state = KvmPitState2::default();
         let ret = sys_ioctl(vm_fd, KVM_GET_PIT2, &mut state as *mut _ as u64);
         if ret < 0 { return; }
         state.channels[2].gate = if gate { 1 } else { 0 };
         sys_ioctl(vm_fd, KVM_SET_PIT2, &state as *const _ as u64);
-    }
+    });
 }
 
 /// Read PIT channel 2 output from the in-kernel KVM PIT.
@@ -89,10 +36,7 @@ pub fn kvm_sync_pit_ch2_gate(gate: bool) {
 /// KVM_GET_PIT2 doesn't expose the live output state directly.
 /// We must compute it from the channel state (mode, count, gate, count_load_time).
 pub fn kvm_pit_ch2_output() -> bool {
-    let slot = CURRENT_VM_SLOT.load(Ordering::Relaxed) as usize;
-    let vm_fd = get_vm_slot(slot).vm_fd.load(Ordering::Relaxed);
-    if vm_fd <= 0 { return false; }
-    unsafe {
+    slots::with_current(|vm_fd| unsafe {
         let mut state = KvmPitState2::default();
         let ret = sys_ioctl(vm_fd, KVM_GET_PIT2, &mut state as *mut _ as u64);
         if ret < 0 { return false; }
@@ -112,7 +56,7 @@ pub fn kvm_pit_ch2_output() -> bool {
         let count = if ch.count == 0 { 0x10000u32 } else { ch.count }; // 0 means 65536
 
         pit_output_for_mode(ch.mode, count, elapsed_ticks)
-    }
+    }).unwrap_or(false)
 }
 
 /// Compute PIT output for a given mode based on elapsed ticks since count load.
@@ -177,30 +121,6 @@ unsafe fn clock_gettime_mono_ns() -> i64 {
     );
     if ret < 0 { return 0; }
     ts.tv_sec * 1_000_000_000 + ts.tv_nsec
-}
-
-/// Cancel a running KVM_RUN from any thread.
-/// Sets immediate_exit = 1 AND sends SIGUSR1 to the vCPU thread.
-/// immediate_exit alone only works at KVM_RUN entry; the signal is needed
-/// to kick the vCPU out of an already-running KVM_RUN.
-///
-/// `vm_slot` identifies which VM instance to cancel (from KvmBackend::vm_slot).
-pub fn cancel_vcpu_kvm(vm_slot: usize, vcpu_id: u32) -> i32 {
-    let slot = get_vm_slot(vm_slot);
-    if vcpu_id as usize >= MAX_VCPUS { return -1; }
-    let ptr = slot.cancel_kvm_run[vcpu_id as usize].load(Ordering::Relaxed);
-    if ptr == 0 { return -1; }
-    unsafe {
-        let kvm_run = ptr as *mut KvmRun;
-        (*kvm_run).immediate_exit = 1;
-    }
-    // Send SIGUSR1 to interrupt a blocked KVM_RUN ioctl.
-    // The signal handler is a no-op; the ioctl returns -EINTR.
-    let tid = slot.vcpu_tid[vcpu_id as usize].load(Ordering::Relaxed);
-    if tid > 0 {
-        unsafe { sys_tgkill(sys_getpid(), tid, 10); } // 10 = SIGUSR1
-    }
-    0
 }
 
 // ── KVM ioctl numbers (x86_64 Linux) ──────────────────────────────────────
@@ -602,7 +522,7 @@ struct KvmVcpuEventSmi {
 #[repr(C)]
 struct KvmRun {
     request_interrupt_window: u8,
-    immediate_exit: u8,
+    immediate_exit: AtomicU8,
     _padding1: [u8; 6],
     exit_reason: u32,
     ready_for_interrupt_injection: u8,
@@ -748,7 +668,12 @@ const KVM_IRQ_ROUTING_IRQCHIP: u32 = 0;
 
 // ── Memory region tracking for read_phys / write_phys ─────────────────────
 
+pub mod dirty;
+pub mod register_state;
+
 struct MemorySlot {
+    id: u32,
+    logging: bool,
     guest_phys: u64,
     size: u64,
     host_ptr: *mut u8,
@@ -756,7 +681,16 @@ struct MemorySlot {
 
 // ── vCPU ──────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunBoundary {
+    Fresh,
+    Complete,
+    Incomplete,
+}
+
 struct KvmVcpu {
+    runner: slots::Runner,
+    boundary: RunBoundary,
     fd: i32,
     kvm_run: *mut KvmRun,
     mmap_size: usize,
@@ -776,6 +710,9 @@ impl Drop for KvmVcpu {
 // ── KvmBackend ────────────────────────────────────────────────────────────
 
 pub struct KvmBackend {
+    // Unique for this backend lifetime. A register-only import permanently
+    // inhibits execution, even if a different runtime reuses this backend.
+    pub(crate) register_import: std::sync::Arc<std::sync::atomic::AtomicBool>,
     kvm_fd: i32,
     vm_fd: i32,
     vcpus: Vec<Option<KvmVcpu>>,
@@ -784,8 +721,8 @@ pub struct KvmBackend {
     stored_cpuid: Option<Vec<CpuidEntry>>,
     /// Number of configured CPU cores (for CPUID topology).
     pub cpu_count: u32,
-    /// Slot index into VM_SLOTS for per-VM cancel/PIT state.
-    pub vm_slot: usize,
+    /// Unique lifetime token for cancel/PIT callbacks.
+    pub(crate) vm_slot: usize,
     /// Fixed TSC frequency in kHz for all vCPUs (0 = not set).
     tsc_khz: u32,
     /// AHCI MSI irqfd — eventfd used for kernel-level MSI delivery.
@@ -873,13 +810,21 @@ impl KvmBackend {
                 return Err(VmError::BackendError(ret as i32));
             }
 
-            let slot = alloc_vm_slot();
+            let slot = match slots::allocate(vm_fd) {
+                Ok(token) => token,
+                Err(error) => {
+                    sys_close(vm_fd);
+                    sys_close(kvm_fd);
+                    return Err(error);
+                }
+            };
             // Query host TSC frequency via KVM_GET_TSC_KHZ (vCPU-level ioctl
             // requires a vCPU — use KVM_CHECK_EXTENSION on the VM fd instead).
             // KVM_CAP_GET_TSC_KHZ = 61
             let has_tsc_khz = sys_ioctl(vm_fd, KVM_CHECK_EXTENSION, 61) > 0;
 
             let mut backend = Self {
+                register_import: Default::default(),
                 kvm_fd,
                 vm_fd,
                 vcpus: Vec::new(),
@@ -892,11 +837,6 @@ impl KvmBackend {
                 ahci_msi_fd: -1,
                 ahci_msi_gsi: 0,
             };
-
-            // Store VM fd in per-VM slot for PIT channel 2 gate sync
-            let slot_data = get_vm_slot(slot);
-            slot_data.clear(); // Ensure clean state from any previous VM in this slot
-            slot_data.vm_fd.store(vm_fd, Ordering::Relaxed);
 
             // Auto-load host CPUID so vCPUs get proper feature flags (APIC, etc.)
             let _ = backend.load_host_cpuid();
@@ -1303,12 +1243,16 @@ impl KvmBackend {
     /// Assert or deassert an IRQ line on the in-kernel irqchip.
     /// `irq` is the GSI (Global System Interrupt) number.
     pub fn set_irq_line(&self, irq: u32, level: bool) -> Result<(), VmError> {
+        Self::set_irq_on_fd(self.vm_fd, irq, level)
+    }
+
+    fn set_irq_on_fd(fd: i32, irq: u32, level: bool) -> Result<(), VmError> {
         let irq_level = KvmIrqLevel {
             irq,
             level: if level { 1 } else { 0 },
         };
         let ret = unsafe {
-            sys_ioctl(self.vm_fd, KVM_IRQ_LINE, &irq_level as *const _ as u64)
+            sys_ioctl(fd, KVM_IRQ_LINE, &irq_level as *const _ as u64)
         };
         if ret < 0 {
             return Err(VmError::BackendError(ret as i32));
@@ -1685,9 +1629,8 @@ fn dt_to_kvm(d: &DescriptorTable) -> KvmDtable {
 
 impl VmBackend for KvmBackend {
     fn destroy(&mut self) {
+        slots::retire(self.vm_slot);
         self.vcpus.clear();
-        // Clear this VM's slot so no stale state remains
-        get_vm_slot(self.vm_slot).clear();
         if self.vm_fd >= 0 {
             unsafe { sys_close(self.vm_fd); }
             self.vm_fd = -1;
@@ -1729,9 +1672,11 @@ impl VmBackend for KvmBackend {
             return Err(VmError::MemoryMapFailed);
         }
         // Track for read_phys/write_phys
-        self.memory_slots.retain(|s| s.guest_phys != guest_phys);
+        self.memory_slots.retain(|s| s.id != slot);
         if size > 0 {
             self.memory_slots.push(MemorySlot {
+                id: slot,
+                logging: false,
                 guest_phys,
                 size,
                 host_ptr,
@@ -1757,6 +1702,7 @@ impl VmBackend for KvmBackend {
     }
 
     fn create_vcpu(&mut self, id: u32) -> Result<(), VmError> {
+        if id as usize >= MAX_VCPUS { return Err(VmError::InvalidVcpuId); }
         unsafe {
             let vcpu_fd = sys_ioctl(self.vm_fd, KVM_CREATE_VCPU, id as u64) as i32;
             if vcpu_fd < 0 {
@@ -1778,6 +1724,8 @@ impl VmBackend for KvmBackend {
             }
 
             let vcpu = KvmVcpu {
+                runner: slots::Runner::default(),
+                boundary: RunBoundary::Fresh,
                 fd: vcpu_fd,
                 kvm_run: run_ptr as *mut KvmRun,
                 mmap_size: self.mmap_size,
@@ -1812,7 +1760,7 @@ impl VmBackend for KvmBackend {
                 let ret = sys_ioctl(vcpu_fd, KVM_SET_CPUID2, buf.as_ptr() as u64);
                 if ret < 0 {
                     eprintln!("[kvm] KVM_SET_CPUID2 failed: ret={}", ret);
-                    sys_close(vcpu_fd);
+                    // KvmVcpu owns the fd and mapping at this point.
                     return Err(VmError::BackendError(ret as i32));
                 }
             }
@@ -1849,16 +1797,12 @@ impl VmBackend for KvmBackend {
                 }
             }
 
-            // Register kvm_run pointer for thread-safe cancel (per-VM slot)
-            let slot = get_vm_slot(self.vm_slot);
-            if (id as usize) < MAX_VCPUS {
-                slot.cancel_kvm_run[id as usize].store(vcpu.kvm_run as u64, Ordering::Relaxed);
-            }
-
             let idx = id as usize;
             while self.vcpus.len() <= idx {
                 self.vcpus.push(None);
             }
+            // destroy_vcpu and destroy retire the target before dropping its mapping.
+            slots::attach(self.vm_slot, id, &(*vcpu.kvm_run).immediate_exit, vcpu.runner.clone())?;
             self.vcpus[idx] = Some(vcpu);
         }
         Ok(())
@@ -1867,12 +1811,7 @@ impl VmBackend for KvmBackend {
     fn destroy_vcpu(&mut self, id: u32) -> Result<(), VmError> {
         let idx = id as usize;
         if idx < self.vcpus.len() {
-            // Clear cancel pointer and thread ID in per-VM slot
-            let slot = get_vm_slot(self.vm_slot);
-            if idx < MAX_VCPUS {
-                slot.cancel_kvm_run[idx].store(0, Ordering::Relaxed);
-                slot.vcpu_tid[idx].store(0, Ordering::Relaxed);
-            }
+            slots::detach(self.vm_slot, id);
             self.vcpus[idx] = None; // Drop handles cleanup
             Ok(())
         } else {
@@ -1881,30 +1820,23 @@ impl VmBackend for KvmBackend {
     }
 
     fn run_vcpu(&mut self, id: u32) -> Result<VmExitReason, VmError> {
-        let vcpu = self.get_vcpu(id)?;
+        if self.register_import.load(Ordering::Acquire) {
+            return Err(VmError::BackendErrorCtx(-1, "incomplete register-only restore"));
+        }
+        let vm_slot = self.vm_slot;
+        let vcpu = self.get_vcpu_mut(id)?;
         let fd = vcpu.fd;
         let run = vcpu.kvm_run;
 
-        // Set current VM slot for PIT channel 2 callbacks
-        CURRENT_VM_SLOT.store(self.vm_slot as u32, Ordering::Relaxed);
-
-        // Store this thread's TID on first call so cancel can send SIGUSR1
-        let slot = get_vm_slot(self.vm_slot);
-        if (id as usize) < MAX_VCPUS {
-            let tid = slot.vcpu_tid[id as usize].load(Ordering::Relaxed);
-            if tid == 0 {
-                slot.vcpu_tid[id as usize].store(unsafe { sys_gettid() }, Ordering::Relaxed);
-            }
-        }
-
-        // Reset immediate_exit before entering KVM_RUN
-        unsafe { (*run).immediate_exit = 0; }
-
-        let ret = unsafe { sys_ioctl(fd, KVM_RUN, 0) };
+        vcpu.boundary = RunBoundary::Incomplete;
+        let ret = vcpu.runner.run(vm_slot, unsafe { &(*run).immediate_exit }, || {
+            unsafe { sys_ioctl(fd, KVM_RUN, 0) }
+        });
         if ret < 0 {
             let errno = (-ret) as i32;
             // EINTR means we were cancelled via immediate_exit — not an error
             if errno == 4 { // EINTR
+                vcpu.boundary = RunBoundary::Complete;
                 return Ok(VmExitReason::Cancelled);
             }
             return Err(VmError::BackendError(errno));
@@ -1912,6 +1844,10 @@ impl VmBackend for KvmBackend {
 
         unsafe {
             let exit_reason = (*run).exit_reason;
+            // IO/MMIO completions become architectural state on re-entry.
+            if matches!(exit_reason, KVM_EXIT_HLT | KVM_EXIT_IRQ_WINDOW_OPEN | KVM_EXIT_DEBUG) {
+                vcpu.boundary = RunBoundary::Complete;
+            }
             match exit_reason {
                 KVM_EXIT_IO => {
                     let io = &*((*run).exit_data.as_ptr() as *const KvmRunExitIo);

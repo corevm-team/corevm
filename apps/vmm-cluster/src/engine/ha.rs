@@ -1,200 +1,433 @@
-//! HA (High Availability) Engine — automatic VM restart on host failure.
-//!
-//! When a host goes offline, HA-protected VMs are restarted on remaining hosts.
-//! VMs are prioritized by ha_restart_priority (high → medium → low).
+//! Restart HA and checkpoint takeover have distinct admission and execution paths.
+//! Missing heartbeats indicate suspected failure. They are never a fencing receipt.
 
+mod mirror;
+pub(crate) mod policy;
+use policy::{Mode, Policy};
+#[cfg(test)]
+pub(crate) mod tests;
+
+use crate::{
+    node_client::NodeClient,
+    services::{
+        event::EventService,
+        placement::shared_storage,
+        task::TaskService,
+        vm::{ClusterVm, VmService},
+    },
+    state::{ClusterState, NodeConnection, NodeStatus},
+};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
 use std::sync::Arc;
-use crate::state::ClusterState;
-use crate::node_client::NodeClient;
-use crate::services::vm::VmService;
-use crate::services::host::HostService;
-use crate::services::task::TaskService;
-use crate::services::event::EventService;
+use vmm_core::cluster::{AgentResponse, HostStatus, ProvisionVmRequest, ProvisionVmResponse};
 
-/// Trigger HA restart for all protected VMs on a failed host.
-pub async fn handle_host_failure(state: &Arc<ClusterState>, failed_host_id: &str) {
-    tracing::warn!("HA: Handling host failure for {}", failed_host_id);
-
-    let ha_vms = {
-        let db = match state.db.lock() {
-            Ok(db) => db,
-            Err(_) => return,
-        };
-        VmService::list_ha_protected_by_host(&db, failed_host_id).unwrap_or_default()
-    };
-
-    if ha_vms.is_empty() {
-        tracing::info!("HA: No HA-protected VMs on failed host");
-        return;
-    }
-
-    tracing::warn!("HA: {} VMs need restart", ha_vms.len());
-
-    // Sort by priority: high first, then medium, then low
-    let mut sorted_vms = ha_vms;
-    sorted_vms.sort_by(|a, b| {
-        let priority_ord = |p: &str| match p { "high" => 0, "medium" => 1, _ => 2 };
-        priority_ord(&a.ha_restart_priority).cmp(&priority_ord(&b.ha_restart_priority))
-    });
-
-    for vm in &sorted_vms {
-        restart_vm_on_available_host(state, vm, failed_host_id).await;
-    }
-}
-
-async fn restart_vm_on_available_host(
-    state: &Arc<ClusterState>,
-    vm: &crate::services::vm::ClusterVm,
-    failed_host_id: &str,
-) {
-    // Check if VM's disks are on shared storage
-    let has_shared_storage = {
-        let db = match state.db.lock() { Ok(db) => db, Err(_) => return };
-        // Check if any datastore mounted on OTHER hosts contains this VM's disks
-        let shared_count: i64 = db.query_row(
-            "SELECT COUNT(*) FROM datastore_hosts dh \
-             JOIN hosts h ON dh.host_id = h.id \
-             WHERE dh.mounted = 1 AND h.id != ?1 AND h.status = 'online'",
-            rusqlite::params![failed_host_id],
-            |r| r.get(0),
-        ).unwrap_or(0);
-        shared_count > 0
-    };
-
-    if !has_shared_storage {
-        tracing::warn!("HA: VM '{}' has no shared storage — cannot restart on another host", vm.name);
-        if let Ok(db) = state.db.lock() {
-            VmService::update_state(&db, &vm.id, "orphaned").ok();
-            EventService::log(&db, "warning", "ha",
-                &format!("VM '{}' cannot be HA-restarted — no shared storage accessible from other hosts", vm.name),
-                Some("vm"), Some(&vm.id), None);
-        }
-        return;
-    }
-
-    // Find a suitable target host (with retry on cascading failure)
-    let target_host_id = {
-        let mut attempts = 0;
-        let max_attempts = 3;
-        let mut target = None;
-
-        while attempts < max_attempts {
-            target = find_target_host(state, vm, failed_host_id);
-            if target.is_some() { break; }
-            attempts += 1;
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        }
-
-        match target {
-            Some(id) => id,
-            None => {
-                tracing::error!("HA: No suitable host for VM '{}' after {} attempts — marking as orphaned", vm.name, max_attempts);
-                if let Ok(db) = state.db.lock() {
-                    VmService::update_state(&db, &vm.id, "orphaned").ok();
-                    EventService::log(&db, "error", "ha",
-                        &format!("VM '{}' cannot be restarted — no suitable host (tried {} times)", vm.name, max_attempts),
-                        Some("vm"), Some(&vm.id), None);
-                }
+pub async fn handle_host_failure(state: &Arc<ClusterState>, source: &str) {
+    let mut vms = {
+        let Ok(db) = state.db.lock() else { return };
+        match VmService::list_ha_protected_by_host(&db, source) {
+            Ok(vms) => vms,
+            Err(e) => {
+                tracing::error!("HA inventory failed for {source}: {e}");
                 return;
             }
         }
     };
-
-    // Create a task for tracking
-    let task_id = {
-        let db = match state.db.lock() {
-            Ok(db) => db,
-            Err(_) => return,
-        };
-        let details = serde_json::json!({
-            "vm_name": vm.name,
-            "source_host": failed_host_id,
-            "target_host": target_host_id,
-        });
-        TaskService::create(&db, "vm.ha_restart", "vm", &vm.id, None,
-            Some(&details.to_string())).unwrap_or_default()
-    };
-
-    // Get target node connection
-    let node = match state.nodes.get(&target_host_id) {
-        Some(n) => n.clone(),
-        None => return,
-    };
-
-    let client = match NodeClient::new(&node.address, &node.agent_token) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-
-    // Provision VM on target
-    let config = match state.db.lock().ok().and_then(|db| VmService::get_config(&db, &vm.id).ok()) {
-        Some(c) => c,
-        None => return,
-    };
-
-    let provision_req = vmm_core::cluster::ProvisionVmRequest {
-        vm_id: vm.id.clone(),
-        config,
-    };
-
-    tracing::info!("HA: Provisioning VM '{}' on host '{}'", vm.name, node.hostname);
-
-    match client.provision_vm(&provision_req).await {
-        Ok(resp) if resp.success => {
-            // Start the VM
-            match client.start_vm(&vm.id).await {
-                Ok(start_resp) if start_resp.success => {
-                    if let Ok(db) = state.db.lock() {
-                        VmService::assign_host(&db, &vm.id, &target_host_id).ok();
-                        VmService::update_state(&db, &vm.id, "running").ok();
-                        TaskService::complete(&db, &task_id).ok();
-                        EventService::log(&db, "warning", "ha",
-                            &format!("VM '{}' restarted on '{}' (HA)", vm.name, node.hostname),
-                            Some("vm"), Some(&vm.id), Some(&target_host_id));
-                    }
-                    tracing::info!("HA: VM '{}' successfully restarted on '{}'", vm.name, node.hostname);
-                }
-                Ok(resp) => {
-                    if let Ok(db) = state.db.lock() {
-                        TaskService::fail(&db, &task_id, &resp.error.unwrap_or_default()).ok();
-                    }
-                }
-                Err(e) => {
-                    if let Ok(db) = state.db.lock() {
-                        TaskService::fail(&db, &task_id, &e).ok();
-                    }
-                }
-            }
-        }
-        Ok(resp) => {
-            tracing::error!("HA: Provision failed for VM '{}': {:?}", vm.name, resp.error);
+    vms.sort_by_key(|vm| match vm.ha_restart_priority.as_str() {
+        "high" => 0,
+        "medium" => 1,
+        _ => 2,
+    });
+    for vm in vms {
+        if let Err(e) = recover(state, &vm, source).await {
+            tracing::error!("HA failed for {}: {e}", vm.id);
             if let Ok(db) = state.db.lock() {
-                TaskService::fail(&db, &task_id, &resp.error.unwrap_or_default()).ok();
-            }
-        }
-        Err(e) => {
-            tracing::error!("HA: Provision failed for VM '{}': {}", vm.name, e);
-            if let Ok(db) = state.db.lock() {
-                TaskService::fail(&db, &task_id, &e).ok();
+                EventService::log(
+                    &db,
+                    "error",
+                    "ha",
+                    &format!("HA '{}' blocked: {e}", vm.name),
+                    Some("vm"),
+                    Some(&vm.id),
+                    Some(source),
+                );
             }
         }
     }
 }
 
-/// Find a suitable host for HA VM restart.
-fn find_target_host(state: &Arc<ClusterState>, vm: &crate::services::vm::ClusterVm, exclude_host: &str) -> Option<String> {
-    let db = state.db.lock().ok()?;
-    let hosts = HostService::list(&db).ok()?;
+struct Plan {
+    source_heartbeat: String,
+    source_address: String,
+    source_token: String,
+    node: NodeConnection,
+    config: Value,
+    mode: Mode,
+    ram: u32,
+    mounts: Vec<(String, String)>,
+}
 
-    // Filter: online, not in maintenance, not the failed host, enough RAM
-    let mut candidates: Vec<_> = hosts.into_iter()
-        .filter(|h| h.id != exclude_host)
-        .filter(|h| h.status == "online")
-        .filter(|h| !h.maintenance_mode)
-        .filter(|h| h.free_ram_mb >= vm.ram_mb as i64)
-        .collect();
+#[derive(Clone, Copy)]
+enum Stage<'a> {
+    Select,
+    BeforeStart(&'a Plan, &'a str),
+    Confirm(&'a Plan, &'a str),
+}
 
-    // Sort by most free RAM (simple bin-packing)
-    candidates.sort_by(|a, b| b.free_ram_mb.cmp(&a.free_ram_mb));
-    candidates.first().map(|h| h.id.clone())
+// Called under the DB mutex. Heartbeat can take the locks in the opposite order,
+// so never wait for a DashMap guard here.
+fn plan(
+    state: &ClusterState,
+    db: &Connection,
+    vm: &ClusterVm,
+    source: &str,
+    stage: Stage<'_>,
+) -> Result<Plan, String> {
+    let expected = match stage {
+        Stage::Select => None,
+        Stage::BeforeStart(p, t) | Stage::Confirm(p, t) => Some((p, t)),
+    };
+    let source_node = state
+        .nodes
+        .try_get(source)
+        .try_unwrap()
+        .ok_or("Source status unavailable")?
+        .clone();
+    if source_node.status != NodeStatus::Offline
+        || source_node.node_id != source
+        || source_node.missed_heartbeats < 3
+    {
+        return Err("Source no longer offline".into());
+    }
+    let task = expected.map(|(_, id)| id);
+    let source_heartbeat:String = db.query_row(
+        "SELECT h.last_heartbeat FROM vms v JOIN clusters c ON c.id=v.cluster_id
+         JOIN hosts h ON h.id=v.host_id AND h.cluster_id=c.id
+         WHERE v.id=?1 AND v.host_id=?2 AND c.id=?3 AND v.state='running'
+         AND v.ha_protected=1 AND c.ha_enabled=1 AND c.ha_host_monitoring=1
+         AND h.status='offline' AND h.maintenance_mode=0 AND h.connection_state='disconnected'
+         AND h.address=?5 AND h.agent_token=?6
+         AND unixepoch(h.last_heartbeat)<=unixepoch('now')
+         AND NOT EXISTS(SELECT 1 FROM migrations WHERE vm_id=v.id AND status IN ('pending','in_progress','needs_review'))
+         AND NOT EXISTS(SELECT 1 FROM tasks WHERE target_type='vm' AND target_id=v.id
+             AND status IN ('queued','pending','running','needs_review') AND id IS NOT ?4)
+         AND (?4 IS NULL OR EXISTS(SELECT 1 FROM tasks WHERE id=?4 AND status='running'
+             AND target_type='vm' AND target_id=v.id))",
+        params![vm.id,source,vm.cluster_id,task,source_node.address,source_node.agent_token], |row| row.get(0)
+    ).map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => "HA disabled, source changed or VM busy".into(),
+        other=>other.to_string(),
+    })?;
+    if expected.is_some_and(|(p, _)| {
+        p.source_heartbeat != source_heartbeat
+            || p.source_address != source_node.address
+            || p.source_token != source_node.agent_token
+    }) {
+        return Err("Source reconnected or registration changed during HA".into());
+    }
+    let policy = Policy::load(db, &vm.id)
+        .map_err(|e| e.to_string())?
+        .ok_or("Missing VM")?;
+    let mode = policy.mode.ok_or("Unknown HA policy")?;
+    if expected.is_some_and(|(p, _)| p.mode != mode) {
+        return Err("HA disabled or policy changed".into());
+    }
+    let config = policy.config;
+    let ram = config["ram_mb"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or("Invalid VM RAM")?;
+    if expected.is_some_and(|(p, _)| p.config != config) {
+        return Err("VM configuration changed".into());
+    }
+
+    let mounts = match mode {
+        Mode::Off => return Err("HA disabled".into()),
+        Mode::Restart => restart_mounts(db, &vm.cluster_id, &config)?,
+        Mode::RamMirror => vec![],
+    };
+    if expected.is_some_and(|(p, _)| p.mounts != mounts) {
+        return Err("Storage mapping changed".into());
+    }
+    let mut stmt = db
+        .prepare(
+            "SELECT id,address,agent_token FROM hosts WHERE cluster_id=?1 AND id<>?2
+         AND status='online' AND maintenance_mode=0 AND connection_state='connected'
+         AND unixepoch('now')-unixepoch(last_heartbeat) BETWEEN 0 AND 30
+         AND free_ram_mb BETWEEN ?3 AND total_ram_mb
+         ORDER BY free_ram_mb DESC,id",
+        )
+        .map_err(|e| e.to_string())?;
+    // After start the guest itself consumes the reserved RAM.
+    let minimum_free = if matches!(stage, Stage::Confirm(..)) {
+        0
+    } else {
+        ram
+    };
+    let mut rows = stmt
+        .query(params![vm.cluster_id, source, minimum_free])
+        .map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let id: String = row.get(0).map_err(|e| e.to_string())?;
+        let Some(node) = state.nodes.try_get(&id).try_unwrap().map(|n| n.clone()) else {
+            continue;
+        };
+        if node.status != NodeStatus::Online
+            || node.missed_heartbeats != 0
+            || node.node_id != id
+            || node.agent_token.is_empty()
+            || node.address.is_empty()
+            || row.get::<_, String>(1).as_ref() != Ok(&node.address)
+            || row.get::<_, String>(2).as_ref() != Ok(&node.agent_token)
+            || expected.is_some_and(|(p, _)| {
+                p.node.node_id != id
+                    || p.node.address != node.address
+                    || p.node.agent_token != node.agent_token
+            })
+        {
+            continue;
+        }
+        if mode == Mode::Restart
+            && shared_storage(db, &vm.cluster_id, source, &id, &config).is_err()
+        {
+            continue;
+        }
+        return Ok(Plan {
+            source_heartbeat,
+            source_address: source_node.address,
+            source_token: source_node.agent_token,
+            node,
+            config,
+            mode,
+            ram,
+            mounts,
+        });
+    }
+    Err("No eligible HA target with current heartbeat, storage and capacity".into())
+}
+
+async fn recover(state: &ClusterState, vm: &ClusterVm, source: &str) -> Result<(), String> {
+    recover_with(state, vm, source, |node| {
+        NodeClient::new(&node.address, &node.agent_token)
+    })
+    .await
+}
+
+async fn recover_with<A: RestartAgent>(
+    state: &ClusterState,
+    vm: &ClusterVm,
+    source: &str,
+    connect: impl FnOnce(&NodeConnection) -> Result<A, String>,
+) -> Result<(), String> {
+    let _operation = crate::operations::VmOperation::acquire(state, &vm.id)?;
+    let (p, task) = {
+        let db = state.db.lock().map_err(|_| "DB unavailable")?;
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let p = plan(state, &tx, vm, source, Stage::Select)?;
+        let kind = match p.mode {
+            Mode::Off => return Err("HA disabled".into()),
+            Mode::Restart => "vm.ha_restart",
+            Mode::RamMirror => "vm.ha_restore",
+        };
+        let details = json!({"vm_name":vm.name,"source_host":source,"target_host":p.node.node_id});
+        let task = TaskService::create(&tx, kind, "vm", &vm.id, None, Some(&details.to_string()))?;
+        TaskService::start(&tx, &task)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        (p, task)
+    };
+    let recheck = || {
+        let db = state.db.lock().map_err(|_| "DB unavailable")?;
+        plan(state, &db, vm, source, Stage::BeforeStart(&p, &task)).map(|_| ())
+    };
+    let mut activation_sent = false;
+    let result = match p.mode {
+        Mode::Off => Err("HA disabled".into()),
+        Mode::Restart => restart(vm, &p, connect(&p.node), recheck, &mut activation_sent).await,
+        Mode::RamMirror => {
+            mirror::takeover(vm, source, &p, &task, recheck, &mut activation_sent).await
+        }
+    };
+    let db = state.db.lock().map_err(|_| "DB unavailable")?;
+    let result = result.and_then(|_| {
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        plan(state, &tx, vm, source, Stage::Confirm(&p, &task))?;
+        let changed = tx
+            .execute(
+                "UPDATE vms SET host_id=?1,state='running',updated_at=datetime('now')
+                 WHERE id=?2 AND host_id=?3 AND cluster_id=?4 AND state='running'",
+                params![p.node.node_id, vm.id, source, vm.cluster_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err("VM ownership changed during activation".into());
+        }
+        TaskService::complete(&tx, &task)?;
+        EventService::log(
+            &tx,
+            "warning",
+            "ha",
+            &format!("HA {:?} '{}' on '{}'", p.mode, vm.name, p.node.hostname),
+            Some("vm"),
+            Some(&vm.id),
+            Some(&p.node.node_id),
+        );
+        tx.commit().map_err(|e| e.to_string())
+    });
+    if let Err(e) = result {
+        // A lost response may mean a running guest. Keep the reservation until
+        // reconciled, even if a heartbeat overwrites the VM state.
+        if activation_sent {
+            let reason = format!(
+                "Activation on {} uncertain; manual reconciliation required: {e}",
+                p.node.node_id
+            );
+            db.execute(
+                "UPDATE tasks SET status='needs_review',error=?1 WHERE id=?2",
+                params![reason, task],
+            )
+            .map_err(|e| e.to_string())?;
+            return Err(reason);
+        }
+        TaskService::fail(&db, &task, &e)?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+// Bind the paths approved by shared_storage to the live agent's datastore IDs.
+// Never accept a parent mount in place of a more specific nested datastore.
+fn restart_mounts(
+    db: &Connection,
+    cluster: &str,
+    config: &Value,
+) -> Result<Vec<(String, String)>, String> {
+    use std::path::Path;
+    let mut stmt = db
+        .prepare("SELECT id,mount_path FROM datastores WHERE cluster_id=?1")
+        .map_err(|e| e.to_string())?;
+    let stores = stmt
+        .query_map([cluster], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    config["disk_images"]
+        .as_array()
+        .ok_or("Missing disks")?
+        .iter()
+        .chain(config.get("iso_image"))
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|path| {
+            stores
+                .iter()
+                .filter(|(_, root)| Path::new(path).starts_with(root))
+                .max_by_key(|(_, root)| Path::new(root).components().count())
+                .cloned()
+                .ok_or_else(|| format!("Unmapped VM image: {path}"))
+        })
+        .collect()
+}
+
+fn verify_target(
+    p: &Plan,
+    vm: &str,
+    status: &HostStatus,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    let mut matches = status.vms.iter().filter(|v| v.id == vm);
+    if status.node_id != p.node.node_id
+        || matches.next().map(|v| v.state.as_str()) != expected
+        || matches.next().is_some()
+    {
+        return Err("Unexpected target identity or VM state".into());
+    }
+    if expected != Some("running")
+        && (status.free_ram_mb < u64::from(p.ram)
+            || status.free_ram_mb > status.hardware.total_ram_mb)
+    {
+        return Err("Insufficient or invalid live RAM".into());
+    }
+    for (id, path) in &p.mounts {
+        let mut reports = status
+            .datastores
+            .iter()
+            .filter(|d| d.datastore_id == *id || d.mount_path == *path);
+        if !reports
+            .next()
+            .is_some_and(|d| d.mounted && d.datastore_id == *id && d.mount_path == *path)
+            || reports.next().is_some()
+        {
+            return Err(format!("Live target mount unconfirmed: {path}"));
+        }
+    }
+    Ok(())
+}
+
+trait RestartAgent {
+    async fn get_status(&self) -> Result<HostStatus, String>;
+    async fn provision_vm(&self, req: &ProvisionVmRequest) -> Result<ProvisionVmResponse, String>;
+    async fn start_vm(&self, id: &str) -> Result<AgentResponse, String>;
+}
+
+impl RestartAgent for NodeClient {
+    async fn get_status(&self) -> Result<HostStatus, String> {
+        NodeClient::get_status(self).await
+    }
+    async fn provision_vm(&self, req: &ProvisionVmRequest) -> Result<ProvisionVmResponse, String> {
+        NodeClient::provision_vm(self, req).await
+    }
+    async fn start_vm(&self, id: &str) -> Result<AgentResponse, String> {
+        NodeClient::start_vm(self, id).await
+    }
+}
+
+async fn restart(
+    vm: &ClusterVm,
+    p: &Plan,
+    client: Result<impl RestartAgent, String>,
+    recheck: impl Fn() -> Result<(), String>,
+    sent: &mut bool,
+) -> Result<(), String> {
+    let client = client?;
+    let initial = client.get_status().await?;
+    verify_target(p, &vm.id, &initial, None)?;
+    recheck()?;
+    let reply = client
+        .provision_vm(&ProvisionVmRequest {
+            vm_id: vm.id.clone(),
+            config: p.config.clone(),
+        })
+        .await?;
+    if !reply.success || reply.vm_id != vm.id || reply.error.is_some() {
+        return Err(reply
+            .error
+            .unwrap_or_else(|| "Provision not confirmed".into()));
+    }
+    let installed = client.get_status().await?;
+    verify_target(p, &vm.id, &installed, Some("stopped"))?;
+    if installed.uptime_secs < initial.uptime_secs {
+        return Err("Target agent restarted or returned an older status".into());
+    }
+    recheck()?;
+    let start_time = std::time::Instant::now();
+    *sent = true;
+    let reply = client.start_vm(&vm.id).await?;
+    if !reply.success || reply.error.is_some() {
+        return Err(reply.error.unwrap_or_else(|| "Start not confirmed".into()));
+    }
+    let running = client.get_status().await?;
+    verify_target(p, &vm.id, &running, Some("running"))?;
+    // Uptime can disprove a reply, but cannot prove an operation identity.
+    if running.uptime_secs < installed.uptime_secs
+        || running
+            .vms
+            .iter()
+            .any(|v| v.id == vm.id && v.uptime_secs > start_time.elapsed().as_secs())
+    {
+        return Err("Running status predates this activation or agent restarted".into());
+    }
+    Ok(())
 }

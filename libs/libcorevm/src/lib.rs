@@ -43,6 +43,8 @@ pub mod san_disk;
 pub mod net;
 #[cfg(feature = "std")]
 pub mod runtime;
+#[cfg(feature = "linux")]
+pub mod checkpoint;
 
 /// Syscall wrappers for the allocator, panic handler, debug output, and
 /// file I/O (used by the IDE controller for on-demand disk access).

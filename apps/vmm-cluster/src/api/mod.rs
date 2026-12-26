@@ -15,6 +15,7 @@ pub mod events;
 pub mod tasks;
 pub mod drs;
 pub mod migration;
+pub mod ha;
 pub mod alarms;
 pub mod activity;
 pub mod notifications;
@@ -60,6 +61,7 @@ pub fn router() -> Router<Arc<ClusterState>> {
         .route("/api/vms/{id}/stop", post(vms::stop))
         .route("/api/vms/{id}/force-stop", post(vms::force_stop))
         .route("/api/vms/{id}/migrate", post(migration::migrate))
+        .route("/api/vms/{id}/ha", get(ha::get).put(ha::update))
 
         // ── Storage (cluster-wide datastores + compat) ──
         .route("/api/storage/datastores", get(storage::list_datastores).post(storage::create_datastore))
@@ -122,6 +124,7 @@ pub fn router() -> Router<Arc<ClusterState>> {
 
         // ── Tasks ───────────────────────────────────────
         .route("/api/tasks", get(tasks::list))
+        .route("/api/tasks/{id}", get(tasks::get))
 
         // ── DRS ─────────────────────────────────────────
         .route("/api/drs/recommendations", get(drs::list))

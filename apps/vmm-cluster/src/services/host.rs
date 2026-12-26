@@ -164,7 +164,7 @@ impl HostService {
     pub fn set_maintenance(db: &Connection, id: &str, enabled: bool) -> Result<(), String> {
         let status = if enabled { "maintenance" } else { "online" };
         db.execute(
-            "UPDATE hosts SET maintenance_mode = ?1, status = ?2, updated_at = datetime('now') WHERE id = ?3",
+            "UPDATE hosts SET maintenance_mode = ?1, status = CASE WHEN status IN ('online','maintenance') THEN ?2 ELSE status END WHERE id = ?3",
             rusqlite::params![enabled as i32, status, id],
         ).map_err(|e| e.to_string())?;
         Ok(())
@@ -270,4 +270,20 @@ impl HostService {
         }
         imported
     }
+}
+
+#[test]
+fn maintenance_preserves_disconnected_state() {
+    let db = Connection::open_in_memory().unwrap();
+    crate::db::init(&db).unwrap();
+    db.execute_batch("INSERT INTO clusters(id,name) VALUES ('c','maintenance-test');
+        INSERT INTO hosts(id,hostname,address,cluster_id,agent_token,status)
+        VALUES('a','host','addr','c','t','online');").unwrap();
+    HostService::set_maintenance(&db, "a", true).unwrap();
+    assert_eq!(HostService::get(&db, "a").unwrap().status, "maintenance");
+    HostService::mark_offline(&db, "a").unwrap();
+    HostService::set_maintenance(&db, "a", false).unwrap();
+    let host = HostService::get(&db, "a").unwrap();
+    assert!(!host.maintenance_mode);
+    assert_eq!(host.status, "offline");
 }

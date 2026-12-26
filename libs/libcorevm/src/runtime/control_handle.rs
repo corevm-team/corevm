@@ -16,7 +16,7 @@ use super::RuntimeControl;
 pub struct VmControlHandle {
     pub(super) control: Arc<RuntimeControl>,
     handle: u64,
-    num_cpus: u32,
+    pub(super) num_cpus: u32,
 }
 
 impl VmControlHandle {
@@ -28,7 +28,7 @@ impl VmControlHandle {
     pub fn request_stop(&self) {
         eprintln!("[control] request_stop called: setting stop=true, cancelling {} vCPUs (handle={})",
             self.num_cpus, self.handle);
-        self.control.stop.store(true, Ordering::Relaxed);
+        self.control.stop_all();
         for cpu_id in 0..self.num_cpus {
             let rc = crate::ffi::corevm_cancel_vcpu(self.handle, cpu_id);
             eprintln!("[control] cancel_vcpu({}) = {}", cpu_id, rc);
@@ -37,12 +37,12 @@ impl VmControlHandle {
 
     /// Pause VM execution.
     pub fn request_pause(&self) {
-        self.control.pause.store(true, Ordering::Relaxed);
+        self.control.pause.set_manual(true);
     }
 
     /// Resume VM execution.
     pub fn request_resume(&self) {
-        self.control.pause.store(false, Ordering::Relaxed);
+        self.control.pause.set_manual(false);
     }
 
     /// Returns `true` if the VM has exited (shutdown, error, or reboot).

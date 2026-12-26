@@ -300,10 +300,12 @@ pub extern "C" fn corevm_create(ram_mb: u32) -> u64 {
     clear_last_error();
     match Vm::new(ram_mb) {
         Ok(vm) => {
+            #[cfg(feature = "linux")]
+            let token = vm.backend.vm_slot;
             let list = vm_list();
             // Reuse a previously destroyed slot (None) to avoid unbounded vector growth.
             // This prevents handle/index accumulation after many start/stop cycles.
-            if let Some(idx) = list.iter().position(|slot| slot.is_none()) {
+            let handle = if let Some(idx) = list.iter().position(|slot| slot.is_none()) {
                 list[idx] = Some(vm);
                 (idx + 1) as u64
             } else {
@@ -314,7 +316,10 @@ pub extern "C" fn corevm_create(ram_mb: u32) -> u64 {
                 }
                 list[idx] = Some(vm);
                 handle
-            }
+            };
+            #[cfg(feature = "linux")]
+            crate::backend::kvm::slots::bind_handle(token, handle);
+            handle
         }
         Err(e) => {
             set_last_error(format!("{}", e));
@@ -520,12 +525,7 @@ pub extern "C" fn corevm_inject_interrupt(handle: u64, vcpu_id: u32, vector: u8)
 pub extern "C" fn corevm_cancel_vcpu(handle: u64, vcpu_id: u32) -> i32 {
     #[cfg(feature = "linux")]
     {
-        // Look up the VM's slot index from its backend
-        let vm_slot = match get_vm(handle) {
-            Some(vm) => vm.backend.vm_slot,
-            None => return -1,
-        };
-        return crate::backend::kvm::cancel_vcpu_kvm(vm_slot, vcpu_id);
+        return crate::backend::kvm::slots::cancel_handle(handle, vcpu_id);
     }
     #[cfg(feature = "anyos")]
     { return 0; }
@@ -3793,29 +3793,20 @@ pub extern "C" fn corevm_setup_virtio_input(handle: u64) -> i32 {
     // Register notify callbacks for keyboard and tablet: pulse IRQ 10 and kick vCPU 0.
     #[cfg(feature = "linux")]
     {
-        let backend_ptr = &mut vm.backend as *mut crate::backend::kvm::KvmBackend;
         let vm_slot = vm.backend.vm_slot;
 
         if !vm.virtio_kbd_ptr.is_null() {
             let kbd = unsafe { &mut *vm.virtio_kbd_ptr };
-            let bp = backend_ptr as usize;
             let vs = vm_slot;
             kbd.notify_callback = Some(alloc::boxed::Box::new(move || {
-                let backend = unsafe { &mut *(bp as *mut crate::backend::kvm::KvmBackend) };
-                let _ = backend.set_irq_line(10, true);
-                let _ = backend.set_irq_line(10, false);
-                crate::backend::kvm::cancel_vcpu_kvm(vs, 0);
+                crate::backend::kvm::pulse_irq_and_cancel(vs, 10);
             }));
         }
         if !vm.virtio_tablet_ptr.is_null() {
             let tablet = unsafe { &mut *vm.virtio_tablet_ptr };
-            let bp = backend_ptr as usize;
             let vs = vm_slot;
             tablet.notify_callback = Some(alloc::boxed::Box::new(move || {
-                let backend = unsafe { &mut *(bp as *mut crate::backend::kvm::KvmBackend) };
-                let _ = backend.set_irq_line(10, true);
-                let _ = backend.set_irq_line(10, false);
-                crate::backend::kvm::cancel_vcpu_kvm(vs, 0);
+                crate::backend::kvm::pulse_irq_and_cancel(vs, 10);
             }));
         }
     }

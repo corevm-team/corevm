@@ -179,12 +179,30 @@ pub async fn create(
     })))
 }
 
+fn host_client(state: &ClusterState, host_id: &str) -> Result<crate::node_client::NodeClient, AppError> {
+    let node = state.nodes.get(host_id)
+        .ok_or_else(|| AppError(StatusCode::BAD_GATEWAY, "Host not connected".into()))?;
+    crate::node_client::NodeClient::new(&node.address, &node.agent_token)
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+fn confirm(result: Result<vmm_core::cluster::AgentResponse, String>) -> Result<(), AppError> {
+    let response = result.map_err(|e| AppError(StatusCode::BAD_GATEWAY, e))?;
+    if !response.success {
+        return Err(AppError(StatusCode::BAD_GATEWAY,
+            response.error.unwrap_or_else(|| "Agent rejected operation".into())));
+    }
+    Ok(())
+}
+
 pub async fn start(
     State(state): State<Arc<ClusterState>>,
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_operator(&user)?;
+    let _operation = crate::operations::VmOperation::acquire(&state, &id)
+        .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
 
     // Resolve host — auto-place if unassigned
     let (existing_host_id, needs_placement) = {
@@ -233,27 +251,8 @@ pub async fn start(
     };
 
     // Send start command to host
-    let node = state.nodes.get(&host_id)
-        .ok_or_else(|| AppError(StatusCode::BAD_GATEWAY, "Host not connected".into()))?;
+    confirm(host_client(&state, &host_id)?.start_vm(&id).await)?;
 
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let resp = client.post(format!("{}/agent/vms/{}/start", &node.address, &id))
-        .header("X-Agent-Token", &node.agent_token)
-        .send().await
-        .map_err(|e| AppError(StatusCode::BAD_GATEWAY, format!("Cannot reach host: {}", e)))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err = resp.text().await.unwrap_or_default();
-        tracing::error!("VM start failed on host {}: {} {}", host_id, status, err);
-        return Err(AppError(StatusCode::BAD_GATEWAY, format!("Start failed on host: {} {}", status, err)));
-    }
-
-    // Update state in cluster DB
     let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock error".into()))?;
     VmService::update_state(&db, &id, "starting")
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -268,6 +267,8 @@ pub async fn stop(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_operator(&user)?;
+    let _operation = crate::operations::VmOperation::acquire(&state, &id)
+        .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
 
     let host_id = {
         let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock error".into()))?;
@@ -275,23 +276,7 @@ pub async fn stop(
         vm.host_id.ok_or_else(|| AppError(StatusCode::BAD_REQUEST, "VM is not assigned to a host".into()))?
     };
 
-    let node = state.nodes.get(&host_id)
-        .ok_or_else(|| AppError(StatusCode::BAD_GATEWAY, "Host not connected".into()))?;
-
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let resp = client.post(format!("{}/agent/vms/{}/stop", &node.address, &id))
-        .header("X-Agent-Token", &node.agent_token)
-        .send().await
-        .map_err(|e| AppError(StatusCode::BAD_GATEWAY, format!("Cannot reach host: {}", e)))?;
-
-    if !resp.status().is_success() {
-        let err = resp.text().await.unwrap_or_default();
-        return Err(AppError(StatusCode::BAD_GATEWAY, format!("Stop failed: {}", err)));
-    }
+    confirm(host_client(&state, &host_id)?.stop_vm(&id).await)?;
 
     let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock error".into()))?;
     VmService::update_state(&db, &id, "stopping")
@@ -307,6 +292,8 @@ pub async fn force_stop(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_operator(&user)?;
+    let _operation = crate::operations::VmOperation::acquire(&state, &id)
+        .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
 
     let host_id = {
         let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock error".into()))?;
@@ -314,23 +301,7 @@ pub async fn force_stop(
         vm.host_id.ok_or_else(|| AppError(StatusCode::BAD_REQUEST, "VM is not assigned to a host".into()))?
     };
 
-    let node = state.nodes.get(&host_id)
-        .ok_or_else(|| AppError(StatusCode::BAD_GATEWAY, "Host not connected".into()))?;
-
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let resp = client.post(format!("{}/agent/vms/{}/force-stop", &node.address, &id))
-        .header("X-Agent-Token", &node.agent_token)
-        .send().await
-        .map_err(|e| AppError(StatusCode::BAD_GATEWAY, format!("Cannot reach host: {}", e)))?;
-
-    if !resp.status().is_success() {
-        let err = resp.text().await.unwrap_or_default();
-        return Err(AppError(StatusCode::BAD_GATEWAY, format!("Force-stop failed: {}", err)));
-    }
+    confirm(host_client(&state, &host_id)?.force_stop_vm(&id).await)?;
 
     let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock error".into()))?;
     VmService::update_state(&db, &id, "stopped")
@@ -348,6 +319,8 @@ pub async fn update(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_operator(&user)?;
+    let _operation = crate::operations::VmOperation::acquire(&state, &id)
+        .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
 
     let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock error".into()))?;
 
@@ -385,6 +358,8 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_operator(&user)?;
+    let _operation = crate::operations::VmOperation::acquire(&state, &id)
+        .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
 
     // If VM is assigned to a host, destroy it there first
     let host_id = {
@@ -394,16 +369,7 @@ pub async fn delete(
     };
 
     if let Some(host_id) = host_id {
-        if let Some(node) = state.nodes.get(&host_id) {
-            let client = reqwest::Client::builder()
-                .danger_accept_invalid_certs(true)
-                .build()
-                .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            let _ = client.post(format!("{}/agent/vms/{}/destroy", &node.address, &id))
-                .header("X-Agent-Token", &node.agent_token)
-                .send().await;
-        }
+        confirm(host_client(&state, &host_id)?.destroy_vm(&id).await)?;
     }
 
     // Remove from cluster DB (authoritative deletion)

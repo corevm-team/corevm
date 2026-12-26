@@ -313,6 +313,20 @@ pub(crate) fn bsp_loop(
     let mut last_bsp_hb = Instant::now();
 
     loop {
+        // Check stop flag.
+        if control.stop.load(Ordering::Relaxed) {
+            eprintln!("[bsp] STOP flag detected at iter {} — exiting loop", bsp_iterations);
+            control.exited.store(true, Ordering::Relaxed);
+            break;
+        }
+
+        if control.park_if_requested() {
+            // Do not charge the pause to userspace device timers.
+            last_pit_tick = Instant::now();
+            last_rtc_tick = last_pit_tick;
+            last_audio = last_pit_tick;
+            continue;
+        }
         bsp_iterations += 1;
         if last_diag.elapsed().as_secs() >= 2 {
             // Early-boot spin-wait unstick (first 15 seconds only).
@@ -352,19 +366,6 @@ pub(crate) fn bsp_loop(
             }
             last_diag = Instant::now();
         }
-        // Check stop flag.
-        if control.stop.load(Ordering::Relaxed) {
-            eprintln!("[bsp] STOP flag detected at iter {} — exiting loop", bsp_iterations);
-            control.exited.store(true, Ordering::Relaxed);
-            break;
-        }
-
-        // Check pause flag.
-        if control.pause.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            continue;
-        }
-
         // Check timeout.
         if config.timeout > std::time::Duration::ZERO && start.elapsed() >= config.timeout {
             handler.on_event(VmEvent::Shutdown);

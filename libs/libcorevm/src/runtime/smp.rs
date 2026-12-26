@@ -57,6 +57,10 @@ fn ap_loop(handle: u64, cpu_id: u32, control: &RuntimeControl) {
             break;
         }
 
+        if control.park_if_requested() {
+            continue;
+        }
+
         let mut exit = CExitReason::default();
         let rc = corevm_run_vcpu(handle, cpu_id, &mut exit);
 
@@ -115,7 +119,7 @@ fn ap_loop(handle: u64, cpu_id: u32, control: &RuntimeControl) {
             | loop_core::ExitAction::Error
             | loop_core::ExitAction::Reboot => {
                 eprintln!("[smp] AP{} exiting: reason={} after {} iterations", cpu_id, exit.reason, iterations);
-                control.stop.store(true, Ordering::Relaxed);
+                control.stop_all();
                 break;
             }
         }

@@ -11,6 +11,19 @@ use crate::auth::middleware::AppError;
 use crate::agent::auth::AgentAuth;
 use vmm_core::cluster::*;
 
+// A failed start may exit before the watcher has joined the VM thread.
+// Neither that interval nor a missing runtime is a running confirmation.
+fn reported_state(vm: &crate::state::VmInstance) -> String {
+    if vm.state == crate::state::VmState::Running {
+        if vm.vm_thread.as_ref().is_none_or(|t| t.is_finished())
+            || vm.control.as_ref().is_none_or(|c| c.is_exited())
+        {
+            return "stopping".into();
+        }
+    }
+    format!("{:?}", vm.state).to_lowercase()
+}
+
 /// GET /agent/status — Full host status (heartbeat payload).
 pub async fn status(
     State(state): State<Arc<AppState>>,
@@ -31,7 +44,7 @@ pub async fn status(
         let vm = entry.value();
         AgentVmStatus {
             id: vm.id.clone(),
-            state: format!("{:?}", vm.state).to_lowercase(),
+            state: reported_state(vm),
             cpu_usage_pct: 0.0, // Per-VM CPU tracking not yet available from libcorevm
             ram_used_mb: vm.config.ram_mb,
             uptime_secs: vm.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
@@ -100,7 +113,7 @@ pub async fn list_vms(
         let vm = entry.value();
         AgentVmStatus {
             id: vm.id.clone(),
-            state: format!("{:?}", vm.state).to_lowercase(),
+            state: reported_state(vm),
             cpu_usage_pct: 0.0,
             ram_used_mb: vm.config.ram_mb,
             uptime_secs: 0,
@@ -160,30 +173,53 @@ pub async fn provision_vm(
     let config: vmm_core::config::VmConfig = serde_json::from_value(req.config)
         .map_err(|e| AppError(StatusCode::BAD_REQUEST, format!("Invalid VM config: {}", e)))?;
 
-    // Save to local DB
-    let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
-    let config_json = serde_json::to_string(&config)
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    db.execute(
-        "INSERT OR REPLACE INTO vms (id, name, config_json, owner_id) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![&req.vm_id, &config.name, &config_json, 1],
-    ).map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Add to in-memory state
-    state.vms.insert(req.vm_id.clone(), crate::state::VmInstance {
-        id: req.vm_id.clone(),
-        config,
-        state: crate::state::VmState::Stopped,
-        vm_handle: None, control: None, framebuffer: None,
-        serial_tx: None, vm_thread: None, started_at: None,
-    });
-
+    install_vm(&state, &req.vm_id, config)?;
     Ok(Json(ProvisionVmResponse {
         vm_id: req.vm_id,
         success: true,
         error: None,
     }))
+}
+
+fn install_vm(
+    state: &AppState,
+    id: &str,
+    config: vmm_core::config::VmConfig,
+) -> Result<(), AppError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
+    check_unfenced(&db, id)?;
+    if state.vms.contains_key(id) {
+        return Err(conflict("VM already exists"));
+    }
+    let config_json = serde_json::to_string(&config)
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    db.execute(
+        "INSERT INTO vms (id, name, config_json, owner_id) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![id, &config.name, &config_json, 1],
+    )
+    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Add to in-memory state
+    state.vms.insert(
+        id.to_owned(),
+        crate::state::VmInstance {
+            id: id.to_owned(),
+            config,
+            state: crate::state::VmState::Stopped,
+            vm_handle: None,
+            control: None,
+            framebuffer: None,
+            serial_tx: None,
+            vm_thread: None,
+            started_at: None,
+        },
+    );
+
+    Ok(())
 }
 
 /// POST /agent/vms/{id}/start — Start a VM.
@@ -194,25 +230,18 @@ pub async fn start_vm(
 ) -> Result<Json<AgentResponse>, AppError> {
     use crate::state::VmState;
 
-    let config = {
-        let vm = state.vms.get(&id)
-            .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "VM not found".into()))?;
-        if vm.state != VmState::Stopped {
-            return Err(AppError(StatusCode::CONFLICT, "VM is not stopped".into()));
-        }
-        vm.config.clone()
-    };
-
-    let bios_paths = state.config.vms.bios_search_paths.clone();
-    let running = tokio::task::spawn_blocking(move || {
-        crate::vm::manager::start_vm(&config, &bios_paths)
-    }).await
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("Spawn error: {}", e)))?
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-    let control_for_watcher = running.control.clone();
-
-    if let Some(mut vm) = state.vms.get_mut(&id) {
+    // Keep the reservation through publication even if the HTTP caller times out.
+    tokio::task::spawn_blocking(move || {
+        let db = state.db.lock().map_err(|_| conflict("DB lock"))?;
+        check_unfenced(&db, &id)?;
+        let mut vm = state
+            .vms
+            .get_mut(&id)
+            .ok_or_else(|| conflict("VM not found"))?;
+        drop(db);
+        ensure_stopped(&vm)?;
+        let running = crate::vm::manager::start_vm(&vm.config, &state.config.vms.bios_search_paths)
+            .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         vm.state = VmState::Running;
         vm.vm_handle = Some(running.handle);
         vm.control = Some(running.control);
@@ -220,24 +249,39 @@ pub async fn start_vm(
         vm.serial_tx = Some(running.serial_tx);
         vm.vm_thread = Some(running.thread);
         vm.started_at = Some(std::time::Instant::now());
-    }
+        drop(vm);
 
-    // Watcher task to detect VM exit
-    let watcher_state = state.clone();
-    let watcher_id = id.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            if control_for_watcher.is_exited() { break; }
-        }
-        if let Some(mut vm) = watcher_state.vms.get_mut(&watcher_id) {
-            vm.state = VmState::Stopped;
-            vm.vm_handle = None; vm.control = None; vm.framebuffer = None;
-            vm.serial_tx = None; vm.vm_thread = None;
-        }
-    });
-
-    Ok(Json(AgentResponse::ok()))
+        // A control exit notification precedes the final cache flush and destroy.
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let Some(mut vm) = state.vms.get_mut(&id) else {
+                    return;
+                };
+                let Some(thread) = vm.vm_thread.as_ref() else {
+                    return;
+                };
+                if !thread.is_finished() {
+                    continue;
+                }
+                if vm.vm_thread.take().unwrap().join().is_err() {
+                    tracing::error!("VM {id} thread panicked during shutdown");
+                    vm.state = VmState::Stopping;
+                    return;
+                }
+                vm.state = VmState::Stopped;
+                vm.vm_handle = None;
+                vm.control = None;
+                vm.framebuffer = None;
+                vm.serial_tx = None;
+                vm.started_at = None;
+                return;
+            }
+        });
+        Ok(Json(AgentResponse::ok()))
+    })
+    .await
+    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
 /// POST /agent/vms/{id}/stop — Graceful stop.
@@ -248,14 +292,18 @@ pub async fn stop_vm(
 ) -> Result<Json<AgentResponse>, AppError> {
     use crate::state::VmState;
 
-    let vm = state.vms.get(&id)
-        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "VM not found".into()))?;
+    let mut vm = state
+        .vms
+        .get_mut(&id)
+        .ok_or_else(|| conflict("VM not found"))?;
     if vm.state != VmState::Running {
-        return Err(AppError(StatusCode::CONFLICT, "VM is not running".into()));
+        return Err(conflict("VM is not running"));
     }
-    if let Some(ref control) = vm.control { control.request_stop(); }
-    drop(vm);
-    if let Some(mut vm) = state.vms.get_mut(&id) { vm.state = VmState::Stopping; }
+    vm.control
+        .as_ref()
+        .ok_or_else(|| conflict("Missing VM control"))?
+        .request_stop();
+    vm.state = VmState::Stopping;
     Ok(Json(AgentResponse::ok()))
 }
 
@@ -272,9 +320,9 @@ pub async fn force_stop_vm(
             control.set_exit_reason("Force stopped by cluster".into());
             control.set_exited();
         }
-        vm.state = VmState::Stopped;
-        vm.vm_handle = None; vm.control = None; vm.framebuffer = None;
-        vm.serial_tx = None; vm.vm_thread = None;
+        if vm.state != VmState::Stopped {
+            vm.state = VmState::Stopping;
+        }
     }
     Ok(Json(AgentResponse::ok()))
 }
@@ -285,23 +333,14 @@ pub async fn destroy_vm(
     _agent: AgentAuth,
     Path(id): Path<String>,
 ) -> Result<Json<AgentResponse>, AppError> {
-    use crate::state::VmState;
-
-    // Force-stop if running
-    if let Some(mut vm) = state.vms.get_mut(&id) {
-        if let Some(ref control) = vm.control {
-            control.set_exit_reason("Destroyed by cluster".into());
-            control.set_exited();
-        }
-        vm.state = VmState::Stopped;
-        vm.vm_handle = None; vm.control = None; vm.framebuffer = None;
-        vm.serial_tx = None; vm.vm_thread = None;
+    let db = state.db.lock().map_err(|_| conflict("DB lock"))?;
+    check_unfenced(&db, &id)?;
+    if let Some(vm) = state.vms.get(&id) {
+        ensure_stopped(&vm)?;
     }
-    // Remove from memory
+    db.execute("DELETE FROM vms WHERE id = ?1", [&id])
+        .map_err(db_error)?;
     state.vms.remove(&id);
-    // Remove from local DB
-    let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
-    let _ = db.execute("DELETE FROM vms WHERE id = ?1", rusqlite::params![&id]);
     Ok(Json(AgentResponse::ok()))
 }
 
@@ -319,6 +358,7 @@ pub async fn update_vm_config(
     let config_json = serde_json::to_string(&vm_config)
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
+    check_unfenced(&db, &id)?;
     db.execute(
         "UPDATE vms SET config_json = ?1, name = ?2 WHERE id = ?3",
         rusqlite::params![&config_json, &vm_config.name, &id],
@@ -474,108 +514,250 @@ pub async fn configure_nic_ip(
 
 // ── Direct Host-to-Host Migration ───────────────────────────────────────
 
-/// POST /agent/migration/send — Send VM disks directly to another host.
-/// The cluster provides a one-time token and the target address.
-pub async fn migration_send(
-    State(state): State<Arc<AppState>>,
-    _agent: AgentAuth,
-    Json(req): Json<vmm_core::cluster::MigrationSendRequest>,
-) -> Result<Json<AgentResponse>, AppError> {
-    // Verify VM exists
-    let vm = state.vms.get(&req.vm_id)
-        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "VM not found".into()))?;
-    let vm_name = vm.config.name.clone();
-    drop(vm);
-
-    // Stop VM if running
-    if let Some(mut vm) = state.vms.get_mut(&req.vm_id) {
-        if let Some(ref control) = vm.control {
-            control.request_stop();
-        }
-        vm.state = crate::state::VmState::Stopping;
-    }
-    // Wait for stop
-    for _ in 0..30 {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        if let Some(vm) = state.vms.get(&req.vm_id) {
-            if matches!(vm.state, crate::state::VmState::Stopped) { break; }
-        }
-    }
-
-    // Transfer disk files to target host
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .timeout(std::time::Duration::from_secs(3600))
-        .build()
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    for disk_path in &req.disk_paths {
-        let path = std::path::Path::new(disk_path);
-        if !path.exists() { continue; }
-
-        let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let file_data = tokio::fs::read(path).await
-            .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, format!("Cannot read disk: {}", e)))?;
-
-        // Send to target's migration/receive endpoint with the one-time token
-        let target_url = format!("{}/agent/migration/receive", req.target_address.trim_end_matches('/'));
-        let resp = client.post(&target_url)
-            .header("X-Migration-Token", &req.migration_token)
-            .header("X-VM-Id", &req.vm_id)
-            .header("X-Disk-Path", disk_path)
-            .header("X-Config-Json", &req.config_json)
-            .body(file_data)
-            .send().await
-            .map_err(|e| AppError(StatusCode::BAD_GATEWAY, format!("Transfer failed: {}", e)))?;
-
-        if !resp.status().is_success() {
-            let err = resp.text().await.unwrap_or_default();
-            return Err(AppError(StatusCode::BAD_GATEWAY, format!("Target rejected transfer: {}", err)));
-        }
-
-        tracing::info!("Migration: Sent disk {} ({} bytes) to {}", disk_path, file_size, req.target_address);
-    }
-
-    // Remove VM from local state after successful transfer
-    state.vms.remove(&req.vm_id);
-    if let Ok(db) = state.db.lock() {
-        let _ = db.execute("DELETE FROM vms WHERE id = ?1", rusqlite::params![&req.vm_id]);
-    }
-
-    tracing::info!("Migration: VM '{}' sent to {}", vm_name, req.target_address);
-    Ok(Json(AgentResponse::ok()))
+// The previous sender posted raw bytes to an authenticated JSON endpoint.
+// Never stop a VM or accept a partial disk using that protocol.
+pub async fn migration_send(_agent: AgentAuth) -> Result<Json<AgentResponse>, AppError> {
+    Err(AppError(
+        StatusCode::NOT_IMPLEMENTED,
+        "Direct disk transfer unsupported".into(),
+    ))
 }
 
-/// POST /agent/migration/receive — Receive VM config + disk metadata from source host.
-/// The actual disk files are transferred via the source host's migration/send handler
-/// which writes directly to this host. This endpoint provisions the VM locally.
+fn conflict(message: &str) -> AppError {
+    AppError(StatusCode::CONFLICT, message.to_owned())
+}
+
+fn db_error(e: rusqlite::Error) -> AppError {
+    AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+fn ensure_stopped(vm: &crate::state::VmInstance) -> Result<(), AppError> {
+    if vm.state != crate::state::VmState::Stopped
+        || vm.vm_thread.is_some()
+        || vm.control.is_some()
+        || vm.vm_handle.is_some()
+    {
+        return Err(conflict("VM has not fully stopped"));
+    }
+    Ok(())
+}
+
+// Local start interlock survives agent restarts. This is not a storage lease.
+fn check_unfenced(db: &rusqlite::Connection, id: &str) -> Result<(), AppError> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS migration_fences(vm_id TEXT PRIMARY KEY, task TEXT NOT NULL)",
+    )
+    .map_err(db_error)?;
+    let blocked: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM migration_fences WHERE vm_id=?1)",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if blocked {
+        return Err(conflict("Source fenced for cold migration"));
+    }
+    Ok(())
+}
+
+/// GET /agent/vms/{id}/migration/status. Do not call check_unfenced here:
+/// it creates the fence table even when there has never been a migration.
+pub async fn migration_status(
+    State(state): State<Arc<AppState>>,
+    _agent: AgentAuth,
+    Path(id): Path<String>,
+) -> Result<impl axum::response::IntoResponse, AppError> {
+    use crate::state::VmState;
+    use rusqlite::OptionalExtension;
+
+    let node = state.managed_config.lock().map_err(|_| conflict("Managed config lock"))?
+        .as_ref().filter(|m| m.managed && !m.node_id.trim().is_empty())
+        .map(|m| m.node_id.clone()).ok_or_else(|| conflict("Missing managed node"))?;
+    let db = state.db.lock().map_err(|_| conflict("DB lock"))?;
+    let defined: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM vms WHERE id=?1)",
+        [&id], |r| r.get(0)).map_err(db_error)?;
+    let table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='migration_fences')",
+        [], |r| r.get(0)).map_err(db_error)?;
+    let fence = if table {
+        match db.query_row("SELECT task FROM main.migration_fences WHERE vm_id=?1",
+            [&id], |r| r.get::<_, String>(0)).optional().map_err(db_error)? {
+            Some(task) if !task.trim().is_empty() => ColdFence::Held { task },
+            Some(_) => ColdFence::Unknown,
+            None => ColdFence::Clear,
+        }
+    } else {
+        ColdFence::Unknown
+    };
+    let runtime = match state.vms.get(&id) {
+        None => ColdRuntime::Absent,
+        Some(vm) if vm.id != id => ColdRuntime::Unknown,
+        Some(vm) => match vm.state {
+            VmState::Stopped if ensure_stopped(&vm).is_ok() => ColdRuntime::Stopped,
+            VmState::Running if reported_state(&vm) == "running" => ColdRuntime::Running,
+            VmState::Paused => ColdRuntime::Paused,
+            VmState::Stopping => ColdRuntime::Stopping,
+            _ => ColdRuntime::Unknown,
+        },
+    };
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ColdStatus { node, vm: id, defined, runtime, fence })))
+}
+
+fn check_images(cmd: &ColdCommand) -> Result<(), AppError> {
+    use std::path::Path;
+    // manager::start_vm maps at most five disk slots to AHCI ports.
+    if cmd.config.disk_images.iter().skip(5).any(|s| !s.is_empty()) {
+        return Err(conflict("Unsupported disk slot"));
+    }
+    let disks = cmd.config.disk_images.iter().filter(|s| !s.is_empty());
+    let images: Vec<_> = disks
+        .chain(
+            [&cmd.config.iso_image]
+                .into_iter()
+                .filter(|s| !s.is_empty()),
+        )
+        .collect();
+    if cmd.config.disk_images.iter().all(String::is_empty) || images.len() != cmd.roots.len() {
+        return Err(conflict("Incomplete image manifest"));
+    }
+    let disk_count = cmd
+        .config
+        .disk_images
+        .iter()
+        .filter(|s| !s.is_empty())
+        .count();
+    for (index, (image, (root, source, kind))) in images.into_iter().zip(&cmd.roots).enumerate() {
+        let path = Path::new(image);
+        let invalid = || conflict(&format!("Invalid or unavailable shared image: {image}"));
+        if root == "/"
+            || source.is_empty()
+            || !path.starts_with(root)
+            || path.canonicalize().map_err(|_| invalid())? != path
+            || !path.is_file()
+        {
+            return Err(invalid());
+        }
+        let mount = std::process::Command::new("findmnt")
+            .args(["-rn", "-o", "TARGET,SOURCE,FSTYPE", "-T", image])
+            .output()
+            .map_err(|_| invalid())?;
+        let info = String::from_utf8_lossy(&mount.stdout);
+        let fields: Vec<_> = info.split_whitespace().collect();
+        if !mount.status.success()
+            || fields.len() != 3
+            || fields[0] != root
+            || fields[1] != source
+            || !matches!(
+                (kind.as_str(), fields[2]),
+                ("nfs", "nfs" | "nfs4")
+                    | ("cephfs", "ceph")
+                    | ("glusterfs", "fuse.glusterfs" | "glusterfs")
+                    | ("coresan", "coresan")
+            )
+        {
+            return Err(invalid());
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(index < disk_count)
+            .open(path)
+            .map_err(|_| invalid())?;
+    }
+    Ok(())
+}
+
+fn source_action(state: &AppState, cmd: &ColdCommand) -> Result<(), AppError> {
+    let mut db = state.db.lock().map_err(|_| conflict("DB lock"))?;
+    let vm = state
+        .vms
+        .get(&cmd.vm)
+        .ok_or_else(|| conflict("Missing source VM"))?;
+    if serde_json::to_value(&vm.config).map_err(|_| conflict("Invalid source config"))?
+        != serde_json::to_value(&cmd.config).map_err(|_| conflict("Invalid migration config"))?
+    {
+        return Err(conflict("Source config mismatch"));
+    }
+    if cmd.action == ColdAction::Retire {
+        ensure_stopped(&vm)?;
+        let tx = db.transaction().map_err(db_error)?;
+        if tx
+            .execute(
+                "DELETE FROM migration_fences WHERE vm_id=?1 AND task=?2",
+                [&cmd.vm, &cmd.task],
+            )
+            .map_err(db_error)?
+            != 1
+            || tx
+                .execute("DELETE FROM vms WHERE id=?1", [&cmd.vm])
+                .map_err(db_error)?
+                != 1
+        {
+            return Err(conflict("Source reservation mismatch"));
+        }
+        tx.commit().map_err(db_error)?;
+        drop(vm);
+        state.vms.remove(&cmd.vm);
+    } else {
+        check_unfenced(&db, &cmd.vm)?;
+        if cmd.action == ColdAction::Fence {
+            ensure_stopped(&vm)?;
+            db.execute(
+                "INSERT INTO migration_fences(vm_id,task) VALUES(?1,?2)",
+                [&cmd.vm, &cmd.task],
+            )
+            .map_err(db_error)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn migration_receive(
     State(state): State<Arc<AppState>>,
     _agent: AgentAuth,
-    Json(req): Json<vmm_core::cluster::ProvisionVmRequest>,
-) -> Result<Json<AgentResponse>, AppError> {
-    let config: vmm_core::config::VmConfig = serde_json::from_value(req.config)
-        .map_err(|e| AppError(StatusCode::BAD_REQUEST, format!("Invalid VM config: {}", e)))?;
-
-    let config_json = serde_json::to_string(&config)
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Provision VM locally
-    let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
-    db.execute(
-        "INSERT OR REPLACE INTO vms (id, name, config_json, owner_id) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![&req.vm_id, &config.name, &config_json, 1],
-    ).map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    drop(db);
-
-    state.vms.insert(req.vm_id.clone(), crate::state::VmInstance {
-        id: req.vm_id.clone(), config, state: crate::state::VmState::Stopped,
-        vm_handle: None, control: None, framebuffer: None,
-        serial_tx: None, vm_thread: None, started_at: None,
-    });
-
-    tracing::info!("Migration: Received VM '{}' for provisioning", req.vm_id);
-    Ok(Json(AgentResponse::ok()))
+    Json(req): Json<ColdRequest>,
+) -> Result<Json<ColdAck>, AppError> {
+    let cmd = req.cold_v1;
+    cmd.validate_identity().map_err(conflict)?;
+    let managed = state
+        .managed_config
+        .lock()
+        .map_err(|_| conflict("Managed config lock"))?
+        .as_ref()
+        .map(|m| m.node_id.clone());
+    if managed.as_ref() != Some(&cmd.node) {
+        return Err(conflict("Wrong migration node"));
+    }
+    tokio::task::spawn_blocking(move || {
+        if cmd.action != ColdAction::Retire {
+            check_images(&cmd)?;
+        }
+        let ack = cmd.acknowledgement();
+        match cmd.action {
+            ColdAction::CheckTarget => {
+                let db = state.db.lock().map_err(|_| conflict("DB lock"))?;
+                check_unfenced(&db, &cmd.vm)?;
+                let exists: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM vms WHERE id=?1)",
+                        [&cmd.vm],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_error)?;
+                if exists || state.vms.contains_key(&cmd.vm) {
+                    return Err(conflict("Target already has VM"));
+                }
+            }
+            ColdAction::Install => install_vm(&state, &cmd.vm, cmd.config)?,
+            ColdAction::CheckSource | ColdAction::Fence | ColdAction::Retire => {
+                source_action(&state, &cmd)?
+            }
+        }
+        Ok(Json(ack))
+    })
+    .await
+    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
 // ── Package Management ──────────────────────────────────────────────────
@@ -985,5 +1167,128 @@ fn read_tail_lines(path: &str, n: usize) -> Vec<String> {
             all.into_iter().skip(skip).collect()
         }
         Err(_) => vec![],
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    fn command() -> ColdCommand {
+        ColdCommand {
+            action: ColdAction::Fence,
+            task: "task".into(),
+            vm: "vm".into(),
+            node: "source".into(),
+            config: vmm_core::config::VmConfig::default(),
+            roots: vec![],
+        }
+    }
+
+    fn test_source() -> Arc<AppState> {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE vms(id TEXT PRIMARY KEY,name,config_json,owner_id)")
+            .unwrap();
+        Arc::new(AppState {
+            vms: Default::default(),
+            db: std::sync::Mutex::new(db),
+            config: Default::default(),
+            jwt_secret: String::new(),
+            started_at: std::time::Instant::now(),
+            managed_config: std::sync::Mutex::new(Some(ManagedNodeConfig {
+                managed: true,
+                cluster_id: "c".into(),
+                cluster_url: String::new(),
+                agent_token: String::new(),
+                node_id: "source".into(),
+            })),
+        })
+    }
+
+    #[tokio::test]
+    async fn cold_v1_rejects_wrong_node_before_retiring_source() {
+        let state = test_source();
+        let mut cmd = command();
+        assert!(install_vm(&state, &cmd.vm, cmd.config.clone()).is_ok());
+        assert!(source_action(&state, &cmd).is_ok());
+        cmd.action = ColdAction::Retire;
+        cmd.node = "other".into();
+        let result = migration_receive(
+            State(state.clone()),
+            AgentAuth,
+            Json(ColdRequest {
+                cold_v1: cmd.clone(),
+            }),
+        )
+        .await;
+        assert!(matches!(result, Err(AppError(StatusCode::CONFLICT, _))));
+        assert!(state.vms.contains_key(&cmd.vm));
+        cmd.node = "source".into();
+        let result = migration_receive(
+            State(state.clone()),
+            AgentAuth,
+            Json(ColdRequest {
+                cold_v1: cmd.clone(),
+            }),
+        )
+        .await;
+        assert!(matches!(result, Ok(Json(ref ack)) if cmd.verify_ack(ack).is_ok()));
+        assert!(!state.vms.contains_key(&cmd.vm));
+    }
+
+    #[tokio::test]
+    async fn fenced_source_cannot_restart_or_be_replaced_or_retired_by_another_task() {
+        let state = test_source();
+        let mut cmd = command();
+        assert!(install_vm(&state, &cmd.vm, cmd.config.clone()).is_ok());
+        assert!(install_vm(&state, &cmd.vm, cmd.config.clone()).is_err());
+        state.vms.get_mut(&cmd.vm).unwrap().state = crate::state::VmState::Stopping;
+        assert!(source_action(&state, &cmd).is_err());
+        state.vms.get_mut(&cmd.vm).unwrap().state = crate::state::VmState::Stopped;
+        assert!(source_action(&state, &cmd).is_ok());
+        assert!(check_unfenced(&state.db.lock().unwrap(), &cmd.vm).is_err());
+        assert!(
+            destroy_vm(State(state.clone()), AgentAuth, Path(cmd.vm.clone()))
+                .await
+                .is_err()
+        );
+        cmd.action = ColdAction::Retire;
+        cmd.task = "wrong".into();
+        assert!(source_action(&state, &cmd).is_err());
+        assert!(state.vms.contains_key(&cmd.vm));
+        cmd.task = "task".into();
+        assert!(source_action(&state, &cmd).is_ok());
+        assert!(!state.vms.contains_key(&cmd.vm));
+        assert_eq!(
+            state
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM vms", [], |r| r.get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn incompatible_transfer_and_missing_images_are_rejected() {
+        assert!(matches!(
+            migration_send(AgentAuth).await,
+            Err(AppError(StatusCode::NOT_IMPLEMENTED, _))
+        ));
+        assert!(serde_json::from_value::<ColdRequest>(
+            serde_json::json!({"vm_id":"v","config":{}})
+        )
+        .is_err());
+        let mut cmd = command();
+        cmd.config
+            .disk_images
+            .push("/missing/corevm-test.img".into());
+        cmd.config.iso_image = "/missing/boot.iso".into();
+        cmd.roots
+            .push(("/missing".into(), "server:/export".into(), "nfs".into()));
+        assert!(check_images(&cmd).is_err());
+        cmd.roots.push(cmd.roots[0].clone());
+        assert!(check_images(&cmd).is_err());
     }
 }

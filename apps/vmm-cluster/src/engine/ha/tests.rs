@@ -1,0 +1,496 @@
+use super::*;
+
+pub(crate) fn fixture() -> (ClusterState, ClusterVm) {
+    let db = Connection::open_in_memory().unwrap();
+    crate::db::init(&db).unwrap();
+    db.execute_batch(r#"
+        INSERT INTO clusters(id,name) VALUES ('c','test-ha'),('d','other-ha');
+        INSERT INTO hosts(id,hostname,address,cluster_id,agent_token,status,connection_state,last_heartbeat,free_ram_mb,total_ram_mb)
+        VALUES ('a','a','a','c','t','offline','disconnected',datetime('now','-45 seconds'),8000,8000),
+               ('b','b','b','c','t','online','connected',datetime('now'),1024,8000),
+               ('c','c','c','c','t','online','connected',datetime('now'),2048,8000),
+               ('d','d','d','d','t','online','connected',datetime('now'),4096,8000);
+        INSERT INTO vms(id,name,cluster_id,host_id,state,config_json)
+        VALUES ('vm','guest','c','a','running','{"ram_mb":1024,"disk_images":["/shared/1","/shared/2"]}');
+        INSERT INTO datastores(id,name,store_type,mount_path,cluster_id,status)
+        VALUES ('ds','shared','nfs','/shared','c','online');
+        INSERT INTO datastore_hosts(datastore_id,host_id,mounted,mount_status)
+        SELECT 'ds',id,1,'mounted' FROM hosts;
+    "#).unwrap();
+    let vm = VmService::get(&db, "vm").unwrap();
+    let state = ClusterState {
+        active_vms: Default::default(),
+        nodes: Default::default(),
+        db: std::sync::Mutex::new(db),
+        config: Default::default(),
+        jwt_secret: String::new(),
+        started_at: std::time::Instant::now(),
+        discovery: Arc::new(crate::engine::discovery::DiscoveryStore::new()),
+        san_health: Default::default(),
+    };
+    for id in ["a", "b", "c", "d"] {
+        state.nodes.insert(
+            id.into(),
+            NodeConnection {
+                node_id: id.into(),
+                hostname: id.into(),
+                address: id.into(),
+                agent_token: "t".into(),
+                status: if id == "a" {
+                    NodeStatus::Offline
+                } else {
+                    NodeStatus::Online
+                },
+                missed_heartbeats: if id == "a" { 3 } else { 0 },
+            },
+        );
+    }
+    (state, vm)
+}
+
+#[test]
+fn selects_connected_same_cluster_host_with_all_images() {
+    let (state, vm) = fixture();
+    let db = state.db.lock().unwrap();
+    let target = || {
+        plan(&state, &db, &vm, "a", Stage::Select)
+            .ok()
+            .map(|p| p.node.node_id)
+    };
+    assert_eq!(target().as_deref(), Some("c"));
+    for change in [
+        "UPDATE hosts SET maintenance_mode=1 WHERE id='c'",
+        "UPDATE hosts SET free_ram_mb=1023 WHERE id='c'",
+        "UPDATE hosts SET status='offline' WHERE id='c'",
+        "UPDATE hosts SET last_heartbeat=datetime('now','-31 seconds') WHERE id='c'",
+        "UPDATE hosts SET last_heartbeat=NULL WHERE id='c'",
+        "UPDATE hosts SET agent_token='changed' WHERE id='c'",
+        "UPDATE datastore_hosts SET mounted=0 WHERE host_id='c'",
+    ] {
+        db.execute_batch("SAVEPOINT change").unwrap();
+        db.execute_batch(change).unwrap();
+        assert_eq!(target().as_deref(), Some("b"), "{change}");
+        db.execute_batch("ROLLBACK TO change; RELEASE change")
+            .unwrap();
+    }
+    state.nodes.get_mut("c").unwrap().missed_heartbeats = 1;
+    assert_eq!(target().as_deref(), Some("b"));
+    state.nodes.remove("b");
+    assert_eq!(target(), None);
+}
+
+#[test]
+fn rechecks_source_policy_storage_and_active_task() {
+    let (state, vm) = fixture();
+    let db = state.db.lock().unwrap();
+    let p = plan(&state, &db, &vm, "a", Stage::Select).unwrap();
+    let task = TaskService::create(&db, "vm.ha_restart", "vm", "vm", None, None).unwrap();
+    TaskService::start(&db, &task).unwrap();
+    assert!(plan(&state, &db, &vm, "a", Stage::Select).is_err());
+    let check = || plan(&state, &db, &vm, "a", Stage::BeforeStart(&p, &task));
+    assert!(check().is_ok());
+    for change in [
+        "UPDATE clusters SET ha_enabled=0",
+        "UPDATE clusters SET ha_host_monitoring=0",
+        "UPDATE hosts SET maintenance_mode=1 WHERE id='a'",
+        "UPDATE hosts SET status='online' WHERE id='a'",
+        "UPDATE hosts SET last_heartbeat=NULL WHERE id='a'",
+        "UPDATE hosts SET last_heartbeat=datetime('now') WHERE id='a'",
+        "INSERT INTO vm_ha_policy(vm_id,mode) VALUES('vm','ram_mirror')",
+        "UPDATE hosts SET status='offline' WHERE id='c'",
+        "UPDATE vms SET host_id='b'",
+        "UPDATE vms SET state='stopped'",
+        "UPDATE vms SET ha_protected=0",
+        "UPDATE vms SET config_json=json_set(config_json,'$.ram_mb',512)",
+        "UPDATE datastore_hosts SET mounted=0 WHERE host_id='a'",
+        "UPDATE tasks SET status='needs_review'",
+    ] {
+        db.execute_batch("SAVEPOINT change").unwrap();
+        db.execute_batch(change).unwrap();
+        assert!(check().is_err(), "{change}");
+        db.execute_batch("ROLLBACK TO change; RELEASE change")
+            .unwrap();
+    }
+    state.nodes.get_mut("a").unwrap().status = NodeStatus::Online;
+    assert!(check().is_err());
+}
+
+#[tokio::test]
+async fn busy_or_migrating_vm_never_creates_ha_task() {
+    let (state, vm) = fixture();
+    let guard = crate::operations::VmOperation::acquire(&state, &vm.id).unwrap();
+    assert!(recover(&state, &vm, "a").await.is_err());
+    drop(guard);
+    for status in ["in_progress", "needs_review"] {
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO migrations(vm_id,vm_name,source_host_id,target_host_id,status)
+            VALUES('vm','guest','a','b',?1)",
+                [status],
+            )
+            .unwrap();
+        assert!(recover(&state, &vm, "a").await.is_err());
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM migrations", [])
+            .unwrap();
+    }
+    assert_eq!(
+        TaskService::list(&state.db.lock().unwrap(), 10)
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn flags_and_coresan_mount_never_authorize_or_downgrade_mirror() {
+    let (state, vm) = fixture();
+    state.db.lock().unwrap().execute_batch("UPDATE datastores SET store_type='coresan';
+        UPDATE hosts SET san_enabled=1;
+        UPDATE vms SET config_json=json_set(config_json,'$.ha_mode','ram_mirror','$.quorum',1,'$.fenced',1,'$.synced',1)").unwrap();
+    assert!(recover(&state, &vm, "a")
+        .await
+        .unwrap_err()
+        .contains("RAM HA blocked"));
+    let db = state.db.lock().unwrap();
+    let tasks = TaskService::list(&db, 10).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_type, "vm.ha_restore");
+    assert_eq!(tasks[0].status, "failed");
+    assert_eq!(
+        VmService::get(&db, "vm").unwrap().host_id.as_deref(),
+        Some("a")
+    );
+    assert!(state.active_vms.is_empty());
+    for raw in ["null", "\"unknown\""] {
+        db.execute(
+            "UPDATE vms SET config_json=json_set(config_json,'$.ha_mode',json(?1))",
+            [raw],
+        )
+        .unwrap();
+        assert!(plan(&state, &db, &vm, "a", Stage::Select).is_err());
+    }
+}
+
+struct MockAgent<'a> {
+    state: &'a ClusterState,
+    phase: std::cell::Cell<u8>,
+    fault: &'a str,
+}
+
+impl RestartAgent for &MockAgent<'_> {
+    async fn get_status(&self) -> Result<HostStatus, String> {
+        assert!(self.state.active_vms.contains("vm"));
+        let mut vms = vec![];
+        let phase = self.phase.get();
+        let uptime = match (self.fault, phase) {
+            ("old_install", 1) | ("old_running", 2) => 1,
+            _ => 120,
+        };
+        let guest_age = if self.fault == "old_guest" && phase == 2 {
+            60
+        } else {
+            0
+        };
+        if self.fault == "late_disconnect" && phase == 2 {
+            self.state.nodes.get_mut("c").unwrap().missed_heartbeats = 1;
+        }
+        if self.fault == "rotated" && phase == 2 {
+            self.state.nodes.get_mut("c").unwrap().agent_token = "new".into();
+        }
+        if self.fault == "source_flap" && phase == 2 {
+            self.state
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE hosts SET last_heartbeat=datetime('now') WHERE id='a'",
+                    [],
+                )
+                .unwrap();
+        }
+        if self.fault == "consumed" && phase == 2 {
+            self.state
+                .db
+                .lock()
+                .unwrap()
+                .execute("UPDATE hosts SET free_ram_mb=0 WHERE id='c'", [])
+                .unwrap();
+        }
+        if self.phase.get() > 0 || self.fault == "duplicate" {
+            let state = if self.phase.get() == 2 && self.fault != "unconfirmed" {
+                "running"
+            } else {
+                "stopped"
+            };
+            vms.push(
+                json!({"id":"vm","state":state,"cpu_usage_pct":0,"ram_used_mb":0,"uptime_secs":guest_age}),
+            );
+        }
+        serde_json::from_value(json!({"node_id":"c","hostname":"c","version":"1","uptime_secs":uptime,
+            "hardware":{"cpu_model":"test","cpu_cores":2,"cpu_threads":2,"total_ram_mb":4096,"hw_virtualization":true},
+            "free_ram_mb":2048,"cpu_usage_pct":0,"vms":vms,
+            "datastores":[{"datastore_id":"ds","mount_path":"/shared","mounted":self.fault!="unmounted","total_bytes":100,"free_bytes":50}]}))
+            .map_err(|e|e.to_string())
+    }
+    async fn provision_vm(&self, req: &ProvisionVmRequest) -> Result<ProvisionVmResponse, String> {
+        assert_eq!(self.phase.replace(1), 0);
+        if self.fault == "reconnected" {
+            self.state.nodes.get_mut("a").unwrap().status = NodeStatus::Online
+        }
+        Ok(ProvisionVmResponse {
+            success: true,
+            vm_id: req.vm_id.clone(),
+            error: None,
+        })
+    }
+    async fn start_vm(&self, id: &str) -> Result<AgentResponse, String> {
+        assert!(self.state.active_vms.contains(id));
+        assert_eq!(self.phase.replace(2), 1);
+        if self.fault == "race" {
+            tokio::task::yield_now().await;
+        }
+        if self.fault == "late_reconnect" {
+            self.state.nodes.get_mut("a").unwrap().status = NodeStatus::Online;
+        }
+        if self.fault == "timeout" {
+            return Err("Timeout".into());
+        }
+        Ok(AgentResponse::ok())
+    }
+}
+
+#[tokio::test]
+async fn restart_requires_running_confirmation_and_reserves_uncertain_start() {
+    for (fault, phase, status) in [
+        ("", 2, "completed"),
+        ("unconfirmed", 2, "needs_review"),
+        ("timeout", 2, "needs_review"),
+        ("late_reconnect", 2, "needs_review"),
+        ("old_install", 1, "failed"),
+        ("old_running", 2, "needs_review"),
+        ("old_guest", 2, "needs_review"),
+        ("late_disconnect", 2, "needs_review"),
+        ("rotated", 2, "needs_review"),
+        ("source_flap", 2, "needs_review"),
+        ("consumed", 2, "completed"),
+        ("reconnected", 1, "failed"),
+        ("duplicate", 0, "failed"),
+        ("unmounted", 0, "failed"),
+    ] {
+        let (state, vm) = fixture();
+        let agent = MockAgent {
+            state: &state,
+            phase: 0.into(),
+            fault,
+        };
+        let result = recover_with(&state, &vm, "a", |_| Ok(&agent)).await;
+        assert_eq!(result.is_ok(), status == "completed", "{fault}: {result:?}");
+        assert!(state.active_vms.is_empty());
+        if phase == 2 {
+            assert!(recover_with(&state, &vm, "a", |_| Ok(&agent))
+                .await
+                .is_err());
+        }
+        assert_eq!(agent.phase.get(), phase);
+        let db = state.db.lock().unwrap();
+        assert_eq!(
+            VmService::get(&db, "vm").unwrap().host_id.as_deref(),
+            Some(if status == "completed" { "c" } else { "a" })
+        );
+        let tasks = TaskService::list(&db, 10).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, status);
+    }
+}
+
+#[test]
+fn persisted_policy_is_authoritative_and_never_defaults_on_errors() {
+    let (state, vm) = fixture();
+    let db = state.db.lock().unwrap();
+    let select = || plan(&state, &db, &vm, "a", Stage::Select);
+    db.execute_batch("INSERT INTO vm_ha_policy(vm_id,mode) VALUES('vm','ram_mirror')")
+        .unwrap();
+    assert_eq!(select().unwrap().mode, Mode::RamMirror);
+    db.execute_batch("UPDATE vms SET config_json=json_set(config_json,'$.ha_mode','restart')")
+        .unwrap();
+    assert_eq!(select().unwrap().mode, Mode::RamMirror);
+    db.execute_batch("UPDATE vm_ha_policy SET mode='off'")
+        .unwrap();
+    assert!(select().is_err());
+    db.execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE vm_ha_policy SET mode='invalid'")
+        .unwrap();
+    assert!(select().is_err());
+    db.execute_batch("DROP TABLE vm_ha_policy").unwrap();
+    assert!(select().is_err());
+}
+
+fn return_source(state: &ClusterState) {
+    let report:HostStatus=serde_json::from_value(json!({
+        "node_id":"a","hostname":"a","version":"1","uptime_secs":180,
+        "hardware":{"cpu_model":"test","cpu_cores":2,"cpu_threads":2,"total_ram_mb":8192,"hw_virtualization":true},
+        "free_ram_mb":4096,"cpu_usage_pct":0,"vms":[],"datastores":[]
+    })).unwrap();
+    crate::services::host::HostService::update_heartbeat(&state.db.lock().unwrap(), "a", &report)
+        .unwrap();
+    let mut node = state.nodes.get_mut("a").unwrap();
+    node.status = NodeStatus::Online;
+    node.missed_heartbeats = 0;
+}
+
+fn heartbeat(state: &ClusterState, host: &str, status: &str) -> usize {
+    crate::operations::record_heartbeat(
+        &state.db.lock().unwrap(),
+        &state.active_vms,
+        host,
+        "vm",
+        status,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn concurrent_failures_start_once_and_old_owner_cannot_overwrite_target() {
+    let (state, vm) = fixture();
+    let agent = MockAgent {
+        state: &state,
+        phase: 0.into(),
+        fault: "race",
+    };
+    let first = recover_with(&state, &vm, "a", |_| Ok(&agent));
+    let competing = async {
+        // The first recovery has sent start and is still awaiting its reply.
+        assert_eq!(agent.phase.get(), 2);
+        assert_eq!(heartbeat(&state, "a", "stopped"), 0);
+        assert_eq!(heartbeat(&state, "c", "running"), 0);
+        recover_with(&state, &vm, "a", |_| Ok(&agent)).await
+    };
+    let (winner, other) = tokio::join!(biased;first,competing);
+    winner.unwrap();
+    assert!(other.is_err());
+    return_source(&state);
+    assert_eq!(heartbeat(&state, "a", "stopped"), 0);
+    assert!(recover_with(&state, &vm, "a", |_| Ok(&agent))
+        .await
+        .is_err());
+    let owner = VmService::get(&state.db.lock().unwrap(), "vm").unwrap();
+    assert_eq!(owner.host_id.as_deref(), Some("c"));
+    assert_eq!(owner.state, "running");
+    assert_eq!(heartbeat(&state, "c", "stopped"), 1);
+    assert_eq!(heartbeat(&state, "a", "running"), 0);
+    let tasks = TaskService::list(&state.db.lock().unwrap(), 10).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, "completed");
+}
+
+#[tokio::test]
+async fn uncertain_activation_survives_reconnect_and_controller_guard_release() {
+    let (state, vm) = fixture();
+    let agent = MockAgent {
+        state: &state,
+        phase: 0.into(),
+        fault: "timeout",
+    };
+    assert!(recover_with(&state, &vm, "a", |_| Ok(&agent))
+        .await
+        .is_err());
+    assert!(state.active_vms.is_empty());
+    return_source(&state);
+    for host in ["a", "c"] {
+        assert_eq!(heartbeat(&state, host, "stopped"), 0);
+    }
+    assert!(crate::operations::VmOperation::acquire(&state, &vm.id).is_err());
+    let db = state.db.lock().unwrap();
+    assert_eq!(
+        VmService::get(&db, "vm").unwrap().host_id.as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        TaskService::list(&db, 10).unwrap()[0].status,
+        "needs_review"
+    );
+}
+
+#[tokio::test]
+async fn editing_a_mirrored_guest_then_losing_and_reconnecting_its_agent_never_restarts_it() {
+    use crate::{api, auth::middleware::AuthUser, services::host::HostService};
+    use axum::{
+        extract::{Path, State},
+        Json,
+    };
+    let (state, _) = fixture();
+    let state = Arc::new(state);
+    return_source(&state);
+    assert_eq!(heartbeat(&state, "a", "stopped"), 1);
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("INSERT INTO vm_ha_policy(vm_id,mode) VALUES('vm','ram_mirror')")
+        .unwrap();
+    let admin = AuthUser {
+        id: 1,
+        username: "admin".into(),
+        role: "admin".into(),
+    };
+    let body = json!({"name":"edited","ram_mb":1536,"disk_images":["/shared/changed"]});
+    let _ = api::vms::update(
+        State(state.clone()),
+        admin.clone(),
+        Path("vm".into()),
+        Json(body),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{}", e.1));
+    assert_eq!(heartbeat(&state, "a", "running"), 1);
+    HostService::mark_offline(&state.db.lock().unwrap(), "a").unwrap();
+    {
+        let mut node = state.nodes.get_mut("a").unwrap();
+        node.status = NodeStatus::Offline;
+        node.missed_heartbeats = 3;
+    }
+    handle_host_failure(&state, "a").await;
+    return_source(&state);
+    assert_eq!(heartbeat(&state, "c", "stopped"), 0);
+    assert_eq!(heartbeat(&state, "a", "stopped"), 1);
+    handle_host_failure(&state, "a").await;
+    let Json(status) = api::ha::get(State(state.clone()), admin, Path("vm".into()))
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.1));
+    assert_eq!(status["mode"], "ram_mirror");
+    assert_eq!(status["ram_mirror"]["available"], false);
+    let db = state.db.lock().unwrap();
+    let vm = VmService::get(&db, "vm").unwrap();
+    assert_eq!(vm.ram_mb, 1536);
+    assert_eq!(vm.host_id.as_deref(), Some("a"));
+    assert_eq!(vm.state, "stopped");
+    let tasks = TaskService::list(&db, 10).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_type, "vm.ha_restore");
+    assert_eq!(tasks[0].status, "failed");
+}
+
+#[test]
+fn legacy_policy_is_frozen_before_config_replacement() {
+    let (state, _) = fixture();
+    let _guard = crate::operations::VmOperation::acquire(&state, "vm").unwrap();
+    let db = state.db.lock().unwrap();
+    db.execute_batch("UPDATE vms SET config_json=json_set(config_json,'$.ha_mode','unknown')")
+        .unwrap();
+    assert!(policy::preserve_legacy(&db, "vm").is_err());
+    db.execute_batch("UPDATE vms SET config_json=json_set(config_json,'$.ha_mode','ram_mirror')")
+        .unwrap();
+    policy::preserve_legacy(&db, "vm").unwrap();
+    VmService::update_config(&db, "vm", r#"{"ram_mb":512,"disk_images":["/shared/1"]}"#).unwrap();
+    policy::preserve_legacy(&db, "vm").unwrap();
+    assert_eq!(
+        Policy::load(&db, "vm").unwrap().unwrap().mode,
+        Some(Mode::RamMirror)
+    );
+}

@@ -30,26 +30,43 @@ pub async fn apply(
     require_admin(&user)?;
 
     let (vm_id, target_host_id) = {
-        let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
-        DrsService::get_apply_target(&db, id)
-            .map_err(|e| AppError(StatusCode::NOT_FOUND, e))?
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
+        // Resolve IDs only. Admission and the pending/source checks require the VM guard.
+        db.query_row(
+            "SELECT vm_id,target_host_id FROM drs_recommendations WHERE id=?1",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .map_err(|_| AppError(StatusCode::NOT_FOUND, "Recommendation not found".into()))?
     };
 
-    {
-        let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
-        DrsService::mark_applied(&db, id)
-            .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        AuditService::log(&db, user.id, "drs.apply", "drs_recommendation", &id.to_string(), None);
+    let job = crate::services::migration::MigrationService::reserve(
+        &state,
+        &vm_id,
+        Some(&target_host_id),
+        None,
+        Some(user.id),
+        Some(id),
+    )
+    .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
+    let task = job.task.clone();
+    if let Ok(db) = state.db.lock() {
+        AuditService::log(
+            &db,
+            user.id,
+            "drs.apply",
+            "drs_recommendation",
+            &id.to_string(),
+            Some(&task),
+        );
     }
-
-    let state_clone = state.clone();
-    tokio::spawn(async move {
-        crate::services::migration::MigrationService::migrate_vm(
-            &state_clone, &vm_id, &target_host_id, "drs", Some(user.id),
-        ).await;
-    });
-
-    Ok(Json(serde_json::json!({"ok": true, "action": "migration_started"})))
+    tokio::spawn(job.run(state));
+    Ok(Json(
+        serde_json::json!({"ok": true, "action": "migration_started", "task_id":task, "migration_type":"cold"}),
+    ))
 }
 
 /// POST /api/drs/{id}/dismiss — Dismiss a DRS recommendation.
@@ -59,10 +76,20 @@ pub async fn dismiss(
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_admin(&user)?;
-    let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
-    DrsService::dismiss(&db, id)
-        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    AuditService::log(&db, user.id, "drs.dismiss", "drs_recommendation", &id.to_string(), None);
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
+    DrsService::get_apply_target(&db, id).map_err(|e| AppError(StatusCode::CONFLICT, e))?;
+    DrsService::dismiss(&db, id).map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    AuditService::log(
+        &db,
+        user.id,
+        "drs.dismiss",
+        "drs_recommendation",
+        &id.to_string(),
+        None,
+    );
     Ok(Json(serde_json::json!({"ok": true})))
 }
 

@@ -265,6 +265,126 @@ pub struct ManagedNodeConfig {
     pub node_id: String,
 }
 
+// ── Shared-storage cold migration (cold_v1) ────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+pub enum ColdAction {
+    CheckSource,
+    CheckTarget,
+    Fence,
+    Install,
+    Retire,
+}
+
+// Serde's default enum decoder also accepts {"fence":null}. cold_v1
+// requires a plain string, both for commands and for acknowledgements.
+impl TryFrom<String> for ColdAction {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "check_source" => Ok(Self::CheckSource),
+            "check_target" => Ok(Self::CheckTarget),
+            "fence" => Ok(Self::Fence),
+            "install" => Ok(Self::Install),
+            "retire" => Ok(Self::Retire),
+            _ => Err("Unknown cold_v1 action"),
+        }
+    }
+}
+
+/// One entry per occupied disk slot, then the optional ISO. Order on the
+/// wire is [mount point, mount source, datastore type].
+pub type ColdMount = (String, String, String);
+
+/// The controller forwards the original config including extension fields.
+/// The receiving agent decodes it as VmConfig before performing any action.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ColdRequest<C = crate::config::VmConfig> {
+    pub cold_v1: ColdCommand<C>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ColdCommand<C = crate::config::VmConfig> {
+    pub action: ColdAction,
+    pub task: String,
+    pub node: String,
+    pub vm: String,
+    pub config: C,
+    pub roots: Vec<ColdMount>,
+}
+
+/// The original receiver returns the action directly under cold_v1.
+/// Keep exact matching, including rejection of additional response fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColdAck {
+    pub cold_v1: ColdAction,
+    pub task: String,
+    pub node: String,
+    pub vm: String,
+}
+
+impl<C> ColdCommand<C> {
+    pub fn validate_identity(&self) -> Result<(), &'static str> {
+        for id in [&self.task, &self.node, &self.vm] {
+            if id.is_empty() || id.trim() != id || id.chars().any(char::is_control) {
+                return Err("Invalid migration task, node or VM identity");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn acknowledgement(&self) -> ColdAck {
+        ColdAck {
+            cold_v1: self.action,
+            task: self.task.clone(),
+            node: self.node.clone(),
+            vm: self.vm.clone(),
+        }
+    }
+
+    pub fn verify_ack(&self, ack: &ColdAck) -> Result<(), &'static str> {
+        self.validate_identity()?;
+        if *ack != self.acknowledgement() {
+            return Err("Migration acknowledgement does not match action, task, node and VM");
+        }
+        Ok(())
+    }
+}
+
+/// Read-only cold_v1 observation. The local start interlock is not a storage lease.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ColdFence {
+    Unknown,
+    Clear,
+    Held { task: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ColdStatus {
+    pub node: String,
+    pub vm: String,
+    pub defined: bool,
+    /// Absent means no in-memory instance. It does not confirm a stopped VM.
+    pub runtime: ColdRuntime,
+    pub fence: ColdFence,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColdRuntime {
+    Absent,
+    Stopped,
+    Running,
+    Paused,
+    Stopping,
+    Unknown,
+}
+
 // ── Direct Host-to-Host Migration ───────────────────────────────────────
 
 /// Command from cluster to source host: send VM disks to target host.
@@ -392,4 +512,98 @@ pub struct DiscoveryBeacon {
     pub san_volumes: u32,
     /// Timestamp (UTC ISO 8601)
     pub timestamp: String,
+}
+
+#[cfg(test)]
+mod cold_v1_tests {
+    use super::*;
+    use serde_json::{from_value, json, to_value, Value};
+
+    fn request() -> ColdRequest {
+        ColdRequest {
+            cold_v1: ColdCommand {
+                action: ColdAction::Fence,
+                task: "t".into(),
+                node: "n".into(),
+                vm: "v".into(),
+                config: crate::config::VmConfig::default(),
+                roots: vec![("/shared".into(), "server:/export".into(), "nfs".into())],
+            },
+        }
+    }
+
+    #[test]
+    fn cold_v1_preserves_request_and_ack_wire_shapes() {
+        let mut req = request();
+        for (action, name) in [
+            (ColdAction::CheckSource, "check_source"),
+            (ColdAction::CheckTarget, "check_target"),
+            (ColdAction::Fence, "fence"),
+            (ColdAction::Install, "install"),
+            (ColdAction::Retire, "retire"),
+        ] {
+            req.cold_v1.action = action;
+            let wire = json!({"cold_v1": {
+                "action":name,"task":"t","node":"n","vm":"v",
+                "config":req.cold_v1.config,"roots":[["/shared","server:/export","nfs"]]
+            }});
+            assert_eq!(to_value(&req).unwrap(), wire);
+            let decoded: ColdRequest = from_value(wire).unwrap();
+            let ack = decoded.cold_v1.acknowledgement();
+            let reply = json!({"cold_v1":name,"task":"t","node":"n","vm":"v"});
+            assert_eq!(to_value(&ack).unwrap(), reply);
+            req.cold_v1.verify_ack(&from_value(reply).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn cold_v1_forwards_config_extensions_to_typed_receiver() {
+        let mut wire = to_value(request()).unwrap();
+        wire["cold_v1"]["config"]["extension"] = json!({"value": 7});
+        let outgoing: ColdRequest<Value> = from_value(wire.clone()).unwrap();
+        assert_eq!(to_value(&outgoing).unwrap(), wire);
+        let incoming: ColdRequest = from_value(to_value(outgoing).unwrap()).unwrap();
+        assert_eq!(
+            incoming.cold_v1.config.uuid,
+            wire["cold_v1"]["config"]["uuid"]
+        );
+    }
+
+    #[test]
+    fn cold_v1_rejects_bad_actions_in_both_directions() {
+        let req = request();
+        for action in [
+            json!("start"),
+            json!("Fence"),
+            json!(null),
+            json!(1),
+            json!({"fence":null}),
+        ] {
+            let mut wire = to_value(&req).unwrap();
+            wire["cold_v1"]["action"] = action.clone();
+            assert!(from_value::<ColdRequest>(wire).is_err(), "{action}");
+            let mut ack = to_value(req.cold_v1.acknowledgement()).unwrap();
+            ack["cold_v1"] = action.clone();
+            assert!(from_value::<ColdAck>(ack).is_err(), "{action}");
+        }
+    }
+
+    #[test]
+    fn cold_v1_rejects_mismatches_and_invalid_identities_even_if_echoed() {
+        let req = request();
+        for field in ["task", "node", "vm", "cold_v1"] {
+            let mut ack = to_value(req.cold_v1.acknowledgement()).unwrap();
+            ack[field] = json!("retire");
+            assert!(req.cold_v1.verify_ack(&from_value(ack).unwrap()).is_err());
+        }
+        for field in ["task", "node", "vm"] {
+            for id in ["", "  ", "x\ny", "v "] {
+                let mut wire = to_value(&req).unwrap();
+                wire["cold_v1"][field] = Value::String(id.into());
+                let cmd = from_value::<ColdRequest>(wire).unwrap().cold_v1;
+                assert!(cmd.validate_identity().is_err());
+                assert!(cmd.verify_ack(&cmd.acknowledgement()).is_err());
+            }
+        }
+    }
 }

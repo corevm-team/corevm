@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 
 // Inline protocol constants (same as vmm_core::san_disk but without the dependency)
+const RESPONSE_MAGIC: u32 = 0x53414E52;
 const REQUEST_MAGIC: u32 = 0x53414E31;
 
 // Command codes matching vmm_core::san_disk::SanCommand
@@ -85,7 +86,7 @@ impl SanDiskConnection {
         stream.write_all(path_bytes).map_err(|e| format!("Send path: {}", e))?;
 
         let resp = read_response(&mut stream)?;
-        if !resp.is_ok() {
+        if !resp.is_ok() || resp.size != 8 {
             return Err(format!("SAN OPEN failed: status={}", resp.status));
         }
         let mut fid_buf = [0u8; 8];
@@ -125,12 +126,16 @@ impl SanDiskConnection {
         };
         stream.write_all(&req.to_bytes()).map_err(|e| format!("Send READ: {}", e))?;
 
-        let resp = read_response_from(&mut *stream)?;
+        let resp = read_response(&mut stream)?;
         if !resp.is_ok() {
             return Err(format!("SAN READ failed: status={}", resp.status));
         }
 
-        let to_read = (resp.size as usize).min(buf.len());
+        if resp.size as usize != buf.len() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Err("SAN READ length mismatch".into());
+        }
+        let to_read = buf.len();
         stream.read_exact(&mut buf[..to_read]).map_err(|e| format!("Read data: {}", e))?;
         Ok(to_read)
     }
@@ -146,7 +151,7 @@ impl SanDiskConnection {
         stream.write_all(&req.to_bytes()).map_err(|e| format!("Send WRITE: {}", e))?;
         stream.write_all(buf).map_err(|e| format!("Send data: {}", e))?;
 
-        let resp = read_response_from(&mut *stream)?;
+        let resp = read_response(&mut stream)?;
         if !resp.is_ok() {
             return Err(format!("SAN WRITE failed: status={}", resp.status));
         }
@@ -162,7 +167,10 @@ impl SanDiskConnection {
             file_id: self.file_id, offset: 0, size: 0, flags: 0,
         };
         stream.write_all(&req.to_bytes()).map_err(|e| format!("Send FLUSH: {}", e))?;
-        let _ = read_response_from(&mut *stream);
+        let resp = read_response(&mut stream)?;
+        if !resp.is_ok() || resp.size != 0 {
+            return Err(format!("SAN FLUSH failed: status={}, size={}", resp.status, resp.size));
+        }
         Ok(())
     }
 }
@@ -174,21 +182,31 @@ impl Drop for SanDiskConnection {
                 magic: REQUEST_MAGIC, cmd: CMD_CLOSE,
                 file_id: self.file_id, offset: 0, size: 0, flags: 0,
             };
-            stream.write_all(&req.to_bytes()).ok();
-            let mut resp_buf = [0u8; SanResponseHeader::SIZE];
-            stream.read_exact(&mut resp_buf).ok();
+            if stream.write_all(&req.to_bytes()).is_err()
+                || !matches!(read_response(&mut stream), Ok(r) if r.is_ok() && r.size == 0) {
+                eprintln!("[san] CLOSE not confirmed for file {}", self.file_id);
+            }
         }
     }
 }
 
 fn read_response(stream: &mut UnixStream) -> Result<SanResponseHeader, String> {
-    read_response_from(stream)
+    let response = read_response_from(stream);
+    // A timed-out or malformed frame makes subsequent replies ambiguous.
+    if response.is_err() {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+    response
 }
 
 fn read_response_from(stream: &mut dyn Read) -> Result<SanResponseHeader, String> {
     let mut buf = [0u8; SanResponseHeader::SIZE];
     stream.read_exact(&mut buf).map_err(|e| format!("Read response: {}", e))?;
-    Ok(SanResponseHeader::from_bytes(&buf))
+    let response = SanResponseHeader::from_bytes(&buf);
+    if response._magic != RESPONSE_MAGIC {
+        return Err("Invalid SAN response magic".into());
+    }
+    Ok(response)
 }
 
 /// Implement DiskIoBackend so SanDiskConnection can be used directly by AHCI.
@@ -206,5 +224,34 @@ impl crate::devices::ahci::DiskIoBackend for SanDiskConnection {
     fn flush(&self) -> std::io::Result<()> {
         SanDiskConnection::flush(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_requires_valid_reply_and_allows_retry_on_io_error() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let conn = SanDiskConnection { stream: Mutex::new(client), file_id: 7,
+            disk_size: 512, volume_id: "volume".into(), rel_path: "disk".into() };
+        let worker = std::thread::spawn(move || {
+            for (cmd, status) in [(CMD_FLUSH, 3u32), (CMD_FLUSH, 0), (CMD_CLOSE, 0)] {
+                let mut request = [0u8; 32];
+                peer.read_exact(&mut request).unwrap();
+                assert_eq!(&request[4..8], &cmd.to_le_bytes());
+                let mut reply = [0u8; 16];
+                reply[..4].copy_from_slice(&RESPONSE_MAGIC.to_le_bytes());
+                reply[4..8].copy_from_slice(&status.to_le_bytes());
+                peer.write_all(&reply).unwrap();
+            }
+        });
+        assert!(conn.flush().is_err());
+        conn.flush().unwrap();
+        drop(conn);
+        worker.join().unwrap();
+        assert!(read_response_from(&mut &[0u8;16][..]).is_err());
+        assert!(read_response_from(&mut &[0u8;8][..]).is_err());
     }
 }

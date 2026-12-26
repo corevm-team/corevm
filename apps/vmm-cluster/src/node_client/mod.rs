@@ -5,6 +5,7 @@
 pub mod types;
 
 use crate::node_client::types::*;
+use vmm_core::cluster::{ColdAck, ColdCommand, ColdRequest, ColdStatus};
 use vmm_core::cluster::{HostStatus, ProvisionVmRequest, ProvisionVmResponse,
     MountDatastoreRequest, AgentResponse, SetupViSwitchRequest, TeardownViSwitchRequest};
 
@@ -17,7 +18,21 @@ pub struct NodeClient {
 
 impl NodeClient {
     pub fn new(base_url: &str, agent_token: &str) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
+        Self::build(base_url, agent_token, reqwest::Client::builder())
+    }
+
+    /// Keep the cold_v1 no-redirect policy scoped to migration clients.
+    pub fn for_migration(base_url: &str, agent_token: &str) -> Result<Self, String> {
+        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        Self::build(base_url, agent_token, builder)
+    }
+
+    fn build(
+        base_url: &str,
+        agent_token: &str,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, String> {
+        let http = builder
             .danger_accept_invalid_certs(true)
             .timeout(std::time::Duration::from_secs(10))
             .build()
@@ -28,6 +43,68 @@ impl NodeClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             agent_token: agent_token.to_string(),
         })
+    }
+
+    /// POST /agent/migration/receive. Only an exact cold_v1 ACK commits a step.
+    pub async fn cold_v1<C: serde::Serialize>(
+        &self,
+        request: &ColdRequest<C>,
+    ) -> Result<(), String> {
+        let cmd = &request.cold_v1;
+        cmd.validate_identity()?;
+        let action = cmd.action;
+        let resp = self
+            .http
+            .post(format!("{}/agent/migration/receive", self.base_url))
+            .header("X-Agent-Token", &self.agent_token)
+            .timeout(std::time::Duration::from_secs(15))
+            .json(request)
+            .send()
+            .await
+            .map_err(|e| format!("{action:?}: {e}"))?;
+        Self::check_cold_response(cmd, resp).await
+    }
+
+    async fn check_cold_response<C>(
+        cmd: &ColdCommand<C>,
+        resp: reqwest::Response,
+    ) -> Result<(), String> {
+        let action = cmd.action;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "{action:?}: {} {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            ));
+        }
+        let ack: ColdAck = resp
+            .json()
+            .await
+            .map_err(|e| format!("{action:?}: invalid migration acknowledgement: {e}"))?;
+        cmd.verify_ack(&ack).map_err(|e| format!("{action:?}: {e}"))
+    }
+
+    /// Read-only cold_v1 probe. Never forward a raw agent response or URL to the API.
+    pub async fn cold_status(&self, node: &str, vm: &str) -> Result<ColdStatus, &'static str> {
+        if vm.is_empty() || matches!(vm, "." | "..") || node.trim().is_empty() {
+            return Err("invalid_identity");
+        }
+        let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| "invalid_endpoint")?;
+        url.path_segments_mut().map_err(|_| "invalid_endpoint")?
+            .pop_if_empty().extend(["agent", "vms", vm, "migration", "status"]);
+        let resp = self.http.get(url)
+            .header("X-Agent-Token", &self.agent_token)
+            .header("Cache-Control", "no-cache")
+            .timeout(std::time::Duration::from_secs(5))
+            .send().await.map_err(|_| "unreachable")?;
+        if resp.status() != reqwest::StatusCode::OK {
+            return Err("agent_status_unavailable");
+        }
+        let status: ColdStatus = resp.json().await.map_err(|_| "invalid_response")?;
+        if status.node != node || status.vm != vm {
+            return Err("identity_mismatch");
+        }
+        Ok(status)
     }
 
     /// GET /agent/status — full host status (heartbeat payload).
@@ -188,5 +265,53 @@ impl NodeClient {
         }
 
         resp.json().await.map_err(|e| format!("Invalid response: {}", e))
+    }
+}
+
+#[cfg(test)]
+mod cold_v1_tests {
+    use super::*;
+    use vmm_core::cluster::ColdAction;
+
+    #[tokio::test]
+    async fn cold_v1_requires_http_success_and_exact_ack() {
+        let cmd = ColdCommand {
+            action: ColdAction::Install,
+            task: "t".into(),
+            node: "n".into(),
+            vm: "v".into(),
+            config: (),
+            roots: vec![],
+        };
+        let response = |status: u16, body: &'static str| {
+            axum::http::Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap()
+                .into()
+        };
+        let valid = r#"{"cold_v1":"install","task":"t","node":"n","vm":"v"}"#;
+        assert!(NodeClient::check_cold_response(&cmd, response(200, valid))
+            .await
+            .is_ok());
+        assert!(NodeClient::check_cold_response(&cmd, response(409, valid))
+            .await
+            .is_err());
+        for body in [
+            "",
+            r#"{"success":true}"#,
+            r#"{"cold_v1":"install","task":"t","node":"n"}"#,
+            r#"{"cold_v1":"install","task":"t","node":"n","vm":"v","error":"failed"}"#,
+            r#"{"cold_v1":"install","task":"t","node":"n","vm":"v","vm":"v"}"#,
+            r#"{"cold_v1":"retire","task":"t","node":"n","vm":"v"}"#,
+            r#"{"cold_v1":"install","task":"t","node":"wrong","vm":"v"}"#,
+        ] {
+            assert!(
+                NodeClient::check_cold_response(&cmd, response(200, body))
+                    .await
+                    .is_err(),
+                "{body}"
+            );
+        }
     }
 }
