@@ -11,7 +11,7 @@
 
 Full PC hardware emulation with KVM acceleration — create, manage, and run real
 operating systems without depending on QEMU or any external emulator.
-Single-node or multi-node cluster deployments with DRS, HA, and live migration.
+Single-node or multi-node cluster deployments with DRS, restart HA and cold migration on shared storage.
 
 <br>
 
@@ -36,6 +36,8 @@ Single-node or multi-node cluster deployments with DRS, HA, and live migration.
 > **CoreVM** is the virtual machine engine behind [anyOS](https://github.com/nicosommelier/anyos). It runs as a standalone Linux application with KVM hardware acceleration and also compiles as a `no_std` library for embedded use inside the anyOS kernel — where hardware virtualization is provided by the anyOS VMd, leveraging VT-x and AMD-V directly.
 
 ---
+
+[Architecture and release criteria](docs/architecture.md) · [Live test viewer](tools/test-live/README.md)
 
 ## VMM Web UI
 
@@ -99,7 +101,7 @@ CoreVM ships with **vmm-server**, **vmm-cluster**, and **vmm-ui** — a full-fea
 - **Multi-Node Management** — central authority managing multiple vmm-server nodes
 - **DRS (Distributed Resource Scheduler)** — automatic VM load balancing with per-VM/group exclusions
 - **High Availability** — automatic VM failover when nodes go offline, with state reconciliation
-- **Direct Host-to-Host Migration** — disk transfer directly between nodes with one-time tokens
+- **Cold migration** — shared storage with per-VM handover checks
 - **Host Maintenance Mode** — safely drain VMs before host maintenance
 - **SDN (Software-Defined Networking)** — cluster-wide virtual networks with integrated DHCP, DNS, and PXE
 - **Storage Wizard** — guided setup for NFS, GlusterFS, and CephFS cluster filesystems
@@ -606,7 +608,7 @@ libcorevm exposes 58 C ABI functions for dynamic loading (`dlopen`/`dlsym`):
 - [x] **Cluster management** — multi-node orchestration (vmm-cluster)
 - [x] **DRS** — Distributed Resource Scheduler with exclusion rules
 - [x] **High Availability** — automatic VM failover with state reconciliation
-- [x] **Direct host-to-host migration** — token-based disk transfer between nodes
+- [ ] Native live migration with complete CPU, device, memory and disk state
 - [x] **Host maintenance mode** — safe node drain before maintenance
 - [x] **Datastores** — cluster-wide shared storage
 - [x] **Storage Wizard** — guided NFS, GlusterFS, CephFS cluster filesystem setup
@@ -642,7 +644,7 @@ CoreVM includes **vmm-cluster** — a central authority for managing multiple vm
 
 - **DRS (Distributed Resource Scheduler)** — automatically balances VM workloads across hosts, with per-VM and resource-group exclusions
 - **High Availability** — restarts failed VMs on healthy nodes, with state reconciliation on reconnect
-- **Direct Host-to-Host Migration** — disk data transfers directly between nodes using one-time tokens (bypasses cluster)
+- **Cold migration** — shared storage with per-VM handover checks
 - **Host Maintenance Mode** — safely drain VMs before host maintenance
 - **SDN (Software-Defined Networking)** — cluster-wide virtual networks with integrated DHCP, DNS, and PXE boot
   - Static DHCP reservations, automatic DNS A-record registration, PXE boot configuration

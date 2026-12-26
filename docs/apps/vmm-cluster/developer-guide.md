@@ -170,12 +170,7 @@ Engines are async Tokio tasks spawned at startup:
 #### Reconciler Engine (`engine/reconciler.rs`)
 
 - **Trigger:** Node transitions from offline → online
-- **Action:** Syncs cluster DB with actual host state to prevent split-brain
-- **Logic:**
-  1. Queries agent for all VMs running on the reconnected host
-  2. If a VM is assigned to a **different** host in the DB → **force-stop** on this host (HA already moved it)
-  3. If a VM is orphaned (running but not in DB) → **force-stop**
-  4. If a VM is orphaned but matches a lost record → **reclaim** to this host
+- Reserve each running VM before making a decision. A VM assigned elsewhere may need a confirmed force-stop. An orphan may be reclaimed only when unassigned or still owned here. Leave unknown guests and unresolved transfers for review.
 
 #### Notifier Engine (`engine/notifier.rs`)
 
@@ -201,18 +196,9 @@ Engines are async Tokio tasks spawned at startup:
 - **Purpose:** VM placement decisions for new VM creation
 - **Algorithm:** Selects the node with the most available resources
 
-### VM Migration Flow (Direct Host-to-Host)
+### VM migration and ownership
 
-1. Client requests `POST /api/vms/{id}/migrate` with target host
-2. Migration service checks if source and target share a datastore
-3. Cluster generates a one-time migration token (UUID, 5-minute expiry)
-4. **Shared storage path:** Source stops VM, cluster tells target to provision + start (no disk copy)
-5. **Local storage path:**
-   - Cluster tells target to expect transfer: `POST /agent/migration/receive` with token
-   - Cluster tells source to send: `POST /agent/migration/send` with target address + token
-   - Source streams disk files directly to target via HTTP (bypasses cluster)
-   - Target provisions VM config and starts
-6. Migration task is updated with progress (bytes_sent/bytes_total) and final status
+The manual API reserves a cold migration and returns a task ID. The service validates per-image placement and requires matching acknowledgements from the agents. Follow the [architecture guide](../../architecture.md) for admission, ownership, failure semantics and the separate readiness criteria for native live migration.
 
 ## Adding a New Engine
 

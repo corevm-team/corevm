@@ -2,6 +2,8 @@
 
 This directory contains the full developer and user documentation for the CoreVM project.
 
+[Runtime architecture and release criteria](architecture.md) · [Live test viewer](../tools/test-live/README.md)
+
 ## Structure
 
 ```

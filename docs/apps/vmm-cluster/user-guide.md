@@ -1,6 +1,6 @@
 # vmm-cluster — User Guide
 
-vmm-cluster is the cluster orchestration authority for CoreVM. It manages multiple vmm-server nodes, providing centralized VM management, automatic load balancing, high availability, and live migration.
+vmm-cluster is the cluster orchestration authority for CoreVM. It manages multiple vmm-server nodes, providing centralized VM management, automatic load balancing, restart HA and cold migration.
 
 Think of it as analogous to VMware vCenter — a single control plane for your entire virtualization infrastructure.
 
@@ -115,7 +115,7 @@ curl -X POST http://cluster:9443/api/hosts/{id}/maintenance \
   -H "Authorization: Bearer <token>"
 ```
 
-This triggers VM live migration to other healthy nodes before the node is drained.
+Evacuation uses cold migration. Plan downtime and check each task before servicing the node.
 
 ## VM Management
 
@@ -127,7 +127,7 @@ In cluster mode, VMs can be assigned to SDN networks for automatic DHCP/DNS prov
 
 ### VM Migration
 
-Move a VM from one node to another using direct host-to-host transfer:
+Move a VM from one node to another using shared storage:
 
 ```bash
 curl -X POST http://cluster:9443/api/vms/{id}/migrate \
@@ -136,13 +136,7 @@ curl -X POST http://cluster:9443/api/vms/{id}/migrate \
   -d '{"target_host_id":"<host-id>"}'
 ```
 
-**How migration works:**
-1. Cluster generates a one-time migration token (UUID, 5-minute expiry)
-2. Source host stops the VM and streams disk data directly to target host
-3. Target host receives disks, provisions VM config, and starts the VM
-4. If both hosts share a datastore, disk copy is skipped (shared storage mode)
-
-Migration progress is tracked as a task — monitor via `GET /api/tasks`.
+The response includes a task ID. Check `GET /api/tasks/{id}` until completion. The cluster verifies shared storage and stops the source before handing over the VM. A previously running VM must restart on the target. A stopped VM stays stopped. Local disk transfer and live migration are unavailable. If a handover needs review, check both agents and the storage writer before retrying.
 
 ## Distributed Resource Scheduler (DRS)
 
@@ -179,19 +173,9 @@ curl -X POST http://cluster:9443/api/cluster/drs-exclusions \
 
 ## High Availability (HA)
 
-When a node goes offline, the HA engine automatically restarts its VMs on healthy nodes.
+Restart HA attempts a fresh boot for eligible protected guests with shared disks. Volatile memory is lost. Administrators can inspect the policy and blockers at `GET /api/vms/{id}/ha`. RAM mirroring requires verified CoreSAN storage and a complete checkpoint. It remains unavailable until all [takeover requirements](../../architecture.md) are met.
 
-- Detects node failure via heartbeat timeout
-- Selects target nodes based on available capacity
-- Restarts VMs with their saved configuration
-
-### State Reconciler
-
-When a node reconnects after being offline, the reconciler prevents split-brain:
-
-- If a VM was moved to another host by HA while the node was down, the reconciler **stops** the stale copy on the reconnected node
-- Orphaned VMs (running on the node but missing from cluster DB) are stopped
-- This prevents the same VM from running on two hosts simultaneously
+A lost heartbeat cannot establish that the source is powered off. Reconciliation checks returning hosts against recorded ownership and pending operations. Unknown running guests require review. Keep an independent means of fencing a failed host.
 
 ## SDN (Software-Defined Networking)
 
