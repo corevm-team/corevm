@@ -148,12 +148,12 @@ def debian(root, stack, args):
         shell(console, 'for i in {1..120}; do grep -qi listening /tmp/service.log && exit 0; '
               'sleep 1; done; tail /tmp/service.log; exit 1', 180)
     nodes[2][0].preview.step('Registrierung, Heartbeats und Migrationsschutz prüfen')
-    register(nodes[2][1], shared=[item[1] for item in nodes] if args.shared_nfs else None)
+    register(nodes[2][1])
     for vm, console in nodes:
         vm.preview.finish(True, 'Verbindung geprüft')
 
 
-def register(console=None, endpoint=None, shared=None):
+def register(console=None, endpoint=None, inventory=None):
     token = ''
 
     def api(path, data=None, expected=200):
@@ -218,14 +218,11 @@ def register(console=None, endpoint=None, shared=None):
         path = 'vms/' + vm['id']
     with phase('local_migration_guard'):
         error = api(path + '/migrate', dict(target_host_id=ids[1]), expected=409)['error']
-        if 'shared storage' not in error or api(path)['vm']['host_id'] != ids[0]:
+        if not ('CoreSAN' in error and 'expected /vmm/san/' in error) or api(path)['vm']['host_id'] != ids[0]:
             raise RuntimeError('Unexpected migration decision')
         print('Migration rejected, source assignment preserved (local storage)', flush=True)
-    if shared is not None:
-        def run(index, command):
-            return shell(shared[index], command, timeout=60)
-        with phase('shared_migration'):
-            shared_storage.migrate(api, run, IPS, cluster, ids, config)
+    if inventory:
+        inventory(api, cluster, ids, config)
 
 
 def nic(index):
@@ -240,7 +237,7 @@ def appliance(root, stack, args):
         # A private name also avoids QEMU option parsing of commas in user paths.
         iso_metrics.identify(iso)
         (root / 'boot.iso').symlink_to(iso)
-    diagnostic = args.diagnose_network or args.shared_nfs or args.no_slirp
+    diagnostic = args.diagnose_network or args.no_slirp
     disks = []
     passwords = []
     direct_boot = []
@@ -323,8 +320,7 @@ def appliance(root, stack, args):
             network_check.diagnose(run, NAMES, IPS, MACS, wait=True, serial_only=args.no_slirp)
     nodes[2].preview.step('Registrierung, Heartbeats und Migrationsschutz prüfen')
     register(console=shared[2] if args.no_slirp else None,
-             endpoint=None if args.no_slirp else root / 'api2',
-             shared=shared if args.shared_nfs else None)
+             endpoint=None if args.no_slirp else root / 'api2')
     with phase('management'):
         check_managed(root, shared if args.no_slirp else None)
         if check_link:
@@ -438,28 +434,36 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--iso', type=Path)
     group.add_argument('--bin-dir', type=Path)
-    parser.add_argument('--shared-nfs', action='store_true',
-                        help='Also verify a stopped migration via NFSv4 on the lab controller')
+    group.add_argument('--coresan', type=Path, metavar='VMM_SAN',
+                       help='Two Debian overlays, native CoreSAN binary, UDS and peer replication only')
+    parser.add_argument('--interrupt-link', action='store_true',
+                        help='CoreSAN: briefly disconnect the private link after both UDS sessions close')
     parser.add_argument('--diagnose-network', action='store_true',
                         help='ISO: verify actual addresses, routes, ARP and inter-guest HTTP over serial')
     parser.add_argument('--no-slirp', action='store_true',
                         help='ISO: enable network diagnostics and use only guest-to-guest networking')
-    parser.add_argument('--metrics', type=Path, help='ISO: new private JSONL file instead of ISO_METRIC lines')
+    parser.add_argument('--metrics', type=Path, help='ISO or CoreSAN: new private JSONL file')
     args = parser.parse_args()
-    if args.metrics and not args.iso:
-        parser.error('--metrics requires --iso')
+    if args.interrupt_link and not args.coresan:
+        parser.error('--interrupt-link requires --coresan')
+    if args.metrics and not (args.iso or args.coresan):
+        parser.error('--metrics requires --iso or --coresan')
     if not args.iso and (args.diagnose_network or args.no_slirp):
         parser.error('--diagnose-network and --no-slirp require --iso')
-    if args.iso:
+    if args.iso or args.coresan:
         with iso_metrics.measurements(args), ExitStack() as resources:
             with phase('lock'):
                 resources.enter_context(qemu['cluster_lock']())
             with phase('setup'):
-                if (args.shared_nfs or args.diagnose_network or args.no_slirp) and not shutil.which('debugfs'):
+                if (args.diagnose_network or args.no_slirp) and not shutil.which('debugfs'):
                     raise RuntimeError('ISO diagnostics require debugfs for serial boot')
                 root = Path(resources.enter_context(tempfile.TemporaryDirectory(dir='/tmp')))
             with iso_metrics.GuestStack() as stack:
-                appliance(root, stack, args)
+                if args.coresan:
+                    import coresan
+                    coresan.run(root, stack, args, qemu, shell)
+                else:
+                    appliance(root, stack, args)
     else:
         with qemu['cluster_lock'](), tempfile.TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
             debian(Path(tmp), stack, args)

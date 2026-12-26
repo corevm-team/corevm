@@ -23,7 +23,7 @@ class LabContract(unittest.TestCase):
             root = Path(tmp)
             iso = root / 'sample.iso'
             iso.touch()
-            args = SimpleNamespace(iso=iso, accel='kvm', image=root / 'base', shared_nfs=False,
+            args = SimpleNamespace(iso=iso, accel='kvm', image=root / 'base',
                                    diagnose_network=False, no_slirp=False)
 
             def launch(stack, disk, accel, name, options, **kwargs):
@@ -71,6 +71,7 @@ class LabContract(unittest.TestCase):
         self.enterContext(patch.dict(lab.qemu['node'].__globals__, LOCK=root / 'dist/qemu-lab/cluster.lock'))
         with lock():
             for script, args in [('tests/qemu/lab.py', ['--iso', 'missing.iso']),
+                                 ('tests/qemu/lab.py', ['--coresan', 'missing']),
                                  ('tests/qemu/windows11.py', ['--image', 'missing.qcow2']),
                                  ('tools/qemu-debian-migration.py', ['missing.qcow2'])]:
                 result = subprocess.run([sys.executable, '-B', script, *args], timeout=4,
@@ -139,7 +140,7 @@ class LabContract(unittest.TestCase):
             replies = [(200, {'access_token': 'fixture'}), (200, {'id': 'cluster'}),
                        (200, {'id': 'source'}), (200, {'id': 'target'}),
                        (200, [{'id': name, 'status': 'online'} for name in ('source', 'target')]),
-                       (200, {'id': 'vm'}), (409, {'error': 'not on verified shared storage'}),
+                       (200, {'id': 'vm'}), (409, {'error': 'CoreSAN Disk(0): expected /vmm/san/<volume>/<file>'}),
                        (200, {'vm': {'host_id': owner}})]
             with patch.object(lab, 'request_unix', side_effect=replies) as api:
                 if owner == 'source':

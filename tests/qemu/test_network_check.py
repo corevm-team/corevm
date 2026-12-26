@@ -60,7 +60,7 @@ class NetworkDiagnosis(unittest.TestCase):
 
         self.fail_login = True
         args = SimpleNamespace(accel='kvm', metrics=None, diagnose_network=True,
-                               no_slirp=True, shared_nfs=False)
+                               no_slirp=True)
         with self.assertRaisesRegex(RuntimeError, 'auth/login'), iso_metrics.measurements(args):
             with iso_metrics.phase('guest_network'):
                 network_check.diagnose(guest, lab.NAMES, lab.IPS, lab.MACS)
@@ -183,18 +183,18 @@ class NetworkDiagnosis(unittest.TestCase):
             lab.check_managed(None, consoles)
             self.assertEqual([call.args[0] for call in shell.call_args_list], consoles[:2])
 
-    def test_serial_api_checks_local_storage_before_positive_case(self):
+    def test_serial_api_checks_local_storage_before_inventory(self):
         replies = [(200, dict(access_token='private-token')), (200, dict(id='cluster')),
                    (200, dict(id='a')), (200, dict(id='b')),
                    (200, [dict(id=node, status='online') for node in ('a', 'b')]),
-                   (200, dict(id='local')), (409, dict(error='not on verified shared storage')),
+                   (200, dict(id='local')), (409, dict(error='CoreSAN Disk(0): expected /vmm/san/<volume>/<file>')),
                    (200, dict(vm=dict(host_id='a')))]
         raw = [f'HTTP/1.0 {status} fixture\r\n\r\n{json.dumps(data)}' for status, data in replies]
         with patch.object(lab, 'shell', side_effect=raw) as shell, \
-                patch.object(lab.shared_storage, 'migrate') as migrate:
-            lab.register(console=Mock(), shared=[Mock(), Mock(), Mock()])
+                patch.object(lab, 'check_managed') as inventory:
+            lab.register(console=Mock(), inventory=inventory)
             self.assertIn('GET /api/vms/local ', shell.call_args.args[1])
-            migrate.assert_called_once()
+            inventory.assert_called_once()
         self.assertNotIn('private-token', self.log.getvalue())
 
     def test_reject_wildcard_callback(self):

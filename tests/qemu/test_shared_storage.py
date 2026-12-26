@@ -1,8 +1,6 @@
-"""Simulated inventory, agent observations and disk contents. No VMs or mounts."""
-import hashlib
+"""Synthetic journal and agent observations. No VMs or mounts."""
 import io
 import json
-import re
 import shutil
 import subprocess
 import tempfile
@@ -19,11 +17,6 @@ class StoppedMigration(unittest.TestCase):
     def setUp(self):
         self.enterContext(redirect_stdout(io.StringIO()))
         self.hosts = ['a', 'b']
-        self.moved = False
-        self.corrupt = False
-        self.isolated = False
-        self.mounted = True
-        self.reads = []
         self.details = dict(migration_id=5, migration_type='cold', source_host='a', target_host='b',
                             ack_journal_version=1)
         self.proofs = dict(migration_id=5, recovery=dict(cluster_start_blocked=False,
@@ -41,25 +34,6 @@ class StoppedMigration(unittest.TestCase):
                                       local_start='undefined' if node == 'a' else 'possible')
 
     def api(self, path, data=None, expected=200):
-        if path == 'storage/datastores':
-            self.store = dict(data, id='s')
-            return self.store
-        if path == 'storage/datastores/s':
-            return dict(self.store, host_mounts=[
-                dict(host_id=h, mounted=self.mounted,
-                     mount_status='mounted' if self.mounted else 'error') for h in self.hosts])
-        if path == 'vms':
-            self.config = data['config']
-            self.assertEqual(self.config['disk_images'], [self.store['mount_path'] + '/test.raw'])
-            return dict(id='v')
-        if path == 'vms/v':
-            row = dict(id='v', host_id='b' if self.moved else 'a', cluster_id='c', state='stopped')
-            return dict(vm=row, config=self.config)
-        if path == 'vms/v/migrate':
-            self.assertFalse(self.moved)
-            self.assertEqual(data, dict(target_host_id='b', migration_type='cold'))
-            self.moved = True
-            return dict(ok=True, action='migration_started', task_id='t', migration_type='cold')
         if path == 'tasks/t':
             return dict(id='t', target_id='v', target_type='vm', task_type='vm.migrate',
                         status='completed', progress_pct=100, details_json=json.dumps(self.details))
@@ -69,48 +43,6 @@ class StoppedMigration(unittest.TestCase):
                         task=dict(task_id='t', task_status='completed', progress_pct=100),
                         last_confirmed_step='source_retired', **self.proofs)
         self.fail(path)
-
-    def guest(self, index, script):
-        if 'printf %s' in script:
-            marker = re.search('printf %s ([a-f0-9]+)', script)[1].encode()
-            if index == 0:
-                self.disk = bytearray(marker.ljust(1024 * 1024, b'\0'))
-            else:
-                self.assertEqual(index, 1)
-                self.disk[-len(marker):] = marker
-        if '&& sha256sum' in script:
-            self.reads.append(index)
-            data = self.disk
-            if (self.isolated or (self.corrupt and self.moved)) and index == 1:
-                data = bytes(len(data))
-            return hashlib.sha256(data).hexdigest() + '  ' + script.split()[-1]
-        return ''
-
-    def migrate(self):
-        shared.migrate(self.api, self.guest, lab.IPS, 'c', self.hosts, {})
-
-    def test_hashes_three_views_before_and_after(self):
-        self.migrate()
-        self.assertTrue(self.moved)
-        self.assertEqual(self.reads, [0, 1, 2] * 3)
-
-    def test_fake_shared_directory_does_not_migrate(self):
-        self.isolated = True
-        with self.assertRaisesRegex(RuntimeError, 'content mismatch'):
-            self.migrate()
-        self.assertFalse(self.moved)
-
-    def test_mount_error_does_not_write(self):
-        self.mounted = False
-        with self.assertRaisesRegex(RuntimeError, 'mount'):
-            self.migrate()
-        self.assertFalse(self.reads)
-
-    def test_corruption_after_handoff(self):
-        self.corrupt = True
-        with self.assertRaisesRegex(RuntimeError, 'content mismatch'):
-            self.migrate()
-        self.assertTrue(self.moved)
 
     def test_journal_rejects_start_or_pending_intent(self):
         entries = self.proofs['ack_journal']['entries']
@@ -151,19 +83,6 @@ class StoppedMigration(unittest.TestCase):
         for label, state in [('source', 'possible'), ('target', 'fenced')]:
             with patch.dict(self.proofs[label], local_start=state), self.assertRaisesRegex(RuntimeError, 'eligibility'):
                 shared.confirm_handoff(self.api, 'v', self.hosts, 't')
-
-    def test_actual_disk_commands_in_temporary_directory(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            def fixture(index, script):
-                if not script.startswith(('set -C; printf ', 'printf %s ', 'test -f ')):
-                    return ''
-                local, count = re.subn(r'/(?:srv|mnt)/corevm-[0-9a-f]+/test.raw',
-                                       tmp + '/test.raw', script)
-                self.assertGreater(count, 0)
-                output = subprocess.check_output(['bash', '-c', local], text=True)
-                return output.replace(tmp + '/test.raw', script.split()[-1])
-            shared.migrate(self.api, fixture, lab.IPS, 'c', self.hosts, {})
-            self.assertEqual((Path(tmp) / 'test.raw').stat().st_size, shared.SIZE)
 
     def test_completed_task_is_not_enough(self):
         for label, change in [('source', dict(defined=True)), ('target', dict(runtime='running')),

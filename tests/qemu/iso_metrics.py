@@ -4,6 +4,7 @@ from contextvars import ContextVar
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import time
@@ -32,15 +33,19 @@ class Run:
         self.start = time.monotonic_ns()
         self.failure = None
         self.launches = {}
-        self.meta = dict(schema='corevm.iso.v1', run=secrets.token_hex(12), accel=args.accel,
+        self.meta = dict(schema='corevm.iso.v2', run=secrets.token_hex(12), accel=args.accel,
                          started_unix_ms=time.time_ns() // 1_000_000,
-                         boot='serial_kernel' if args.diagnose_network or args.no_slirp or args.shared_nfs
-                         else 'disk', slirp=not args.no_slirp, shared_nfs=args.shared_nfs)
+                         boot='serial_kernel' if args.diagnose_network or args.no_slirp
+                         else 'disk', slirp=not args.no_slirp)
+        if getattr(args, 'coresan', None):
+            self.meta.update(schema='corevm.coresan.v1', boot='debian_overlay', slirp=False,
+                             interrupt_link=args.interrupt_link, migration='blocked', ha='blocked',
+                             replication='unverified')
 
     def emit(self, fields):
         line = json.dumps({**self.meta, **fields}, separators=(',', ':'))
         if self.stream is None:
-            print('ISO_METRIC', line, flush=True)
+            print('SAN_METRIC' if 'replication' in self.meta else 'ISO_METRIC', line, flush=True)
         else:
             print(line, file=self.stream, flush=True)
 
@@ -67,11 +72,17 @@ def measurements(args):
                           failure=run.failure))
 
 
-def identify(iso):
+def identify(iso, field="iso_sha256"):
     run = _current.get()
     if run:
         with iso.open('rb') as stream:
-            run.meta['iso_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
+            run.meta[field] = hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def evidence(payload, manifest):
+    run = _current.get()
+    if run:
+        run.meta.update(replication='verified', payload_sha256=payload, manifest_sha256=manifest)
 
 
 def http_status(code):
@@ -132,12 +143,14 @@ def verify(rows):
     if len(rows) < 3 or rows[0]['event'] != 'start' or rows[-1]['event'] != 'result':
         raise ValueError('Missing start or result')
     result = rows[-1]
-    if result['schema'] != 'corevm.iso.v1' or result['status'] != 'passed' or result['failure'] is not None:
+    san = result['schema'] == 'corevm.coresan.v1'
+    if result['schema'] not in ('corevm.iso.v2', 'corevm.coresan.v1') or result['status'] != 'passed' or result['failure'] is not None:
         raise ValueError('ISO acceptance did not pass')
-    keys = ('run', 'schema', 'accel', 'boot', 'slirp', 'shared_nfs', 'started_unix_ms')
+    keys = ('run', 'schema', 'accel', 'boot', 'slirp', 'started_unix_ms')
     if any(row[key] != result[key] for row in rows for key in keys):
         raise ValueError('Mixed runs or settings')
-    if len(bytes.fromhex(result['iso_sha256'])) != 32:
+    digest = 'san_sha256' if san else 'iso_sha256'
+    if len(bytes.fromhex(result[digest])) != 32:
         raise ValueError('Missing ISO digest')
     phases = {}
     for row in rows[1:-1]:
@@ -145,7 +158,7 @@ def verify(rows):
         if (row['event'] != 'phase' or row['status'] != 'passed' or key in phases
                 or min(row['offset_ms'], row['duration_ms']) < 0
                 or row['offset_ms'] + row['duration_ms'] > result['duration_ms']
-                or row.get('iso_sha256', result['iso_sha256']) != result['iso_sha256']):
+                or row.get(digest, result[digest]) != result[digest]):
             raise ValueError('Invalid, failed or duplicate phase')
         phases[key] = row
 
@@ -153,6 +166,49 @@ def verify(rows):
         if (name, node, peer) not in phases:
             raise ValueError(f'Missing phase {name} {node or ""} {peer or ""}')
         return phases[name, node, peer]
+
+    if san:
+        a, b = 'node1', 'node2'
+        expected = [require('lock'), require('setup'), require('coresan_payload')]
+        for name in ('launch', 'coresan_start'):
+            expected.extend(require(name, node) for node in (a, b))
+        expected.append(require('coresan_join'))
+        expected.extend(require('coresan_volume', node) for node in (a, b))
+        expected.extend(require(name, a) for name in ('coresan_empty_source', 'uds_source', 'open_proof'))
+        expected.extend([require('replication_confirm', a, b), require('replication_verify', b),
+                         require('uds_close', a), require('uds_target', b)])
+        if result['interrupt_link']:
+            expected.extend(require(name, a, b) for name in ('link_baseline', 'link_down', 'link_restore'))
+        expected.extend([require('coresan_stop', b), require('coresan_stop', a), require('cleanup')])
+        if expected != rows[1:-1]:
+            raise ValueError('Invalid CoreSAN phase order')
+        digests = ('payload_sha256', 'manifest_sha256')
+        if any(not re.fullmatch('[a-f0-9]{64}', result[k]) for k in (digest, *digests)):
+            raise ValueError('Invalid CoreSAN digest')
+        verified = False
+        end = 0
+        for row in rows:
+            name = row.get('phase')
+            verified |= name == 'uds_target'
+            if (row['migration'] != 'blocked' or row['ha'] != 'blocked' or row['slirp'] is not False
+                    or row['boot'] != 'debian_overlay' or type(row['interrupt_link']) is not bool
+                    or row['interrupt_link'] is not result['interrupt_link']
+                    or row['replication'] != ('verified' if verified else 'unverified')
+                    or any((row.get(k) != result[k]) if verified else k in row for k in digests)
+                    or 'error' in row or row.get('failure') is not None):
+                raise ValueError('Invalid replication proof or migration permission')
+            if name:
+                if row['offset_ms'] < end or (name not in ('lock', 'setup') and row.get(digest) != result[digest]):
+                    raise ValueError('Overlapping phases or missing service digest')
+                end = row['offset_ms'] + row['duration_ms']
+        for name, node, count in [('open_proof', a, 1), ('replication_confirm', a, 1),
+                                  ('replication_verify', b, 2)]:
+            responses = require(name, node, b if name == 'replication_confirm' else None).get('http', {})
+            allowed = {'200', '409'} if name == 'replication_confirm' else {'200'}
+            if (responses.get('200') != count or responses.keys() - allowed
+                    or any(type(n) is not int or n <= 0 for n in responses.values())):
+                raise ValueError('Missing successful proof responses')
+        return result
 
     nodes = {'controller_login': 'controller', 'cluster_create': 'controller', 'local_provision': 'node1'}
     for name in ('lock', 'setup', 'iso_check', 'controller_login', 'cluster_create', 'heartbeats',
@@ -183,16 +239,8 @@ def verify(rows):
                     require('guest_http', guest, other)
         for host in hosts:
             require('guest_login', 'controller', host)
-    elif result['boot'] != 'disk' or result['shared_nfs'] or not result['slirp']:
+    elif result['boot'] != 'disk' or not result['slirp']:
         raise ValueError('Inconsistent boot mode')
-    if result['shared_nfs']:
-        for host in hosts:
-            require('nfs_tools', host)
-        require('nfs_export', 'controller')
-        require('shared_provision', 'node1')
-        require('cold_handoff', 'node1', 'node2')
-        for name in ('shared_migration', 'nfs_mounts', 'nfs_content', 'target_content'):
-            require(name)
     return result
 
 
@@ -200,12 +248,15 @@ if __name__ == '__main__':
     import argparse
     from pathlib import Path
 
-    parser = argparse.ArgumentParser(description='Verify one ISO JSONL file or one lab log with ISO_METRIC lines.')
+    parser = argparse.ArgumentParser(description='Verify one ISO or CoreSAN JSONL file or one lab log with ISO_METRIC lines.')
     parser.add_argument('log', type=Path)
     try:
         lines = parser.parse_args().log.read_text().splitlines()
-        events = [line.removeprefix('ISO_METRIC ') for line in lines if line.startswith('ISO_METRIC ')]
+        events = [line.split(' ', 1)[1] for line in lines if line.startswith(('ISO_METRIC ', 'SAN_METRIC '))]
         result = verify([json.loads(line) for line in events or lines])
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
-        parser.error('Failed or incomplete ISO run. Inspect phase and result records.')
-    print('ISO acceptance passed', result['iso_sha256'], result['duration_ms'], 'ms')
+        parser.error('Failed or incomplete lab run. Inspect phase and result records.')
+    if result['schema'] == 'corevm.coresan.v1':
+        print('CoreSAN replication verified, migration and HA blocked', result['duration_ms'], 'ms')
+    else:
+        print('ISO acceptance passed', result['iso_sha256'], result['duration_ms'], 'ms')

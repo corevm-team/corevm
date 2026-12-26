@@ -13,8 +13,6 @@ from unittest.mock import Mock, patch
 
 import lab
 import iso_metrics
-import test_network_check
-import test_shared_storage
 
 
 class IsoMetrics(unittest.TestCase):
@@ -43,7 +41,7 @@ class IsoMetrics(unittest.TestCase):
             (200, dict(access_token='secret-controller-token')), (200, dict(id='cluster')),
             (200, dict(id='secret-host-1')), (200, dict(id='secret-host-2')),
             (200, [dict(id='secret-host-1', status='online'), dict(id='secret-host-2', status='online')]),
-            (200, dict(id='vm')), (409, dict(error='not on shared storage secret-response')),
+            (200, dict(id='vm')), (409, dict(error='CoreSAN Disk(0): expected /vmm/san/<volume>/<file> secret-response')),
             (200, dict(vm=dict(host_id='secret-host-1')))])
         for name in lab.NAMES[:2]:
             self.replies.append((200, dict(mode='managed', hostname=name, cluster_url='http://10.77.0.13:9443')))
@@ -138,72 +136,6 @@ class IsoMetrics(unittest.TestCase):
         self.assertEqual(caught.exception.code, 143)
         self.assertEqual(self.records()[-1]['failure'], dict(phase='install', node='node1',
                                                             error='interrupted'))
-
-    def test_serial_nfs_acceptance_and_missing_handoff(self):
-        # Reuse the two offline guest models. Exercise the actual phase
-        # boundaries of the lab, guest network checks and storage checks.
-        self.args.extend(['--no-slirp', '--shared-nfs'])
-        network = test_network_check.NetworkDiagnosis()
-        storage = test_shared_storage.StoppedMigration()
-        for fixture in (network, storage):
-            self.addCleanup(fixture.doCleanups)
-            fixture.setUp()
-        api = iter(self.replies[5:13])
-        real_migrate = lab.shared_storage.migrate
-
-        def migrate():
-            real_migrate(storage.api, storage.guest, lab.IPS, 'c', storage.hosts, {})
-
-        def serial(console, command, *args, **kwargs):
-            if 'exec 3<>' in command:
-                status, response = next(api)
-                return f'HTTP/1.0 {status} fixture\r\n\r\n{json.dumps(response)}'
-            if 'STATUS=' in command:
-                return json.dumps(self.replies[13+console.index][1]) + '\nSTATUS=200'
-            if '--max-time 2 ' in command:
-                return 'HTTP=200'
-            if 'lab-local.raw' in command:
-                return ''
-            return network.guest(console.index, command)
-
-        with patch.object(lab.shutil, 'which', return_value='fixture'), \
-                patch.dict(lab.qemu, expect=Mock()), \
-                patch.object(lab.shared_storage, 'serial_boot', return_value=[]), \
-                patch.object(lab.shared_storage, 'migrate', side_effect=lambda *a: migrate()), \
-                patch.object(lab, 'shell', side_effect=serial):
-            lab.cli()
-        records = self.records()
-        self.assertTrue(iso_metrics.verify(records)['shared_nfs'])
-        self.assertTrue(storage.moved)
-        self.assertEqual(len(network.calls), 8)
-        with self.assertRaisesRegex(ValueError, 'cold_handoff'):
-            iso_metrics.verify([r for r in records if r.get('phase') != 'cold_handoff'])
-
-    def test_serial_nfs_failure_is_attributed_to_controller(self):
-        self.args.extend(['--no-slirp', '--shared-nfs'])
-        api = iter(self.replies[5:13])
-
-        def serial(console, command, *args, **kwargs):
-            if 'exec 3<>' in command:
-                status, response = next(api)
-                return f'HTTP/1.0 {status} fixture\r\n\r\n{json.dumps(response)}'
-            if 'exportfs' in command:
-                raise RuntimeError('secret-terminal-output')
-            return ''
-
-        with patch.object(lab.shutil, 'which', return_value='fixture'), \
-                patch.dict(lab.qemu, expect=Mock()), \
-                patch.object(lab.shared_storage, 'serial_boot', return_value=[]), \
-                patch.object(lab.network_check, 'diagnose'), patch.object(lab, 'shell', side_effect=serial):
-            with self.assertRaises(SystemExit):
-                lab.cli()
-        rows = self.records()
-        self.assertEqual(rows[-1]['boot'], 'serial_kernel')
-        self.assertTrue(rows[-1]['shared_nfs'])
-        self.assertFalse(rows[-1]['slirp'])
-        self.assertEqual(rows[-1]['failure'], dict(phase='nfs_export', node='controller', error='check_failed'))
-        self.assertEqual(rows[-2]['phase'], 'cleanup')
-        lab.request_unix.assert_not_called()
 
     def test_timeout_without_output_file(self):
         del self.args[-2:]
