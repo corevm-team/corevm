@@ -1051,7 +1051,7 @@ fn usable_capacity_for_raid(db: &rusqlite::Connection, node_id: &str, local_raid
 }
 
 /// List and detail use the same claimed online disks. Load once per request.
-fn capacity_backends(db: &rusqlite::Connection) -> rusqlite::Result<Vec<(u64, u64)>> {
+pub(super) fn capacity_backends(db: &rusqlite::Connection) -> rusqlite::Result<Vec<(u64, u64)>> {
     let mut stmt = db.prepare(
         "SELECT total_bytes, free_bytes FROM backends
          WHERE status = 'online' AND claimed_disk_id != ''
@@ -1061,7 +1061,7 @@ fn capacity_backends(db: &rusqlite::Connection) -> rusqlite::Result<Vec<(u64, u6
     rows.collect()
 }
 
-fn compute_raid_capacity(backends: &[(u64, u64)], local_raid: &str) -> (u64, u64) {
+pub(super) fn compute_raid_capacity(backends: &[(u64, u64)], local_raid: &str) -> (u64, u64) {
     if backends.is_empty() {
         return (0, 0);
     }

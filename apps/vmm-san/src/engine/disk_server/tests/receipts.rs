@@ -58,7 +58,7 @@ fn identify(state: &mut Arc<CoreSanState>, id: &str) {
     db.execute("UPDATE backends SET node_id=?1", [id]).unwrap();
 }
 
-fn link(state: &CoreSanState, peer: &str, url: &str) {
+pub(super) fn link(state: &CoreSanState, peer: &str, url: &str) {
     state
         .db
         .write()
@@ -316,6 +316,8 @@ async fn stale_seal_cannot_replace_the_latest_checkpoint_even_with_identical_byt
     assert!(p.target.post("verify", &second).await.is_err());
 }
 
+mod capture;
+mod thin;
 mod races;
 
 #[tokio::test]
@@ -344,6 +346,7 @@ async fn stalled_peer_bounded_backlog_recovers_latest_after_restart() {
     link(&src, "target", &url);
     let (_healthy_dir, mut healthy, _events) = fixture();
     identify(&mut healthy, "healthy");
+    link(&healthy, "source", "http://source.invalid");
     let online = Server::start(&healthy).await;
     link(&src, "healthy", &online.url);
     let mut disk = open(&src);
@@ -464,7 +467,13 @@ async fn stale_local_copy_falls_back_after_oversized_peer_response() {
     let seen = calls.clone();
     let router = axum::Router::new().fallback(move || async move {
         seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        ([("X-CoreSAN-File-Version", "1")], "far too long")
+        (
+            [
+                ("X-CoreSAN-File-Version", "1"),
+                ("X-CoreSAN-Sender-Node", "bad"),
+            ],
+            "far too long",
+        )
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bad = Server {
@@ -660,6 +669,14 @@ async fn concurrent_uds_flushes_during_peer_repair_survive_restart() {
         url: format!("http://{}", listener.local_addr().unwrap()),
         task: tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
     };
+    p.dst
+        .db
+        .write()
+        .execute(
+            "UPDATE peers SET address=?1 WHERE node_id='source'",
+            [&peer.url],
+        )
+        .unwrap();
     p.dst.peers.get_mut("source").unwrap().address = peer.url.clone();
     fs::write(p.path(0), b"bad data").unwrap();
     p.dst
@@ -912,4 +929,123 @@ async fn same_volume_slots_keep_independent_writers_and_receipts() {
             bytes
         );
     }
+}
+
+#[tokio::test]
+async fn journal_rejects_replaced_peer_during_pull() {
+    use crate::engine::verified::{resume_repairs, Generation};
+    use tokio::sync::Notify;
+    let mut p = Pair::new().await;
+    let receipt = p.seed().await;
+    let id = chunk::deterministic_chunk_id(p.disk.file_id, 0);
+    let g = Generation::load(&p.dst.db.read(), id).unwrap();
+    fs::write(p.path(0), b"bad data").unwrap();
+    chunk::FAIL_SYNC.with(|f| f.set(Some("space")));
+    assert!(g.install(&p.dst, "b", b"abcdefgh").is_err());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (arrive, wait) = (entered.clone(), release.clone());
+    let router = axum::Router::new().fallback(move || async move {
+        arrive.notify_one();
+        wait.notified().await;
+        (
+            [
+                ("X-CoreSAN-File-Version", "1"),
+                ("X-CoreSAN-Sender-Node", "old"),
+            ],
+            "abcdefgh",
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old = Server {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        task: tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+    };
+    link(&p.dst, "old", &old.url);
+    {
+        let db = p.dst.db.write();
+        db.execute(
+            "UPDATE chunk_replicas SET state='error' WHERE chunk_id=?1",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO chunk_replicas(chunk_id,node_id,state) VALUES (?1,'old','synced')",
+            [id],
+        )
+        .unwrap();
+    }
+    let dst = p.dst.clone();
+    let job = tokio::spawn(async move { resume_repairs(&dst).await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    p.dst
+        .db
+        .write()
+        .execute("DELETE FROM peers WHERE node_id='old'", [])
+        .unwrap();
+    p.dst.peers.remove("old");
+    link(&p.dst, "replacement", &old.url);
+    release.notify_one();
+    assert_eq!(job.await.unwrap(), (0, 1));
+    assert_eq!(fs::read(p.path(0)).unwrap(), b"bad data");
+    assert!(p.target.post("verify", &receipt).await.is_err());
+    p.dst
+        .db
+        .write()
+        .execute(
+            "UPDATE chunk_replicas SET state='synced' WHERE chunk_id=?1 AND node_id='source'",
+            [id],
+        )
+        .unwrap();
+    assert_eq!(resume_repairs(&p.dst).await.unwrap(), (1, 0));
+    assert_eq!(fs::read(p.path(0)).unwrap(), b"abcdefgh");
+    assert_eq!(p.target.post("verify", &receipt).await.unwrap(), receipt);
+}
+
+#[tokio::test]
+async fn removed_peer_cannot_rewrite_confirmed_disk() {
+    use sha2::Digest;
+    let mut p = Pair::new().await;
+    let receipt = p.seed().await;
+    link(&p.dst, "old", "http://old.invalid");
+    p.dst
+        .db
+        .write()
+        .execute("DELETE FROM peers WHERE node_id='old'", [])
+        .unwrap();
+    // An obsolete cache entry or the correct shared secret is insufficient.
+    let client = PeerClient::new(SECRET);
+    let put = client
+        .push_chunk_versioned(
+            &p.target.url,
+            "v",
+            p.disk.file_id,
+            0,
+            b"abcdefgh".to_vec(),
+            "disk",
+            "old",
+            (1, &format!("{:x}", sha2::Sha256::digest(b"abcdefgh"))),
+        )
+        .await;
+    let meta = reqwest::Client::new()
+        .post(format!("{}/api/file-meta/sync", p.target.url))
+        .header(PEER_SECRET_HEADER, SECRET)
+        .header("X-CoreSAN-Sender-Node", "old")
+        .json(
+            &json!({"volume_id":"v","rel_path":"disk","size_bytes":8,"version":2,
+            "chunk_count":1,"chunk_size_bytes":8,"pending_chunks":[[0,"0".repeat(64)]]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        put.is_err(),
+        "obsolete PUT accepted, metadata response {}",
+        meta.status()
+    );
+    assert_eq!(meta.status().as_u16(), 403);
+    assert_eq!(p.target.post("verify", &receipt).await.unwrap(), receipt);
+    assert_eq!(fs::read(p.path(0)).unwrap(), b"abcdefgh");
 }

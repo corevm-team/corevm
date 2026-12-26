@@ -188,23 +188,18 @@ pub async fn dashboard(
 }
 
 fn query_volume_summaries(db: &rusqlite::Connection) -> Vec<VolumeStatusSummary> {
+    let backends = super::volumes::capacity_backends(db).unwrap_or_default();
     let mut stmt = db.prepare(
-        "SELECT v.id, v.name, v.ftt, v.local_raid, v.chunk_size_bytes, v.status,
-                (SELECT COUNT(*) FROM backends WHERE status = 'online') AS backend_count
-         FROM volumes v"
+        "SELECT id, name, ftt, local_raid, chunk_size_bytes, status FROM volumes"
     ).unwrap();
 
     let volumes: Vec<VolumeStatusSummary> = stmt.query_map([], |row| {
         let vol_id: String = row.get(0)?;
         let ftt: u32 = row.get(2)?;
         Ok((vol_id, row.get(1)?, ftt, row.get::<_, String>(3)?, row.get::<_, u64>(4)?,
-            row.get::<_, String>(5)?, row.get::<_, u32>(6)?))
-    }).unwrap().filter_map(|r| r.ok()).map(|(vol_id, name, ftt, local_raid, chunk_size, status, bcount)| {
-        // Calculate usable capacity based on RAID policy
-        // mirror: usable = smallest backend (data mirrored to all)
-        // stripe: usable = sum of all backends (data striped across)
-        // stripe_mirror: usable = sum / 2 (striped across pairs)
-        let (total, free) = query_usable_capacity(db, &local_raid);
+            row.get::<_, String>(5)?))
+    }).unwrap().filter_map(|r| r.ok()).map(|(vol_id, name, ftt, local_raid, chunk_size, status)| {
+        let (total, free) = super::volumes::compute_raid_capacity(&backends, &local_raid);
         let (total_chunks, synced_chunks, stale_chunks) = query_chunk_counts(db, &vol_id);
         let (protected_files, degraded_files) = query_protection_counts(db, &vol_id, ftt);
         VolumeStatusSummary {
@@ -216,7 +211,7 @@ fn query_volume_summaries(db: &rusqlite::Connection) -> Vec<VolumeStatusSummary>
             total_bytes: total,
             free_bytes: free,
             status,
-            backend_count: bcount,
+            backend_count: backends.len() as u32,
             total_chunks,
             synced_chunks,
             stale_chunks,
@@ -228,40 +223,30 @@ fn query_volume_summaries(db: &rusqlite::Connection) -> Vec<VolumeStatusSummary>
     volumes
 }
 
-/// Calculate usable capacity based on RAID policy.
-/// Only counts backends backed by claimed disks — NOT the san-data backend on the root FS.
-fn query_usable_capacity(db: &rusqlite::Connection, local_raid: &str) -> (u64, u64) {
-    let backends: Vec<(u64, u64)> = {
-        let mut stmt = db.prepare(
-            "SELECT b.total_bytes, b.free_bytes FROM backends b
-             WHERE b.status = 'online' AND b.claimed_disk_id != ''
-             ORDER BY b.total_bytes"
-        ).unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap().filter_map(|r| r.ok()).collect()
+#[test]
+fn heartbeat_uses_claimed_online_inventory_for_thin_volumes() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::init(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO volumes(id,name,status) VALUES ('v','test','online');
+         INSERT INTO file_map(id,volume_id,rel_path,size_bytes) VALUES (1,'v','sparse',1073741824);
+         INSERT INTO backends(id,node_id,path,total_bytes,free_bytes,status,claimed_disk_id) VALUES
+           ('root','local','unclaimed',1000,900,'online',''),
+           ('old','local','offline',1000,900,'offline','old');"
+    ).unwrap();
+    let capacity = || {
+        let v = query_volume_summaries(&db).pop().unwrap();
+        assert_eq!(v.total_chunks, 0);
+        (v.backend_count, v.total_bytes, v.free_bytes)
     };
-
-    if backends.is_empty() {
-        return (0, 0);
-    }
-
-    match local_raid {
-        "mirror" => {
-            // Mirror: usable = smallest claimed disk
-            let min_total = backends.iter().map(|(t, _)| *t).min().unwrap_or(0);
-            let min_free = backends.iter().map(|(_, f)| *f).min().unwrap_or(0);
-            (min_total, min_free)
-        }
-        "stripe_mirror" => {
-            let sum_total: u64 = backends.iter().map(|(t, _)| *t).sum();
-            let sum_free: u64 = backends.iter().map(|(_, f)| *f).sum();
-            (sum_total / 2, sum_free / 2)
-        }
-        _ => {
-            let sum_total: u64 = backends.iter().map(|(t, _)| *t).sum();
-            let sum_free: u64 = backends.iter().map(|(_, f)| *f).sum();
-            (sum_total, sum_free)
-        }
+    assert_eq!(capacity(), (0, 0, 0));
+    db.execute_batch(
+        "INSERT INTO backends(id,node_id,path,total_bytes,free_bytes,claimed_disk_id) VALUES
+           ('a','local','first',100,100,'a'), ('b','local','second',80,40,'b');"
+    ).unwrap();
+    for (raid, total, free) in [("stripe",180,140), ("mirror",80,40), ("stripe_mirror",90,70)] {
+        db.execute("UPDATE volumes SET local_raid=?1", [raid]).unwrap();
+        assert_eq!(capacity(), (2, total, free));
     }
 }
 

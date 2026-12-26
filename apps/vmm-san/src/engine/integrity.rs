@@ -126,14 +126,13 @@ pub(super) async fn scan(state: &CoreSanState, startup: bool) -> Result<(u64, u6
             .peers
             .iter()
             .filter(|p| p.status == crate::state::PeerStatus::Online)
-            .map(|p| p.address.clone())
+            .map(|p| p.node_id.clone())
             .collect();
-        for address in peers {
-            let Ok(data) = g.fetch(&client, &address).await else {
+        for node in peers {
+            let Ok(data) = g.fetch(&client, state, &node).await else {
                 continue;
             };
-            let db = state.db.write();
-            if g.publish(&db, state, &backend, &data, None, true).is_ok() {
+            if data.install(state, &g, &backend, true).is_ok() {
                 repaired += 1;
                 failed -= 1;
                 break;

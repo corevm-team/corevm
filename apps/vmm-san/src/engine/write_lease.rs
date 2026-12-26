@@ -59,65 +59,70 @@ pub fn acquire_lease(
         .to_rfc3339();
     let now_str = now.to_rfc3339();
 
-    // Check current lease state
+    // Called under the same DB writer lock as DiskSession::open/release.
+    // A file handle cannot renew an active UDS lease or undo revocation.
+    let denied = |reason: &str| LeaseResult::Denied {
+        owner_node_id: String::new(),
+        until: reason.into(),
+    };
     let current = db.query_row(
-        "SELECT write_owner, write_lease_until, version FROM file_map
+        "SELECT id, write_owner, write_lease_until, version,
+                EXISTS(SELECT 1 FROM uds_sessions_v1 WHERE file_id=file_map.id)
+         FROM file_map
          WHERE volume_id = ?1 AND rel_path = ?2",
         rusqlite::params![volume_id, rel_path],
-        |row| Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-        )),
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?,
+                  row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, bool>(4)?)),
     );
+    let (id, owner, lease_until, version, bound) = match current {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return LeaseResult::Acquired { version: 0 },
+        Err(_) => return denied("cannot read file lease"),
+    };
+    if !owner.is_empty() && owner != node_id && lease_until >= now_str {
+        return LeaseResult::Denied { owner_node_id: owner, until: lease_until };
+    }
 
-    match current {
-        Ok((owner, lease_until, version)) => {
-            if owner.is_empty() || owner == node_id {
-                // No owner or we already own it — acquire/renew
-                db.execute(
-                    "UPDATE file_map SET write_owner = ?1, write_lease_until = ?2
-                     WHERE volume_id = ?3 AND rel_path = ?4",
-                    rusqlite::params![node_id, &until, volume_id, rel_path],
-                ).ok();
+    // Retire only a cleanly closed binding for this exact local instance.
+    // Roll it back if the new lease fails. A revoked row must survive.
+    let rotation = if bound {
+        let Ok(tx) = db.unchecked_transaction() else {
+            return denied("cannot start lease transition");
+        };
+        let removed = tx.execute(
+            "DELETE FROM uds_sessions_v1 WHERE file_id=?1 AND node_id=?2
+             AND active=0 AND revoked=0
+             AND epoch=(SELECT ownership_epoch FROM file_map WHERE id=?1)
+             AND instance_id=(SELECT instance_id FROM file_instances_v1 WHERE file_id=?1)",
+            rusqlite::params![id, node_id],
+        );
+        if !matches!(removed, Ok(1)) {
+            return denied("disk session blocks file lease");
+        }
+        Some(tx)
+    } else {
+        None
+    };
 
-                if owner == node_id {
-                    LeaseResult::Renewed { version }
-                } else {
-                    // Ownership changed — increment epoch
-                    db.execute(
-                        "UPDATE file_map SET ownership_epoch = ownership_epoch + 1
-                         WHERE volume_id = ?1 AND rel_path = ?2",
-                        rusqlite::params![volume_id, rel_path],
-                    ).ok();
-                    LeaseResult::Acquired { version }
-                }
-            } else if lease_until < now_str {
-                // Lease expired — steal it
-                tracing::info!("Write lease expired for {}/{} (was owned by {}), stealing",
-                    volume_id, rel_path, owner);
-                db.execute(
-                    "UPDATE file_map SET write_owner = ?1, write_lease_until = ?2
-                     WHERE volume_id = ?3 AND rel_path = ?4",
-                    rusqlite::params![node_id, &until, volume_id, rel_path],
-                ).ok();
-                // Ownership changed — increment epoch
-                db.execute(
-                    "UPDATE file_map SET ownership_epoch = ownership_epoch + 1
-                     WHERE volume_id = ?1 AND rel_path = ?2",
-                    rusqlite::params![volume_id, rel_path],
-                ).ok();
-                LeaseResult::Acquired { version }
-            } else {
-                // Owned by someone else, lease still valid
-                LeaseResult::Denied { owner_node_id: owner, until: lease_until }
-            }
-        }
-        Err(_) => {
-            // File doesn't exist in file_map yet — no lease needed,
-            // it will be created on first write
-            LeaseResult::Acquired { version: 0 }
-        }
+    // Change owner and epoch together. A failed or skipped update grants nothing.
+    let updated = db.execute(
+        "UPDATE file_map SET write_owner=?1, write_lease_until=?2,
+             ownership_epoch=ownership_epoch+(write_owner<>?1)
+         WHERE id=?3 AND write_owner=?4 AND write_lease_until=?5
+           AND (write_owner=?1 OR ownership_epoch<9223372036854775807)
+           AND NOT EXISTS (SELECT 1 FROM uds_sessions_v1 WHERE file_id=?3)",
+        rusqlite::params![node_id, until, id, owner, lease_until],
+    );
+    if !matches!(updated, Ok(1)) {
+        return denied("file lease blocked or update failed");
+    }
+    if rotation.is_some_and(|tx| tx.commit().is_err()) {
+        return denied("cannot commit lease transition");
+    }
+    if owner == node_id {
+        LeaseResult::Renewed { version }
+    } else {
+        LeaseResult::Acquired { version }
     }
 }
 
@@ -130,7 +135,9 @@ pub fn release_lease(
 ) {
     db.execute(
         "UPDATE file_map SET write_owner = '', write_lease_until = ''
-         WHERE volume_id = ?1 AND rel_path = ?2 AND write_owner = ?3",
+         WHERE volume_id = ?1 AND rel_path = ?2 AND write_owner = ?3
+           AND NOT EXISTS (SELECT 1 FROM uds_sessions_v1
+                           WHERE file_id=file_map.id AND (active<>0 OR revoked<>0))",
         rusqlite::params![volume_id, rel_path, node_id],
     ).ok();
 }

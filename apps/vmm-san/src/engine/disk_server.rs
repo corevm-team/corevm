@@ -356,6 +356,101 @@ fn writable(state: &CoreSanState) -> Result<std::sync::RwLockReadGuard<'_, Quoru
     }
 }
 
+/// Input from a trusted caller after an explicit decision. Never inferred
+/// from CLOSE, a timeout, local quorum status or an incoming UDS request.
+pub(crate) struct UdsRevocation {
+    pub decision_id: uuid::Uuid,
+    pub node_id: String,
+    pub file_id: i64,
+    pub instance: [u8; 16],
+    pub session: uuid::Uuid,
+    pub version: i64,
+    pub tag: [u8; 16],
+    pub previous_epoch: i64,
+    pub fence_epoch: i64,
+}
+
+/// Local enforcement only. A replay acknowledges exactly the same decision,
+/// even if the original file has since disappeared. This grants no new lease.
+pub(crate) fn apply_uds_revocation(state: &CoreSanState, d: &UdsRevocation) -> Result<(), String> {
+    if d.decision_id.is_nil()
+        || d.session.is_nil()
+        || d.node_id != state.node_id
+        || d.node_id.is_empty()
+        || d.previous_epoch <= 0
+        || d.fence_epoch <= d.previous_epoch
+    {
+        return Err("invalid UDS revocation".into());
+    }
+    let mut db = state.db.write();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let fields = params![
+        d.file_id,
+        d.decision_id.to_string(),
+        d.node_id,
+        d.instance,
+        d.session.to_string(),
+        d.version,
+        d.tag,
+        d.previous_epoch,
+        d.fence_epoch
+    ];
+    let inserted = tx
+        .execute(
+            "INSERT INTO uds_fences_v1(file_id,decision_id,node_id,instance_id,session_id,
+            version,content_tag,previous_epoch,fence_epoch)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT DO NOTHING",
+            fields,
+        )
+        .map_err(|e| e.to_string())?;
+    if inserted == 0 {
+        tx.query_row(
+            "SELECT 1 FROM uds_fences_v1 WHERE file_id=?1 AND decision_id=?2
+            AND node_id=?3 AND instance_id=?4 AND session_id=?5 AND version=?6
+            AND content_tag=?7 AND previous_epoch=?8 AND fence_epoch=?9",
+            fields,
+            |_| Ok(()),
+        )
+        .map_err(|_| "conflicting UDS revocation")?;
+    } else {
+        // The epoch trigger also revokes a cleanly closed session. Reject
+        // stale decisions before they can fence a later writer or generation.
+        let changed = tx
+            .execute(
+                "UPDATE file_map SET ownership_epoch=?1, write_owner='', write_lease_until=''
+             WHERE id=?2 AND version=?3 AND content_tag=?4 AND ownership_epoch=?5
+             AND EXISTS (SELECT 1 FROM uds_sessions_v1 u JOIN file_instances_v1 i
+                 ON i.file_id=u.file_id AND i.instance_id=u.instance_id
+                 WHERE u.file_id=?2 AND u.epoch=?5 AND u.node_id=?6 AND u.instance_id=?7
+                   AND u.session_id=?8 AND u.revoked=0
+                   AND ((u.active=1 AND file_map.write_owner=?6)
+                     OR (u.active=0 AND file_map.write_owner='')))",
+                params![
+                    d.fence_epoch,
+                    d.file_id,
+                    d.version,
+                    d.tag,
+                    d.previous_epoch,
+                    d.node_id,
+                    d.instance,
+                    d.session.to_string()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err("UDS binding or generation changed".into());
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    // Keep the connection slot occupied until Drop. Never republish its proof.
+    if let Some(mut slot) = state.disk_writers.get_mut(&d.file_id) {
+        *slot = None;
+    }
+    Ok(())
+}
+
 impl Drop for DiskSession {
     fn drop(&mut self) {
         self.writers.remove(&self.file_id);
@@ -395,6 +490,7 @@ impl DiskSession {
                 "UPDATE file_map SET ownership_epoch=ownership_epoch+1,
              write_owner=?1, write_lease_until=?2 WHERE id=?3 AND
              (write_owner='' OR write_owner=?1) AND ownership_epoch < 9223372036854775807
+             AND NOT EXISTS(SELECT 1 FROM uds_fences_v1 WHERE file_id=?3)
              AND NOT EXISTS(SELECT 1 FROM uds_sessions_v1 WHERE file_id=?3) RETURNING ownership_epoch",
                 params![
                     state.node_id,
@@ -464,8 +560,11 @@ impl DiskSession {
             "SELECT 1 FROM file_map f JOIN volumes v ON f.volume_id=v.id
             WHERE f.id=?1 AND f.write_owner=?2 AND f.ownership_epoch=?3 AND v.status='online'
             AND v.id=?4 AND f.rel_path=?5 AND v.chunk_size_bytes=?6 AND f.content_tag=?7
-            AND EXISTS (SELECT 1 FROM uds_sessions_v1 WHERE file_id=f.id AND session_id=?8
-                AND epoch=f.ownership_epoch AND active=1 AND revoked=0)",
+            AND NOT EXISTS (SELECT 1 FROM uds_fences_v1 WHERE file_id=f.id)
+            AND EXISTS (SELECT 1 FROM uds_sessions_v1 u
+                JOIN file_instances_v1 i ON i.file_id=u.file_id AND i.instance_id=u.instance_id
+                WHERE u.file_id=f.id AND u.session_id=?8 AND u.node_id=?2 AND u.instance_id=?9
+                AND u.epoch=f.ownership_epoch AND u.active=1 AND u.revoked=0)",
             params![
                 self.file_id,
                 state.node_id,
@@ -474,7 +573,8 @@ impl DiskSession {
                 self.rel_path,
                 self.chunk_size,
                 self.tag,
-                self.session.to_string()
+                self.session.to_string(),
+                self.instance
             ],
             |_| Ok(()),
         )
@@ -591,6 +691,10 @@ impl DiskSession {
             let buf = self.load(state, r.chunk_index)?;
             self.cache.insert(r.chunk_index, buf);
         }
+        // Loading or evicting buffers may have raced a committed fence.
+        // Serialize the final cache mutation with the decision, not disk reads.
+        let db = state.db.write();
+        self.check_owner(state, &db)?;
         let _quorum = writable(state)?;
         if !data.is_empty() {
             *self

@@ -188,7 +188,7 @@ fn same_version_metadata_cannot_redirect_confirmed_repair() {
                         .build()
                         .unwrap();
                     let changed = runtime.block_on(crate::api::chunks::sync_file_meta(
-                axum::extract::State(dst.clone()), axum::Json(json!({
+                source_headers(dst),                axum::extract::State(dst.clone()), axum::Json(json!({
                     "volume_id":"v","rel_path":"disk","size_bytes":8,"version":1,
                     "chunk_count":1,"chunk_size_bytes":8,"pending_chunks":[[0,"0".repeat(64)]]
                 }))));

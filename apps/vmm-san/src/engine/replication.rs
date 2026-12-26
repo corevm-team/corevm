@@ -141,16 +141,9 @@ async fn sync_local_chunk(state: &CoreSanState, client: &PeerClient, replica: &S
         if node == state.node_id {
             continue;
         }
-        let Some(address) = state
-            .peers
-            .get(&node)
-            .filter(|p| p.status == crate::state::PeerStatus::Online)
-            .map(|p| p.address.clone())
-        else {
-            continue;
-        };
-        let result = match generation.fetch(client, &address).await {
-            Ok(data) => generation.install(state, &replica.backend_id, &data),
+
+        let result = match generation.fetch(client, state, &node).await {
+            Ok(data) => data.install(state, &generation, &replica.backend_id, false),
             Err(error) => Err(error),
         };
         match result {

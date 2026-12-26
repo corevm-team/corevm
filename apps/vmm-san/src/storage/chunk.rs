@@ -205,7 +205,9 @@ pub fn read_chunk_data(
         "SELECT b.path, fc.sha256, fc.dedup_sha256, cr.chunk_id IS NOT NULL, fc.size_bytes FROM file_chunks fc
          LEFT JOIN chunk_replicas cr ON cr.chunk_id = fc.id
          LEFT JOIN backends b ON b.id = cr.backend_id AND cr.node_id = ?3 AND cr.state = 'synced' AND b.status <> 'offline'
-         WHERE fc.file_id = ?1 AND fc.chunk_index = ?2"
+         WHERE fc.file_id = ?1 AND fc.chunk_index = ?2
+         UNION ALL SELECT NULL,'missing',NULL,1,0 FROM thin_missing_v1
+             WHERE file_id=?1 AND chunk_index=?2"
     ).map_err(|e| e.to_string())?;
     for range in affected_chunks(offset, size, chunk_size) {
         let mut rows = stmt

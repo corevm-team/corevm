@@ -307,19 +307,14 @@ impl CoreSanFS {
         let volume_id = self.volume_id.clone();
 
         for (chunk_index, source_node_id) in &peer_sources {
-            let peer_addr = match self.state.peers.get(source_node_id) {
-                Some(p) => p.address.clone(),
-                None => continue,
-            };
-
             let id = deterministic_chunk_id(file_id,*chunk_index);
             let Ok(generation)=super::verified::Generation::load(&self.state.db.read(),id) else {return false};
-            let Ok(data)=self.rt.block_on(generation.fetch(&client,&peer_addr)) else {return false};
+            let Ok(data)=self.rt.block_on(generation.fetch(&client,&self.state,source_node_id)) else {return false};
             let placements=crate::storage::chunk::place_chunk(
                 &self.state.db.read(),&volume_id,&self.state.node_id,*chunk_index,&local_raid,
             );
             if placements.is_empty() || placements.iter().any(|(backend,_)|
-                generation.install(&self.state,backend,&data).is_err()) {
+                data.install(&self.state,&generation,backend,false).is_err()) {
                 return false;
             }
         }

@@ -4,8 +4,8 @@
 //! (file_map + file_chunks layout) to all online peers so they know about all
 //! files in the cluster, even if they don't have local chunk replicas yet.
 //!
-//! Only syncs files that have changed since the last sync cycle (tracked via
-//! updated_at timestamp) to avoid redundant traffic.
+//! Regular files use the change timestamp. Thin allocations use persistent
+//! per-destination confirmations because a new disk can have no chunk rows.
 
 use std::sync::Arc;
 use tokio::time::{interval, Duration};
@@ -16,6 +16,7 @@ use crate::peer::client::PeerClient;
 pub fn spawn(state: Arc<CoreSanState>) {
     tokio::spawn(async move {
         let mut tick = interval(Duration::from_secs(10));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let client = PeerClient::new(&state.config.peer.secret);
         let mut last_sync_at = String::new(); // tracks last synced updated_at
 
@@ -30,6 +31,9 @@ pub fn spawn(state: Arc<CoreSanState>) {
                 continue;
             }
 
+            if let Err(e) = reconcile_allocations(&state, &client).await {
+                tracing::warn!("Thin allocation reconciliation: {e}");
+            }
             last_sync_at = sync_metadata_to_peers(&state, &client, is_leader, &last_sync_at).await;
         }
     });
@@ -59,14 +63,16 @@ async fn sync_metadata_to_peers(
                         fm.version, fm.chunk_count, v.chunk_size_bytes, v.ftt, v.local_raid
                  FROM file_map fm
                  JOIN volumes v ON v.id = fm.volume_id
-                 WHERE ({}) AND (fm.size_bytes > 0 OR fm.chunk_count > 0)", time_filter)
+                 WHERE NOT EXISTS (SELECT 1 FROM thin_allocations_v1 a WHERE a.file_id=fm.id)
+                   AND ({}) AND (fm.size_bytes > 0 OR fm.chunk_count > 0)", time_filter)
         } else {
             format!(
                 "SELECT fm.id, fm.volume_id, fm.rel_path, fm.size_bytes, fm.sha256,
                         fm.version, fm.chunk_count, v.chunk_size_bytes, v.ftt, v.local_raid
                  FROM file_map fm
                  JOIN volumes v ON v.id = fm.volume_id
-                 WHERE fm.write_owner = ?1 AND ({}) AND (fm.size_bytes > 0 OR fm.chunk_count > 0)", time_filter)
+                 WHERE fm.write_owner = ?1 AND NOT EXISTS (SELECT 1 FROM thin_allocations_v1 a WHERE a.file_id=fm.id)
+                   AND ({}) AND (fm.size_bytes > 0 OR fm.chunk_count > 0)", time_filter)
         };
 
         let mut stmt = db.prepare(&query).unwrap();
@@ -114,7 +120,7 @@ async fn sync_metadata_to_peers(
     let mut synced_count = 0;
     for (peer_node_id, peer_addr) in &peers {
         for meta in &files {
-            match client.push_file_meta(peer_addr, meta).await {
+            match client.push_file_meta(peer_addr, &state.node_id, meta).await {
                 Ok(_) => synced_count += 1,
                 Err(e) => {
                     tracing::warn!("Metadata sync to {} failed for {}/{}: {}",
@@ -127,8 +133,96 @@ async fn sync_metadata_to_peers(
         }
     }
 
-    tracing::info!("Metadata sync: {} file(s) synced to {} peer(s)",
-        files.len(), peers.len());
+    tracing::info!("Metadata sync: {synced_count} updates accepted by {} peer(s)", peers.len());
 
     new_watermark
+}
+
+/// New disks have neither a write owner nor any stale chunks. Reconcile
+/// their committed identities independently of leadership and timestamps.
+/// Advance past failures, then wrap. A restart can safely repeat any page.
+pub(super) async fn reconcile_allocations(
+    state: &CoreSanState,
+    client: &PeerClient,
+) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let (page, cursor) = {
+        let db = state.db.read();
+        let cursor = db
+            .query_row(
+                "SELECT file_id,peer FROM thin_cursor_v1 WHERE singleton=1",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let mut stmt = db.prepare(
+            "SELECT a.file_id,p.node_id,p.address,a.allocation_id FROM thin_allocations_v1 a
+             JOIN peers p ON p.status='online' AND p.node_id<>?3
+             JOIN file_map f ON f.id=a.file_id JOIN volumes v ON v.id=f.volume_id
+             WHERE a.origin=1 AND v.status='online' AND (a.file_id,p.node_id)>(?1,?2)
+             AND NOT EXISTS (SELECT 1 FROM thin_delivered_v1 d
+                 WHERE d.file_id=a.file_id AND d.peer=p.node_id)
+             ORDER BY a.file_id,p.node_id LIMIT 16",
+        )?;
+        let mut fetch = |id: i64, peer: &str| {
+            let rows = stmt.query_map(rusqlite::params![id, peer, state.node_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        };
+        let mut page = match &cursor {
+            Some((id, peer)) => fetch(*id, peer)?,
+            None => Vec::new(),
+        };
+        if page.is_empty() {
+            page = fetch(-1, "")?;
+        }
+        (page, cursor)
+    };
+    // Persist the first position before HTTP can stall or lose its reply.
+    // Moving past the whole page would repeatedly skip unattempted siblings
+    // when the first import for a peer fails. Only an ACK removes pending work.
+    if let Some((id, peer, _, _)) = page.first() {
+        if !cursor
+            .as_ref()
+            .is_some_and(|(prev, target)| prev == id && target == peer)
+        {
+            state.db.write().execute(
+                "INSERT OR REPLACE INTO thin_cursor_v1(singleton,file_id,peer) VALUES(1,?1,?2)",
+                rusqlite::params![id, peer],
+            )?;
+        }
+    } else if cursor.is_some() {
+        state.db.write().execute("DELETE FROM thin_cursor_v1", [])?;
+    }
+    let mut failed = std::collections::HashSet::new();
+    for (id, peer, address, instance) in &page {
+        if failed.contains(peer)
+            || !state.peers.get(peer).is_some_and(|p| {
+                p.status == crate::state::PeerStatus::Online && p.address == *address
+            })
+        {
+            continue;
+        }
+        if let Err(e) = super::push_replicator::push_snapshot(
+            state,
+            client,
+            *id,
+            peer,
+            address,
+            None,
+            Some(instance),
+        )
+        .await
+        {
+            tracing::warn!("Thin disk {id} to {peer} still pending: {e}");
+            failed.insert(peer);
+        }
+    }
+    Ok(())
 }

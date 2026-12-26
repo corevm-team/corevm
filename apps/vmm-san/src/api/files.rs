@@ -460,17 +460,29 @@ pub async fn allocate_disk(
                 format!("Not enough disk space. Requested: {} GB, available: {} GB ({} RAID)",
                     body.size_gb, free >> 30, local_raid)));
         }
+        // The channel is only a wakeup. A disk without writes has no stale
+        // chunk rows for the normal chunk retry worker to discover.
+        let instance: [u8; 16] = tx.query_row(
+            "SELECT instance_id FROM file_instances_v1 WHERE file_id=?1",
+            [file_id], |r| r.get(0),
+        ).map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO thin_allocations_v1(file_id,allocation_id,origin) VALUES (?1,?2,1)",
+            params![file_id, uuid::Uuid::from_bytes(instance).to_string()],
+        ).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
     }
 
     // Only a committed creation can publish a replication event.
-    let _ = state.write_tx.send(crate::engine::push_replicator::WriteEvent {
+    if state.write_tx.send(crate::engine::push_replicator::WriteEvent {
         volume_id: volume_id.clone(),
         rel_path: body.path.clone(),
         file_id,
         version: 1,
         writer_node_id: state.node_id.clone(),
-    });
+    }).is_err() {
+        tracing::warn!("Disk {file_id} committed with closed queue, metadata reconciliation pending");
+    }
 
     Ok(Json(serde_json::json!({
         "success": true,

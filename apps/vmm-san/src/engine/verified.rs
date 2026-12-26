@@ -21,6 +21,65 @@ pub(crate) struct Generation {
     capacity: u64,
 }
 
+// Snapshot the persistent membership, never keep a database guard over HTTP.
+// Reusing the same address (or deleting and rejoining with the same ID)
+// must not make an earlier response current again.
+#[derive(PartialEq)]
+pub(crate) struct Member {
+    node: String,
+    pub address: String,
+    token: [u8; 16],
+}
+
+impl Member {
+    pub fn load(db: &Connection, local: &str, node: &str) -> Result<Self, String> {
+        if node.is_empty() || node == local {
+            return Err("invalid peer identity".into());
+        }
+        db.query_row(
+            "SELECT p.address,b.token FROM peers p JOIN peer_bindings_v1 b USING(node_id)
+             WHERE p.node_id=?1 AND p.status='online' AND p.address<>''
+             AND NOT EXISTS(SELECT 1 FROM peers other
+                 WHERE other.node_id<>p.node_id AND other.address=p.address)",
+            [node],
+            |r| {
+                Ok(Self {
+                    node: node.into(),
+                    address: r.get(0)?,
+                    token: r.get(1)?,
+                })
+            },
+        )
+        .map_err(|e| format!("peer {node} unavailable or ambiguous: {e}"))
+    }
+
+    pub fn check(&self, db: &Connection, local: &str) -> Result<(), String> {
+        if Self::load(db, local, &self.node)? != *self {
+            return Err("peer membership changed during transfer".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct PeerCopy {
+    member: Member,
+    bytes: Vec<u8>,
+}
+
+impl PeerCopy {
+    pub fn install(
+        &self,
+        state: &CoreSanState,
+        g: &Generation,
+        backend: &str,
+        startup: bool,
+    ) -> Result<(), String> {
+        let db = state.db.write();
+        self.member.check(&db, &state.node_id)?;
+        g.publish(&db, state, backend, &self.bytes, None, startup)
+    }
+}
+
 impl Generation {
     pub fn load(db: &Connection, id: i64) -> Result<Self, String> {
         db.query_row("SELECT fc.file_id,fc.chunk_index,f.volume_id,f.version,f.ownership_epoch,
@@ -69,19 +128,23 @@ impl Generation {
     pub async fn fetch(
         &self,
         client: &crate::peer::client::PeerClient,
-        address: &str,
-    ) -> Result<Vec<u8>, String> {
+        state: &CoreSanState,
+        node: &str,
+    ) -> Result<PeerCopy, String> {
         self.path("")?;
-        client
+        let member = Member::load(&state.db.read(), &state.node_id, node)?;
+        let bytes = client
             .pull_chunk(
-                address,
+                &member.address,
+                node,
                 &self.volume,
                 self.file,
                 self.idx,
                 self.version,
                 self.capacity as usize,
             )
-            .await
+            .await?;
+        Ok(PeerCopy { member, bytes })
     }
 
     pub fn install(&self, state: &CoreSanState, backend: &str, data: &[u8]) -> Result<(), String> {
@@ -288,19 +351,11 @@ async fn resume_one(
     }
     let peers = ChunkService::nodes_with_chunk(&state.db.read(), id);
     for node in peers {
-        let Some(address) = state
-            .peers
-            .get(&node)
-            .filter(|p| p.status == crate::state::PeerStatus::Online)
-            .map(|p| p.address.clone())
-        else {
+        let Ok(data) = g.fetch(client, state, &node).await else {
             continue;
         };
-        let Ok(data) = g.fetch(client, &address).await else {
-            continue;
-        };
-        if g.verify(&data).is_ok() {
-            return g.publish(&state.db.write(), state, backend, &data, None, true);
+        if data.install(state, &g, backend, true).is_ok() {
+            return Ok(());
         }
     }
     Err("no verified repair source".into())

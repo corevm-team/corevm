@@ -231,6 +231,7 @@ impl PeerClient {
     pub async fn pull_chunk(
         &self,
         peer_address: &str,
+        expected_node: &str,
         volume_id: &str,
         file_id: i64,
         chunk_index: u32,
@@ -245,6 +246,10 @@ impl PeerClient {
             .map_err(|e| format!("Chunk pull failed: {}", e))?;
 
         if resp.status().is_success() {
+            let mut ids = resp.headers().get_all("X-CoreSAN-Sender-Node").iter();
+            if ids.next().map(|id| id.as_bytes()) != Some(expected_node.as_bytes()) || ids.next().is_some() {
+                return Err("peer identity missing or changed".into());
+            }
             let received = resp.headers().get("X-CoreSAN-File-Version")
                 .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
             if received != Some(version) {
@@ -267,17 +272,24 @@ impl PeerClient {
     pub async fn push_file_meta(
         &self,
         peer_address: &str,
+        sender: &str,
         meta: &serde_json::Value,
     ) -> Result<(), String> {
         let url = format!("{}/api/file-meta/sync", peer_address);
         let resp = self.http.post(&url)
             .timeout(Duration::from_secs(30))
             .header(PEER_SECRET_HEADER, &self.secret)
+            .header("X-CoreSAN-Sender-Node", sender)
             .json(meta)
             .send().await
             .map_err(|e| format!("Meta sync failed: {}", e))?;
 
         if resp.status().is_success() {
+            if let Some(id) = meta["thin_instance"].as_str() {
+                if resp.headers().get("X-CoreSAN-Thin-Instance").map(|v| v.as_bytes()) != Some(id.as_bytes()) {
+                    return Err("target did not confirm the allocation instance".into());
+                }
+            }
             Ok(())
         } else {
             Err(format!("Meta sync returned status {}", resp.status()))

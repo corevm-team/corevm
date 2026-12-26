@@ -53,6 +53,17 @@ fn fixture() -> (TempDir, Arc<CoreSanState>, Receiver<WriteEvent>) {
     (dir, state, rx)
 }
 
+fn source_headers(state: &CoreSanState) -> axum::http::HeaderMap {
+    state.db.write().execute("INSERT OR IGNORE INTO peers(node_id,address,status) VALUES ('source','http://source.invalid','online')",[]).unwrap();
+    let mut h = axum::http::HeaderMap::new();
+    h.insert("X-CoreSAN-Sender-Node", "source".parse().unwrap());
+    h.insert(
+        crate::auth::PEER_SECRET_HEADER,
+        state.config.peer.secret.parse().unwrap(),
+    );
+    h
+}
+
 fn open(state: &CoreSanState) -> DiskSession {
     DiskSession::open(state, "v", "disk".into()).unwrap()
 }
@@ -266,7 +277,7 @@ fn old_ack_cannot_clear_stale_or_mask_lost_replicas() {
 async fn receiver_rejects_stale_version_checksum_and_metadata_errors() {
     use axum::{
         extract::{Path, State},
-        http::{HeaderMap, StatusCode},
+        http::StatusCode,
     };
     let (_dir, state, _rx) = fixture();
     let id = chunk::deterministic_file_id("v", "disk");
@@ -278,7 +289,7 @@ async fn receiver_rejects_stale_version_checksum_and_metadata_errors() {
             axum::body::Bytes::from_static(b"received"),
         )
     };
-    let mut headers = HeaderMap::new();
+    let mut headers = source_headers(&state);
     headers.insert("X-CoreSAN-File-Version", "1".parse().unwrap());
     assert_eq!(
         receive(headers.clone()).await.unwrap_err().0,
@@ -298,6 +309,7 @@ async fn receiver_rejects_stale_version_checksum_and_metadata_errors() {
     use sha2::{Digest, Sha256};
     let sha = format!("{:x}", Sha256::digest(b"received"));
     crate::api::chunks::sync_file_meta(
+        source_headers(&state),
         State(state.clone()),
         axum::Json(serde_json::json!({
             "volume_id":"v","rel_path":"disk","size_bytes":8,"version":1,"chunk_count":1,
@@ -308,7 +320,7 @@ async fn receiver_rejects_stale_version_checksum_and_metadata_errors() {
     .unwrap();
     headers.insert("X-CoreSAN-File-Version", "1".parse().unwrap());
     assert_eq!(
-        receive(HeaderMap::new()).await.unwrap_err().0,
+        receive(source_headers(&state)).await.unwrap_err().0,
         StatusCode::CONFLICT
     );
     state.db.write().execute_batch("CREATE TRIGGER fail BEFORE INSERT ON chunk_replicas BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
@@ -401,6 +413,7 @@ async fn loopback_retries_remote_placeholder_after_writer_closes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let address = format!("http://{addr}");
+    receipts::link(&remote, "local", "http://local.invalid");
     let router = crate::api::router().with_state(remote.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     state.peers.insert(
@@ -443,13 +456,13 @@ async fn loopback_retries_remote_placeholder_after_writer_closes() {
     assert_eq!(push().await.unwrap(), 0);
     assert_eq!(
         client
-            .pull_chunk(&address, "v", disk.file_id, 0, 1, 8)
+            .pull_chunk(&address, "peer", "v", disk.file_id, 0, 1, 8)
             .await
             .unwrap(),
         b"abcdefgh"
     );
     assert!(client
-        .pull_chunk(&address, "v", disk.file_id, 0, 2, 8)
+        .pull_chunk(&address, "peer", "v", disk.file_id, 0, 2, 8)
         .await
         .is_err());
     let mut writer = open(&remote);
@@ -554,6 +567,7 @@ async fn received_chunk_replaces_dedup_reference_and_invalidates_old_peer() {
     use sha2::{Digest, Sha256};
     let received_sha = format!("{:x}", Sha256::digest(b"received"));
     crate::api::chunks::sync_file_meta(
+        source_headers(&state),
         State(state.clone()),
         axum::Json(serde_json::json!({
             "volume_id":"v","rel_path":"disk","size_bytes":8,"version":2,"chunk_count":1,
@@ -562,7 +576,7 @@ async fn received_chunk_replaces_dedup_reference_and_invalidates_old_peer() {
     )
     .await
     .unwrap();
-    let mut headers = axum::http::HeaderMap::new();
+    let mut headers = source_headers(&state);
     headers.insert("X-CoreSAN-File-Version", "2".parse().unwrap());
     crate::api::chunks::write_chunk(
         headers,
@@ -595,7 +609,7 @@ async fn received_chunk_replaces_dedup_reference_and_invalidates_old_peer() {
 async fn announced_first_copy_is_not_a_hole_and_rejects_wrong_payload() {
     use axum::{
         extract::{Path, State},
-        http::{HeaderMap, StatusCode},
+        http::StatusCode,
         Json,
     };
     use sha2::{Digest, Sha256};
@@ -604,13 +618,13 @@ async fn announced_first_copy_is_not_a_hole_and_rejects_wrong_payload() {
     let sha = format!("{:x}", Sha256::digest(b"expected"));
     let meta = serde_json::json!({"volume_id":"v","rel_path":"disk","size_bytes":16,"version":1,
         "chunk_count":2,"chunk_size_bytes":8,"pending_chunks":[[1,sha]]});
-    crate::api::chunks::sync_file_meta(State(state.clone()), Json(meta))
+    crate::api::chunks::sync_file_meta(source_headers(&state), State(state.clone()), Json(meta))
         .await
         .unwrap();
     let read = |offset| chunk::read_chunk_data(&state.db.read(), id, offset, 8, "v", "local", 8);
     assert_eq!(read(0).unwrap(), [0; 8]);
     assert!(read(8).is_err());
-    let mut headers = HeaderMap::new();
+    let mut headers = source_headers(&state);
     headers.insert("X-CoreSAN-File-Version", "1".parse().unwrap());
     let put = |bytes| {
         crate::api::chunks::write_chunk(

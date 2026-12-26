@@ -19,6 +19,61 @@ use std::sync::Arc;
 
 const EXPECTED_SHA256_HEADER: &str = "X-CoreSAN-Chunk-SHA256";
 
+// The shared secret authenticates the group. It cannot grant membership
+// to a removed node. Check the persisted roster under the publication lock.
+fn sender<'a>(
+    db: &rusqlite::Connection,
+    state: &CoreSanState,
+    headers: &'a HeaderMap,
+    allow_creation: bool,
+) -> Result<&'a str, (StatusCode, String)> {
+    let secret = &state.config.peer.secret;
+    if !secret.is_empty()
+        && headers
+            .get(crate::auth::PEER_SECRET_HEADER)
+            .map(|h| h.as_bytes())
+            != Some(secret.as_bytes())
+    {
+        return Err((StatusCode::UNAUTHORIZED, "invalid peer secret".into()));
+    }
+    let mut ids = headers.get_all("X-CoreSAN-Sender-Node").iter();
+    let Some(id) = ids.next() else {
+        return if allow_creation {
+            Ok("")
+        } else {
+            Err((StatusCode::FORBIDDEN, "sender required".into()))
+        };
+    };
+    let node = id.to_str().unwrap_or("");
+    if ids.next().is_some()
+        || crate::engine::verified::Member::load(db, &state.node_id, node).is_err()
+    {
+        return Err((StatusCode::FORBIDDEN, "unknown or unavailable peer".into()));
+    }
+    Ok(node)
+}
+
+// Both callers hold the local DB writer lock through publication.
+// File versions alone cannot distinguish a delayed request after a UDS fence.
+fn check_uds_writer(
+    db: &rusqlite::Connection,
+    state: &CoreSanState,
+    file: i64,
+) -> Result<(), (StatusCode, String)> {
+    if state.disk_writers.contains_key(&file) {
+        return Err((StatusCode::CONFLICT, "disk open for local writes".into()));
+    }
+    let fenced: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM uds_fences_v1 WHERE file_id=?1)",
+        [file],
+        |row| row.get(0),
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if fenced {
+        return Err((StatusCode::CONFLICT, "local UDS writer revoked".into()));
+    }
+    Ok(())
+}
+
 /// PUT /api/chunks/{volume_id}/{file_id}/{chunk_index} — receive a chunk from a peer.
 pub async fn write_chunk(
     headers: HeaderMap,
@@ -37,6 +92,7 @@ pub async fn write_chunk(
     // Resolve legacy path-based IDs only within this volume. Keep the writer
     // lock through placement, publication and registration.
     let db = state.db.write();
+    let sender_node_id = sender(&db, &state, &headers, false)?;
     let rel_path = headers
         .get("X-CoreSAN-Rel-Path")
         .map(|v| v.to_str())
@@ -60,9 +116,7 @@ pub async fn write_chunk(
         .optional()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "unknown file or volume".into()))?;
-    if state.disk_writers.contains_key(&file_id) {
-        return Err((StatusCode::CONFLICT, "disk open for local writes".into()));
-    }
+    check_uds_writer(&db, &state, file_id)?;
     if body.is_empty()
         || body.len() as u64 > vol_chunk_size
         || (chunk_index as u64)
@@ -71,7 +125,7 @@ pub async fn write_chunk(
     {
         return Err((StatusCode::BAD_REQUEST, "invalid chunk range".into()));
     }
-    {
+    let logical_len = {
         let raw = headers
             .get("X-CoreSAN-File-Version")
             .ok_or((StatusCode::CONFLICT, "missing file generation".into()))?;
@@ -88,19 +142,26 @@ pub async fn write_chunk(
         }
         let expected = db
             .query_row(
-                "SELECT sha256 FROM file_chunks WHERE file_id=?1 AND chunk_index=?2 AND sha256<>''",
+                "SELECT c.sha256,CASE WHEN a.file_id IS NOT NULL THEN c.size_bytes END
+                 FROM file_chunks c LEFT JOIN thin_allocations_v1 a ON a.file_id=c.file_id
+                 WHERE c.file_id=?1 AND c.chunk_index=?2 AND c.sha256<>''",
                 rusqlite::params![file_id, chunk_index],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<u64>>(1)?)),
             )
             .optional()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if expected.as_deref() != Some(actual_sha256.as_str()) {
+        let Some((hash, tail)) = expected else {
+            return Err((StatusCode::CONFLICT, "unannounced chunk".into()));
+        };
+        let len = tail.unwrap_or(body.len() as u64);
+        if hash != actual_sha256 || len > body.len() as u64 {
             return Err((
                 StatusCode::CONFLICT,
                 "chunk differs from announced checksum".into(),
             ));
         }
-    }
+        len
+    };
     let placements = chunk::place_chunk(&db, &volume_id, &state.node_id, chunk_index, &local_raid);
     if placements.is_empty() {
         return Err((StatusCode::NOT_FOUND, "No local backend available".into()));
@@ -147,7 +208,7 @@ pub async fn write_chunk(
             &db,
             file_id,
             chunk_index,
-            body.len() as u64,
+            logical_len,
             vol_chunk_size,
             &actual_sha256,
             &placements,
@@ -161,17 +222,11 @@ pub async fn write_chunk(
         })?;
 
         // Also track the sender as having this chunk (so we know it's replicated)
-        let sender_node_id = headers
-            .get("X-CoreSAN-Sender-Node")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !sender_node_id.is_empty() && sender_node_id != state.node_id {
-            if let Ok(chunk_id) = ChunkService::get_chunk_id(&db, file_id, chunk_index) {
-                log_err!(
-                    ChunkService::track_remote_replica(&db, chunk_id, sender_node_id),
-                    "write_chunk: track sender replica"
-                );
-            }
+        if let Ok(chunk_id) = ChunkService::get_chunk_id(&db, file_id, chunk_index) {
+            log_err!(
+                ChunkService::track_remote_replica(&db, chunk_id, sender_node_id),
+                "write_chunk: track sender replica"
+            );
         }
     }
 
@@ -223,6 +278,15 @@ pub async fn read_chunk(
             continue;
         }
         let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-CoreSAN-Sender-Node",
+            state.node_id.parse().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "invalid node id".to_string(),
+                )
+            })?,
+        );
         headers.insert("X-CoreSAN-File-Version", sample.generation.version.into());
         return Ok((headers, data));
     }
@@ -231,9 +295,10 @@ pub async fn read_chunk(
 
 /// POST /api/file-meta/sync — receive file metadata from a peer.
 pub async fn sync_file_meta(
+    headers: HeaderMap,
     State(state): State<Arc<CoreSanState>>,
     Json(meta): Json<serde_json::Value>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<HeaderMap, (StatusCode, String)> {
     let volume_id = meta["volume_id"]
         .as_str()
         .ok_or((StatusCode::BAD_REQUEST, "missing volume_id".into()))?;
@@ -263,13 +328,17 @@ pub async fn sync_file_meta(
         .unwrap_or(chunk::DEFAULT_CHUNK_SIZE);
 
     let db = state.db.write();
+    // The lab and management plane provision a new empty volume entry
+    // without a peer ID. Never permit this exception for an existing file.
+    let creating_empty = version == 0 && size_bytes == 0 && chunk_count == 0
+        && sha256.is_empty() && pending.is_empty()
+        && db.query_row("SELECT NOT EXISTS(SELECT 1 FROM file_map WHERE (volume_id=?1 AND rel_path=?2) OR id=?3)",
+            rusqlite::params![volume_id,rel_path,chunk::deterministic_file_id(volume_id,rel_path)],
+            |r|r.get::<_,bool>(0)).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
+    sender(&db, &state, &headers, creating_empty)?;
 
-    if state
-        .disk_writers
-        .contains_key(&chunk::deterministic_file_id(volume_id, rel_path))
-    {
-        return Err((StatusCode::CONFLICT, "disk open for local writes".into()));
-    }
+    let file_id = chunk::deterministic_file_id(volume_id, rel_path);
+    check_uds_writer(&db, &state, file_id)?;
     let valid: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM volumes WHERE id=?1 AND chunk_size_bytes=?2)
@@ -288,6 +357,54 @@ pub async fn sync_file_meta(
     // Metadata-only announcements can precede the pending list. Once sealed,
     // a same-version retry may only repeat the confirmed layout and hashes.
     use rusqlite::OptionalExtension;
+    let allocation = meta
+        .get("thin_instance")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|s| {
+                    uuid::Uuid::parse_str(s).is_ok_and(|id| !id.is_nil() && id.to_string() == *s)
+                })
+                .ok_or((StatusCode::BAD_REQUEST, "invalid thin instance".into()))
+        })
+        .transpose()?;
+    let existing = db
+        .query_row(
+            "SELECT a.allocation_id,f.version,f.size_bytes,f.chunk_count FROM file_map f
+         LEFT JOIN thin_allocations_v1 a ON a.file_id=f.id WHERE f.id=?1",
+            [file_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, u64>(2)?,
+                    r.get::<_, u32>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some((id, old_version, old_size, old_count)) = existing {
+        if id.as_deref() != allocation
+            || (allocation.is_some()
+                && version == old_version
+                && (old_size, old_count) != (size_bytes, chunk_count))
+        {
+            return Err((StatusCode::CONFLICT, "disk allocation changed".into()));
+        }
+    }
+    let mut reply = HeaderMap::new();
+    if let Some(id) = allocation {
+        if meta["file_id"].as_i64() != Some(file_id)
+            || version <= 0
+            || size_bytes == 0
+            || chunk_size_bytes == 0
+            || size_bytes.div_ceil(chunk_size_bytes) != u64::from(chunk_count)
+        {
+            return Err((StatusCode::CONFLICT, "invalid thin disk layout".into()));
+        }
+        reply.insert("X-CoreSAN-Thin-Instance", id.parse().unwrap());
+    }
     let sealed = db
         .query_row(
             "SELECT f.id,f.size_bytes,f.chunk_count FROM file_map f
@@ -317,7 +434,7 @@ pub async fn sync_file_meta(
                 return Err((StatusCode::CONFLICT, "confirmed chunk differs".into()));
             }
         }
-        return Ok(StatusCode::OK);
+        return Ok(reply);
     }
 
     FileService::sync_metadata(
@@ -330,6 +447,7 @@ pub async fn sync_file_meta(
         chunk_count,
         chunk_size_bytes,
         &pending,
+        allocation,
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{}", e)))?;
 
@@ -340,5 +458,5 @@ pub async fn sync_file_meta(
         version,
         chunk_count
     );
-    Ok(StatusCode::OK)
+    Ok(reply)
 }

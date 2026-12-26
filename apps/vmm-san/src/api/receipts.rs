@@ -145,7 +145,9 @@ struct Snapshot {
 }
 
 // Build the same ordered manifest on both nodes, independent of placement,
-// deduplication and padding. Missing rows are never inferred to be holes.
+// deduplication and padding. Only registered thin disks have implicit holes.
+// Their manifest binds the allocation and every written index, without
+// walking the entire virtual address space.
 fn snapshot(db: &Connection, state: &CoreSanState, r: &Request, source: bool) -> Result<Snapshot> {
     let (version,epoch,tick,size,capacity,count,owner):(i64,i64,i64,u64,u64,u32,String)=db.query_row(
         "SELECT f.version,f.ownership_epoch,f.ownership_tick,f.size_bytes,v.chunk_size_bytes,f.chunk_count,f.write_owner
@@ -163,7 +165,23 @@ fn snapshot(db: &Connection, state: &CoreSanState, r: &Request, source: bool) ->
         return Err(reject("disk layout or writer conflict"));
     }
     let mut hash = Sha256::new();
-    hash.update(b"CoreSAN-manifest-v1");
+    let thin = db
+        .query_row(
+            "SELECT allocation_id, EXISTS(SELECT 1 FROM thin_missing_v1 WHERE file_id=?1)
+         FROM thin_allocations_v1 WHERE file_id=?1",
+            [r.file_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()
+        .map_err(failure)?;
+    match &thin {
+        Some((_, true)) => return Err(reject("missing written chunk")),
+        Some((instance, false)) => {
+            hash.update(b"CoreSAN-thin-manifest-v1");
+            hash.update(instance.as_bytes());
+        }
+        None => hash.update(b"CoreSAN-manifest-v1"),
+    }
     hash.update(r.file_id.to_le_bytes());
     hash.update(version.to_le_bytes());
     hash.update(size.to_le_bytes());
@@ -181,23 +199,27 @@ fn snapshot(db: &Connection, state: &CoreSanState, r: &Request, source: bool) ->
         ORDER BY b.id LIMIT 1").map_err(failure)?;
     let mut rows = chunks.query([r.file_id]).map_err(failure)?;
     let mut copies = Vec::new();
-    for idx in 0..count {
-        let row = rows
-            .next()
-            .map_err(failure)?
-            .ok_or_else(|| reject("incomplete chunk map"))?;
+    let mut next = 0;
+    while let Some(row) = rows.next().map_err(failure)? {
+        let idx = row.get::<_, u32>(1).map_err(failure)?;
+        if idx >= count || (thin.is_none() && idx != next) {
+            return Err(reject("invalid chunk map"));
+        }
+        next = idx + 1;
         let id: i64 = row.get(0).map_err(failure)?;
         let offset = u64::from(idx) * capacity;
-        if row.get::<_, u32>(1).map_err(failure)? != idx
-            || row.get::<_, u64>(2).map_err(failure)? != offset
+        if row.get::<_, u64>(2).map_err(failure)? != offset
             || id != chunk::deterministic_chunk_id(r.file_id, idx)
         {
             return Err(reject("chunk identity mismatch"));
         }
         let sha: String = row.get(3).map_err(failure)?;
         let dedup: Option<String> = row.get(4).map_err(failure)?;
-        hash.update(idx.to_le_bytes());
         if sha.is_empty() && dedup.is_none() && !row.get::<_, bool>(5).map_err(failure)? {
+            if thin.is_some() {
+                continue;
+            }
+            hash.update(idx.to_le_bytes());
             hash.update([0]);
             continue;
         }
@@ -207,6 +229,7 @@ fn snapshot(db: &Connection, state: &CoreSanState, r: &Request, source: bool) ->
         {
             return Err(reject("invalid chunk checksum"));
         }
+        hash.update(idx.to_le_bytes());
         hash.update([1]);
         hash.update(sha.as_bytes());
         let (root, synced_at): (String, Option<String>) = local
@@ -229,8 +252,8 @@ fn snapshot(db: &Connection, state: &CoreSanState, r: &Request, source: bool) ->
             });
         }
     }
-    if rows.next().map_err(failure)?.is_some() {
-        return Err(reject("extra chunk records"));
+    if thin.is_none() && next != count {
+        return Err(reject("incomplete chunk map"));
     }
     Ok(Snapshot {
         tag: crate::db::content_tag(db, r.file_id).map_err(failure)?,
@@ -321,9 +344,23 @@ pub(crate) fn source_manifest(state: &CoreSanState, r: Request) -> Result<(Manif
     let s = snapshot(&tx, state, &r, true)?;
     // Leave the WAL snapshot to see commits made during the manifest walk.
     drop(tx);
-    let live:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM uds_sessions_v1 u JOIN file_map f ON f.id=u.file_id
-        WHERE u.file_id=?1 AND u.session_id=?2 AND u.epoch=f.ownership_epoch AND u.active=1 AND u.revoked=0
-        AND f.content_tag=?3 AND f.write_owner=u.node_id)",params![r.file_id,point.session.to_string(),point.tag],|r|r.get(0)).map_err(failure)?;
+    let live: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM uds_sessions_v1 u JOIN file_map f ON f.id=u.file_id
+         JOIN file_instances_v1 i ON i.file_id=f.id AND i.instance_id=u.instance_id
+         WHERE u.file_id=?1 AND u.session_id=?2 AND u.epoch=f.ownership_epoch
+         AND u.active=1 AND u.revoked=0 AND f.content_tag=?3 AND f.write_owner=u.node_id
+         AND u.node_id=?4 AND u.instance_id=?5)",
+            params![
+                r.file_id,
+                point.session.to_string(),
+                point.tag,
+                state.node_id,
+                point.instance
+            ],
+            |r| r.get(0),
+        )
+        .map_err(failure)?;
     if !live
         || point.tag != s.tag
         || point.epoch != s.epoch
@@ -571,7 +608,7 @@ pub(crate) async fn open_disk(
          JOIN file_instances_v1 i ON i.file_id=f.id
          JOIN uds_sessions_v1 u ON u.file_id=f.id AND u.instance_id=i.instance_id
          WHERE f.id=?1 AND f.volume_id=?2 AND f.write_owner=?3 AND v.status='online'
-         AND u.session_id=?4 AND u.epoch=f.ownership_epoch AND u.active=1 AND u.revoked=0
+         AND u.node_id=?3 AND u.session_id=?4 AND u.epoch=f.ownership_epoch AND u.active=1 AND u.revoked=0
          AND EXISTS(SELECT 1 FROM node_settings WHERE key='node_id' AND value=?3)",
             params![file, volume, state.node_id, point.session.to_string()],
             |row| {

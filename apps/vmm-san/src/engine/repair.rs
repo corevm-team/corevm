@@ -129,7 +129,7 @@ pub(crate) async fn repair_single_chunk(
             .await
             .map(|count| count == 1);
         }
-        let data = match generation.fetch(client, &address).await {
+        let data = match generation.fetch(client, state, &peer).await {
             Ok(data) => data,
             Err(e) => {
                 error = e;
@@ -151,7 +151,7 @@ pub(crate) async fn repair_single_chunk(
                 .ok_or("no healthy backend")?
                 .0
         };
-        match generation.install(state, &backend, &data) {
+        match data.install(state, &generation, &backend, false) {
             Ok(()) => return Ok(true),
             Err(e) => error = e,
         }

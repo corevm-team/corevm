@@ -94,6 +94,7 @@ impl FileService {
         chunk_count: u32,
         chunk_size_bytes: u64,
         pending: &[(u32, String)],
+        allocation: Option<&str>,
     ) -> DbResult<i64> {
         let now = chrono::Utc::now().to_rfc3339();
 
@@ -112,22 +113,36 @@ impl FileService {
                 rusqlite::params![local_file_id, volume_id, rel_path, size_bytes, sha256, version, chunk_count, &now],
             ).ctx("sync_metadata: UPSERT file_map")?;
 
-            // Avoid re-inserting every chunk on each VM flush. COUNT is
-            // restricted to the requested range so sparse gaps are repaired.
-            let existing: u32 = db.query_row(
-                "SELECT COUNT(*) FROM file_chunks WHERE file_id=?1 AND chunk_index>=0 AND chunk_index<?2",
-                rusqlite::params![local_file_id,chunk_count], |r|r.get(0),
-            ).ctx("sync_metadata: check layout")?;
-            let first = if existing == chunk_count { chunk_count } else { 0 };
-            for ci in first..chunk_count {
+            let ensure_chunk = |ci: u32| -> DbResult<()> {
                 let offset = ci as u64 * chunk_size_bytes;
                 let size = chunk_size_bytes.min(size_bytes.saturating_sub(offset));
-                let chunk_id = deterministic_chunk_id(local_file_id, ci);
                 db.execute(
                     "INSERT OR IGNORE INTO file_chunks (id, file_id, chunk_index, offset_bytes, size_bytes)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![chunk_id, local_file_id, ci, offset, size],
+                    rusqlite::params![deterministic_chunk_id(local_file_id,ci), local_file_id, ci, offset, size],
                 ).ctx("sync_metadata: INSERT file_chunks")?;
+                Ok(())
+            };
+            if let Some(id) = allocation {
+                db.execute(
+                    "INSERT INTO thin_allocations_v1(file_id,allocation_id,origin) VALUES (?1,?2,0)
+                     ON CONFLICT(file_id) DO NOTHING",
+                    rusqlite::params![local_file_id,id],
+                ).ctx("sync_metadata: bind thin disk")?;
+                // Only announced writes need rows. Never enumerate virtual holes.
+                for (idx, _) in pending {
+                    ensure_chunk(*idx)?;
+                }
+            } else {
+                let existing: u32 = db.query_row(
+                    "SELECT COUNT(*) FROM file_chunks WHERE file_id=?1 AND chunk_index>=0 AND chunk_index<?2",
+                    rusqlite::params![local_file_id,chunk_count], |r|r.get(0),
+                ).ctx("sync_metadata: check layout")?;
+                if existing != chunk_count {
+                    for ci in 0..chunk_count {
+                        ensure_chunk(ci)?;
+                    }
+                }
             }
 
             // Invalidate previous bytes within the metadata transaction.
@@ -154,40 +169,16 @@ impl FileService {
     // ── Write Leases ─────────────────────────────────────────────────
 
     pub fn acquire_lease(db: &Connection, volume_id: &str, rel_path: &str, node_id: &str, quorum: crate::state::QuorumStatus) -> Result<i64, String> {
-        if quorum == crate::state::QuorumStatus::Fenced || quorum == crate::state::QuorumStatus::Sanitizing {
-            return Err("node is fenced or sanitizing".into());
-        }
-        let now = chrono::Utc::now();
-        let until = (now + chrono::Duration::seconds(30)).to_rfc3339();
-        let now_str = now.to_rfc3339();
-
-        let current = db.query_row(
-            "SELECT write_owner, write_lease_until, version FROM file_map WHERE volume_id = ?1 AND rel_path = ?2",
-            rusqlite::params![volume_id, rel_path],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
-        );
-
-        match current {
-            Ok((owner, lease_until, version)) => {
-                if owner.is_empty() || owner == node_id || lease_until < now_str {
-                    db.execute(
-                        "UPDATE file_map SET write_owner = ?1, write_lease_until = ?2 WHERE volume_id = ?3 AND rel_path = ?4",
-                        rusqlite::params![node_id, &until, volume_id, rel_path],
-                    ).map_err(|e| format!("lease update: {}", e))?;
-                    Ok(version)
-                } else {
-                    Err(format!("File owned by node {}", owner))
-                }
-            }
-            Err(_) => Ok(0)
+        use crate::engine::write_lease::{acquire_lease, LeaseResult};
+        match acquire_lease(db, volume_id, rel_path, node_id, quorum) {
+            LeaseResult::Acquired { version } | LeaseResult::Renewed { version } => Ok(version),
+            LeaseResult::Denied { owner_node_id, until } if owner_node_id.is_empty() => Err(until),
+            LeaseResult::Denied { owner_node_id, .. } => Err(format!("File owned by node {}", owner_node_id)),
         }
     }
 
     pub fn release_lease(db: &Connection, volume_id: &str, rel_path: &str, node_id: &str) {
-        log_err!(db.execute(
-            "UPDATE file_map SET write_owner = '', write_lease_until = '' WHERE volume_id = ?1 AND rel_path = ?2 AND write_owner = ?3",
-            rusqlite::params![volume_id, rel_path, node_id],
-        ), "FileService::release_lease");
+        crate::engine::write_lease::release_lease(db, volume_id, rel_path, node_id);
     }
 
     pub fn release_all_leases_for_node(db: &Connection, node_id: &str) {

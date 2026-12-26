@@ -189,9 +189,25 @@ async fn sanitize_rejects_wrong_generation_bad_sha_and_missing_authority() {
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route(
             "/api/chunks/{vol}/{file}/{idx}",
-            get(move || async move { ([("X-CoreSAN-File-Version", version.to_string())], body) }),
+            get(move || async move {
+                (
+                    [
+                        ("X-CoreSAN-File-Version", version.to_string()),
+                        ("X-CoreSAN-Sender-Node", "peer".to_string()),
+                    ],
+                    body,
+                )
+            }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        state
+            .db
+            .write()
+            .execute(
+                "INSERT OR REPLACE INTO peers(node_id,address,status) VALUES ('peer',?1,'online')",
+                [format!("http://{addr}")],
+            )
+            .unwrap();
         state.peers.insert(
             "peer".into(),
             PeerConnection {
@@ -249,14 +265,28 @@ async fn write_during_peer_fetch_preserves_new_generation() {
         get(move || async move {
             arrived.notify_one();
             release.notified().await;
-            ([("X-CoreSAN-File-Version", "1")], "original")
+            (
+                [
+                    ("X-CoreSAN-File-Version", "1"),
+                    ("X-CoreSAN-Sender-Node", "peer"),
+                ],
+                "original",
+            )
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = crate::peer::client::PeerClient::new("");
     let repair = async {
-        let data = g.fetch(&client, &address).await.unwrap();
-        g.install(&state, "b", &data)
+        state
+            .db
+            .write()
+            .execute(
+                "INSERT INTO peers(node_id,address,status) VALUES ('peer',?1,'online')",
+                [address],
+            )
+            .unwrap();
+        let data = g.fetch(&client, &state, "peer").await.unwrap();
+        data.install(&state, &g, "b", false)
     };
     let write = async {
         started.notified().await;

@@ -64,6 +64,22 @@ CREATE TABLE IF NOT EXISTS peers (
 );
 
 -- ═══════════════════════════════════════════════════════════════
+-- Fence in-flight transfers across membership and endpoint changes.
+CREATE TABLE IF NOT EXISTS peer_bindings_v1 (
+    node_id TEXT PRIMARY KEY REFERENCES peers(node_id) ON DELETE CASCADE,
+    token BLOB NOT NULL CHECK(length(token)=16)
+);
+INSERT INTO peer_bindings_v1(node_id,token)
+    SELECT node_id,randomblob(16) FROM peers p
+    WHERE NOT EXISTS(SELECT 1 FROM peer_bindings_v1 b WHERE b.node_id=p.node_id);
+CREATE TRIGGER IF NOT EXISTS peer_binding_join_v1 AFTER INSERT ON peers BEGIN
+    INSERT OR REPLACE INTO peer_bindings_v1 VALUES(NEW.node_id,randomblob(16));
+END;
+CREATE TRIGGER IF NOT EXISTS peer_binding_move_v1 AFTER UPDATE OF address ON peers
+WHEN OLD.address<>NEW.address BEGIN
+    UPDATE peer_bindings_v1 SET token=randomblob(16) WHERE node_id=NEW.node_id;
+END;
+
 -- FILE_MAP: metadata index of every file in the SAN
 -- Tracks path, size, checksum, write ownership, and version
 -- ═══════════════════════════════════════════════════════════════
@@ -381,6 +397,53 @@ fn install_content_fences(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS file_instances_v1 (
             file_id INTEGER PRIMARY KEY REFERENCES file_map(id) ON DELETE CASCADE,
             instance_id BLOB NOT NULL UNIQUE CHECK(length(instance_id)=16)
+        );
+        -- Allocation identity travels with the thin disk. UDS instance IDs
+        -- stay local. A delete/recreate cascades away the old delivery state.
+        CREATE TABLE IF NOT EXISTS thin_allocations_v1 (
+            file_id INTEGER PRIMARY KEY REFERENCES file_instances_v1(file_id) ON DELETE CASCADE,
+            allocation_id TEXT NOT NULL UNIQUE,
+            origin INTEGER NOT NULL CHECK(origin IN (0,1))
+        );
+        -- Local scheduling hint only. The referenced position may disappear.
+        CREATE TABLE IF NOT EXISTS thin_cursor_v1 (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            file_id INTEGER NOT NULL,
+            peer TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS thin_delivered_v1 (
+            file_id INTEGER NOT NULL REFERENCES thin_allocations_v1(file_id) ON DELETE CASCADE,
+            peer TEXT NOT NULL REFERENCES peers(node_id) ON DELETE CASCADE,
+            PRIMARY KEY(file_id,peer)
+        );
+        -- A lost written row must never turn into an implicit zero range.
+        CREATE TABLE IF NOT EXISTS thin_missing_v1 (
+            file_id INTEGER NOT NULL REFERENCES thin_allocations_v1(file_id) ON DELETE CASCADE,
+            chunk_index INTEGER NOT NULL,
+            PRIMARY KEY(file_id,chunk_index)
+        );
+        CREATE TRIGGER IF NOT EXISTS thin_forget_v1 AFTER DELETE ON file_chunks
+        WHEN OLD.sha256<>'' AND EXISTS(SELECT 1 FROM thin_allocations_v1 WHERE file_id=OLD.file_id)
+        BEGIN
+            INSERT OR IGNORE INTO thin_missing_v1 VALUES(OLD.file_id,OLD.chunk_index);
+        END;
+        CREATE TRIGGER IF NOT EXISTS thin_restore_v1 AFTER UPDATE OF sha256 ON file_chunks
+        WHEN OLD.sha256='' AND NEW.sha256<>''
+        BEGIN
+            DELETE FROM thin_missing_v1 WHERE file_id=NEW.file_id AND chunk_index=NEW.chunk_index;
+        END;
+        -- A decided local UDS fence outlives sessions and file_map deletion.
+        -- No FK cascade and no automatic release on path reuse.
+        CREATE TABLE IF NOT EXISTS uds_fences_v1 (
+            file_id INTEGER PRIMARY KEY,
+            decision_id TEXT NOT NULL UNIQUE,
+            node_id TEXT NOT NULL,
+            instance_id BLOB NOT NULL CHECK(length(instance_id)=16),
+            session_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            content_tag BLOB NOT NULL CHECK(length(content_tag)=16),
+            previous_epoch INTEGER NOT NULL,
+            fence_epoch INTEGER NOT NULL CHECK(fence_epoch>previous_epoch)
         );
         CREATE TABLE IF NOT EXISTS uds_sessions_v1 (
             file_id INTEGER PRIMARY KEY REFERENCES file_map(id) ON DELETE CASCADE,

@@ -24,5 +24,6 @@ test -z "$(find . -maxdepth 1 -name '.san-test-*' -print -quit)"
     exit 1
 }
 grep -E 'CoreSAN UDS boot|Sanitize done|test result:' uds.log
-grep -q 'CoreSAN UDS boot 4' uds.log
+grep -q 'CoreSAN UDS boot 3 killed after FLUSH and dirty WRITE' uds.log
+grep -q 'CoreSAN UDS boot 5' uds.log
 test -z "$(find . -maxdepth 1 -name '.san-test-*' -print -quit)"

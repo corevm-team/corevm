@@ -24,8 +24,8 @@ pub struct WriteEvent {
     pub writer_node_id: String,
 }
 
-// These are wakeups. The durable work list is chunk_replicas.state='stale',
-// recorded by write_chunk_image before the local commit. Never block a disk
+// These are wakeups. Stale replicas and unconfirmed thin allocations
+// are recorded before the corresponding local commit. Never block a disk
 // holding the database writer on a consumer that itself needs that lock.
 const QUEUE_LIMIT: usize = 64;
 #[derive(Clone)]
@@ -147,14 +147,54 @@ pub(super) async fn push_pending(
     address: &str,
     only_chunk: Option<u32>,
 ) -> Result<usize, String> {
+    push_snapshot(state, client, file_id, peer, address, only_chunk, None).await
+}
+
+pub(super) async fn push_snapshot(
+    state: &CoreSanState,
+    client: &PeerClient,
+    file_id: i64,
+    peer: &str,
+    address: &str,
+    only_chunk: Option<u32>,
+    expected_instance: Option<&str>,
+) -> Result<usize, String> {
     use crate::storage::chunk;
     use sha2::{Digest, Sha256};
     if !can_replicate(state) {
         return Err("node fenced".into());
     }
-    let (mut meta, chunks, tag) = {
+    let member = super::verified::Member::load(&state.db.read(), &state.node_id, peer)?;
+    if member.address != address {
+        return Err("peer endpoint changed".into());
+    }
+    let (mut meta, chunks, mut pending, tag, allocation) = {
+        use rusqlite::OptionalExtension;
         let mut db = state.db.read();
         let tx = db.transaction().map_err(|e| e.to_string())?;
+        let allocation = tx
+            .query_row(
+                "SELECT allocation_id FROM thin_allocations_v1 WHERE file_id=?1",
+                [file_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if expected_instance.is_some() && allocation.as_deref() != expected_instance {
+            return Err("queued allocation was replaced".into());
+        }
+        if allocation.is_some() {
+            let missing: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM thin_missing_v1 WHERE file_id=?1)",
+                    [file_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if missing {
+                return Err("thin disk lost a written chunk".into());
+            }
+        }
         let meta = tx.query_row(
             "SELECT fm.volume_id, fm.rel_path, fm.size_bytes, fm.sha256, fm.version, fm.chunk_count,
                     v.chunk_size_bytes, v.ftt, v.local_raid
@@ -193,28 +233,53 @@ pub(super) async fn push_pending(
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
+        // An unavailable local backend must not turn a written range into a
+        // zero range on the target. Announce every pending hash even when
+        // this pass only transfers one chunk or has no readable copy.
+        let mut pending = Vec::new();
+        if allocation.is_some() {
+            let mut written = tx.prepare(
+                "SELECT fc.chunk_index,fc.sha256 FROM file_chunks fc
+                 WHERE fc.file_id=?1 AND fc.sha256<>'' AND NOT EXISTS (
+                     SELECT 1 FROM chunk_replicas r WHERE r.chunk_id=fc.id AND r.node_id=?2 AND r.state='synced')
+                 ORDER BY fc.chunk_index",
+            ).map_err(|e|e.to_string())?;
+            pending = written
+                .query_map(rusqlite::params![file_id, peer], |r| {
+                    Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
+        }
         (
             meta,
             rows,
+            pending,
             crate::db::content_tag(&tx, file_id).map_err(|e| e.to_string())?,
+            allocation,
         )
     };
     // Describe the pending bytes before publishing the version. An interrupted
     // transfer must not expose old bytes or make a written chunk look sparse.
-    let mut pending = Vec::new();
     for (idx, sha, _, _) in &chunks {
         if sha.is_empty() {
             return Err(format!("missing checksum for chunk {idx}"));
         }
-        if pending.last() != Some(&(*idx, sha)) {
-            pending.push((*idx, sha));
+        if allocation.is_none() && pending.last().map(|(i, _)| i) != Some(idx) {
+            pending.push((*idx, sha.clone()));
         }
+    }
+    if let Some(id) = &allocation {
+        meta["thin_instance"] = serde_json::json!(id);
     }
     meta["pending_chunks"] = serde_json::json!(pending);
     let volume = meta["volume_id"].as_str().unwrap();
     let path = meta["rel_path"].as_str().unwrap();
     let version = meta["version"].as_i64().unwrap();
-    client.push_file_meta(address, &meta).await?;
+    client
+        .push_file_meta(address, &state.node_id, &meta)
+        .await?;
     let mut completed = None;
     let mut count = 0;
     for (idx, sha, backend, dedup) in chunks {
@@ -224,6 +289,7 @@ pub(super) async fn push_pending(
         if !can_replicate(state) {
             return Err("quorum lost".into());
         }
+        member.check(&state.db.read(), &state.node_id)?;
         let src = match dedup {
             Some(hash) => chunk::dedup_chunk_path(&backend, volume, &hash),
             None => chunk::chunk_path(&backend, volume, file_id, idx),
@@ -248,6 +314,7 @@ pub(super) async fn push_pending(
             )
             .await?;
         let db = state.db.write();
+        member.check(&db, &state.node_id)?;
         if !can_replicate(state)
             || crate::db::content_tag(&db, file_id).map_err(|e| e.to_string())? != tag
             || !record_ack(&db, file_id, idx, version, &sha, peer)
@@ -256,6 +323,23 @@ pub(super) async fn push_pending(
         }
         completed = Some(idx);
         count += 1;
+    }
+    if let Some(instance) = allocation {
+        if count != pending.len() {
+            return Ok(count); // Pending bytes are not a complete delivery.
+        }
+        let db = state.db.write();
+        if !can_replicate(state) {
+            return Err("quorum lost".into());
+        }
+        // An in-flight reply may belong to a deleted disk at the same path.
+        db.execute(
+            "INSERT OR IGNORE INTO thin_delivered_v1(file_id,peer)
+             SELECT a.file_id,?2 FROM thin_allocations_v1 a JOIN file_map f ON f.id=a.file_id
+             WHERE a.file_id=?1 AND a.origin=1 AND a.allocation_id=?3 AND f.content_tag=?4",
+            rusqlite::params![file_id, peer, instance, tag],
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(count)
 }

@@ -76,7 +76,7 @@ level="info"
             )
             .unwrap()
     };
-    for boot in 1..=4 {
+    for boot in 1..=5 {
         let mut service = tokio::process::Command::new("./ld-linux-x86-64.so.2")
             .args(["--library-path", ".", "./vmm-san", "--config"])
             .arg(&config)
@@ -100,10 +100,10 @@ level="info"
         .unwrap();
         use SanCommand::*;
         assert_eq!(identity().await.unwrap().status(), 409);
-        if boot == 3 {
+        if matches!(boot, 3 | 4) {
             assert_eq!(session_on_disk(), interrupted);
         }
-        if boot == 4 {
+        if boot == 5 {
             request(&mut stream, Open, 0, b"disk", SanStatus::ErrLeaseDenied).await;
             request(&mut stream, Write, 4093, b"invalid", SanStatus::ErrNotFound).await;
             request(&mut stream, Flush, 0, b"", SanStatus::ErrNotFound).await;
@@ -143,7 +143,7 @@ level="info"
             PAYLOAD
         );
         drop(db);
-        if boot != 4 {
+        if boot != 5 {
             assert_eq!(
                 request(&mut stream, GetSize, 0, b"", SanStatus::Ok).await,
                 (4093 + PAYLOAD.len() as u64).to_le_bytes()
@@ -160,7 +160,7 @@ level="info"
                 eprintln!("CoreSAN UDS boot 2 killed before first FLUSH, no proof");
                 continue;
             }
-            if boot == 3 {
+            if matches!(boot, 3 | 4) {
                 assert_ne!(session_on_disk(), interrupted);
                 assert_eq!(identity().await.unwrap().status(), 409);
                 request(&mut stream, Flush, 0, b"", SanStatus::Ok).await;
@@ -182,10 +182,22 @@ level="info"
                 assert_eq!(old["local_instance_id"], proof["local_instance_id"]);
                 assert_ne!(old["session_id"], proof["session_id"]);
                 assert_ne!(old["flush_id"], proof["flush_id"]);
+                let old: vmm_core::cluster::ColdSanOpen = serde_json::from_value(old).unwrap();
+                let latest = serde_json::from_value(proof.clone()).unwrap();
+                assert!(old.after_drain(&latest).is_err());
+                assert!(old.recheck(&latest).is_err());
             }
             assert_eq!(proof["session_id"], session_on_disk());
             previous = Some(proof);
             if boot == 3 {
+                interrupted = session_on_disk();
+                request(&mut stream, Write, 4093, b"unsaved", SanStatus::Ok).await;
+                assert_eq!(identity().await.unwrap().status(), 409);
+                service.kill().await.unwrap();
+                eprintln!("CoreSAN UDS boot 3 killed after FLUSH and dirty WRITE, no proof");
+                continue;
+            }
+            if boot == 4 {
                 request(&mut stream, Write, 4093, b"pending", SanStatus::Ok).await;
                 // Inject only the authority decision. Every I/O operation below
                 // goes through the running service's production Unix socket.

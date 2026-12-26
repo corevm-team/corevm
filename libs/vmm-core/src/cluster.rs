@@ -383,6 +383,24 @@ impl ColdSanOpen {
         binding.check_backend()
     }
 
+    /// The final cache drain creates a fresh FLUSH on the same connection.
+    /// A reconnect, writer transfer or file replacement is a different task.
+    pub fn after_drain(&self, latest: &Self) -> Result<(), &'static str> {
+        let flush = |open: &Self| {
+            uuid::Uuid::parse_str(&open.flush_id)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .ok_or("Invalid CoreSAN FLUSH identity")
+        };
+        let mut expected = self.clone();
+        expected.flush_id = latest.flush_id.clone();
+        expected.version = latest.version;
+        if expected != *latest || latest.version < self.version || flush(latest)? == flush(self)? {
+            return Err("Missing fresh CoreSAN FLUSH on the original UDS session");
+        }
+        Ok(())
+    }
+
     pub fn recheck(&self, latest: &Self) -> Result<(), &'static str> {
         if self != latest {
             return Err("CoreSAN source OPEN or FLUSH changed");
