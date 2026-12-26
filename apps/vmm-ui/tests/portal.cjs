@@ -1094,7 +1094,7 @@ async function exercise(page, mode) {
     assert.deepEqual(writes, [])
     return
   }
-  if (process.argv.includes('--vgpu')) {
+  if (process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units')) {
     await vgpuChecks(page, visit, button, overrides, gpuPath, gpuKey)
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
@@ -1671,8 +1671,9 @@ async function gpuSwitchChecks(page, visit, button, overrides, path, key) {
   await button('Add VM to plan').press('Enter')
   await field('VM ID 2').fill('b')
   await field('Time limit 2 (%)').fill('47')
-  await field('Video memory 2').fill('7168')
+  await field('Video memory 2').fill('7')
   await field('Memory unit 2').selectOption('MiB')
+  assert.equal(await field('Video memory 2').inputValue(), '7168')
   await submit(large, 47, response(82, []))
   await plan.getByText(/No budget conflict/).waitFor()
   await plan.getByText(/7 GiB of reported VRAM left/).waitFor()
@@ -1794,6 +1795,62 @@ async function vgpuChecks(page, visit, button, overrides, path, key) {
     assert.equal(await plan.getByText(/exceeds the reported VRAM/).count(), Number(blockers.includes('VramOverbooked')))
     await checkWidth(page)
   }
+  if (process.argv.includes('--vgpu-units')) {
+    const memory = field('Video memory 1')
+    const unit = field('Memory unit 1')
+    const other = field('Video memory 2')
+    const otherUnit = field('Memory unit 2')
+    const posts = []
+    page.on('request', req => { if (req.method() !== 'GET') posts.push(new URL(req.url()).pathname) })
+    await field('VM ID 1').fill('a')
+    await field('Time limit 1 (%)').fill('35')
+    await memory.fill('1,')
+    assert(await unit.isDisabled())
+    assert(await check.isDisabled())
+    await plan.getByText(/Complete or clear the amount in GiB/).waitFor()
+    assert.equal(await memory.inputValue(), '1,')
+    await page.keyboard.type('1')
+    await button('Add VM to plan').press('Enter')
+    await page.keyboard.type('b')
+    await page.keyboard.press('Tab')
+    await page.keyboard.type('47')
+    await page.keyboard.press('Tab')
+    assert(await other.evaluate(el => el === document.activeElement))
+    await page.keyboard.press('Tab')
+    assert(await otherUnit.evaluate(el => el === document.activeElement))
+    await page.keyboard.press('ArrowDown')
+    assert.equal(await other.inputValue(), '')
+    await page.keyboard.press('Shift+Tab')
+    await page.keyboard.type('1536')
+    const assignments = [
+      { vm_id: 'a', time_percent: 35, vram_bytes: 1181116006 },
+      { vm_id: 'b', time_percent: 47, vram_bytes: 1.5 * GiB },
+    ]
+    assert.deepEqual(posts, [])
+    await submit(assignments, [])
+    for (const [arrow, expected, amount] of [['ArrowDown', 'MiB', '1126,4'], ['ArrowUp', 'GiB', '1,1']]) {
+      await memory.focus()
+      await page.keyboard.press('Tab')
+      assert(await unit.evaluate(el => el === document.activeElement))
+      await page.keyboard.press(arrow)
+      assert(await unit.evaluate(el => el === document.activeElement))
+      assert.equal(await unit.inputValue(), expected)
+      assert.equal(await memory.inputValue(), amount)
+      assert.equal(await field('Time limit 1 (%)').inputValue(), '35')
+      assert.equal(await field('Time limit 2 (%)').inputValue(), '47')
+      assert.equal(await other.inputValue(), '1536')
+      assert.equal(await otherUnit.inputValue(), 'MiB')
+      assert.equal(await total.count(), 0)
+      await submit(assignments, [])
+    }
+    await otherUnit.press('ArrowUp')
+    assert.equal(await other.inputValue(), '1.5')
+    assert.equal(await memory.inputValue(), '1,1')
+    await submit(assignments, [])
+    assert.deepEqual(posts, Array(4).fill('/api/' + key + '/check'))
+    console.log(page.viewportSize().width, key, 'vGPU unit keyboard round trip, comma, draft and four identical planning requests')
+    return
+  }
   assert(await check.isDisabled())
   await field('VM ID 1').fill('a')
   await field('Time limit 1 (%)').fill('35')
@@ -1804,8 +1861,9 @@ async function vgpuChecks(page, visit, button, overrides, path, key) {
   assert.equal(await total.count(), 0)
   await field('VM ID 2').fill('a')
   await field('Time limit 2 (%)').fill('75')
-  await field('Video memory 2').fill('1536')
+  await field('Video memory 2').fill('1.5')
   await field('Memory unit 2').selectOption('MiB')
+  assert.equal(await field('Video memory 2').inputValue(), '1536')
   assert(await check.isDisabled())
   await field('VM ID 2').fill('b')
   await submit([a, { vm_id: 'b', time_percent: 75, vram_bytes: 1.5 * GiB }], ['TimeOverbooked'])
@@ -3601,7 +3659,7 @@ async function main() {
     const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--cpu-timeout') ? [390] : focused || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--cpu-timeout') ? [390] : focused || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

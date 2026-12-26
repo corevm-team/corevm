@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = readFileSync(new URL('../src/api/vgpuBudget.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { planRequest, planBalance, checkedPlan, GiB } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { changeMemoryUnit, planRequest, planBalance, checkedPlan, GiB } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const bdf = '0000:01:00.0'
 const a = { key: 0, vm: 'a', time: '35', memory: '2', unit: 'GiB' }
@@ -56,4 +56,36 @@ test('switching plan capacity preserves all requests and separates time and memo
   assert.deepEqual(planBalance(over.assignments, null), { time: -10, memory: null })
   assert.equal(over.assignments[1].time_percent, 75)
   assert.equal(over.assignments[1].vram_bytes, 7 * GiB)
+})
+
+test('unit changes preserve exact planner bytes, time and the other VM across repeated round trips', () => {
+  for (const [unit, memory, converted] of [
+    ['GiB', '1,5', '1536'], ['GiB', '1,1', '1126,4'], ['GiB', '.125', '128'],
+    ['MiB', '1536', '1.5'], ['MiB', '1,5', '0,00146484375'],
+    ['MiB', String(32800 / 2 ** 20)], ['GiB', String(32801 / GiB)],
+    ['MiB', String(Number.MAX_SAFE_INTEGER / 2 ** 20)], ['GiB', '0.000123456789123456'],
+  ]) {
+    const original = Object.freeze({ ...a, memory, unit })
+    const expected = planRequest(bdf, [original, b])
+    assert.ok(expected)
+    let row = original
+    for (let i = 0; i < 10; i++) {
+      const next = row.unit === 'GiB' ? 'MiB' : 'GiB'
+      row = changeMemoryUnit(row, next)
+      if (!i && converted) assert.equal(row.memory, converted)
+      assert.equal(row.unit, next)
+      assert.deepEqual(planRequest(bdf, [row, b]), expected)
+    }
+  }
+})
+
+test('unit selection respects unfinished memory independently of VM and time validation', () => {
+  for (const memory of [',', '2,', '1.', '1e3', '-5', '0', '0.01', '9007199254740992']) {
+    const row = { ...b, memory }
+    assert.equal(changeMemoryUnit(row, 'GiB'), row)
+    assert.equal(planRequest(bdf, [row]), undefined)
+  }
+  const draft = { ...a, vm: '', time: '', memory: '' }
+  assert.deepEqual(changeMemoryUnit(draft, 'MiB'), { ...draft, unit: 'MiB' })
+  assert.deepEqual(changeMemoryUnit({ ...draft, memory: '2' }, 'MiB'), { ...draft, unit: 'MiB', memory: '2048' })
 })

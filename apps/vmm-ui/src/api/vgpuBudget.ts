@@ -15,19 +15,37 @@ export interface Assignment {
   vram_bytes: number
 }
 
+function parseMemory(memory: string, unit: PlanRow['unit']) {
+  const amount = Number(memory.replace(',', '.'))
+  const bytes = Math.round(amount * (unit === 'GiB' ? GiB : 1024 ** 2))
+  const error = !/^\d*([.,]\d+)?$/.test(memory) || !Number.isSafeInteger(bytes) || bytes <= 0
+    ? 'Enter a positive memory amount in the selected unit.'
+    : bytes < minimumBytes ? 'Use at least 32,800 bytes per VM. Try 1 MiB or more.' : ''
+  return { amount, bytes, error }
+}
+
+export function changeMemoryUnit(row: PlanRow, unit: PlanRow['unit']): PlanRow {
+  if (unit === row.unit) return row
+  if (row.memory === '') return { ...row, unit }
+  const { amount, error } = parseMemory(row.memory, row.unit)
+  if (error) return row
+  // Scaling by a power of two preserves the binary value exactly. Keep the
+  // shortest round-tripping decimal and round to whole bytes only at submission.
+  const converted = String(unit === 'MiB' ? amount * 1024 : amount / 1024)
+  return { ...row, unit, memory: row.memory.includes(',') ? converted.replace('.', ',') : converted }
+}
+
 export function assignmentRows(rows: PlanRow[]) {
   const ids = rows.map(row => row.vm.trim())
   return rows.map(({ time, memory, unit }, i) => {
     const vm_id = ids[i]
     const time_percent = Number(time)
-    const vram_bytes = Math.round(Number(memory.replace(',', '.')) * (unit === 'GiB' ? GiB : 1024 ** 2))
+    const { bytes: vram_bytes, error: memoryError } = parseMemory(memory, unit)
     const error = !vm_id || /\p{Cc}/u.test(vm_id) ? 'Enter a VM ID.'
       : ids.indexOf(vm_id) !== ids.lastIndexOf(vm_id) ? 'Use each VM ID only once.'
       : !/^\d+$/.test(time) || time_percent < 1 || time_percent > 100 ? 'Use a whole time percentage from 1 to 100.'
-      : !/^\d*([.,]\d+)?$/.test(memory) || !Number.isSafeInteger(vram_bytes) || vram_bytes <= 0
-        ? 'Enter a positive memory amount in the selected unit.'
-        : vram_bytes < minimumBytes ? 'Use at least 32,800 bytes per VM. Try 1 MiB or more.' : ''
-    return { assignment: { vm_id, time_percent, vram_bytes }, error }
+      : memoryError
+    return { assignment: { vm_id, time_percent, vram_bytes }, error, memoryError }
   })
 }
 

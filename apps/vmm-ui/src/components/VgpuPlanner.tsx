@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import api from '../api/client'
-import { assignmentRows, checkedPlan, GiB, maxAssignments, planBalance, planRequest, type PlanRow, type PlanResult } from '../api/vgpuBudget'
+import { assignmentRows, changeMemoryUnit, checkedPlan, GiB, maxAssignments, planBalance, planRequest, type PlanRow, type PlanResult } from '../api/vgpuBudget'
 import Button from './Button'
 
 const empty = (key: number): PlanRow => ({ key, vm: '', time: '', memory: '', unit: 'GiB' })
@@ -103,13 +103,14 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
       <div><dt className="font-medium text-vmm-text">GPU time</dt>
         <dd>Each percentage limits a VM’s share of scheduled time. All limits together must fit within 100%. Performance is not guaranteed.</dd></div>
       <div><dt className="font-medium text-vmm-text">Video memory</dt>
-        <dd>Set a separate VRAM limit per VM in GiB or MiB. The total must fit the reported device memory, regardless of time limits.</dd></div>
+        <dd>Switching between GiB and MiB preserves each VM’s VRAM budget. The total must fit the reported device memory, regardless of time limits.</dd></div>
     </dl>
     {!knownMemory && <p role="status" className="text-vmm-warning">VRAM capacity unknown. Refresh GPUs after checking the host inventory.
       Time limits can still be checked.</p>}
     {rows.map((row, index) => {
       const number = index + 1
-      const error = parsed[index].error
+      const { error, memoryError } = parsed[index]
+      const unitLocked = !!row.memory && !!memoryError
       const hint = id + '-hint-' + row.key
       return <fieldset key={row.key} className="min-w-0 rounded-lg border border-vmm-border p-3" aria-describedby={hint}>
         <legend className="px-1">VM {number}</legend>
@@ -123,19 +124,21 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
               onChange={event => edit(index, { time: event.target.value })} />
           </label>
           <label className="min-w-0">Video memory
-            <input id={id + '-memory-' + row.key} aria-label={'Video memory ' + number} inputMode="decimal" required value={row.memory} className={field}
+            <input id={id + '-memory-' + row.key} aria-label={'Video memory ' + number} aria-invalid={unitLocked} aria-describedby={hint} inputMode="decimal" required value={row.memory} className={field}
               onChange={event => edit(index, { memory: event.target.value })} />
           </label>
           <label>Unit
-            <select aria-label={'Memory unit ' + number} value={row.unit} className={field}
-              onChange={event => edit(index, { unit: event.target.value === 'MiB' ? 'MiB' : 'GiB' })}>
+            <select aria-label={'Memory unit ' + number} value={row.unit} className={field} disabled={unitLocked}
+              onChange={event => edit(index, changeMemoryUnit(row, event.target.value === 'MiB' ? 'MiB' : 'GiB'))}>
               <option>GiB</option><option>MiB</option>
             </select>
           </label>
           {rows.length > 1 && <Button type="button" size="sm" variant="ghost" aria-label={'Remove VM ' + number}
             onClick={() => change(rows.filter(r => r.key !== row.key), (rows[index + 1] ?? rows[index - 1]).key)}>Remove</Button>}
         </div>
-        <p id={hint} className="text-xs text-vmm-warning mt-1" aria-live="polite">{(row.vm || row.time || row.memory) && error}</p>
+        <p id={hint} className="text-xs text-vmm-warning mt-1" aria-live="polite">{unitLocked
+          ? `${memoryError} Complete or clear the amount in ${row.unit} before switching units.`
+          : (row.vm || row.time || row.memory) && error}</p>
       </fieldset>
     })}
     {balance && <div className="text-sm space-y-1" aria-live="polite">
