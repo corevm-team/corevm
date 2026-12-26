@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import MirrorStatus from './MirrorStatus'
 import { currentTarget, cvgCode, cvgHelp, cvgSource } from '../api/haPlacement'
 import { firmwareCode, firmwareTarget } from '../api/firmwareEvidence'
@@ -144,6 +145,7 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
       <h2 id="ha-heading" tabIndex={-1} className="text-lg font-semibold">High availability</h2>
       <Button size="sm" variant="outline" aria-disabled={busy} onClick={() => { if (!busy) reload() }}>Refresh HA</Button>
     </div>
+    <Link className="inline-block text-vmm-accent" to={'/operations/tasks?vm=' + encodeURIComponent(id)}>Recent VM tasks</Link>
     {remembered?.review && <p role="alert" className="text-vmm-warning">Activation is uncertain. HA may have changed write ownership before sending a start request.
       Verify both hosts and exclusive storage ownership. Do not retry recovery or start either copy.</p>}
     {remembered?.close && !hold && <p role="alert">The last CoreSAN handover check is unresolved. Refresh HA to verify source FLUSH and CLOSE.</p>}

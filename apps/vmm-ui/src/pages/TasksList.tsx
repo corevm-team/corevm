@@ -34,15 +34,16 @@ function taskLabel(type: string) {
 export default function TasksList() {
   const [params] = useSearchParams()
   const id = params.get('id') || ''
-  return <TaskResults key={id} id={id} />
+  const vm = id ? '' : params.get('vm') || ''
+  return <TaskResults key={JSON.stringify([id, vm])} id={id} vm={vm} />
 }
 
-function TaskResults({ id }: { id: string }) {
+function TaskResults({ id, vm }: { id: string, vm: string }) {
   const [, setParams] = useSearchParams()
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
-    if (id) heading.current?.focus()
-  }, [id])
+    if (id || vm) heading.current?.focus()
+  }, [id, vm])
   const [denied, setDenied] = useState(false)
   const [task, setTask] = useState<Task | null>(null)
   const { operator, admin } = useAccess()
@@ -67,7 +68,11 @@ function TaskResults({ id }: { id: string }) {
     }
   }, [id, fetchTasks])
   const state = useInventoryRefresh(load, 5000)
+  const recent = vm ? tasks.filter(t => t.target_type === 'vm' && t.target_id === vm) : tasks
+  const vmLink = vm && operator && !['.', '..'].includes(vm) && !vm.includes('/') &&
+    <Link className="text-sm text-vmm-accent wrap-anywhere" to={'/vms/' + encodeURIComponent(vm) + '?tab=ha'}>VM HA · {vm}</Link>
   if (denied) return <div className="space-y-3">
+    {vmLink}
     <p role="alert">You do not have permission to view {id ? 'this task' : 'tasks'}.</p>
     <Link className="text-vmm-accent" to={id ? '/operations/tasks' : '/'}>{id ? 'Return to recent tasks' : 'Return to overview'}</Link>
   </div>
@@ -77,8 +82,12 @@ function TaskResults({ id }: { id: string }) {
   return (
     <div className="space-y-5">
       <h1 ref={heading} tabIndex={-1} className="text-2xl">Tasks</h1>
-      {!id && <p className="text-sm text-vmm-text-dim">Latest 50 tasks. Open a task to follow its progress or copy its link.</p>}
-      {id && <button className="text-sm text-vmm-accent" onClick={() => setParams({})}>Show all recent tasks</button>}
+      {vm && <div className="space-y-2 text-sm wrap-anywhere">
+        <p>Tasks for VM {vm} among the latest 50 cluster tasks. Task history cannot confirm current quorum or authorize recovery.</p>
+        {vmLink}
+      </div>}
+      {!id && !vm && <p className="text-sm text-vmm-text-dim">Latest 50 tasks. Open a task to follow its progress or copy its link.</p>}
+      {(id || vm) && <button className="text-sm text-vmm-accent" onClick={() => setParams({})}>Show all recent tasks</button>}
       {task && <div className="flex flex-wrap items-center gap-3">
         <p className="text-sm text-vmm-text-dim wrap-anywhere">Task ID {task.id}</p>
         <CopyLink label="task" path={'/operations/tasks?id=' + encodeURIComponent(task.id)} />
@@ -97,8 +106,8 @@ function TaskResults({ id }: { id: string }) {
       </section>}
       {isRecovery && task.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Activation is uncertain. Check both hosts and exclusive disk ownership. Do not start either copy or retry recovery.</p>}
       {!isRecovery && task?.task_type !== 'vm.migrate' && task?.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Check the source and destination hosts before retrying this operation.</p>}
-      {state === 'ready' ? <InventoryTable key={id} label="tasks" items={id ? (task ? [task] : []) : tasks}
-        empty={id ? 'Task not found. Check the link or return to recent tasks.' : 'No recent tasks.'}
+      {state === 'ready' ? <InventoryTable key={id} label="tasks" items={id ? (task ? [task] : []) : recent}
+        empty={id ? 'Task not found. Check the link or return to recent tasks.' : vm ? 'No matching VM task among the latest 50 cluster tasks.' : 'No recent tasks.'}
         status={t => t.status}
         search={t => [t.id, t.task_type, taskLabel(t.task_type), t.target_type, t.target_id, t.error].join(' ')}
         columns={[

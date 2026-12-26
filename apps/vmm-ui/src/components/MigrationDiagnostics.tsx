@@ -1,3 +1,4 @@
+import { canonicalUuid } from '../api/coreSan'
 import { missingWriter, pendingWriter, targetStartStatus, writerScope, writerState } from '../api/writerEvidence'
 import { useVmStore } from '../stores/vmStore'
 import { cvgCode, cvgHelp } from '../api/haPlacement'
@@ -36,7 +37,7 @@ interface Snapshot {
   owner_host_id: string | null
   migration_blocked: boolean
   vm_operation_active: boolean
-  task: { task_id: string, task_status: string, progress_pct: number } | null
+  task: { task_id: string, task_status: string, progress_pct: number, target_vm_start_id?: unknown } | null
   stop_checkpoint?: unknown
   last_confirmed_step: string | null
   pending_step: string | null
@@ -101,7 +102,7 @@ function readSteps(s: Snapshot) {
     const expectedStatus = s.status === 'completed' ? 'completed' : s.status === 'in_progress' ? 'running' : 'failed'
     if (task.task_status !== expectedStatus || open !== null || !Object.hasOwn(marks, last) || marks[last] !== task.progress_pct ||
       (s.status === 'completed') !== (last === 'source_retired')) return null
-    return { last: confirmed[last], legacy: true }
+    return { last: confirmed[last], legacy: true, startAccepted: false }
   }
   const entries = journal?.entries
   if (journal?.format !== 'v1' || !Array.isArray(entries) || !entries.length ||
@@ -116,6 +117,7 @@ function readSteps(s: Snapshot) {
   return {
     last: confirmed[last], time: new Date(receipt.recorded_at).toLocaleString(),
     open: open ? pending[open] : null, legacy: false,
+    startAccepted: entries.some(entry => entry.step === 'start_accepted'),
   }
 }
 
@@ -314,6 +316,17 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
   </>
   const steps = readSteps(s)
   const checkpoint = readCheckpoint(s.stop_checkpoint, steps && !steps.legacy ? s.ack_journal.entries : undefined)
+  // Only the original start acknowledgement is bound to this task. A later
+  // host observation can describe a different boot, even on the same VM.
+  const recordedStart = s.task?.target_vm_start_id
+  const matchingStatus = (s.status === 'completed' && s.task?.task_status === 'completed') ||
+    (s.status === 'in_progress' && s.task?.task_status === 'running') ||
+    (['needs_review', 'failed'].includes(s.status) && s.task?.task_status === 'failed')
+  const verifiedStop = checkpoint?.target_verified &&
+    (!('uncertain' in checkpoint) || checkpoint.uncertain === false) &&
+    (!('last_confirmed_phase' in checkpoint) || checkpoint.last_confirmed_phase === 'bind_target')
+  const historicalStart = steps?.startAccepted && verifiedStop && matchingStatus &&
+    canonicalUuid(recordedStart) ? recordedStart : null
   const recovery = nextChecks(s)
   const source = observation(s.source, vm, s.task?.task_id, recovery)
   const target = observation(s.target, vm, s.task?.task_id, recovery)
@@ -343,6 +356,15 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
       <div><dt className="text-vmm-text-muted">Pending step</dt>
         <dd>{!steps || steps.legacy ? 'Unknown' : steps.open ? steps.open + ' · No acknowledgement yet' : 'No pending request recorded'}</dd></div>
     </dl>
+    <section aria-label="Historical destination start" className="space-y-1">
+      <h4 className="font-semibold">Destination start ID · Migration history</h4>
+      {historicalStart ? <>
+        <p>Confirmed by the destination agent for this migration</p>
+        <code className="block wrap-anywhere">{historicalStart}</code>
+        <p className="text-vmm-text-dim">Compare this ID with the original start receipt. It cannot confirm which VM instance is running now or authorize a retry.</p>
+      </> : <p>Unknown. No matching start receipt can be verified. Older controllers may omit it.
+        A later host status cannot establish the original start ID.</p>}
+    </section>
     {checkpoint === null && <p role="alert" className="text-vmm-warning">Stop checkpoint inconsistent with the journal. Ask an administrator to compare the task and source and destination receipts.</p>}
     {checkpoint && <section aria-label="CoreSAN stop checkpoint" className="space-y-1">
       <h4 className="font-semibold">CoreSAN stop checkpoint · Step {checkpoint.stop_seq}</h4>

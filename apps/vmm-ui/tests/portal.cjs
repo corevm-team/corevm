@@ -64,7 +64,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--vm-confirm', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--vm-confirm', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -334,6 +334,91 @@ async function exercise(page, mode) {
     assert.deepEqual(storagePosts, [])
     assert.deepEqual(errors, [])
     console.log(width, 'CoreSAN picker, temporary inventory failure, removed host and no allocation')
+    return
+  }
+  if (cluster && process.argv.includes('--quorum-tasks')) {
+    const main = page.locator('main')
+    const gap = { code: 'quorum', role: 'cluster' }
+    const key = 'vms/vm0/ha'
+    overrides.set(key, [{ ...policy, mode: 'ram_mirror', recovery_needs_review: true, missing_evidence: [gap],
+      ram_mirror: { available: false, blockers: [], missing_evidence: [gap] } }])
+    const interrupted = { ...datasets.tasks[0], task_type: 'vm.ha_restore', status: 'failed', error: 'HA check interrupted' }
+    const unrelated = [{ ...interrupted, id: '1', target_id: 'vm01' }, { ...interrupted, id: '2', target_type: 'host' }]
+    overrides.set('tasks', [[...unrelated, interrupted]])
+    await visit('/vms/vm0')
+    await button('Cold migrate').press('Enter')
+    await button('Expert mode').press('Enter')
+    const dialog = page.getByRole('dialog', { name: 'Cold migration' })
+    assert(await button('Start cold migration').isDisabled())
+    assert.equal(await dialog.getByRole('link', { name: 'Recent VM tasks' }).getAttribute('href'), '/operations/tasks?vm=vm0')
+    await dialog.getByRole('link', { name: 'Review HA · vm0' }).press('Enter')
+    await dialog.waitFor({ state: 'hidden' })
+    const recent = main.getByRole('link', { name: 'Recent VM tasks' })
+    const back = main.getByRole('link', { name: 'VM HA · vm0' })
+    await main.getByText('VM ID · vm0').waitFor()
+    await main.getByText(/Current CoreSAN quorum proof missing/).waitFor()
+    assert(await button('Save policy').isDisabled())
+    assert.equal(await button('Power On').count(), 0)
+    await button('Refresh HA').focus()
+    await page.keyboard.press('Tab')
+    assert(await recent.evaluate(el => el === document.activeElement))
+    await page.keyboard.press('Enter')
+    await page.waitForURL(origin + '/operations/tasks?vm=vm0')
+    await main.getByText('HA check interrupted', { exact: true }).waitFor()
+    assert.equal(await main.locator('tbody tr').count(), 1)
+    assert.equal(await main.getByRole('link', { name: /HA restore/i }).getAttribute('href'), '/operations/tasks?id=0')
+    assert(await main.getByRole('heading', { name: 'Tasks' }).evaluate(el => el === document.activeElement))
+    await checkWidth(page)
+    overrides.set(key, [{}, 503])
+    await back.press('Enter')
+    await main.getByText(/Cannot read HA policy/).waitFor()
+    overrides.set('tasks', [unrelated])
+    await recent.press('Enter')
+    await main.getByText(/No matching VM task/).waitFor()
+    assert.equal(await back.getAttribute('href'), '/vms/vm0?tab=ha')
+    assert.equal(await main.locator('tbody tr').count(), 0)
+    await checkWidth(page)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'expert HA, interrupted quorum check, exact recent VM tasks and empty return path')
+    return
+  }
+  if (cluster && process.argv.includes('--cpu-timeout')) {
+    role = 'viewer'
+    const vm = { ...vms[0], state: 'paused' }
+    overrides.set('vms/vm0', [{ vm, config: { ...vm, disk_images: ['/vmm/san/archive/billing.raw'] } }])
+    const key = 'vms/vm0/migration/cpu-profile'
+    const start = 'a0b1c2d3-1111-4333-8111-0123456789ab'
+    const snapshot = { vm_id: vm.id, source_host_id: 'h0', target_host_id: 'h1', vm_start_id: start,
+      cpu_profile: 'unavailable', error: 'Previous observation' }
+    const status = page.getByRole('region', { name: 'CPU profile diagnosis' }).getByRole('status')
+    const check = button('Check CPU profile')
+    const calls = []
+    page.on('request', req => { if (req.url().includes(key)) calls.push(req.method()) })
+    await visit('/vms/vm0')
+    await button('CPU profile diagnosis').press('Enter')
+    await page.getByLabel('CPU comparison destination').selectOption('h1')
+    overrides.set(key, [snapshot])
+    await check.press('Enter')
+    await status.getByText('Previous observation').waitFor()
+    let release
+    overrides.set(key, new Promise(resolve => { release = resolve }))
+    await page.keyboard.press('Enter')
+    await status.filter({ hasText: /Checking the VM start/ }).waitFor()
+    assert.equal(await status.getByText(/Previous observation|VM start ·/).count(), 0)
+    await status.getByText(/No verified CPU report/).waitFor({ timeout: 23000 })
+    release([snapshot])
+    assert.equal(await status.getByText(/Previous observation|VM start ·/).count(), 0)
+    assert(await check.evaluate(el => el === document.activeElement && el.getAttribute('aria-disabled') === 'false'))
+    assert.deepEqual(calls, ['GET', 'GET'])
+    overrides.set(key, [{ ...snapshot, error: 'New observation' }])
+    await page.keyboard.press('Enter')
+    await status.getByText('New observation').waitFor()
+    assert.equal(await status.getByText(/Previous observation|No verified CPU report/).count(), 0)
+    assert.deepEqual(calls, ['GET', 'GET', 'GET'])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'CPU timeout, live status, retained focus and manual retry')
     return
   }
   if (cluster && process.argv.includes('--cpu-route')) {
@@ -845,6 +930,13 @@ async function exercise(page, mode) {
     assert(protectionRequests.every(([role, , method]) => role === 'admin' && method === 'GET'))
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
+    return
+  }
+  if (cluster && process.argv.includes('--start-receipt')) {
+    await startReceiptChecks(page, visit, button, overrides)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'historical destination start ID, exact v1 task and checkpoint, no inference or retry')
     return
   }
   if (cluster && (process.argv.includes('--target-start') || process.argv.includes('--dual-hold'))) {
@@ -1739,6 +1831,75 @@ function completedSnapshot(data) {
       ({ seq: entries.length + i + 1, step, recorded_at: '2026-03-01T10:01:01Z' }))] },
     source: side('h0', false), target: side('h1', true),
     recovery: { ha_blocked: false, cluster_start_blocked: false, target_start: null, next_checks: [] } }
+}
+
+async function startReceiptChecks(page, visit, button, overrides) {
+  const key = 'vms/vm0/migration/status'
+  const main = page.locator('main')
+  const history = main.getByRole('region', { name: 'Historical destination start' })
+  const refresh = button('Refresh diagnosis')
+  const id = 'a0b1c2d3-1111-4333-8111-0123456789ab'
+  const later = 'a0b1c2d3-1111-4333-8111-0123456789ac'
+  const completed = completedSnapshot(installedSnapshot())
+  const entries = completed.ack_journal.entries
+  const checkpoint = { checkpoint_id: '32a0f410-b66b-40cb-82ac-5495aabc05cf', stop_seq: 8,
+    target_prepared: true, source_closed: true, target_verified: true, uncertain: false, last_confirmed_phase: 'bind_target' }
+  const task = { ...completed.task, target_vm_start_id: id }
+  const snapshot = { ...completed, task, stop_checkpoint: checkpoint,
+    recovery: { ...completed.recovery, target_vm_start_id: later },
+    target: { ...completed.target, observation: { ...completed.target.observation, vm_start_id: later } } }
+  const accepted = { ...snapshot, status: 'needs_review', migration_blocked: true,
+    task: { ...task, task_status: 'failed', progress_pct: 75 }, last_confirmed_step: 'start_accepted',
+    ack_journal: { format: 'v1', entries: entries.slice(0, 17) },
+    recovery: { ...snapshot.recovery, cluster_start_blocked: true, target_start: 'unconfirmed' } }
+  overrides.set(key, [accepted])
+  await visit('/vms/vm0?tab=migration')
+  await history.getByText('Confirmed by the destination agent for this migration').waitFor()
+  await history.getByText(id, { exact: true }).waitFor()
+  await history.getByText(/cannot confirm which VM instance is running now/).waitFor()
+  await main.getByText(/Start request accepted. Running state not confirmed/).waitFor()
+  assert.equal(await main.getByText(later).count(), 0)
+  assert.equal(await main.getByRole('button', { name: /retry|start|power on/i }).count(), 0)
+  await checkWidth(page)
+  async function update(data) {
+    overrides.set(key, [data])
+    const old = await history.elementHandle()
+    await refresh.press('Enter')
+    await old.waitForElementState('hidden')
+    await history.waitFor()
+    assert(await refresh.evaluate(el => el === document.activeElement))
+  }
+  const stopped = [...entries.slice(0, 6), { ...entries[6], step: 'preflight_stopped' },
+    ...entries.slice(9, 15), { ...entries[17], step: 'target_stopped' }, ...entries.slice(18)]
+    .map((entry, index) => ({ ...entry, seq: index + 1 }))
+  for (const data of [
+    { ...snapshot, task: completed.task },
+    { ...snapshot, ack_journal: { format: 'v1', entries: stopped }, stop_checkpoint: null },
+    ...[null, id.toUpperCase(), ' ' + id, '00000000-0000-0000-0000-000000000000', 42]
+      .map(value => ({ ...snapshot, task: { ...task, target_vm_start_id: value } })),
+    { ...snapshot, ack_journal: { format: 'legacy' } },
+    { ...snapshot, ack_journal: { format: 'v1', entries: entries.filter(e => e.step !== 'start_accepted') } },
+    { ...accepted, last_confirmed_step: 'target_assigned', pending_step: 'start',
+      ack_journal: { format: 'v1', entries: entries.slice(0, 16) } },
+    { ...snapshot, stop_checkpoint: null },
+    { ...snapshot, stop_checkpoint: { ...checkpoint, stop_seq: 9 } },
+    { ...snapshot, stop_checkpoint: { ...checkpoint, uncertain: true } },
+    { ...snapshot, task: { ...task, task_status: 'running' } },
+  ]) {
+    await update(data)
+    await history.getByText(/Unknown. No matching start receipt/).waitFor()
+    assert.equal(await history.locator('code').count(), 0)
+    assert.equal(await main.getByText(later).count(), 0)
+  }
+  await update(snapshot)
+  await history.getByText(id, { exact: true }).waitFor()
+  await checkWidth(page)
+  overrides.set('tasks/transfer', [{ ...datasets.tasks[0], id: 'transfer', status: 'completed', progress_pct: 100 }])
+  overrides.set(key, [{ ...snapshot, task: { ...task, task_id: 'different-task' } }])
+  await main.getByRole('link', { name: 'View migration task' }).press('Enter')
+  await main.getByText(/cannot be matched to this task/).waitFor()
+  assert.equal(await history.count(), 0)
+  assert.equal(await main.getByText(id).count(), 0)
 }
 
 async function dualHoldChecks(page, visit, button, overrides) {
@@ -3269,10 +3430,10 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = focused || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--cpu-timeout') ? [390] : focused || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

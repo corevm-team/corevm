@@ -395,7 +395,7 @@ export default function VmDetail() {
           <h2 id="ha-heading" tabIndex={-1} className="font-semibold">High availability</h2>
           <p>Inventory protection flag · {vm.ha_protected === true ? 'Enabled' : vm.ha_protected === false ? 'Disabled' : 'Unknown'}</p>
           <p>This flag cannot confirm recovery readiness. Ask an administrator to verify quorum, source isolation and exclusive access to each disk.</p>
-          <Link className="text-vmm-accent" to="/operations/tasks">Review recent tasks</Link>
+          <Link className="text-vmm-accent" to={'/operations/tasks?vm=' + encodeURIComponent(vm.id)}>Recent VM tasks</Link>
         </Card>)}
 
       {/* ── Logs Tab ───────────────────────────────────────────────── */}
