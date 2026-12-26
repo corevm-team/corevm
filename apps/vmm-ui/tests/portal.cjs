@@ -17,22 +17,35 @@ tasks:['running','failed','completed'].map((status,i)=>({id:String(i),task_type:
 
 const origin = 'http://portal.test'
 const policy = {
-  vm_id: 'vm0', mode: 'off', cluster_ha_enabled: true, host_monitoring: true,
+  vm_id: 'vm0', mode: 'off', recovery_needs_review: false, cluster_ha_enabled: true, host_monitoring: true,
   blockers: [], ram_mirror: { available: false, blockers: ['Missing storage proof'] },
 }
 
 // All network requests are intercepted. No login page, real credentials or running guests.
 async function exercise(page, mode) {
+  const { width } = page.viewportSize()
   const cluster = mode === 'cluster'
+  const gpuKey = cluster ? 'hosts/h0/gpus' : 'system/gpus'
+  const gpuPath = cluster ? '/cluster/hosts/h0' : '/'
+  const gpuRequests = []
+  const diagnoses = []
+  const protectionRequests = []
   const errors = []
   const writes = []
   const button = name => page.getByRole('button', { name, exact: true })
   const visit = async path => {
     await page.goto(origin + path)
     await page.locator('header').getByText('alex').waitFor({ state: 'attached' })
+    const viewport = await page.evaluate(() => [innerWidth, matchMedia('(min-width: 1024px)').matches])
+    assert.deepEqual(viewport, [width, width >= 1024], mode + ' ' + path + ' layout viewport')
+    if (width < 1024) await button('Open navigation').waitFor({ state: 'visible' })
+    else assert.equal(await button('Open navigation').count(), 0)
     if (cluster) await page.locator('aside a[href="/operations/tasks"]').waitFor({ state: 'attached' })
   }
   let role = 'admin'
+  const overrides = new Map()
+  const setupPosts = []
+  const setupResponses = []
   let failTasks = false
   let empty = false
   page.on('pageerror', e => errors.push(e.message))
@@ -41,13 +54,34 @@ async function exercise(page, mode) {
   await page.route('**/*', async route => {
     const req = route.request()
     const { pathname, hostname } = new URL(req.url())
+    if (hostname === 'plain.example' && pathname === '/api/system/info' && req.url().startsWith('http://plain.example:9444/')) {
+      return route.fulfill({ json: {}, headers: { 'Access-Control-Allow-Origin': origin } })
+    }
     if (hostname !== 'portal.test') return route.abort()
     if (!pathname.startsWith('/api/')) {
-      const file = pathname.startsWith('/assets/') ? pathname : '/index.html'
+      const file = pathname.startsWith('/assets/') || pathname.startsWith('/icons/os/') ? pathname : '/index.html'
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
     const respond = (json, status = 200) => route.fulfill({ status, json })
+    if (key.endsWith('/ha') || key.endsWith('/maintenance') || key.endsWith('/activate')) {
+      protectionRequests.push([role, key, req.method(), req.postData() ? req.postDataJSON() : null])
+      if (req.method() !== 'GET' && overrides.has(key + ':write')) return respond(...overrides.get(key + ':write'))
+    }
+    if (key.endsWith('/migration/status')) diagnoses.push([role, key, req.method()])
+    if (key.includes('/gpus')) gpuRequests.push([key, req.method()])
+    if (key === gpuKey + '/check' && req.method() === 'POST') {
+      if (overrides.has(key)) return respond(...overrides.get(key))
+      return respond({ blockers: ['NoProfiles', 'ComputeGuaranteeMissing', 'VramGuaranteeMissing', 'GuestAssignmentUnavailable'] })
+    }
+    if (req.method() === 'POST' && ['clusters', 'hosts'].includes(key) && setupResponses.length) {
+      // Only record non-secret destinations. Never log the entire request.
+      const { name, address, cluster_id } = req.postDataJSON()
+      setupPosts.push(key === 'hosts' ? [key, address, cluster_id] : [key, name])
+      const next = setupResponses.shift()
+      if (next === 'disconnect') return route.abort('connectionfailed')
+      return respond(...next)
+    }
     if (req.method() !== 'GET') {
       writes.push(key)
       if (key === 'vms/vm0/migrate') {
@@ -56,10 +90,12 @@ async function exercise(page, mode) {
       }
       if (key === 'vms/vm0/ha') {
         assert.deepEqual(req.postDataJSON(), { mode: 'restart' })
-        return respond({ mode: 'off', blockers: ['Disk inventory missing'] }, 409)
+        return respond({ vm_id: 'vm0', requested_mode: 'restart', mode: 'off', blockers: ['Disk inventory missing'],
+          missing_evidence: [{ code: 'disk_inventory', role: 'source', host_id: 'h0' }] }, 409)
       }
       return respond({ error: 'Test action denied' }, 403)
     }
+    if (overrides.has(key)) return respond(...overrides.get(key))
     if (key === 'system/info') return respond({ mode, cluster_name: 'Berlin', version: '1', platform: 'Linux', arch: 'x86', cpu_count: 32 })
     if (key === 'auth/me') return respond({ username: 'alex', role })
     if (key === 'vms/vm0/ha') return respond(policy)
@@ -67,6 +103,7 @@ async function exercise(page, mode) {
       const config = { ...vms[0], disk_images: ['/shared/billing.raw'] }
       return respond(cluster ? { vm: vms[0], config } : { ...vms[0], config, disks: [] })
     }
+    if (key === 'tasks/0') return respond(datasets.tasks[0])
     if (key === 'tasks/older-task') return respond({ ...datasets.tasks[0], id: 'older-task', status: 'needs_review' })
     if (key === 'tasks/missing') return respond({ error: 'Task not found' }, 404)
     if (key === 'tasks' && failTasks) return respond({}, 503)
@@ -74,41 +111,195 @@ async function exercise(page, mode) {
     return respond(datasets[key] || [])
   })
 
-  for (const width of [1366, 390]) {
-    await page.setViewportSize({ width, height: 840 })
-    const routes = ['/', '/machines/list', '/vms/vm0', '/storage/overview', '/vms/create']
-    if (cluster) routes.push('/cluster/hosts', '/cluster/hosts/h0', '/cluster/datastores', '/operations/tasks', '/cluster/detail/c1', '/cluster/setup')
-    for (const path of routes) {
-      await visit(path)
-      await page.locator('main h1').waitFor()
-      if (path === '/machines/list') await page.getByLabel('Resource group').waitFor()
-      if (path === '/storage/overview') await page.locator('main').getByText('Local pool').waitFor()
-      await page.evaluate(() => document.fonts.ready.then(() => undefined))
-      const overflow = await page.locator('main').evaluate(el => Math.max(el.scrollWidth - el.clientWidth, document.body.scrollWidth - innerWidth))
-      assert(overflow <= 1, `${mode} ${width} ${path} overflow ${overflow}px`)
-      assert.deepEqual(errors, [])
-      console.log(mode, width, path)
-      if (path === '/machines/list') {
-        const search = page.getByLabel('Search virtual machines')
-        await search.fill('billing')
-        assert.equal(await page.locator('tbody tr').count(), 1)
-        await page.getByTitle('Delete VM').click()
-        await button('Cancel').click()
-        await search.fill('')
-        await page.getByLabel('Filter virtual machines by status').selectOption('running')
-        assert.equal(await page.locator('tbody tr').count(), 4)
-        await page.getByLabel('Resource group').selectOption('1')
-        assert.equal(await page.locator('tbody tr').count(), 2)
-      }
+  if (process.argv.includes('--navigation')) {
+    await visit('/vms/create')
+    await page.getByLabel('Machine Name').waitFor()
+    await navigationChecks(page, button)
+    assert.deepEqual(errors, [])
+    console.log(mode, width, 'navigation on VM creation')
+    return
+  }
+  if (width === 320) {
+    if (!process.argv.includes('--gpu')) await mobileChecks(page, visit, button, overrides, cluster)
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    if (!process.argv.includes('--mobile')) await gpuChecks()
+    return
+  }
+  if (cluster && !process.argv.includes('--migration') && !process.argv.includes('--setup')) {
+    await protectionChecks(page, visit, button, overrides, protectionRequests, value => { role = value })
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    if (process.argv.includes('--ha')) return
+  }
+  if (cluster && !process.argv.includes('--migration')) {
+    await setupChecks(page, visit, button, overrides, setupResponses, setupPosts)
+    assert.deepEqual(setupResponses, [])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    if (process.argv.includes('--setup')) return
+  }
+  if (cluster) {
+    role = 'operator'
+    await migrationChecks(page, visit, button, overrides)
+    role = 'viewer'
+    await visit('/vms/vm0')
+    await page.locator('main h1').waitFor()
+    assert.equal(await button('Migration diagnosis').count(), 0)
+    await visit('/operations/tasks?id=older-task')
+    await page.getByText('Task ID older-task').waitFor()
+    assert.equal(await button('Refresh diagnosis').count(), 0)
+    assert(diagnoses.length > 0 && diagnoses.every(([role, key, method]) =>
+      role === 'operator' && key === 'vms/vm0/migration/status' && method === 'GET'))
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    role = 'admin'
+    if (process.argv.includes('--migration')) return
+  }
+
+  async function gpuChecks() {
+    const gpu = {
+      model: 'NVIDIA GeForce RTX 5090', bdf: '0000:01:00.0', vendor: '10de', device: '2b85',
+      driver: 'nvidia', vram_bytes: 32 * GiB, profiles: [], iommu_group: 0,
+      group_members: ['0000:01:00.0', '0000:01:00.1'], exclusive_blockers: ['DriverNotVfioPci', 'GroupNotExclusive'],
+    }
+    overrides.set(gpuKey, [{ devices: [gpu] }])
+    await visit(gpuPath)
+    await button('GPU diagnostics').press('Enter')
+    await page.getByText(/RTX 5090/).waitFor()
+    await page.getByText('No manufacturer profiles reported.').waitFor()
+    await page.getByText(/independent of manufacturer profiles.*not yet available inside guests/).waitFor()
+    await page.getByText(/not bound to the vfio-pci/).waitFor()
+    assert(gpuRequests.length && gpuRequests.every(([key, method]) => key === gpuKey && method === 'GET'))
+    const compute = page.getByLabel('GPU time (%)')
+    const memory = page.getByLabel('VRAM', { exact: true })
+    const unit = page.getByLabel('VRAM unit')
+    const check = button('Check profile budget')
+    const blocker = page.getByText('A compute share cannot be guaranteed.')
+    async function checkBudget(percent, bytes, profile = '') {
+      const request = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith(gpuKey + '/check'))
+      await check.press('Enter')
+      assert.deepEqual((await request).postDataJSON(), {
+        mode: 'shared', bdf: gpu.bdf, profile, compute_percent: percent, vram_bytes: bytes,
+      })
+      await blocker.waitFor()
+      await checkWidth(page)
+    }
+
+    assert(await check.isDisabled())
+    await memory.fill('4')
+    assert(await check.isDisabled())
+    for (const invalid of ['0', '101', '1.5', '-5', 'abc']) {
+      await compute.fill(invalid)
+      await page.getByText(/Enter a whole GPU percentage/).waitFor()
+      assert(await check.isDisabled())
+    }
+    await compute.fill('20')
+    for (const invalid of ['0', '-2', 'NaN', '1e100', '32.1']) {
+      await memory.fill(invalid)
+      await page.getByText(invalid === '32.1' ? /exceeds the total VRAM/ : /Enter a positive VRAM/).waitFor()
+      assert(await check.isDisabled())
+    }
+    assert.equal(gpuRequests.filter(([, method]) => method === 'POST').length, 0)
+    await memory.fill('4')
+    await checkBudget(20, 4 * GiB)
+    await page.getByText(/No manufacturer profile is available for this check/).waitFor()
+    await compute.fill('37')
+    assert.equal(await blocker.count(), 0)
+    assert.equal(await memory.inputValue(), '4')
+    await checkBudget(37, 4 * GiB)
+    await memory.fill('2,5')
+    assert.equal(await blocker.count(), 0)
+    assert.equal(await compute.inputValue(), '37')
+    await checkBudget(37, 2.5 * GiB)
+    await unit.selectOption('MiB')
+    assert.equal(await blocker.count(), 0)
+    await compute.fill('75')
+    await memory.fill('1536')
+    await checkBudget(75, 1536 * 1024 ** 2)
+    overrides.set(gpuKey + '/check', [{ error: 'ProfilesUnreadable' }, 503])
+    await check.press('Enter')
+    const failure = page.getByText(/Check failed.*could not read manufacturer profiles/)
+    await failure.waitFor()
+    assert.equal(await blocker.count(), 0)
+    await memory.fill('')
+    assert.equal(await failure.count(), 0)
+    assert(await check.isDisabled())
+
+    const profiles = ['A', 'B'].map(id => ({ id, name: null, available_instances: null }))
+    overrides.set(gpuKey, [{ devices: [{ ...gpu, model: 'Test GPU', profiles, vram_bytes: null }] }])
+    overrides.set(gpuKey + '/check', [{ blockers: ['ComputeGuaranteeMissing'] }])
+    await button('Refresh GPUs').click()
+    const profile = page.getByLabel('Hardware profile')
+    await profile.waitFor()
+    await compute.fill('100')
+    await memory.fill('8')
+    await checkBudget(100, 8 * GiB, 'A')
+    await profile.selectOption('B')
+    assert.equal(await blocker.count(), 0)
+    await checkBudget(100, 8 * GiB, 'B')
+    overrides.set(gpuKey, [{}, 503])
+    await button('Refresh GPUs').click()
+    await page.getByText(/Cannot read GPU inventory/).waitFor()
+    overrides.set(gpuKey, [{ devices: [] }])
+    await button('Refresh GPUs').click()
+    await page.getByText(/No GPU devices/).waitFor()
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(mode, 'RTX 5090 profile check, retry and empty inventory')
+  }
+
+  const routes = ['/', '/machines/list', '/vms/vm0', '/storage/overview', '/vms/create']
+  if (cluster) routes.push('/cluster/hosts', '/cluster/hosts/h0', '/cluster/datastores', '/operations/tasks', '/cluster/detail/c1', '/cluster/setup')
+  for (const path of routes) {
+    await visit(path)
+    await page.locator('main h1').waitFor()
+    if (path === '/machines/list') await page.getByLabel('Resource group').waitFor()
+    if (path === '/storage/overview') await page.locator('main').getByText('Local pool').waitFor()
+    await page.evaluate(() => document.fonts.ready.then(() => undefined))
+    const overflow = await page.locator('main').evaluate(el => Math.max(el.scrollWidth - el.clientWidth, document.body.scrollWidth - innerWidth))
+    assert(overflow <= 1, `${mode} ${width} ${path} overflow ${overflow}px`)
+    assert.deepEqual(errors, [])
+    console.log(mode, width, path)
+    if (path === '/machines/list') {
+      const search = page.getByLabel('Search virtual machines')
+      await search.fill('billing')
+      assert.equal(await page.locator('tbody tr').count(), 1)
+      await page.getByTitle('Delete VM').click()
+      await button('Cancel').click()
+      await search.fill('')
+      await page.getByLabel('Filter virtual machines by status').selectOption('running')
+      assert.equal(await page.locator('tbody tr').count(), 4)
+      await page.getByLabel('Resource group').selectOption('1')
+      assert.equal(await page.locator('tbody tr').count(), 2)
     }
   }
 
-  await button('Open navigation').focus()
-  await page.keyboard.press('Enter')
-  await button('Close navigation').waitFor()
-  await page.keyboard.press('Escape')
-  await button('Close navigation').waitFor({ state: 'hidden' })
-  assert(await button('Open navigation').evaluate(el => document.activeElement === el))
+  if (width >= 1024) {
+    await page.evaluate(() => localStorage.setItem('vmm_ui', JSON.stringify({ theme: 'light' })))
+    gpuRequests.length = 0
+    for (role of ['operator', 'viewer']) {
+      await visit(gpuPath)
+      await page.locator('main h1').waitFor()
+      assert.equal(await button('GPU diagnostics').count(), 0)
+      assert.deepEqual(gpuRequests, [])
+      await visit('/machines/list')
+      await page.locator('tbody tr').first().waitFor()
+      assert.equal(await page.getByTitle('Delete VM').count(), role === 'viewer' ? 0 : 2)
+      if (cluster) {
+        await visit('/cluster/hosts')
+        await page.locator('tbody tr').first().waitFor()
+        assert.equal(await button('Add Host').count(), 0)
+        await visit('/vms/vm0')
+        await page.locator('main h1').waitFor()
+        assert.equal(await button('HA policy').count(), 0)
+      }
+    }
+    assert.deepEqual(errors, [])
+    return
+  }
+
+  await navigationChecks(page, button)
   if (cluster) {
     await button('Open navigation').click()
     await page.locator('aside').getByTitle('berlin-01', { exact: true }).click()
@@ -180,29 +371,469 @@ async function exercise(page, mode) {
   await visit('/machines/list')
   await page.locator('main .inventory p').waitFor()
   empty = false
-  await page.evaluate(() => localStorage.setItem('vmm_ui', JSON.stringify({ theme: 'light' })))
-  await page.setViewportSize({ width: 1280, height: 800 })
-  for (role of ['operator', 'viewer']) {
-    await visit('/machines/list')
-    await page.locator('tbody tr').first().waitFor()
-    assert.equal(await page.getByTitle('Delete VM').count(), role === 'viewer' ? 0 : 2)
-    if (cluster) {
-      await visit('/cluster/hosts')
-      await page.locator('tbody tr').first().waitFor()
-      assert.equal(await button('Add Host').count(), 0)
-      await visit('/vms/vm0')
-      await page.locator('main h1').waitFor()
-      assert.equal(await button('HA policy').count(), 0)
-    }
-  }
   assert.deepEqual(errors, [])
+}
+
+async function navigationChecks(page, button) {
+  await button('Open navigation').focus()
+  await page.keyboard.press('Enter')
+  await button('Close navigation').waitFor()
+  await page.keyboard.press('Escape')
+  await button('Close navigation').waitFor({ state: 'hidden' })
+  assert(await button('Open navigation').evaluate(el => document.activeElement === el))
+}
+
+async function protectionChecks(page, visit, button, overrides, requests, setRole) {
+  const key = 'vms/vm0/ha'
+  const vm = '/vms/vm0'
+  const host = '/cluster/hosts/h0'
+  const dialog = page.getByRole('dialog')
+  const closeWithEscape = async opener => {
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+    assert(await opener.evaluate(el => document.activeElement === el))
+  }
+  setRole('operator')
+  await visit(vm)
+  await button('HA information').press('Enter')
+  await page.getByText('Inventory protection flag · Unknown').waitFor()
+  assert.equal(await button('Save policy').count(), 0)
+  await visit(host)
+  const preview = button('Maintenance impact')
+  await preview.press('Enter')
+  await dialog.getByText(/Read-only preview/).waitFor()
+  await dialog.getByText('3 assigned · 2 running').waitFor()
+  assert(await button('Close').evaluate(el => el === document.activeElement))
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('ArrowDown')
+  await dialog.getByText(/No VM is moved/).waitFor()
+  assert.equal(await button('Confirm maintenance').count(), 0)
+  await checkWidth(page)
+  await closeWithEscape(preview)
+  assert.deepEqual(requests, [])
+
+  setRole('admin')
+  overrides.set(key, [{ vm_id: 'vm0', mode: 'restart' }])
+  await visit(vm)
+  await button('HA policy').press('Enter')
+  await page.getByText(/Incomplete policy/).waitFor()
+  const select = page.getByLabel('Change policy')
+  assert(await select.isDisabled())
+  const refresh = button('Refresh HA')
+  overrides.set(key, [{ ...policy, mode: 'restart', recovery_needs_review: true,
+    missing_evidence: [{ role: 'target', code: 'exclusive_writer', host_id: 'host-' + 'a'.repeat(90), slot: 0 }],
+    ram_mirror: { blockers: [], missing_evidence: [{ role: 'source', code: 'coresan_identity', host_id: null, slot: 2 }] },
+  }])
+  await refresh.press('Enter')
+  await page.getByText(/Activation is uncertain/).waitFor()
+  await page.getByText(/Disk slot 0/).waitFor()
+  await page.getByText('Proof of exclusive disk write access').waitFor()
+  assert(await refresh.evaluate(el => el === document.activeElement))
+  assert(await select.isDisabled())
+  await page.getByText('RAM mirroring prerequisites').press('Enter')
+  await page.getByText('Source · Host unknown · Disk slot 2').waitFor()
+  assert.equal(await select.locator('option[value="ram_mirror"]').count(), 0)
+  await checkWidth(page)
+  overrides.set(key, [{ ...policy, vm_id: 'other' }])
+  await refresh.press('Enter')
+  await page.getByText(/Cannot read HA policy/).waitFor()
+  overrides.set(key, [policy])
+  await refresh.press('Enter')
+  await select.selectOption('restart')
+  await page.getByText(/Missing isolation or disk evidence/).waitFor()
+  overrides.set(key + ':write', [{ ...policy, requested_mode: 'restart', blockers: ['HA conflict'],
+    missing_evidence: [{ code: 'host_fence', role: 'source', host_id: 'h0' }] }, 409])
+  await button('Save policy').press('Enter')
+  await page.getByText('Proof that the source host is isolated').waitFor()
+  overrides.set(key + ':write', [{}, 503])
+  await button('Save policy').press('Enter')
+  await page.getByText(/Change could not be confirmed/).waitFor()
+  assert(await select.isDisabled())
+  overrides.delete(key + ':write')
+  overrides.delete(key)
+
+  await visit(host)
+  const enter = button('Enter Maintenance')
+  await enter.press('Enter')
+  await dialog.getByText(/including stopped VMs/).waitFor()
+  const confirm = button('Confirm maintenance')
+  assert(await confirm.isDisabled())
+  await dialog.getByRole('checkbox').check()
+  await page.getByLabel('Shut down running VMs').check()
+  assert(await confirm.isDisabled())
+  await dialog.getByRole('checkbox').check()
+  overrides.set('hosts/h0/maintenance:write', [{}, 503])
+  await confirm.press('Enter')
+  await dialog.getByText(/Maintenance change unconfirmed/).waitFor()
+  await closeWithEscape(enter)
+  await enter.press('Enter')
+  await dialog.getByRole('checkbox').check()
+  overrides.set('hosts/h0/maintenance:write', [{ ok: true, mode: 'migrate' }])
+  overrides.set('hosts', [[{ ...hosts[0], maintenance_mode: true }, hosts[1]]])
+  await confirm.press('Enter')
+  await page.getByText(/Background work may still fail/).waitFor()
+  const exit = button('Exit Maintenance')
+  await exit.press('Enter')
+  await dialog.getByText(/does not move VMs back/).waitFor()
+  assert(await button('Confirm exit').isDisabled())
+  await closeWithEscape(exit)
+  assert.deepEqual(requests.filter(([, , method]) => method !== 'GET'), [
+    ['admin', key, 'PUT', { mode: 'restart' }], ['admin', key, 'PUT', { mode: 'restart' }],
+    ['admin', 'hosts/h0/maintenance', 'POST', { mode: 'shutdown' }],
+    ['admin', 'hosts/h0/maintenance', 'POST', { mode: 'migrate' }],
+  ])
+  overrides.delete('hosts')
+  overrides.delete('hosts/h0/maintenance:write')
+  console.log(page.viewportSize().width, 'HA evidence, maintenance preview, admin confirmation and keyboard focus')
+}
+
+async function setupChecks(page, visit, button, overrides, responses, posts) {
+  const name = page.getByLabel('Cluster name')
+  const password = page.getByLabel('Password', { exact: true })
+  const address = page.getByLabel('Host address', { exact: true })
+  const admin = page.getByLabel('Host administrator', { exact: true })
+  const registration = button('Register Host')
+  const next = () => button('Next').press('Enter')
+  const server = 'https://node.example:8443'
+  const other = 'https://node2.example:8443'
+  const newCluster = { id: 'c2', name: 'West' }
+  const { width } = page.viewportSize()
+  posts.length = 0
+  overrides.set('clusters', [{}, 503])
+  await visit('/cluster/setup')
+  await page.getByText(/Cannot load clusters/).waitFor()
+  overrides.set('clusters', [[]])
+  await button('Reload clusters').press('Enter')
+  await name.fill('West')
+  await next()
+  await address.fill(server + '/wrong-path')
+  await next()
+  await page.getByText(/Enter an HTTPS host address/).waitFor()
+  await address.fill(server)
+  await next()
+  await page.getByText('Enter the host administrator and password.').waitFor()
+  await admin.fill('lab-admin')
+  await password.fill('mock')
+  await next()
+  responses.push([{ id: 'c2' }], [{ error: 'Cannot reach host: internal diagnostic' }, 502])
+  overrides.set('clusters', [[newCluster]])
+  await button('Create cluster and register host').press('Enter')
+  await page.getByText(/controller could not contact/).waitFor()
+  assert.equal(await page.getByText(/internal diagnostic/).count(), 0)
+  assert.equal(await address.inputValue(), server)
+  assert.equal(await admin.inputValue(), 'lab-admin')
+  assert.equal(await password.inputValue(), '')
+  await checkWidth(page)
+  await address.fill(other)
+  await password.fill('mock')
+  await next()
+  responses.push([{ id: 'new-host' }])
+  await button('Register host').press('Enter')
+  await page.waitForURL('**/cluster/detail/c2')
+  assert.deepEqual(posts, [['clusters', 'West'], ['hosts', server, 'c2'], ['hosts', other, 'c2']])
+
+  posts.length = 0
+  overrides.set('clusters', [[{ id: 'broken' }]])
+  overrides.set('discovery/servers', [{}, 503])
+  await visit('/cluster/hosts/add?cluster=missing')
+  await page.getByText(/Cannot load clusters/).waitFor()
+  await page.getByText(/Discovery unavailable/).waitFor()
+  assert.equal(await button('Create Cluster').count(), 0)
+  const input = page.getByLabel('Host Address', { exact: true })
+  await input.fill(server)
+  overrides.set('clusters', [[newCluster]])
+  await button('Reload clusters').press('Enter')
+  await page.getByText(/This cluster is unavailable/).waitFor()
+  assert(await registration.isDisabled())
+  assert.equal(await input.inputValue(), server)
+  await page.getByLabel('Cluster', { exact: true }).selectOption('c2')
+  await input.fill(server + ', ')
+  await registration.press('Enter')
+  await page.getByText(/Check every comma-separated entry/).waitFor()
+  await input.fill(server + ', ' + other)
+  await page.getByLabel('Username', { exact: true }).fill('lab-admin')
+  await registration.press('Enter')
+  await page.getByText('Enter the host administrator and password.').waitFor()
+  assert.deepEqual(posts, [])
+  await password.fill('mock')
+  responses.push([{ id: 'node1' }], 'disconnect')
+  overrides.set('hosts', [{}, 503])
+  await registration.press('Enter')
+  await page.getByText(/Registration could not be confirmed/).waitFor()
+  await page.waitForFunction(() => document.activeElement.getAttribute('role') === 'alert')
+  assert.equal(await input.inputValue(), other)
+  assert.equal(await password.inputValue(), '')
+  assert.equal(await page.getByLabel('Username', { exact: true }).inputValue(), 'lab-admin')
+  await checkWidth(page)
+  for (const [response, expected] of [
+    [[{}, 422], /Check the host administrator name/],
+    [[{}, 409], /already managed/],
+    [[{}], /Registration could not be confirmed/],
+  ]) {
+    responses.push(response)
+    await password.fill('mock')
+    await registration.press('Enter')
+    await page.getByText(expected).waitFor()
+    assert.equal(await input.inputValue(), other)
+  }
+  overrides.delete('hosts')
+  overrides.delete('discovery/servers')
+  responses.push([{ id: 'node2' }])
+  await password.fill('mock')
+  await registration.press('Enter')
+  await page.waitForURL('**/cluster/hosts')
+  assert.deepEqual(posts, [['hosts', server, 'c2'], ...Array(5).fill(['hosts', other, 'c2'])])
+
+  overrides.set('clusters', [[]])
+  await visit('/cluster/setup')
+  await name.fill('West')
+  await next()
+  await next()
+  overrides.set('clusters', [[newCluster]])
+  responses.push([{}])
+  await button('Create cluster').press('Enter')
+  await page.getByText(/creation could not be confirmed/).waitFor()
+  assert.equal(await name.inputValue(), 'West')
+  await next()
+  await page.getByText(/This cluster already exists/).waitFor()
+  assert.deepEqual(posts.filter(([key]) => key === 'clusters'), [['clusters', 'West']])
+  overrides.set('clusters', [[]])
+  await visit('/cluster/hosts/add')
+  await input.fill('plain.example:9444')
+  await name.fill('West')
+  responses.push([{ id: 'c2' }])
+  await button('Create Cluster').press('Enter')
+  await page.getByText(/Cluster created. Reload the inventory/).waitFor()
+  assert.equal(await button('Create Cluster').count(), 0)
+  overrides.set('clusters', [[newCluster]])
+  await button('Reload clusters').press('Enter')
+  const destination = page.getByLabel('Cluster', { exact: true })
+  await destination.waitFor()
+  assert.equal(await destination.inputValue(), 'c2')
+  assert.equal(await input.inputValue(), 'plain.example:9444')
+  await password.fill('mock')
+  await registration.press('Enter')
+  await page.getByText(/Only HTTP responded/).waitFor()
+  await checkWidth(page)
+  await input.fill('unreachable.example')
+  await password.fill('mock')
+  await registration.press('Enter')
+  await page.getByText(/Browser detection failed/).waitFor()
+  assert.equal(await input.inputValue(), 'unreachable.example')
+  assert.equal(await password.inputValue(), '')
+  overrides.delete('clusters')
+  console.log(width, 'cluster setup and host registration, partial failure, correction and retry')
+}
+
+async function migrationChecks(page, visit, button, overrides) {
+  const key = 'vms/vm0/migration/status'
+  const side = host => ({
+    host_id: host, error: null, fence_matches_task: null,
+    observation: { node: host, vm: 'vm0', defined: true, runtime: 'stopped', fence: { state: 'unknown' } },
+  })
+  const steps = ['reserved', 'target_absent', 'check_target_intent', 'target_checked',
+    'check_source_intent', 'source_checked', 'preflight_running', 'stop_intent', 'stop_accepted',
+    'source_stopped', 'fence_intent', 'source_fenced', 'install_intent', 'target_installed',
+    'target_assigned', 'start_intent', 'start_accepted', 'target_running', 'retire_intent', 'source_retired']
+  const journal = sequence => ({ format: 'v1', entries: sequence.map((step, i) =>
+    ({ seq: i + 1, step, recorded_at: '2026-03-01T10:01:00.000Z' })) })
+  const source = side('h0')
+  source.observation.fence = { state: 'held', task: 'older-task' }
+  source.fence_matches_task = true
+  const target = side('h1')
+  target.observation.runtime = 'absent'
+  const data = {
+    migration_type: 'cold', migration_id: 7, vm_id: 'vm0', status: 'needs_review',
+    migration_blocked: true, vm_operation_active: false, owner_host_id: 'h0',
+    task: { task_id: 'older-task', task_status: 'failed', progress_pct: 45 },
+    source, target, last_confirmed_step: 'source_fenced', pending_step: 'install',
+    ack_journal: journal(steps.slice(0, 13)),
+  }
+  const refresh = button('Refresh diagnosis')
+  async function show(payload, message, code = 200) {
+    overrides.set(key, [payload, code])
+    await refresh.press('Enter')
+    await page.getByText(message).first().waitFor()
+    assert(await refresh.evaluate(el => el === document.activeElement))
+    await checkWidth(page)
+  }
+  const { width } = page.viewportSize()
+  overrides.set(key, [{}, 404])
+  await visit('/vms/vm0')
+  await button('Migration diagnosis').press('Enter')
+  await page.getByText('No cold migration found for this VM.').waitFor()
+  for (const name of ['Storage', 'Network', 'Logs', 'HA information', 'Refresh diagnosis']) {
+    await page.keyboard.press('Tab')
+    assert(await button(name).evaluate(el => el === document.activeElement), 'Expected focus on ' + name)
+  }
+  await show(data, 'Source start lock acknowledged')
+  assert.equal(await button('Power On').count(), 0)
+  assert.equal(await button('Cold migrate').count(), 0)
+  await page.getByText('Source · berlin-01 (h0)').waitFor()
+  await page.getByText('Install destination definition · No acknowledgement yet').waitFor()
+  await page.getByText(/Absent. This does not confirm a stop/).waitFor()
+  await page.getByText(/Do not start either copy/).waitFor()
+  await page.getByText(/Held by this task/).waitFor()
+  await page.getByRole('link', { name: 'View migration task' }).press('Enter')
+  await page.getByText('Task ID older-task').waitFor()
+  await page.getByText('Manual review required', { exact: false }).waitFor()
+  await checkWidth(page)
+  const recovery = { cluster_start_blocked: true, ha_blocked: true, next_checks: [
+    { code: 'inspect_ha_task', host_id: null },
+    { code: 'verify_install_receipt', host_id: 'h1' },
+    { code: 'investigate_dual_writer_risk', host_id: null },
+  ] }
+  const receipt = { node: 'h1', vm: 'vm0', task: 'older-task', cold_v1: 'install' }
+  const observed = { ...target, local_start: 'possible', receipt_matches_task: true,
+    observation: { ...target.observation, runtime: 'stopped', fence: { state: 'clear' }, receipt } }
+  await show({ ...data, recovery, target: observed }, /HA is blocking this VM/)
+  await page.getByText(/berlin-02 .*Check the agent receipt for installation/).waitFor()
+  await page.getByText(/Possible simultaneous disk writers/).waitFor()
+  await page.getByText(/Technically possible. No authorization implied/).waitFor()
+  await page.getByText(/Agent receipt · install · this task/).waitFor()
+  await page.getByText(/Install destination definition · No acknowledgement yet/).waitFor()
+  await show({ ...data, recovery: { ...recovery, cluster_start_blocked: false },
+    target: { ...observed, receipt_matches_task: false } }, /Agent receipt · Inconsistent/)
+  await page.getByText(/Controller checks unavailable or inconsistent/).waitFor()
+  await show({ ...data, task: { ...data.task, task_id: 'newer-task' } }, /cannot be matched to this task/)
+  assert.equal(await page.getByText('Source start lock acknowledged').count(), 0)
+  const legacy = { ...data, ack_journal: { format: 'legacy' }, last_confirmed_step: 'source_stopped', pending_step: null }
+  await show(legacy, 'Source confirmed stopped')
+  await page.getByText(/Legacy task checkpoint only/).waitFor()
+  await show({ ...legacy, last_confirmed_step: null }, /Journal unavailable/)
+  assert.equal(await page.getByText('Source confirmed stopped').count(), 0)
+  const gap = journal(steps.slice(0, 13))
+  gap.entries[4].seq = 6
+  for (const diff of [
+    { ack_journal: gap }, { ack_journal: journal([]) }, { ack_journal: { format: 'unavailable' } },
+    { pending_step: 'start' }, { last_confirmed_step: 'target_installed' },
+  ]) {
+    await show({ ...data, ...diff }, /Journal unavailable/)
+    assert.equal(await page.getByText(/Install destination definition/).count(), 0)
+  }
+  await show({ ...data, source: { ...source, observation: null, error: 'not_connected' } }, /Host disconnected/)
+  await page.getByText(/Absent. This does not confirm a stop/).waitFor()
+  await show({ ...data, target: { ...target, observation: { ...target.observation, vm: 'wrong' } } }, /No reliable host observation/)
+  const running = host => ({ ...host, observation: { ...host.observation, runtime: 'running' } })
+  await show({ ...data, source: running(source), target: running(target) }, /Both hosts report an active VM/)
+  await show({ ...data, pending_step: null, ack_journal: journal(steps.slice(0, 17)), last_confirmed_step: 'start_accepted' },
+    /Start request accepted. Running state not confirmed/)
+  await show({ ...data, pending_step: null, ack_journal: journal(steps), last_confirmed_step: 'source_retired' }, 'Source definition retired')
+  await page.getByText(/Do not start either copy/).waitFor()
+  const stopped = [...steps.slice(0, 6), 'preflight_stopped', ...steps.slice(9, 15), 'target_stopped', ...steps.slice(18)]
+  await show({ ...data, ack_journal: journal(stopped), status: 'completed', migration_blocked: false,
+    task: { ...data.task, task_status: 'completed', progress_pct: 100 }, owner_host_id: 'h1',
+    pending_step: null, last_confirmed_step: 'source_retired' }, 'Source definition retired')
+  await page.getByText('No pending request recorded').waitFor()
+  await show({ ...data, target: source }, /Inconsistent migration data/)
+  await show({ ...data, migration_blocked: false }, /Inconsistent migration data/)
+  await show({ ...data, task: null }, /cannot be matched to this task/)
+  await show({}, /Migration records changed/, 409)
+  await show({}, /Operator access is required/, 403)
+  await show({}, /Cannot load migration diagnosis/, 503)
+  assert.equal(await page.getByText('Source definition retired').count(), 0)
+  console.log(width, 'migration diagnosis, keyboard, history, task identity and conflicts')
+  overrides.set(key, [data])
+}
+
+async function checkWidth(page) {
+  const clipped = await page.locator('header, main, main h1, .inventory, .inventory table, .inventory td, .inventory a, dialog[open], main form, main article').evaluateAll(nodes =>
+    nodes.filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
+      .map(el => [el.tagName, el.dataset.label, el.scrollWidth, el.clientWidth]))
+  assert.deepEqual(clipped, [], page.url() + ' clipped ' + JSON.stringify(clipped))
+}
+
+async function mobileChecks(page, visit, button, overrides, cluster) {
+  const long = 'production-' + 'abcdefghij'.repeat(10)
+  const cases = [
+    ['/machines/list', 'vms', 'virtual machines', { name: long, host_name: long }],
+    ...(cluster ? [
+      ['/cluster/hosts', 'hosts', 'hosts', { hostname: long, address: long, cpu_model: long, cpu_usage_pct: null, free_ram_mb: null }],
+      ['/cluster/datastores', 'storage/datastores', 'datastores', { name: long, mount_path: long, mount_source: long, host_mounts: null, free_bytes: null }],
+      ['/operations/tasks', 'tasks', 'tasks', { task_type: long, target_id: long, error: long, progress_pct: null }],
+    ] : []),
+  ]
+  const focused = async locator => assert(await locator.evaluate(el => el === document.activeElement), String(locator))
+  for (const [path, key, label, fields] of cases) {
+    overrides.set(key, [[{ ...datasets[key][0], ...fields }]])
+    await visit(path)
+    const search = page.getByLabel('Search ' + label)
+    await search.focus()
+    await page.keyboard.type('absent')
+    await page.locator('.inventory').getByText(/No matches/).waitFor()
+    await page.keyboard.press('Control+a')
+    await page.keyboard.press('Backspace')
+    await page.keyboard.press('Tab')
+    await focused(page.getByLabel('Filter ' + label + ' by status'))
+    await page.locator('.inventory tbody tr').waitFor()
+    await checkWidth(page)
+    if (key === 'vms') {
+      const opener = page.getByTitle('Delete VM')
+      await opener.press('Enter')
+      await page.getByRole('dialog').waitFor()
+      await focused(button('Cancel'))
+      await checkWidth(page)
+      await page.keyboard.press('Tab')
+      await focused(button('Delete VM'))
+      await page.keyboard.press('Escape')
+      await page.getByRole('dialog').waitFor({ state: 'hidden' })
+      await focused(opener)
+      const vm = { ...vms[0], name: long }
+      overrides.set('vms/vm0', [cluster ? { vm, config: vm } : { ...vm, config: vm }])
+      await page.locator('main a[href="/vms/vm0"]').press('Enter')
+      await page.locator('main h1').getByText(long).waitFor()
+      await checkWidth(page)
+      await button('Delete').press('Enter')
+      await focused(button('Cancel'))
+      await page.keyboard.press('Escape')
+      await page.getByRole('dialog').waitFor({ state: 'hidden' })
+      await focused(button('Delete'))
+      overrides.delete('vms/vm0')
+    } else if (key === 'hosts') {
+      await page.locator('main a[href="/cluster/hosts/h0"]').press('Enter')
+      await button('Back to hosts').waitFor()
+      await checkWidth(page)
+      await button('Back to hosts').press('Enter')
+      await search.waitFor()
+    } else if (key === 'storage/datastores') {
+      const opener = button('New Datastore')
+      await opener.press('Enter')
+      await focused(page.getByLabel('Datastore name'))
+      await page.keyboard.press('Tab')
+      await focused(page.getByLabel('Storage type'))
+      await checkWidth(page)
+      await page.keyboard.press('Escape')
+      await focused(opener)
+    } else {
+      await page.locator('main a[href*="tasks?id="]').press('Enter')
+      await page.getByText('Task ID 0').waitFor()
+      await button('Show all recent tasks').press('Enter')
+      await page.getByText(/Latest 50 tasks/).waitFor()
+    }
+    overrides.set(key, [[]])
+    await visit(path)
+    await page.locator('.inventory p').getByText(/^No /).waitFor()
+    for (const response of [[{}, 503], [[{ id: 'broken' }]]]) {
+      overrides.set(key, response)
+      await visit(path)
+      await page.locator('main').getByText('Cannot load ' + label, { exact: false }).waitFor()
+      await checkWidth(page)
+    }
+    overrides.delete(key)
+    console.log('320px keyboard, empty, 503, malformed', path)
+  }
 }
 
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    for (const mode of ['cluster', 'standalone']) {
-      const page = await browser.newPage()
+    const modes = ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
+    // Keep a fixed layout viewport throughout each live capture, including navigation.
+    const widths = process.argv.includes('--navigation') ? [390]
+      : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
+      : modes.length === 1 ? [390, 1366] : [320, 1366, 390]
+    for (const mode of modes) for (const width of widths) {
+      const page = await browser.newPage({ viewport: { width, height: width === 320 ? 640 : 840 } })
       const live = await require('../../../tools/test-live/browser.cjs')(page, 'Portal · ' + mode)
       try {
         await exercise(page, mode)

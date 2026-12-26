@@ -1,3 +1,6 @@
+import { useClusterStore } from '../stores/clusterStore'
+import useAccess from '../hooks/useAccess'
+import GpuDiagnostics from '../components/GpuDiagnostics'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { MemoryStick, HardDrive, Network } from 'lucide-react'
@@ -13,6 +16,9 @@ import { formatJournalLine, getActionSeverity } from '../utils/auditLabels'
 import { useUiStore } from '../stores/uiStore'
 
 export default function Dashboard() {
+  const { admin } = useAccess()
+  const standalone = useClusterStore(state => state.backendMode === 'standalone')
+  const [showGpu, setShowGpu] = useState(false)
   const { vms, fetchVms } = useVmStore()
   const [vmError, setVmError] = useState(false)
   const [stats, setStats] = useState<DashboardStats | null>(null)
@@ -43,7 +49,11 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-5">
-      <h1 className="text-2xl">Overview</h1>
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <h1 className="text-2xl">Overview</h1>
+        {admin && standalone && <button className="text-sm text-vmm-accent" aria-expanded={showGpu} onClick={() => setShowGpu(!showGpu)}>GPU diagnostics</button>}
+      </div>
+      {admin && standalone && showGpu && <GpuDiagnostics />}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <MetricCard label="Memory" value={stats ? formatRam(usedRamMb) : '—'}
           subtitle={stats ? `Used of ${formatRam(totalRamMb)}` : undefined}

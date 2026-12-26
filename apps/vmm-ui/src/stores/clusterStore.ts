@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import api from '../api/client'
+import { inventory } from '../api/inventory'
 import type {
   BackendMode, SystemInfoExtended, Host, Cluster, Datastore,
   ClusterStats, Task, ClusterEvent, DrsRecommendation, Alarm,
@@ -77,17 +78,17 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
 
   fetchHosts: async () => {
     const { data } = await api.get<Host[]>('/api/hosts')
-    set({ hosts: data })
+    set({ hosts: inventory(data, 'hostname', 'status') })
   },
 
   fetchClusters: async () => {
     const { data } = await api.get<Cluster[]>('/api/clusters')
-    set({ clusters: data })
+    set({ clusters: inventory(data, 'name') })
   },
 
   fetchDatastores: async () => {
     const { data } = await api.get<Datastore[]>('/api/storage/datastores')
-    set({ datastores: data })
+    set({ datastores: inventory(data, 'name', 'status', 'store_type') })
   },
 
   fetchClusterStats: async () => {
@@ -97,7 +98,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
 
   fetchTasks: async () => {
     const { data } = await api.get<Task[]>('/api/tasks')
-    set({ tasks: data })
+    set({ tasks: inventory(data, 'task_type', 'status') })
   },
 
   fetchEvents: async () => {
@@ -116,8 +117,10 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   },
 
   registerHost: async (address, clusterId, adminUser, adminPass) => {
-    await api.post('/api/hosts', { address, cluster_id: clusterId, admin_username: adminUser, admin_password: adminPass })
-    await get().fetchHosts()
+    const { data } = await api.post('/api/hosts', { address, cluster_id: clusterId, admin_username: adminUser, admin_password: adminPass }, { timeout: 60000 })
+    if (typeof data?.id !== 'string' || !data.id.trim()) throw new Error('Missing registration acknowledgement')
+    // A failed inventory refresh must never turn an acknowledged POST into a retry.
+    void get().fetchHosts().catch(() => {})
   },
 
   deregisterHost: async (hostId) => {

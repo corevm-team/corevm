@@ -1,3 +1,5 @@
+import MigrationDiagnostics from '../components/MigrationDiagnostics'
+import DeleteVmDialog from '../components/DeleteVmDialog'
 import useAccess from '../hooks/useAccess'
 import ColdMigration from '../components/ColdMigration'
 import VmHaPolicy from '../components/VmHaPolicy'
@@ -169,7 +171,7 @@ export default function VmDetail() {
           <OsIcon guestOs={vm.config.guest_os} size={44} className="flex-shrink-0 sm:w-14 sm:h-14" />
           <div className="min-w-0">
             <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
-              <h1 className="text-lg sm:text-2xl font-bold text-vmm-text truncate">{vm.name}</h1>
+              <h1 className="text-lg sm:text-2xl font-bold text-vmm-text wrap-anywhere">{vm.name}</h1>
               <StatusBadge state={vm.state} size="sm" />
             </div>
             <div className="flex items-center gap-2 text-xs sm:text-sm text-vmm-text-muted mt-0.5">
@@ -179,7 +181,7 @@ export default function VmDetail() {
         </div>
 
         {/* Power controls */}
-        {operator && <div className="flex items-center gap-2 flex-wrap">
+        {operator && activeTab !== 'migration' && <div className="flex items-center gap-2 flex-wrap">
           {isStopped ? (
             <Button variant="primary" size="sm" icon={<Power size={14} />} disabled={pending} onClick={handleStart}>Power On</Button>
           ) : (
@@ -203,7 +205,12 @@ export default function VmDetail() {
       </div>
 
       {/* ── Tabs ──────────────────────────────────────────────────── */}
-      <TabBar tabs={isCluster && admin ? [...tabs, { id: 'ha', label: 'HA policy' }] : tabs} active={activeTab} onChange={setActiveTab} />
+      <TabBar tabs={[
+        tabs[0],
+        ...(isCluster && operator ? [{ id: 'migration', label: 'Migration diagnosis' }] : []),
+        ...tabs.slice(1),
+        ...(isCluster && operator ? [{ id: 'ha', label: admin ? 'HA policy' : 'HA information' }] : []),
+      ]} active={activeTab} onChange={setActiveTab} />
 
       {/* ── General Tab ────────────────────────────────────────────── */}
       {activeTab === 'general' && (
@@ -323,7 +330,14 @@ export default function VmDetail() {
         </Card>
       )}
 
-      {admin && isCluster && activeTab === 'ha' && <VmHaPolicy id={vm.id} />}
+      {operator && isCluster && activeTab === 'migration' && <MigrationDiagnostics vm={vm.id} />}
+      {operator && isCluster && activeTab === 'ha' && (admin ? <VmHaPolicy key={vm.id} id={vm.id} /> :
+        <Card className="text-sm space-y-2">
+          <h2 className="font-semibold">High availability</h2>
+          <p>Inventory protection flag · {vm.ha_protected === true ? 'Enabled' : vm.ha_protected === false ? 'Disabled' : 'Unknown'}</p>
+          <p>This flag cannot confirm recovery readiness. Ask an administrator to verify quorum, source isolation and exclusive access to each disk.</p>
+          <Link className="text-vmm-accent" to="/operations/tasks">Review recent tasks</Link>
+        </Card>)}
 
       {/* ── Logs Tab ───────────────────────────────────────────────── */}
       {activeTab === 'logs' && (
@@ -349,28 +363,8 @@ export default function VmDetail() {
         </Card>
       )}
 
-      {/* ── Delete Confirmation Dialog ─────────────────────────────── */}
-      {showDeleteConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div className="bg-vmm-surface border border-vmm-border rounded-xl p-6 w-full max-w-sm mx-4 space-y-4">
-            <h3 className="text-lg font-semibold text-vmm-text">Delete Virtual Machine</h3>
-            <p className="text-sm text-vmm-text-muted">
-              Are you sure you want to permanently delete <span className="font-semibold text-vmm-text">{vm.name}</span>? This action cannot be undone. Check disk backups before continuing.
-            </p>
-            {deleteError && (
-              <div className="text-sm text-vmm-danger bg-vmm-danger/10 rounded-lg px-3 py-2">{deleteError}</div>
-            )}
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" size="sm" onClick={() => { setShowDeleteConfirm(false); setDeleteError(null) }} disabled={deleting}>
-                Cancel
-              </Button>
-              <Button variant="danger" size="sm" icon={<Trash2 size={14} />} onClick={handleDelete} disabled={deleting}>
-                {deleting ? 'Deleting...' : 'Delete VM'}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      {showDeleteConfirm && <DeleteVmDialog name={vm.name} busy={deleting} error={deleteError}
+        onCancel={() => { setShowDeleteConfirm(false); setDeleteError(null) }} onDelete={handleDelete} />}
 
       {showMigrateDialog && operator && isCluster && <ColdMigration
         vm={vm} stale={state === 'error'} onClose={() => setShowMigrateDialog(false)} />}

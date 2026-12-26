@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import api from '../api/client'
+import { inventory } from '../api/inventory'
 import type { ClusterVmSummary } from '../api/types'
 
 interface VmState {
@@ -20,7 +21,7 @@ export const useVmStore = create<VmState>((set, get) => ({
     set({ loading: true })
     try {
       const { data } = await api.get<ClusterVmSummary[]>('/api/vms')
-      set({ vms: data })
+      set({ vms: inventory(data, 'name', 'state') })
     } finally {
       set({ loading: false })
     }

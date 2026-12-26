@@ -50,7 +50,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
       const id = await migrateVm(vm.id, target.id)
       setTask(id ? `/operations/tasks?id=${encodeURIComponent(id)}` : '/operations/tasks')
     } catch (e) {
-      setError(axios.isAxiosError(e) && e.response?.data?.error || 'Request could not be confirmed. Check Tasks before retrying.')
+      setError(axios.isAxiosError(e) && e.response?.data?.error || 'Request could not be confirmed. Close this dialog and open Migration diagnosis. Do not retry or start either copy until the handover is verified.')
       setApproval('')
     } finally { setBusy(false) }
   }

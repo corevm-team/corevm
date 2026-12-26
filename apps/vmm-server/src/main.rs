@@ -16,7 +16,8 @@ mod discovery;
 
 use std::sync::{Arc, Mutex};
 use tower_http::cors::CorsLayer;
-use tower_http::services::{ServeDir, ServeFile};
+#[path = "../../portal_static.rs"]
+mod portal_static;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
@@ -280,9 +281,7 @@ async fn main() {
     // Serve the embedded UI if a `ui/` directory exists next to the binary.
     let app = if let Some(ui_dir) = find_ui_dir() {
         tracing::info!("Serving UI from {}", ui_dir.display());
-        let index = ui_dir.join("index.html");
-        let serve_dir = ServeDir::new(&ui_dir).not_found_service(ServeFile::new(&index));
-        api_router.fallback_service(serve_dir)
+        portal_static::mount(api_router, ui_dir)
     } else {
         tracing::info!("No UI directory found — API-only mode (use Vite dev server for UI)");
         api_router

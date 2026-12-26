@@ -1,13 +1,12 @@
+import DeleteVmDialog from '../components/DeleteVmDialog'
 /** Machines list — all VMs with filtering by resource group. */
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { Trash2 } from 'lucide-react'
 import api from '../api/client'
 import type { ResourceGroup } from '../api/types'
 import { useVmStore } from '../stores/vmStore'
 import VmTable from '../components/VmTable'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
-import Button from '../components/Button'
 import axios from 'axios'
 
 export default function MachinesList() {
@@ -53,28 +52,8 @@ export default function MachinesList() {
           </select>
         )} /> : <p role="status">{state === 'error' ? 'Cannot load virtual machines. Retrying…' : 'Loading virtual machines…'}</p>}
 
-      {/* ── Delete Confirmation Dialog ─────────────────────────────── */}
-      {deleteTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div className="bg-vmm-surface border border-vmm-border rounded-xl p-6 w-full max-w-sm mx-4 space-y-4">
-            <h3 className="text-lg font-semibold text-vmm-text">Delete Virtual Machine</h3>
-            <p className="text-sm text-vmm-text-muted">
-              Are you sure you want to permanently delete <span className="font-semibold text-vmm-text">{deleteTarget.name}</span>? This action cannot be undone. Check disk backups before continuing.
-            </p>
-            {deleteError && (
-              <div className="text-sm text-vmm-danger bg-vmm-danger/10 rounded-lg px-3 py-2">{deleteError}</div>
-            )}
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" size="sm" onClick={() => { setDeleteTarget(null); setDeleteError(null) }} disabled={deleting}>
-                Cancel
-              </Button>
-              <Button variant="danger" size="sm" icon={<Trash2 size={14} />} onClick={handleDelete} disabled={deleting}>
-                {deleting ? 'Deleting...' : 'Delete VM'}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      {deleteTarget && <DeleteVmDialog name={deleteTarget.name} busy={deleting} error={deleteError}
+        onCancel={() => { setDeleteTarget(null); setDeleteError(null) }} onDelete={handleDelete} />}
     </div>
   )
 }

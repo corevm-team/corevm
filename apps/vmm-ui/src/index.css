@@ -154,3 +154,10 @@ main :is(input, select):focus-visible { outline: 2px solid var(--color-vmm-accen
   button[role="switch"] { min-height: 24px; }
   .inventory td:nth-child(2) { max-width: 44vw; }
 }
+
+@container (max-width: 740px) {
+  .inventory td { min-width: 0; }
+  .inventory td a { max-width: 100%; }
+  .inventory td:nth-child(2) { align-self: start; }
+  .inventory tr { align-items: start; }
+}

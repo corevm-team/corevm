@@ -16,6 +16,8 @@ This guide describes the boundaries that matter during maintenance, recovery and
 
 The browser uses the cluster API in managed deployments. The controller calls the agent on each host. The VM disk path runs from the AHCI backend to a local file or the CoreSAN Unix socket. CoreSAN exchanges data directly with its peers. Guest disk traffic does not pass through the browser or the controller.
 
+Both HTTP servers use [the shared static router](../apps/portal_static.rs). Direct requests to portal routes receive the application shell with HTTP 200. Missing API paths, assets and icons retain their error status. When adding a top-level browser route, check the router's namespace list and include a direct navigation test in the Debian guest.
+
 ## Who may change a VM?
 
 [VmOperation](../apps/vmm-cluster/src/operations.rs) reserves one VM per controller process before the caller reads placement. The guard spans the network request. No SQLite mutex is held during the await. Dropping the guard releases the local reservation. Active or unresolved migration and HA records continue to block operations after restart. A second controller would require distributed coordination and enforced writer fencing.
@@ -33,6 +35,8 @@ Before retrying a failed move, determine which agent can still start the VM. For
 A successful CoreSAN WRITE can refer to buffered data. An explicit FLUSH must receive a valid success reply. A failed flush must remain observable at AHCI completion. A local flush acknowledgement cannot prove that another node has a durable generation. Repaired chunks must be checked against authoritative metadata before promotion. Zero-fill is appropriate only for unwritten extents. Corruption and unavailable written data must remain distinguishable from holes.
 
 Loss of heartbeats identifies a suspected failure. Restart HA boots a guest from disk and loses volatile state. A partition can leave the old writer operational. Do not rely on heartbeat loss for exclusion. The admin policy endpoint `GET /api/vms/{id}/ha` reports blockers. A request to change policy uses PUT and a mode of `off`, `restart` or `ram_mirror`. Rejection must preserve the previous setting.
+
+When an operator edits a stopped VM, the controller preserves the previous HA choice from legacy configuration before replacing that configuration. The policy, configuration and optional rename commit together. An unknown legacy choice blocks the edit until an administrator resolves the policy through the HA endpoint. Retaining a mirror policy does not grant permission to resume.
 
 **RAM takeover remains unavailable** until the following are enforced together.
 

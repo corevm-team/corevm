@@ -1,7 +1,8 @@
-import axios from 'axios'
+import { createDestination, hostOrigin, setupError } from '../api/clusterSetup'
+import useSetupClusters from '../hooks/useSetupClusters'
 import useAccess from '../hooks/useAccess'
-import { useState, useEffect } from 'react'
-import { useNavigate, useSearchParams, useLocation } from 'react-router-dom'
+import { useState, useEffect, useRef } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, Server, Plus, Loader, Wifi, Boxes, Workflow } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import api from '../api/client'
@@ -12,8 +13,10 @@ export default function AddHost() {
   const { admin } = useAccess()
   const navigate = useNavigate()
   const [params] = useSearchParams()
-  const { state } = useLocation()
-  const { registerHost, clusters, fetchClusters } = useClusterStore()
+  const { registerHost, clusters, backendMode } = useClusterStore()
+  const allowed = admin && backendMode === 'cluster'
+  const { state, reload } = useSetupClusters(allowed)
+  const [discoveryFailed, setDiscoveryFailed] = useState(false)
   const [address, setAddress] = useState('')
   const [clusterId, setClusterId] = useState(params.get('cluster') || '')
   const [adminUser, setAdminUser] = useState('admin')
@@ -25,101 +28,103 @@ export default function AddHost() {
 
   // Cluster creation (when no clusters exist)
   const [newClusterName, setNewClusterName] = useState('Default Cluster')
+  const [confirmedCluster, setConfirmedCluster] = useState('')
+  const notice = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (error) notice.current?.focus()
+  }, [error])
   const [creatingCluster, setCreatingCluster] = useState(false)
 
   // Auto-discovered nodes
   const [discovered, setDiscovered] = useState<DiscoveredNode[]>([])
 
   useEffect(() => {
-    if (!admin) return
-    fetchClusters().catch(() => setError('Cannot load clusters. Check your permissions and reload.'))
+    if (!allowed) return
     // Poll for discovered nodes
     const load = () => {
       api.get<DiscoveredNode[]>('/api/discovery/servers')
-        .then(({ data }) => setDiscovered(data))
-        .catch(() => {})
+        .then(({ data }) => {
+          if (!Array.isArray(data) || data.some(node => typeof node?.address !== 'string')) throw new Error('Invalid discovery data')
+          setDiscovered(data)
+          setDiscoveryFailed(false)
+        })
+        .catch(() => { setDiscovered([]); setDiscoveryFailed(true) })
     }
     load()
     const timer = setInterval(load, 5000)
     return () => clearInterval(timer)
-  }, [admin, fetchClusters])
+  }, [allowed])
 
-  const selectedCluster = clusterId || clusters[0]?.id || ''
-  const validCluster = clusters.some(cluster => cluster.id === selectedCluster)
-  if (!admin) return <p>Registering a host requires a cluster administrator.</p>
+  const selectedCluster = clusterId || (clusters.length === 1 ? clusters[0].id : '')
+  const validCluster = state === 'ready' && clusters.some(cluster => cluster.id === selectedCluster)
+  if (!allowed) return <p>Registering a host requires a cluster administrator.</p>
 
-  const resolveAddress = async (input: string): Promise<string> => {
-    if (input.startsWith('http://') || input.startsWith('https://')) {
-      return input.replace(/\/+$/, '')
-    }
-    const host = input.replace(/[:/].*$/, '').trim()
-    if (!host) throw new Error('Please enter an IP address or hostname')
-
-    const candidates = [
-      `https://${host}:8443`,
-      `http://${host}:8443`,
-    ]
-    for (const url of candidates) {
-      setProbeStatus(`Trying ${url}...`)
-      try {
-        const controller = new AbortController()
-        const timeout = setTimeout(() => controller.abort(), 3000)
-        const resp = await fetch(`${url}/api/system/info`, { signal: controller.signal }).catch(() => null)
-        clearTimeout(timeout)
-        if (resp && resp.ok) {
-          setProbeStatus(`Connected via ${url}`)
-          return url
-        }
-      } catch { /* next */ }
-    }
-    throw new Error(`Cannot reach vmm-server at ${host}:8443 (tried https and http)`)
+  function changeAddress(value: string) {
+    setAddress(value)
+    setAdminPass('')
+    setResults([])
+    setError('')
   }
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setError('')
-    setLoading(true)
-    setProbeStatus('')
-    setResults([])
-
-    // Split by comma, trim, filter empty
-    const addresses = address.split(',').map(a => a.trim()).filter(Boolean)
-    if (addresses.length === 0) {
-      setError('Please enter at least one address')
-      setLoading(false)
-      return
+  async function resolveAddress(input: string) {
+    if (input.includes('://')) return hostOrigin(input, true)
+    const endpoint = new URL('https://' + input)
+    const host = endpoint.hostname
+    const port = input.match(/:(\d+)$/)?.[1] || '8443'
+    for (const protocol of ['https', 'http']) {
+      const url = hostOrigin(protocol + '://' + host + ':' + port, true)
+      setProbeStatus('Trying ' + url + '…')
+      const response = await fetch(url + '/api/system/info', {
+        signal: AbortSignal.timeout(3000), credentials: 'omit', redirect: 'error',
+      }).catch(() => null)
+      if (response?.ok) return url
     }
+    return ''
+  }
 
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    if (loading || !validCluster) return
+    setError('')
+    setResults([])
+    const addresses = address.split(',').map(a => a.trim())
+    const normalized = addresses.map(a => a.includes('://') ? hostOrigin(a, true) :
+      a && !a.includes('/') && !a.endsWith(':') && hostOrigin('https://' + a))
+    if (normalized.some(a => !a)) return setError('Enter a hostname, IP or HTTP(S) address without paths or credentials. Check every comma-separated entry.')
+    if (new Set(normalized).size !== normalized.length) return setError('Remove duplicate addresses before registering.')
+    if (!adminUser.trim() || !adminPass) return setError('Enter the host administrator and password.')
+
+    setLoading(true)
     const registerResults: typeof results = []
-
-    for (let i = 0; i < addresses.length; i++) {
-      const addr = addresses[i]
-      const progress = addresses.length > 1 ? ` (${i + 1}/${addresses.length})` : ''
-      setProbeStatus(`Resolving ${addr}...${progress}`)
+    const sent = new Set<string>()
+    for (const addr of addresses) {
       try {
-        const resolvedAddress = await resolveAddress(addr)
-        setProbeStatus(`Registering ${addr}...${progress}`)
-        await registerHost(resolvedAddress, selectedCluster, adminUser, adminPass)
+        const resolved = await resolveAddress(addr)
+        if (!resolved) {
+          registerResults.push({ address: addr, ok: false, error: 'Browser detection failed. Check the port or supply a full HTTPS URL for the controller.' })
+          continue
+        }
+        if (!addr.includes('://') && resolved.startsWith('http:')) {
+          registerResults.push({ address: addr, ok: false, error: 'Only HTTP responded. Verify HTTPS first. To use unencrypted HTTP explicitly, enter ' + resolved })
+          continue
+        }
+        if (sent.has(resolved)) continue
+        sent.add(resolved)
+        setProbeStatus('Registering ' + resolved + '…')
+        await registerHost(resolved, selectedCluster, adminUser.trim(), adminPass)
         registerResults.push({ address: addr, ok: true })
-      } catch (err) {
-        const msg = axios.isAxiosError(err) ? err.response?.data?.error || err.message : err instanceof Error ? err.message : 'Registration failed'
-        registerResults.push({ address: addr, ok: false, error: msg })
+      } catch (failure) {
+        registerResults.push({ address: addr, ok: false, error: setupError(failure, 'host') })
       }
     }
-
-    setResults(registerResults)
+    setAdminPass('')
     setProbeStatus('')
     setLoading(false)
-
-    const allOk = registerResults.every(r => r.ok)
-    const anyFailed = registerResults.some(r => !r.ok)
-
-    if (allOk) {
-      navigate('/cluster/hosts')
-    } else if (anyFailed) {
-      const failures = registerResults.filter(r => !r.ok)
-      setError(failures.map(f => `${f.address}: ${f.error}`).join('\n'))
-    }
+    const failed = registerResults.filter(r => !r.ok)
+    if (!failed.length) return navigate('/cluster/hosts')
+    setResults(registerResults)
+    setAddress(failed.map(r => r.address).join(', '))
+    setError('Only unconfirmed addresses remain in the form. Review the results and re-enter the password.')
   }
 
   const selectDiscovered = (node: DiscoveredNode) => {
@@ -130,19 +135,19 @@ export default function AddHost() {
     } else {
       current.push(node.address)
     }
-    setAddress(current.join(', '))
+    changeAddress(current.join(', '))
   }
 
   return (
-    <div className="space-y-5 max-w-2xl">
+    <div className="space-y-5 max-w-2xl wrap-anywhere">
       <div className="flex items-center gap-3">
-        <button onClick={() => navigate('/cluster/hosts')} className="text-vmm-text-muted hover:text-vmm-text cursor-pointer">
+        <button disabled={loading || creatingCluster} aria-label="Back to hosts" onClick={() => navigate('/cluster/hosts')} className="text-vmm-text-muted hover:text-vmm-text cursor-pointer">
           <ArrowLeft size={20} />
         </button>
         <h1 className="text-2xl font-bold text-vmm-text">Add Host to Cluster</h1>
       </div>
 
-      {state?.registrationFailed && <p role="alert" className="text-vmm-warning">Cluster created. Host registration could not be confirmed. Check Hosts before retrying.</p>}
+      {discoveryFailed && <p role="status" className="text-sm text-vmm-warning">Discovery unavailable. Enter a host manually or wait for the next scan.</p>}
       {/* Auto-discovered nodes */}
       {discovered.length > 0 && (
         <Card>
@@ -158,7 +163,7 @@ export default function AddHost() {
           <div className="space-y-2">
             {discovered.map(node => (
               <button
-                key={node.address}
+                disabled={loading || creatingCluster} key={node.address}
                 onClick={() => selectDiscovered(node)}
                 className={`w-full flex items-center gap-3 p-3 rounded-lg border text-left transition-colors cursor-pointer
                   ${address.split(',').map(a => a.trim()).includes(node.address)
@@ -186,145 +191,163 @@ export default function AddHost() {
       )}
 
       <Card>
-        <form onSubmit={handleSubmit} className="space-y-5">
-          <p className="text-sm text-vmm-text-muted">
-            Register a vmm-server instance as a managed host.
-            {discovered.length > 0
-              ? ' Select a discovered node above, or enter an address manually.'
-              : ' Enter the IP address or hostname — the connection will be detected automatically.'}
-          </p>
+        <form onSubmit={handleSubmit} noValidate>
+          <fieldset disabled={loading || creatingCluster} className="space-y-5 min-w-0">
+            <p className="text-sm text-vmm-text-muted">
+              Register a vmm-server instance as a managed host.
+              {discovered.length > 0
+                ? ' Select a discovered node above, or enter an address manually.'
+                : ' Enter the IP address or hostname — the connection will be detected automatically.'}
+            </p>
 
-          {error && (
-            <div className="bg-vmm-danger/10 border border-vmm-danger/30 text-vmm-danger rounded-lg p-3 text-sm whitespace-pre-line">
-              {error}
-            </div>
-          )}
+            {error && (
+              <div role="alert" tabIndex={-1} ref={notice} className="bg-vmm-danger/10 border border-vmm-danger/30 text-vmm-danger rounded-lg p-3 text-sm whitespace-pre-line">
+                {error}
+              </div>
+            )}
 
-          {results.length > 1 && (
-            <div className="space-y-1">
-              {results.map((r, i) => (
-                <div key={i} className={`flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg ${
-                  r.ok ? 'bg-vmm-success/10 text-vmm-success' : 'bg-vmm-danger/10 text-vmm-danger'
-                }`}>
-                  <span>{r.ok ? '\u2713' : '\u2717'}</span>
-                  <span className="font-medium">{r.address}</span>
-                  {r.error && <span className="text-xs opacity-75">— {r.error}</span>}
-                </div>
-              ))}
-            </div>
-          )}
+            {results.length > 0 && (
+              <div className="space-y-1">
+                <Link className="text-sm text-vmm-accent" target="_blank" rel="noopener" to="/cluster/hosts">Check Hosts in a new tab</Link>
+                {results.map((r, i) => (
+                  <div key={i} className={`flex flex-wrap items-center gap-2 text-sm px-3 py-1.5 rounded-lg ${
+                    r.ok ? 'bg-vmm-success/10 text-vmm-success' : 'bg-vmm-danger/10 text-vmm-danger'
+                  }`}>
+                    <span>{r.ok ? '\u2713' : '\u2717'}</span>
+                    <span className="font-medium">{r.address}</span>
+                    {r.error && <span className="text-xs opacity-75">— {r.error}</span>}
+                  </div>
+                ))}
+              </div>
+            )}
 
-          <div className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-vmm-text mb-1">Host Address</label>
-              <input
-                type="text" value={address} onChange={e => setAddress(e.target.value)}
-                placeholder="192.168.1.10, 192.168.1.11, 192.168.1.12"
-                className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm
-                  focus:ring-1 focus:ring-vmm-accent focus:border-vmm-accent"
-                required
-              />
-              <p className="text-xs text-vmm-text-muted mt-1">
-                IP, hostname, or full URL. Comma-separated for multiple hosts. Port 8443 with https/http auto-detection.
-              </p>
-              {probeStatus && (
-                <p className="text-xs text-vmm-accent mt-1 flex items-center gap-1.5">
-                  {loading && <Loader size={10} className="animate-spin" />}
-                  {probeStatus}
-                </p>
-              )}
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-vmm-text mb-1">Cluster</label>
-              {clusters.length > 0 ? (
-                <select
-                  value={validCluster ? selectedCluster : ''} onChange={e => setClusterId(e.target.value)}
-                  className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
+            <div className="space-y-4">
+              <div>
+                <label htmlFor="host-address" className="block text-sm font-medium text-vmm-text mb-1">Host Address</label>
+                <input id="host-address"
+                  type="text" value={address} onChange={e => changeAddress(e.target.value)}
+                  placeholder="192.168.1.10, 192.168.1.11, 192.168.1.12"
+                  className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm
+                    focus:ring-1 focus:ring-vmm-accent focus:border-vmm-accent"
                   required
-                >
-                  {!validCluster && <option value="">Select an available cluster</option>}
-                  {clusters.map(c => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
-                  ))}
-                </select>
-              ) : (
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2 p-3 rounded-lg bg-vmm-warning/5 border border-vmm-warning/20">
-                    <Workflow size={14} className="text-vmm-warning shrink-0" />
-                    <p className="text-xs text-vmm-text-dim">
-                      No cluster exists yet. Create one to register hosts.
-                    </p>
+                />
+                <p className="text-xs text-vmm-text-muted mt-1">
+                  Separate hosts with commas. Use a trusted HTTPS URL to skip browser detection. Bare hosts use HTTPS then HTTP on port 8443 unless a port is given. HTTP is unencrypted.
+                </p>
+                {probeStatus && (
+                  <p role="status" className="text-xs text-vmm-accent mt-1 flex items-center gap-1.5">
+                    {loading && <Loader size={10} className="animate-spin" />}
+                    {probeStatus}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                {state === 'loading' ? <p role="status">Loading clusters…</p> : state === 'error' ? (
+                  <div className="space-y-2 text-sm">
+                    <p role="alert">Cannot load clusters. Check the controller connection and administrator permissions.</p>
+                    <button type="button" className="text-vmm-accent" onClick={reload}>Reload clusters</button>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text" value={newClusterName} onChange={e => setNewClusterName(e.target.value)}
-                      placeholder="Cluster name"
-                      className="min-w-0 flex-1 px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
+                ) : confirmedCluster && !clusters.length ? (
+                  <div className="space-y-2 text-sm">
+                    <p role="status">Cluster created. Reload the inventory to confirm the destination before registering hosts.</p>
+                    <button type="button" className="text-vmm-accent" onClick={reload}>Reload clusters</button>
+                  </div>
+                ) : clusters.length > 0 ? (
+                  <>
+                  <label htmlFor="host-cluster" className="block text-sm font-medium text-vmm-text mb-1">Cluster</label>
+                  <select id="host-cluster"
+                    value={validCluster ? selectedCluster : ''} onChange={e => { setClusterId(e.target.value); setAdminPass('') }}
+                    className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
+                    required
+                  >
+                    {!validCluster && <option value="">Select an available cluster</option>}
+                    {clusters.map(c => (
+                      <option key={c.id} value={c.id}>{c.name}</option>
+                    ))}
+                  </select>
+                  {!validCluster && <p role="alert">{clusterId ? 'This cluster is unavailable. Select an available cluster.' : 'Select a destination cluster.'}</p>}
+                  </>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2 p-3 rounded-lg bg-vmm-warning/5 border border-vmm-warning/20">
+                      <Workflow size={14} className="text-vmm-warning shrink-0" />
+                      <p className="text-xs text-vmm-text-dim">
+                        No cluster exists yet. Create one to register hosts.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text" value={newClusterName} onChange={e => setNewClusterName(e.target.value)}
+                        aria-label="Cluster name" placeholder="Cluster name"
+                        className="min-w-0 flex-1 basis-36 px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
+                      />
+                      <button
+                        type="button"
+                        disabled={creatingCluster || !newClusterName.trim()}
+                        onClick={async () => {
+                          setCreatingCluster(true)
+                          try {
+                            setError('')
+                            const id = await createDestination(newClusterName)
+                            setConfirmedCluster(id)
+                            setClusterId(id)
+                          } catch (failure) {
+                            setError(setupError(failure, 'cluster'))
+                          } finally {
+                            await reload()
+                            setCreatingCluster(false)
+                          }
+                        }}
+                        className="flex items-center gap-1.5 px-4 py-2 bg-vmm-accent hover:bg-vmm-accent-hover text-white
+                          rounded-lg text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      >
+                        <Plus size={14} /> {creatingCluster ? 'Creating...' : 'Create Cluster'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="border-t border-vmm-border pt-4">
+                <h3 className="text-sm font-semibold text-vmm-text mb-3 flex items-center gap-2">
+                  <Server size={14} /> Host Admin Credentials
+                </h3>
+                <p className="text-xs text-vmm-text-muted mb-3">
+                  These credentials are sent to each selected host. Verify every address first. The portal clears the password after each attempt.
+                </p>
+
+                <div className="grid sm:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="host-user" className="block text-sm font-medium text-vmm-text mb-1">Username</label>
+                    <input id="host-user"
+                      type="text" value={adminUser} onChange={e => { setAdminUser(e.target.value); setAdminPass('') }}
+                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
+                      required
                     />
-                    <button
-                      type="button"
-                      disabled={creatingCluster || !newClusterName.trim()}
-                      onClick={async () => {
-                        setCreatingCluster(true)
-                        try {
-                          const { data } = await api.post('/api/clusters', { name: newClusterName })
-                          setClusterId(data.id)
-                          await fetchClusters()
-                        } catch (err) {
-                          setError(axios.isAxiosError(err) ? err.response?.data?.error || err.message : 'Failed to create cluster')
-                        } finally {
-                          setCreatingCluster(false)
-                        }
-                      }}
-                      className="flex items-center gap-1.5 px-4 py-2 bg-vmm-accent hover:bg-vmm-accent-hover text-white
-                        rounded-lg text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                    >
-                      <Plus size={14} /> {creatingCluster ? 'Creating...' : 'Create Cluster'}
-                    </button>
                   </div>
-                </div>
-              )}
-            </div>
-
-            <div className="border-t border-vmm-border pt-4">
-              <h3 className="text-sm font-semibold text-vmm-text mb-3 flex items-center gap-2">
-                <Server size={14} /> Host Admin Credentials
-              </h3>
-              <p className="text-xs text-vmm-text-muted mb-3">
-                Used once to verify access and register the host. Not stored.
-              </p>
-
-              <div className="grid sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-sm font-medium text-vmm-text mb-1">Username</label>
-                  <input
-                    type="text" value={adminUser} onChange={e => setAdminUser(e.target.value)}
-                    className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-vmm-text mb-1">Password</label>
-                  <input
-                    type="password" value={adminPass} onChange={e => setAdminPass(e.target.value)}
-                    className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
-                    required
-                  />
+                  <div>
+                    <label htmlFor="host-password" className="block text-sm font-medium text-vmm-text mb-1">Password</label>
+                    <input id="host-password"
+                      type="password" value={adminPass} onChange={e => setAdminPass(e.target.value)}
+                      className="w-full px-3 py-2 bg-vmm-bg border border-vmm-border rounded-lg text-vmm-text text-sm"
+                      required
+                    />
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
 
-          <div className="flex justify-end pt-2">
-            <button
-              type="submit" disabled={loading || !validCluster}
-              className="flex items-center gap-2 px-6 py-2.5 bg-vmm-accent hover:bg-vmm-accent-hover text-white
-                rounded-lg text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer"
-            >
-              <Plus size={16} /> {loading ? 'Registering...' : 'Register Host'}
-            </button>
-          </div>
+            <div className="flex justify-end pt-2">
+              <button
+                type="submit" disabled={loading || !validCluster}
+                className="flex items-center gap-2 px-6 py-2.5 bg-vmm-accent hover:bg-vmm-accent-hover text-white
+                  rounded-lg text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <Plus size={16} /> {loading ? 'Registering...' : 'Register Host'}
+              </button>
+            </div>
+          </fieldset>
         </form>
       </Card>
     </div>

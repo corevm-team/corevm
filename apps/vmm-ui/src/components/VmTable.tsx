@@ -36,7 +36,7 @@ export default function VmTable({ items, filters, onDelete }: Props) {
   }
 
   return <>
-    {error && <p role="alert" className="text-sm text-vmm-danger">{error}</p>}
+    {error && <p role="alert" className="wrap-anywhere text-sm text-vmm-danger">{error}</p>}
     <InventoryTable label="virtual machines" items={items} filters={filters}
       status={vm => vm.state} search={vm => [vm.name, vm.id, vm.guest_os, guestOsLabel(vm.guest_os), hostName(vm)].join(' ')}
       columns={[
@@ -46,12 +46,12 @@ export default function VmTable({ items, filters, onDelete }: Props) {
         backendMode === 'cluster' && ['Host', vm => vm.host_id
           ? <Link to={`/cluster/hosts/${vm.host_id}`}>{hostName(vm)}</Link> : hostName(vm) || '—'],
         ['vCPU', vm => vm.cpu_cores],
-        ['Memory', vm => formatRam(vm.ram_mb)],
+        ['Memory', vm => vm.ram_mb > 0 ? formatRam(vm.ram_mb) : '—'],
         ['Actions', vm => <div className="flex gap-1">
           <Link title="Open console" aria-label={`Console for ${vm.name}`} to={`/vms/${vm.id}/console`}><MonitorPlay size={16} /></Link>
-          {operator && <button title={vm.state === 'stopped' ? 'Power on' : 'Shut down'} disabled={!!busy || !['stopped', 'paused', 'running'].includes(vm.state)}
+          {operator && <button aria-label={`${vm.state === 'stopped' ? 'Power on' : 'Shut down'} ${vm.name}`} title={vm.state === 'stopped' ? 'Power on' : 'Shut down'} disabled={!!busy || !['stopped', 'paused', 'running'].includes(vm.state)}
             onClick={() => power(vm)}><Power size={16} /></button>}
-          {operator && onDelete && vm.state === 'stopped' && <button title="Delete VM" className="hover:text-vmm-danger" onClick={() => onDelete(vm)}><Trash2 size={15} /></button>}
+          {operator && onDelete && vm.state === 'stopped' && <button title="Delete VM" aria-label={`Delete VM ${vm.name}`} className="hover:text-vmm-danger" onClick={() => onDelete(vm)}><Trash2 size={15} /></button>}
         </div>],
       ]} />
   </>

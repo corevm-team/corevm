@@ -1,0 +1,311 @@
+import axios from 'axios'
+import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
+import api from '../api/client'
+import { useClusterStore } from '../stores/clusterStore'
+import Button from './Button'
+import Card from './Card'
+
+interface Side {
+  host_id: string
+  error: string | null
+  fence_matches_task: boolean | null
+  local_start?: string
+  receipt_matches_task?: boolean | null
+  observation: {
+    node: string
+    vm: string
+    defined: boolean
+    runtime: string
+    fence: { state: string, task?: string }
+    receipt?: { cold_v1: string, node: string, vm: string, task: string }
+  } | null
+}
+
+interface Snapshot {
+  migration_id: number
+  migration_type: string
+  vm_id: string
+  status: string
+  owner_host_id: string | null
+  migration_blocked: boolean
+  vm_operation_active: boolean
+  task: { task_id: string, task_status: string, progress_pct: number } | null
+  last_confirmed_step: string | null
+  pending_step: string | null
+  ack_journal: { format: string, entries?: { seq: number, step: string, recorded_at: string }[] }
+  recovery?: {
+    cluster_start_blocked: boolean
+    ha_blocked: boolean
+    next_checks: { code: string, host_id: string | null }[]
+  }
+  source: Side
+  target: Side
+}
+
+const confirmed: Record<string, string> = {
+  reserved: 'Migration reserved',
+  target_absent: 'No VM found on destination during preflight',
+  target_checked: 'Destination checks passed',
+  source_checked: 'Source checks passed',
+  preflight_running: 'Source running at preflight',
+  preflight_stopped: 'Source stopped at preflight',
+  preflight_complete: 'Preflight complete',
+  stop_accepted: 'Stop request accepted. Stop not confirmed.',
+  source_stopped: 'Source confirmed stopped',
+  source_fenced: 'Source start lock acknowledged',
+  target_installed: 'Destination definition installed',
+  target_assigned: 'Cluster registration moved to destination',
+  start_accepted: 'Start request accepted. Running state not confirmed.',
+  target_running: 'Destination confirmed running',
+  target_stopped: 'Destination confirmed stopped',
+  source_retired: 'Source definition retired',
+}
+
+const pending: Record<string, string> = {
+  check_target: 'Check destination',
+  check_source: 'Check source',
+  stop: 'Stop source VM',
+  fence: 'Lock source against starts',
+  install: 'Install destination definition',
+  start: 'Start destination VM',
+  retire: 'Retire source definition',
+}
+
+// Valid journal prefixes for guests initially running or stopped (cold_v1).
+const preflight = ['reserved', 'target_absent', 'check_target_intent', 'target_checked', 'check_source_intent', 'source_checked']
+const transfer = ['source_stopped', 'fence_intent', 'source_fenced', 'install_intent', 'target_installed', 'target_assigned']
+const retire = ['retire_intent', 'source_retired']
+const paths = [
+  [...preflight, 'preflight_running', 'stop_intent', 'stop_accepted', ...transfer, 'start_intent', 'start_accepted', 'target_running', ...retire],
+  [...preflight, 'preflight_stopped', ...transfer, 'target_stopped', ...retire],
+]
+
+function readSteps(s: Snapshot) {
+  const { task, ack_journal: journal, last_confirmed_step: last, pending_step: open } = s
+  if (!task || !validId(task.task_id) || !last || !Object.hasOwn(confirmed, last)) return null
+  if (journal?.format === 'legacy') {
+    // Only display explicit server checkpoints, never interpolate from progress.
+    const marks: Record<string, number> = { reserved: 0, preflight_complete: 20, source_stopped: 45, target_assigned: 75, source_retired: 100 }
+    const expectedStatus = s.status === 'completed' ? 'completed' : s.status === 'in_progress' ? 'running' : 'failed'
+    if (task.task_status !== expectedStatus || open !== null || !Object.hasOwn(marks, last) || marks[last] !== task.progress_pct ||
+      (s.status === 'completed') !== (last === 'source_retired')) return null
+    return { last: confirmed[last], legacy: true }
+  }
+  const entries = journal?.entries
+  if (journal?.format !== 'v1' || !Array.isArray(entries) || !entries.length ||
+    !paths.some(path => entries.length <= path.length && entries.every((entry, index) =>
+      entry?.seq === index + 1 && entry.step === path[index] && typeof entry.recorded_at === 'string' &&
+      Number.isFinite(Date.parse(entry.recorded_at))))) return null
+  const tail = entries.at(-1)!
+  const intent = tail.step.endsWith('_intent')
+  const receipt = intent ? entries.at(-2)! : tail
+  if (last !== receipt.step || open !== (intent ? tail.step.slice(0, -7) : null) ||
+    (s.status === 'completed' && last !== 'source_retired')) return null
+  return {
+    last: confirmed[last], time: new Date(receipt.recorded_at).toLocaleString(),
+    open: open ? pending[open] : null, legacy: false,
+  }
+}
+
+function validId(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim()
+}
+
+const checkLabels: Record<string, string> = {
+  wait_for_vm_operation: 'Wait for the current VM operation to finish, then refresh.',
+  inspect_ha_task: 'Check the HA task for a pending or disputed restart.',
+  verify_storage_writer_exclusion: 'Verify that only one host can write to the VM disks.',
+  verify_all_image_mounts: 'Verify every disk image and its storage mount.',
+  inspect_task_and_journal: 'Compare the task ID with the migration journal.',
+  reconcile_owner_with_journal: 'Compare the registered host with the last recorded assignment.',
+  verify_install_receipt: 'Check the agent receipt for installation of the VM definition.',
+  verify_retire_receipt: 'Check the agent receipt for retirement of the source definition.',
+  verify_fence_receipt: 'Check the agent receipt for the source start lock.',
+  verify_target_runtime: 'Confirm the destination runtime directly on the host.',
+  verify_source_runtime: 'Confirm the source runtime directly on the host.',
+  verify_target_preflight: 'Verify the destination preflight result.',
+  verify_source_preflight: 'Verify the source preflight result.',
+  restore_agent_observation: 'Check agent connectivity and identity, then refresh.',
+  inspect_non_owner_start_risk: 'Investigate why a host outside the registered assignment could run this VM.',
+  compare_definition_and_runtime: 'Compare the saved definition with the runtime.',
+  verify_local_interlock: 'Check the local start lock on the host.',
+  inspect_fence_conflict: 'Check which task holds the conflicting start lock.',
+  verify_source_fence_or_retirement: 'Verify the source start lock or evidence of retirement.',
+  inspect_receipt_conflict: 'Compare the agent receipt with this task and the host state.',
+  locate_agent_receipt: 'Locate the missing receipt in the agent history.',
+  verify_source_retirement: 'Verify that the source definition and runtime were removed.',
+  verify_target_definition: 'Verify the installed VM definition on the destination.',
+  investigate_dual_writer_risk: 'Possible simultaneous disk writers. Escalate immediately to the storage administrator.',
+}
+
+function nextChecks(s: Snapshot) {
+  const r = s.recovery
+  if (!r || typeof r.ha_blocked !== 'boolean' ||
+    r.cluster_start_blocked !== (s.migration_blocked || s.vm_operation_active || r.ha_blocked) ||
+    !Array.isArray(r.next_checks) || r.next_checks.some(check => !validId(check?.code) ||
+      ![null, s.source.host_id, s.target.host_id].includes(check.host_id))) return null
+  return r
+}
+
+function Checks({ recovery }: { recovery: ReturnType<typeof nextChecks> }) {
+  if (!recovery) return <p className="text-vmm-warning">Controller checks unavailable or inconsistent. Start permission is unknown.</p>
+  return <section className="space-y-1">
+    <h4 className="font-semibold">Next checks</h4>
+    <p>Cluster start · {recovery.cluster_start_blocked ? 'Blocked' : 'No block reported. This is not authorization to start.'}
+      {recovery.ha_blocked && ' HA is blocking this VM.'}</p>
+    {!!recovery.next_checks.length && <ul className="list-disc pl-5 text-vmm-text-dim space-y-1">
+      {recovery.next_checks.map(({ code, host_id }, index) => <li key={index}
+        className={code === 'investigate_dual_writer_risk' ? 'text-vmm-danger font-semibold' : undefined}>
+        {host_id && <strong><HostName id={host_id} /> · </strong>}
+        {Object.hasOwn(checkLabels, code) ? checkLabels[code] : 'Ask the cluster administrator to review code ' + code}
+      </li>)}
+    </ul>}
+  </section>
+}
+
+function agentReceipt(side: Side, task?: string) {
+  const receipt = side.observation?.receipt
+  if (!receipt) return side.receipt_matches_task == null ? 'None reported' : 'Inconsistent'
+  if (receipt.node !== side.host_id || receipt.vm !== side.observation?.vm || !validId(receipt.task) ||
+    !['fence', 'install', 'retire'].includes(receipt.cold_v1) ||
+    side.receipt_matches_task !== (task ? receipt.task === task : null)) return 'Inconsistent'
+  const match = !task ? 'task unverified' : side.receipt_matches_task ? 'this task' : 'different task'
+  return receipt.cold_v1 + ' · ' + match
+}
+
+const startLabels: Record<string, string> = {
+  fenced: 'Blocked by local lock',
+  active: 'Active runtime reported',
+  undefined: 'No local definition',
+  possible: 'Technically possible. No authorization implied.',
+  unknown: 'Unknown',
+}
+
+function observation(side: Side, vm: string, task?: string) {
+  const o = side.observation
+  if (!o || side.error !== null || o.vm !== vm || o.node !== side.host_id || typeof o.defined !== 'boolean' ||
+    !['absent', 'stopped', 'running', 'paused', 'stopping', 'unknown'].includes(o.runtime)) return null
+  const fence = o.fence
+  if (!['unknown', 'clear', 'held'].includes(fence?.state)) return null
+  const held = fence.state === 'held'
+  if (held ? !validId(fence.task) : fence.task !== undefined) return null
+  if (side.fence_matches_task !== (held && task ? fence.task === task : null)) return null
+  let lock = fence.state === 'clear' ? 'No local lock reported' : 'Unknown'
+  if (held) {
+    lock = !task ? 'Held, task unverified' : side.fence_matches_task ? 'Held by this task' : 'Held by a different task'
+  }
+  const start = side.local_start && Object.hasOwn(startLabels, side.local_start) ? startLabels[side.local_start] : 'Unknown'
+  const receipt = agentReceipt(side, task)
+  return { runtime: o.runtime, defined: o.defined, lock, start, receipt,
+    uncertain: receipt === 'Inconsistent' || side.receipt_matches_task === false || start === 'Unknown' || !task || fence.state === 'unknown' ||
+    side.fence_matches_task === false || ['unknown', 'absent', 'stopping'].includes(o.runtime) }
+}
+
+function HostName({ id }: { id: string }) {
+  const name = useClusterStore(state => state.hosts.find(host => host.id === id)?.hostname)
+  return name && name !== id ? <>{name} ({id})</> : <>{id}</>
+}
+
+function HostObservation({ label, side, info }: { label: string, side: Side, info: ReturnType<typeof observation> }) {
+  return <div className="space-y-1">
+    <h4 className="font-semibold">{label} · <HostName id={side.host_id} /></h4>
+    {info ? <>
+      <p>Runtime · {info.runtime === 'absent' ? 'Absent. This does not confirm a stop.' : info.runtime}</p>
+      <p>VM definition · {info.defined ? 'Present' : 'Missing'}</p>
+      <p>Local start lock · {info.lock}</p>
+      <p>Local start · {info.start}</p>
+      <p>Agent receipt · {info.receipt}</p>
+    </> : <p className="text-vmm-warning">{side.error === 'not_connected' ? 'Host disconnected.' : 'No reliable host observation.'}</p>}
+  </div>
+}
+
+function Warning() {
+  return <p role="alert" className="text-vmm-warning">Handover is unverified. Do not start either copy, retry migration or clear locks.
+    Check the source and destination runtimes with an administrator. Verify storage fencing and exclusive write access before taking action.</p>
+}
+
+function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: string }) {
+  if (!s || s.vm_id !== vm || s.migration_type !== 'cold' || !Number.isSafeInteger(s.migration_id) || s.migration_id < 1 ||
+    !validId(s.source?.host_id) || !validId(s.target?.host_id) || s.source.host_id === s.target.host_id ||
+    !['pending', 'in_progress', 'needs_review', 'completed', 'failed'].includes(s.status) ||
+    typeof s.vm_operation_active !== 'boolean' || s.migration_blocked !== ['pending', 'in_progress', 'needs_review'].includes(s.status) ||
+    (s.owner_host_id !== null && !validId(s.owner_host_id)) || (s.task && !validId(s.task.task_id))) {
+    return <><p>Inconsistent migration data. Refresh the diagnosis.</p><Warning /></>
+  }
+  if (task && s.task?.task_id !== task) return <>
+    <p>The current VM diagnosis cannot be matched to this task. Open the VM to inspect its latest migration.</p><Warning />
+  </>
+  const steps = readSteps(s)
+  const source = observation(s.source, vm, s.task?.task_id)
+  const target = observation(s.target, vm, s.task?.task_id)
+  const bothActive = source && target && [source, target].every(info => ['running', 'paused', 'stopping'].includes(info.runtime))
+  const recovery = nextChecks(s)
+  const uncertain = !recovery || recovery.cluster_start_blocked || recovery.next_checks.length > 0 ||
+    s.status !== 'completed' || !steps || s.task?.task_status !== 'completed' ||
+    s.owner_host_id !== s.target.host_id || s.vm_operation_active || !source || !target ||
+    source.receipt === 'Inconsistent' || s.source.receipt_matches_task === false || target.uncertain ||
+    source.defined || source.runtime !== 'absent' || s.source.local_start !== 'undefined' || !target.defined
+
+  return <div className="space-y-3">
+    <p>Migration #{s.migration_id} · {s.status === 'needs_review' ? 'Manual review required' : s.status.replaceAll('_', ' ')}
+      {!task && s.task && <> · <Link className="text-vmm-accent" to={'/operations/tasks?id=' + encodeURIComponent(s.task.task_id)}>View migration task</Link></>}
+    </p>
+    {bothActive && <p className="font-semibold text-vmm-danger">Both hosts report an active VM. Escalate immediately to the storage and cluster administrators.</p>}
+    {uncertain && <Warning />}
+    <dl className="grid grid-cols-1 md:grid-cols-2 gap-3">
+      <div><dt className="text-vmm-text-muted">Last confirmation</dt>
+        <dd>{steps?.last ?? 'Unknown'}{steps?.time && <div className="text-xs">{steps.time}</div>}</dd></div>
+      <div><dt className="text-vmm-text-muted">Pending step</dt>
+        <dd>{!steps || steps.legacy ? 'Unknown' : steps.open ? steps.open + ' · No acknowledgement yet' : 'No pending request recorded'}</dd></div>
+    </dl>
+    {!steps && <p className="text-vmm-warning">Journal unavailable or inconsistent. Progress and runtime cannot confirm a step.</p>}
+    {steps?.legacy && <p>Legacy task checkpoint only. Intermediate steps and pending requests were not recorded.</p>}
+    <div className="border-t border-vmm-border pt-3 space-y-1">
+      <p>Registered host · {s.owner_host_id ? <HostName id={s.owner_host_id} /> : 'Unknown'}</p>
+      <p>Migration lock · {s.migration_blocked ? 'Blocked' : 'Not reported'} · Controller operation · {s.vm_operation_active ? 'Active' : 'Inactive'}</p>
+    </div>
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+      <HostObservation label="Source" side={s.source} info={source} />
+      <HostObservation label="Destination" side={s.target} info={target} />
+    </div>
+    <Checks recovery={recovery} />
+    <p className="text-vmm-text-muted">Agent receipts and host observations do not replace controller confirmations. Neither registration nor local locks prove exclusive storage access.</p>
+  </div>
+}
+
+export default function MigrationDiagnostics({ vm, task }: { vm: string, task?: string }) {
+  const [revision, setRevision] = useState(0)
+  return <Card className="space-y-3 text-sm wrap-anywhere">
+    <div className="flex flex-wrap gap-2 items-center justify-between">
+      <h3 className="font-semibold text-base">Cold migration diagnosis</h3>
+      <Button size="sm" variant="outline" onClick={() => setRevision(n => n + 1)}>Refresh diagnosis</Button>
+    </div>
+    <Diagnosis key={JSON.stringify([vm, task, revision])} vm={vm} task={task} />
+  </Card>
+}
+
+function Diagnosis({ vm, task }: { vm: string, task?: string }) {
+  const [result, setResult] = useState<{ data: Snapshot, time: string } | { message: string, empty: boolean } | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    api.get<Snapshot>('/api/vms/' + encodeURIComponent(vm) + '/migration/status', { signal: controller.signal, timeout: 15000 })
+      .then(({ data }) => setResult({ data, time: new Date().toLocaleString() }))
+      .catch(error => {
+        if (controller.signal.aborted) return
+        const status = axios.isAxiosError(error) ? error.response?.status : null
+        const message = status === 404 ? 'No cold migration found for this VM.'
+          : status === 409 ? 'Migration records changed or are ambiguous. Refresh the diagnosis.'
+          : status === 403 ? 'Operator access is required.'
+          : 'Cannot load migration diagnosis. Check the controller connection and refresh.'
+        setResult({ message, empty: status === 404 })
+      })
+    return () => controller.abort()
+  }, [vm])
+  if (!result) return <p role="status">Reading migration records and both hosts…</p>
+  if ('message' in result) return <><p role="status">{result.message}</p>{(task || !result.empty) && <Warning />}</>
+  return <>
+    <p className="text-xs text-vmm-text-muted" role="status">Snapshot retrieved {result.time}. Refresh for current observations.</p>
+    <Report data={result.data} vm={vm} task={task} />
+  </>
+}

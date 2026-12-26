@@ -17,9 +17,9 @@ export default function Header({ onMenuToggle, opener }: { onMenuToggle: () => v
   return (
     <header className="h-14 shrink-0 bg-vmm-sidebar border-b border-vmm-border flex items-center px-2 sm:px-5 gap-1 sm:gap-4">
       <button ref={opener} aria-haspopup="dialog" aria-label="Open navigation" onClick={onMenuToggle} className="lg:hidden p-2"><Menu size={20} /></button>
-      <Link to="/" className="flex items-center gap-2 min-w-0" title={brandSubtitle}>
+      <Link to="/" aria-label={brandName + ' overview'} className="flex items-center gap-2 min-w-0" title={brandSubtitle}>
         <Boxes className="text-vmm-accent shrink-0" size={25} />
-        <span className="text-lg font-semibold tracking-tight truncate">{brandName}</span>
+        <span className="hidden min-[360px]:inline text-lg font-semibold tracking-tight truncate">{brandName}</span>
       </Link>
       <span className="hidden md:block text-sm border-l border-vmm-border-light pl-4 text-vmm-text-dim truncate">
         {cluster ? clusterName || 'Cluster' : 'Standalone'}
@@ -30,7 +30,7 @@ export default function Header({ onMenuToggle, opener }: { onMenuToggle: () => v
         </Button>
         {operator && <Button size="sm" icon={<Plus size={15} />} onClick={() => navigate('/vms/create')}>Create VM</Button>}
         {cluster && <Link title="Notifications" to="/operations/notifications" className="hidden sm:flex p-2"><Bell size={16} /></Link>}
-        <span className="hidden sm:block text-sm border-l pl-4 border-vmm-border-light">{user?.username}</span>
+        <span className="hidden sm:block truncate max-w-32 text-sm border-l pl-4 border-vmm-border-light">{user?.username}</span>
         <button onClick={logout} title="Sign out" className="p-2 cursor-pointer text-vmm-text-muted hover:text-vmm-text"><LogOut size={16} /></button>
       </div>
     </header>
