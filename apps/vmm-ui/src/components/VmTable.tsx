@@ -1,3 +1,5 @@
+import PowerNotice from './PowerNotice'
+import { startFailure } from '../api/startFailure'
 import useAccess from '../hooks/useAccess'
 import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
@@ -27,16 +29,18 @@ export default function VmTable({ items, filters, onDelete }: Props) {
     setBusy(vm.id)
     setError('')
     try {
-      await (vm.state === 'stopped' ? startVm(vm.id) : stopVm(vm.id))
-    } catch {
-      setError(`Power operation failed for ${vm.name}. Check permissions and VM status.`)
+      await (vm.state === 'stopped' ? startVm(vm.id, backendMode === 'cluster') : stopVm(vm.id))
+    } catch (reason) {
+      setError(vm.state === 'stopped' && backendMode === 'cluster'
+        ? vm.name + ' · ' + startFailure(reason)
+        : `Power operation failed for ${vm.name}. Check permissions and VM status.`)
     } finally {
       setBusy('')
     }
   }
 
   return <>
-    {error && <p role="alert" className="wrap-anywhere text-sm text-vmm-danger">{error}</p>}
+    {error && <PowerNotice message={error} cluster={backendMode === 'cluster'} />}
     <InventoryTable label="virtual machines" items={items} filters={filters}
       status={vm => vm.state} search={vm => [vm.name, vm.id, vm.guest_os, guestOsLabel(vm.guest_os), hostName(vm)].join(' ')}
       columns={[

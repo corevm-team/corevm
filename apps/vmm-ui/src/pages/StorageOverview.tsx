@@ -227,7 +227,7 @@ export default function Storage() {
                 </p>
               </div>
             </div>
-            <button onClick={() => navigate('/storage/coresan')}
+            <button onClick={() => navigate(selectedClusterId ? '/storage/coresan?' + new URLSearchParams({ cluster_id: selectedClusterId }) : '/storage/coresan')}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-vmm-accent hover:text-vmm-accent-hover transition-colors cursor-pointer">
               Manage <ArrowRight size={12} />
             </button>

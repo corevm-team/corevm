@@ -1,3 +1,5 @@
+import type { Datastore } from '../api/types'
+import { pathPart, volumeUuid } from '../api/coreSan'
 import useAccess from '../hooks/useAccess'
 import { useRef, useState } from 'react'
 import { HardDrive, Plus } from 'lucide-react'
@@ -10,6 +12,24 @@ import InventoryTable, { StateLabel } from '../components/InventoryTable'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
 import { useSearchParams } from 'react-router-dom'
 
+function VolumeStatus({ store }: { store: Datastore }) {
+  const name = store.mount_path?.slice('/vmm/san/'.length)
+  const valid = store.mount_path?.startsWith('/vmm/san/') && pathPart(name) &&
+    store.mount_source?.startsWith('coresan://') && volumeUuid(store.mount_source.slice('coresan://'.length))
+  const hosts = Array.isArray(store.host_mounts) ? store.host_mounts : []
+  const confirmed = hosts.filter(h => h?.mounted === true && h.host_id).length
+  return <div className="space-y-1">
+    <strong>{valid ? 'Volume · ' + name : 'Volume identity unclear'}</strong>
+    <p>{store.mount_source}</p>
+    <p>{store.mount_path}</p>
+    <p aria-live="polite">{!hosts.length ? 'No host records. Check registration.'
+      : store.status === 'offline' ? 'Offline. Restore CoreSAN connectivity and recheck each host.'
+      : store.status === 'degraded' ? 'Degraded. Check the unconfirmed hosts before attaching disks.'
+      : store.status === 'online' && confirmed === hosts.length && valid ? 'All registered hosts confirmed the volume.'
+      : 'Host reports incomplete. Refresh the inventory.'}</p>
+  </div>
+}
+
 export default function DatastoresList() {
   const { operator } = useAccess()
   const { datastores, fetchDatastores } = useClusterStore()
@@ -17,7 +37,8 @@ export default function DatastoresList() {
   const [params, setParams] = useSearchParams()
   const [showCreate, setShowCreate] = useState(params.get('new') === '1')
   const [notice, setNotice] = useState('')
-  const state = useInventoryRefresh(fetchDatastores, 15000)
+  const [refresh, setRefresh] = useState(0)
+  const state = useInventoryRefresh(fetchDatastores, 15000, refresh)
   const id = params.get('id')
   function closeForm() {
     setShowCreate(false)
@@ -50,8 +71,9 @@ export default function DatastoresList() {
           fetchDatastores().catch(() => setNotice('Registered, but inventory refresh failed. Reload to check the entry.'))
         }} />
       </Card>}
-      <p className="text-sm text-vmm-text-muted">New registrations use CoreSAN only. Other storage is listed for reference. A mount does not prove migration readiness.</p>
+      <p className="text-sm text-vmm-text-muted">New registrations use CoreSAN only. Other storage is listed for reference. A mount does not prove migration readiness. Online status does not grant exclusive write access. If writer ownership is unclear, keep both copies stopped and check the migration diagnosis.</p>
 
+      <button className="text-sm text-vmm-accent mr-3" onClick={() => setRefresh(n => n + 1)}>Refresh datastores</button>
       {id && <button className="text-vmm-accent text-sm" onClick={() => setParams({})}>Show all datastores</button>}
       {state === 'ready' ? <InventoryTable key={id} label="datastores"
         empty={id ? 'Datastore not found. Check the link or show all datastores.' : 'No datastores to display.'} items={id ? datastores.filter(d => d.id === id) : datastores}
@@ -60,13 +82,16 @@ export default function DatastoresList() {
           ['Datastore', d => <span className="flex items-center gap-2"><HardDrive size={16} />{d.name}</span>],
           ['Status', d => <StateLabel value={d.status} />],
           ['Type', d => d.store_type === 'coresan' ? 'CoreSAN' : d.store_type.toUpperCase() + ' · Inventory only'],
-          ['Source and path', d => <div>{d.mount_source}<div className="text-vmm-text-muted">{d.mount_path}</div></div>],
+          ['Source and path', d => d.store_type === 'coresan' ? <VolumeStatus store={d} /> : <div>{d.mount_source}<div className="text-vmm-text-muted">{d.mount_path}</div></div>],
           ['Capacity used', d => d.total_bytes > 0 && Number.isFinite(d.free_bytes) && d.free_bytes >= 0 && d.free_bytes <= d.total_bytes ? <div>
             {formatBytes(d.total_bytes - d.free_bytes)} / {formatBytes(d.total_bytes)}
             <progress className="block w-full h-2 accent-vmm-accent" value={d.total_bytes - d.free_bytes} max={d.total_bytes} />
           </div> : '—'],
           ['Host records', d => Array.isArray(d.host_mounts) && d.host_mounts.length
-            ? d.host_mounts.map(m => m?.hostname || m?.host_id || 'Unknown host').join(', ') : 'No host records'],
+            ? d.host_mounts.map((m, i) => <div key={i}>
+              {m?.hostname || m?.host_id || 'Unknown host'}
+              {d.store_type === 'coresan' && (m?.mounted === true && m.host_id ? ' · Confirmed' : ' · Unconfirmed')}
+            </div>) : 'No host records'],
         ]} /> : <p role="status">{state === 'error' ? 'Cannot load datastores. Retrying…' : 'Loading datastores…'}</p>}
     </div>
   )

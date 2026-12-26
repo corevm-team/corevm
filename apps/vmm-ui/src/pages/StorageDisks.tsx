@@ -1,6 +1,6 @@
 import axios from 'axios'
 /** Disk Management — create, delete, resize disk images. */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import useAccess from '../hooks/useAccess'
 import { useNavigate } from 'react-router-dom'
 import { Plus, HardDrive, Trash2, Link, Maximize2 } from 'lucide-react'
@@ -31,7 +31,7 @@ export default function StorageDisks() {
   const [createSize, setCreateSize] = useState('20')
   const [createPool, setCreatePool] = useState<number>(0)
 
-  const refresh = () => {
+  const refresh = useCallback(() => {
     api.get<DiskImage[]>('/api/storage/images').then(({ data }) => setImages(data))
     if (isCluster) return
     api.get<StoragePool[]>('/api/storage/pools').then(({ data }) => setPools(data))
@@ -43,8 +43,8 @@ export default function StorageDisks() {
         setSanVolumes(status.volumes.map((v: CoreSanVolumeStatus) => ({ id: v.volume_id, name: v.volume_name })))
       }
     }).catch(() => {})
-  }
-  useEffect(() => { refresh() }, [])
+  }, [isCluster])
+  useEffect(() => { refresh() }, [refresh])
 
   const filteredImages = filter === 'orphaned' ? images.filter(i => !i.vm_id)
     : filter === 'attached' ? images.filter(i => !!i.vm_id)

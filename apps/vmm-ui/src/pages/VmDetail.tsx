@@ -1,3 +1,6 @@
+import PowerNotice from '../components/PowerNotice'
+import { startFailure } from '../api/startFailure'
+import { pathPart, volumeUuid } from '../api/coreSan'
 import MigrationDiagnostics from '../components/MigrationDiagnostics'
 import DeleteVmDialog from '../components/DeleteVmDialog'
 import useAccess from '../hooks/useAccess'
@@ -5,7 +8,7 @@ import ColdMigration from '../components/ColdMigration'
 import VmHaPolicy from '../components/VmHaPolicy'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
 import { useCallback, useState } from 'react'
-import { Link, useParams, useNavigate } from 'react-router-dom'
+import { Link, useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { Power, RefreshCw, Square, Cpu, MemoryStick, HardDrive, Camera, Clock, FileText, Minimize2, Keyboard, Trash2, ArrowRightLeft } from 'lucide-react'
 import { useMobileLandscape } from '../hooks/useMobileLandscape'
 import api from '../api/client'
@@ -39,7 +42,13 @@ export default function VmDetail() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const [vm, setVm] = useState<VmDetailType | null>(null)
-  const [activeTab, setActiveTab] = useState('general')
+  const [params] = useSearchParams()
+  const volume = params.get('volume')
+  const name = params.get('name')
+  const volumeCluster = params.get('cluster_id')
+  const backToVolume = volumeCluster && volumeCluster === vm?.cluster_id && volume && volumeUuid(volume) && name && pathPart(name)
+    ? '/storage/coresan?' + new URLSearchParams({ cluster_id: volumeCluster, volume, name }) : null
+  const [activeTab, setActiveTab] = useState(volumeCluster && volume && name ? 'storage' : 'general')
   const [activities, setActivities] = useState<AuditEntry[]>([])
   const { startVm, stopVm, forceStopVm, deleteVm } = useVmStore()
   const { backendMode } = useClusterStore()
@@ -75,10 +84,11 @@ export default function VmDetail() {
     setSwitching(true)
     setPowerError('')
     try {
-      await action(id)
+      if (action === startVm) await startVm(id, isCluster)
+      else await action(id)
       await load()
     } catch (e) {
-      setPowerError(axios.isAxiosError(e) && e.response?.data?.error || 'Power operation could not be confirmed. Check permissions and machine state.')
+      setPowerError(isCluster && action === startVm ? startFailure(e) : axios.isAxiosError(e) && e.response?.data?.error || 'Power operation could not be confirmed. Check permissions and machine state.')
     } finally { setSwitching(false) }
   }
   const handleStart = () => power(startVm)
@@ -114,7 +124,7 @@ export default function VmDetail() {
 
           {/* Power controls */}
           {operator && (isStopped ? (
-            <button disabled={pending} onClick={handleStart} className="w-9 h-9 rounded-lg bg-vmm-success/20 flex items-center justify-center text-vmm-success active:bg-vmm-success/40">
+            <button aria-label="Power On" disabled={pending} onClick={handleStart} className="w-9 h-9 rounded-lg bg-vmm-success/20 flex items-center justify-center text-vmm-success active:bg-vmm-success/40">
               <Power size={16} />
             </button>
           ) : (
@@ -164,7 +174,8 @@ export default function VmDetail() {
   return (
     <div className="space-y-6">
       {state === 'error' && <p role="alert">Machine data may be out of date. Retrying…</p>}
-      {powerError && <p role="alert" className="text-vmm-danger">{powerError}</p>}
+      {powerError && <PowerNotice message={powerError} cluster={isCluster} />}
+      {isCluster && backToVolume && <Link className="text-sm text-vmm-accent wrap-anywhere" to={backToVolume}>Return to CoreSAN · {name}</Link>}
       {/* ── VM Header ─────────────────────────────────────────────── */}
       <div className="flex flex-col xl:flex-row xl:items-start xl:justify-between gap-3">
         <div className="flex items-center gap-3 sm:gap-4 min-w-0">

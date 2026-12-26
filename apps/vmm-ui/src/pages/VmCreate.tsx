@@ -1,3 +1,5 @@
+import { registeredVolumes } from '../api/registeredVolumes'
+import { volumeRoot } from '../api/coreSan'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Info, Monitor, SlidersHorizontal, HardDrive, Cpu, MemoryStick, Search, Plus, Workflow, Boxes } from 'lucide-react'
@@ -103,6 +105,23 @@ export default function VmCreate() {
   const [selectedClusterId, setSelectedClusterId] = useState('')
   const [selectedHostId, setSelectedHostId] = useState('')  // '' = auto-placement
 
+  const [original, setOriginal] = useState<string[]>([])
+  const [bindings, setBindings] = useState<Record<string, string>>({})
+  const storageKey = JSON.stringify([selectedClusterId, selectedHostId])
+  function resetMedia(reason: string) {
+    setBindings({})
+    if (form.disk_images.length || form.iso_image) {
+      setForm(current => ({ ...current, disk_images: [], iso_image: '' }))
+      setError(reason + ' changed. Select disks and installation media again. No files were deleted.')
+    }
+  }
+
+  function attach(path: string, volumeId?: string, iso = false) {
+    if (isCluster && volumeId) setBindings(b => ({ ...b, [path]: volumeId }))
+    if (iso) set('iso_image', path)
+    else set('disk_images', [...form.disk_images, path])
+  }
+
   // SDN network selection (cluster mode)
   interface SdnNetwork { id: number; cluster_id: string; name: string; subnet: string; gateway: string }
   const [sdnNetworks, setSdnNetworks] = useState<SdnNetwork[]>([])
@@ -127,9 +146,11 @@ export default function VmCreate() {
   // Load existing VM config for edit mode
   useEffect(() => {
     if (isEdit) {
-      api.get<VmDetail & { vm?: { cluster_id?: string } }>(`/api/vms/${id}`).then(({ data }) => {
+      api.get<VmDetail & { vm?: { cluster_id?: string; host_id?: string } }>(`/api/vms/${id}`).then(({ data }) => {
         if (isCluster) setSelectedClusterId(data.vm?.cluster_id || data.cluster_id || '')
+        if (isCluster) setSelectedHostId(data.vm?.host_id || data.host_id || '')
         if (!data.config) throw new Error('Missing configuration')
+        setOriginal([...(data.config.disk_images ?? []), data.config.iso_image || ''])
         setForm(current => ({ ...current, ...data.config, disk_images: data.config.disk_images ?? [] }))
         setLoading(false)
       }).catch(() => {
@@ -169,7 +190,7 @@ export default function VmCreate() {
       if (!form.name.trim()) return 'Enter a machine name.'
       if (isCluster && !isEdit && placement === 'loading') return 'Wait for placement options to load.'
       if (isCluster && !isEdit && (!selectedClusterId || !clusterHosts.length)) return 'Select a cluster with an online host.'
-      if (isCluster && selectedHostId && !selectedHost) return 'Choose an available host.'
+      if (isCluster && !isEdit && selectedHostId && !selectedHost) return 'Choose an available host.'
     }
     if (tab === 'hardware') {
       if (!Number.isInteger(form.cpu_cores) || form.cpu_cores < 1 || form.cpu_cores > 32) return 'Choose 1 to 32 CPU cores.'
@@ -212,6 +233,22 @@ export default function VmCreate() {
     setSaving(true)
     setError('')
     try {
+      const images = [...form.disk_images, form.iso_image || '']
+      if (isCluster && images.some(Boolean) && (!isEdit || JSON.stringify(images) !== JSON.stringify(original))) {
+        const paths = images.filter(Boolean)
+        if (!selectedClusterId || paths.some(path => !volumeRoot(path))) {
+          setActiveTab('storage')
+          setError('Mixed or local images cannot be attached. Choose registered CoreSAN disks and an optional CoreSAN ISO.')
+          return
+        }
+        const volumes = await registeredVolumes(selectedClusterId, selectedHostId)
+        if (paths.some(path => !volumes.some(v => '/vmm/san/' + v.name === volumeRoot(path) &&
+          (bindings[path] ? bindings[path] === v.id : original.includes(path))))) {
+          setActiveTab('storage')
+          setError('Storage changed or is unavailable. Recheck the host and select images from registered online CoreSAN volumes.')
+          return
+        }
+      }
       if (isEdit) {
         await api.put(`/api/vms/${id}`, form)
         navigate(`/vms/${id}`)
@@ -226,7 +263,11 @@ export default function VmCreate() {
           network_id: form.net_enabled && netConnectionType === 'network' ? (selectedNetworkId || undefined) : undefined,
           viswitch_id: form.net_enabled && netConnectionType === 'viswitch' ? (selectedViSwitchId || undefined) : undefined,
         })
-        navigate(`/vms/${data.id}`)
+        if (!data?.id || data.error || data.ok === false || data.state !== 'stopped') {
+          setError('VM creation unconfirmed. Check the VM inventory and host assignment before retrying.')
+          return
+        }
+        navigate(`/vms/${encodeURIComponent(data.id)}`)
       } else {
         const { data } = await api.post('/api/vms', { ...form, uuid: '' })
         navigate(`/vms/${data.id}`)
@@ -273,16 +314,17 @@ export default function VmCreate() {
             <SectionCard icon={<Workflow size={18} />} title="Placement">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
                 <FormField label="Cluster">
-                  <Select aria-label="Cluster"
+                  <Select disabled={saving} aria-label="Cluster"
                     options={clusters.map(c => ({ value: c.id, label: `${c.name} (${c.host_count} hosts, ${c.vm_count} VMs)` }))}
                     value={selectedClusterId}
                     onChange={(e) => { setSelectedClusterId(e.target.value); setSelectedHostId('')
+                      resetMedia('Cluster')
                       if (selectedNetworkId || selectedViSwitchId) set('net_mode', 'usermode')
                       setSelectedNetworkId(null); setSelectedViSwitchId(null) }}
                   />
                 </FormField>
                 <FormField label="Target Host">
-                  <Select aria-label="Target Host"
+                  <Select disabled={saving} aria-label="Target Host"
                     options={[
                       { value: '', label: 'Auto (Best Fit)' },
                       ...clusterHosts.map(h => ({
@@ -291,7 +333,10 @@ export default function VmCreate() {
                       }))
                     ]}
                     value={selectedHostId}
-                    onChange={(e) => setSelectedHostId(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedHostId(e.target.value)
+                      resetMedia('Host')
+                    }}
                   />
                   <p className="text-xs text-vmm-text-muted mt-1">
                     {selectedHostId ? 'VM will be placed on the selected host' : 'The scheduler selects an eligible host.'}
@@ -353,10 +398,11 @@ export default function VmCreate() {
               </FormField>
               <FormField label="ISO Image">
                 <div className="flex flex-wrap gap-2">
-                  <TextInput aria-label="ISO Image" value={form.iso_image} onChange={(e) => set('iso_image', e.target.value)}
-                    placeholder="/path/to/image.iso" className="min-w-0 flex-1" />
+                  <TextInput aria-label="ISO Image" readOnly={isCluster} value={form.iso_image} onChange={(e) => set('iso_image', e.target.value)}
+                    placeholder={isCluster ? 'Browse CoreSAN' : '/path/to/image.iso'} className="min-w-0 flex-1" />
                   <Button variant="outline" size="md" icon={<Search size={14} />}
                     disabled={isCluster && !selectedClusterId} onClick={() => setIsoBrowserOpen(true)}>Browse</Button>
+                  {isCluster && form.iso_image && <Button variant="ghost" onClick={() => set('iso_image', '')}>Detach ISO</Button>}
                 </div>
               </FormField>
             </div>
@@ -517,6 +563,7 @@ export default function VmCreate() {
       {/* ── Storage ──────────────────────────────────────────────── */}
       {activeTab === 'storage' && (
         <SectionCard icon={<HardDrive size={18} />} title="Disk Images">
+          {isCluster && <p className="mb-3 text-sm text-vmm-text-muted">New images require a registered, online CoreSAN volume. Changing storage rechecks all disks and the attached ISO.</p>}
           <div className="space-y-3">
             {form.disk_images.length === 0 ? (
               <div className="text-sm text-vmm-text-muted py-4 text-center border border-dashed border-vmm-border rounded-lg">
@@ -580,25 +627,25 @@ export default function VmCreate() {
       </div>
 
       {/* ── Dialogs ───────────────────────────────────────────────── */}
-      <PoolBrowser key={'iso-' + selectedClusterId} open={isoBrowserOpen} onClose={() => setIsoBrowserOpen(false)}
+      {isoBrowserOpen && <PoolBrowser key={'iso-' + storageKey} open={isoBrowserOpen} onClose={() => setIsoBrowserOpen(false)}
         filterExt=".iso" title="Select ISO Image"
-        clusterId={isCluster ? selectedClusterId : undefined}
-        onSelect={(path) => set('iso_image', path)} />
+        clusterId={isCluster ? selectedClusterId : undefined} hostId={selectedHostId}
+        onSelect={(path, volume) => attach(path, volume, true)} />}
 
-      <PoolBrowser key={'disk-' + selectedClusterId} open={diskBrowserOpen} onClose={() => setDiskBrowserOpen(false)}
+      {diskBrowserOpen && <PoolBrowser key={'disk-' + storageKey} open={diskBrowserOpen} onClose={() => setDiskBrowserOpen(false)}
         filterExt=".raw" title="Select Disk Image"
-        clusterId={isCluster ? selectedClusterId : undefined}
-        onSelect={(path) => set('disk_images', [...form.disk_images, path])} />
+        clusterId={isCluster ? selectedClusterId : undefined} hostId={selectedHostId}
+        onSelect={attach} />}
 
-      <CreateDiskDialog key={selectedClusterId} open={createDiskOpen} onClose={() => setCreateDiskOpen(false)}
+      {createDiskOpen && <CreateDiskDialog key={storageKey} open={createDiskOpen} onClose={() => setCreateDiskOpen(false)}
         vmName={form.name || 'new-vm'} vmId={form.uuid}
-        clusterId={isCluster ? selectedClusterId : undefined}
-        onCreated={(path) => set('disk_images', [...form.disk_images, path])} />
+        clusterId={isCluster ? selectedClusterId : undefined} hostId={selectedHostId}
+        onCreated={attach} />}
 
       {/* CoreSAN Disk Picker */}
       <CoreSanFilePicker open={sanDiskBrowserOpen} onClose={() => setSanDiskBrowserOpen(false)}
         title="Select Disk from CoreSAN" filterExt=".raw"
-        onSelect={(path) => set('disk_images', [...form.disk_images, path])} />
+        onSelect={attach} />
     </div>
   )
 }

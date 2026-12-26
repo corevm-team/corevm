@@ -1,3 +1,5 @@
+import VolumeScope from '../components/coresan/VolumeScope'
+import { adminVolumeUrl } from '../api/coreSan'
 import { useState, useEffect } from 'react'
 import { Trash2, Plus } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
@@ -10,6 +12,10 @@ import CreateIscsiAclDialog from '../components/coresan/CreateIscsiAclDialog'
 import ConfirmDialog from '../components/ConfirmDialog'
 
 export default function StorageBlockStorage() {
+  return <VolumeScope>{clusterId => <StorageView clusterId={clusterId} />}</VolumeScope>
+}
+
+function StorageView({ clusterId }: { clusterId: string }) {
   const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
 
@@ -23,49 +29,35 @@ export default function StorageBlockStorage() {
 
   const sanBase = 'http://localhost:7443'
 
-  const fetchData = async () => {
-    try {
-      let vols: CoreSanVolume[] = []
+  const [revision, refresh] = useState(0)
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    async function read<T>(path: string): Promise<T[]> {
       try {
-        if (isCluster) {
-          const { data } = await api.get<CoreSanVolume[]>('/api/san/volumes')
-          vols = Array.isArray(data) ? data : []
-        } else {
-          const resp = await fetch(`${sanBase}/api/volumes`)
-          if (resp.ok) { const d = await resp.json(); vols = Array.isArray(d) ? d : [] }
-        }
-      } catch {}
-      setVolumes(vols.filter(v => v.access_protocols?.includes('iscsi')))
-
-      let aclList: IscsiAcl[] = []
-      try {
-        if (isCluster) {
-          const { data } = await api.get<IscsiAcl[]>('/api/san/iscsi/acls')
-          aclList = Array.isArray(data) ? data : []
-        } else {
-          const resp = await fetch(`${sanBase}/api/iscsi/acls`)
-          if (resp.ok) { const d = await resp.json(); aclList = Array.isArray(d) ? d : [] }
-        }
-      } catch {}
-      setAcls(aclList)
-
-      let tgtList: IscsiTarget[] = []
-      try {
-        if (isCluster) {
-          const { data } = await api.get<IscsiTarget[]>('/api/san/iscsi/targets')
-          tgtList = Array.isArray(data) ? data : []
-        } else {
-          const resp = await fetch(`${sanBase}/api/iscsi/targets`)
-          if (resp.ok) { const d = await resp.json(); tgtList = Array.isArray(d) ? d : [] }
-        }
-      } catch {}
-      setTargets(tgtList)
-    } catch (e: any) {
-      setError(e.message || 'Failed to load data')
+        const url = path === 'volumes' && isCluster ? adminVolumeUrl('/api/volumes', clusterId) : '/api/san/' + path
+        const data = isCluster ? (await api.get(url, { signal })).data
+          : await fetch(sanBase + '/api/' + path, { signal }).then(r => {
+            if (!r.ok) throw Error()
+            return r.json()
+          })
+        if (!Array.isArray(data)) throw Error()
+        return data
+      } catch {
+        if (!signal.aborted) setError('Cannot read CoreSAN ' + path + '. Check access and connectivity.')
+        return []
+      }
     }
-  }
+    read<CoreSanVolume>('volumes').then(rows => { if (!signal.aborted) setVolumes(rows.filter(v => v.access_protocols?.includes('iscsi'))) })
+    read<IscsiAcl>('iscsi/acls').then(rows => { if (!signal.aborted) setAcls(rows) })
+    read<IscsiTarget>('iscsi/targets').then(rows => { if (!signal.aborted) setTargets(rows) })
+    return () => controller.abort()
+  }, [clusterId, isCluster, revision])
 
-  useEffect(() => { fetchData() }, [isCluster])
+  function fetchData() {
+    setError('')
+    refresh(n => n + 1)
+  }
 
   const handleDeleteAcl = async () => {
     if (!deleteAclId) return
@@ -77,8 +69,8 @@ export default function StorageBlockStorage() {
       }
       setDeleteAclId(null)
       fetchData()
-    } catch (e: any) {
-      setError(e.message || 'Failed to delete ACL')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to delete ACL')
     }
   }
 
@@ -112,6 +104,7 @@ export default function StorageBlockStorage() {
         <h1 className="text-xl font-semibold text-vmm-text">Block Storage</h1>
       </div>
 
+      {isCluster && <p className="text-sm text-vmm-text-muted">The cluster selector filters volumes only. Access lists and targets use the controller’s default CoreSAN service.</p>}
       {error && (
         <div className="bg-vmm-danger/10 border border-vmm-danger/30 text-vmm-danger rounded-lg p-3 text-sm">{error}</div>
       )}

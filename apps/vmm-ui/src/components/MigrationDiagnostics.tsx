@@ -37,7 +37,9 @@ interface Snapshot {
   recovery?: {
     cluster_start_blocked: boolean
     ha_blocked: boolean
-    next_checks: { code: string, host_id: string | null }[]
+    firmware_blocker?: string | null
+    storage_blocker?: string | null
+    next_checks: { code: string, host_id: string | null, slot?: 'iso' | { disk: number } }[]
   }
   source: Side
   target: Side
@@ -115,6 +117,10 @@ function validId(value: unknown): value is string {
 const checkLabels: Record<string, string> = {
   wait_for_vm_operation: 'Wait for the current VM operation to finish, then refresh.',
   inspect_ha_task: 'Check the HA task for a pending or disputed restart.',
+  verify_coresan_inventory: 'Confirm the registered volume UUID and name on the destination.',
+  verify_coresan_uds_binding: 'Verify the CoreSAN socket binding for this slot on this host. A path alone is insufficient.',
+  preserve_legacy_storage_and_review_ownership: 'Leave existing storage unchanged. Have an administrator verify ownership before any retry.',
+  verify_persistent_firmware_state: 'Verify persistent firmware variables. A local UEFI NVRAM copy may be stale even after shutdown.',
   verify_storage_writer_exclusion: 'Verify that only one host can write to the VM disks.',
   verify_all_image_mounts: 'Verify CoreSAN identity and exclusive write access for every disk slot. A mount alone is insufficient.',
   inspect_task_and_journal: 'Compare the task ID with the migration journal.',
@@ -143,7 +149,10 @@ function nextChecks(s: Snapshot) {
   const r = s.recovery
   if (!r || typeof r.ha_blocked !== 'boolean' ||
     r.cluster_start_blocked !== (s.migration_blocked || s.vm_operation_active || r.ha_blocked) ||
+    [r.firmware_blocker, r.storage_blocker].some(value => value != null && !validId(value)) ||
     !Array.isArray(r.next_checks) || r.next_checks.some(check => !validId(check?.code) ||
+      (check.code === 'verify_coresan_uds_binding' && (!check.host_id || (check.slot !== 'iso' &&
+        (!check.slot || !Number.isSafeInteger(check.slot.disk) || check.slot.disk < 0 || Object.keys(check.slot).length !== 1)))) ||
       ![null, s.source.host_id, s.target.host_id].includes(check.host_id))) return null
   return r
 }
@@ -154,10 +163,13 @@ function Checks({ recovery }: { recovery: ReturnType<typeof nextChecks> }) {
     <h4 className="font-semibold">Next checks</h4>
     <p>Cluster start · {recovery.cluster_start_blocked ? 'Blocked' : 'No block reported. This is not authorization to start.'}
       {recovery.ha_blocked && ' HA is blocking this VM.'}</p>
+    {recovery.firmware_blocker && <p role="alert">Firmware blocker · {recovery.firmware_blocker}</p>}
+    {recovery.storage_blocker && <p role="alert">Storage blocker · {recovery.storage_blocker}</p>}
     {!!recovery.next_checks.length && <ul className="list-disc pl-5 text-vmm-text-dim space-y-1">
-      {recovery.next_checks.map(({ code, host_id }, index) => <li key={index}
+      {recovery.next_checks.map(({ code, host_id, slot }, index) => <li key={index}
         className={code === 'investigate_dual_writer_risk' ? 'text-vmm-danger font-semibold' : undefined}>
         {host_id && <strong><HostName id={host_id} /> · </strong>}
+        {code === 'verify_coresan_uds_binding' && <strong>{slot === 'iso' ? 'ISO' : 'Disk slot ' + slot?.disk} · </strong>}
         {Object.hasOwn(checkLabels, code) ? checkLabels[code] : 'Ask the cluster administrator to review code ' + code}
       </li>)}
     </ul>}

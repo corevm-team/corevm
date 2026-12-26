@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useLayoutEffect, useRef } from 'react'
 import { Folder, File, ArrowLeft, Trash2, Upload, FolderPlus } from 'lucide-react'
 import Dialog from './Dialog'
 import Button from './Button'
@@ -18,38 +18,42 @@ interface Props {
   volumeId: string
   volumeName: string
   sanApi: (path: string) => string
+  beforeWrite?: () => Promise<boolean>
   sanFetch?: (url: string, init?: RequestInit) => Promise<Response>
 }
 
-export default function VolumeBrowser({ open, onClose, volumeId, volumeName, sanApi, sanFetch }: Props) {
+export default function VolumeBrowser({ open, onClose, volumeId, volumeName, sanApi, sanFetch, beforeWrite }: Props) {
+  const [writeError, setWriteError] = useState('')
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const doFetch = sanFetch || fetch
   const [currentPath, setCurrentPath] = useState('')
-  const [entries, setEntries] = useState<BrowseEntry[]>([])
-  const [loading, setLoading] = useState(false)
+  const [listing, setListing] = useState<{ path: string, entries: BrowseEntry[] | null }>()
+  const [revision, setRevision] = useState(0)
+  const loading = listing?.path !== currentPath
+  const entries = listing?.entries || []
   const [mkdirOpen, setMkdirOpen] = useState(false)
   const [newDirName, setNewDirName] = useState('')
   const [deleteEntry, setDeleteEntry] = useState<BrowseEntry | null>(null)
   const [uploading, setUploading] = useState(false)
 
-  const loadDir = async (path: string) => {
-    setLoading(true)
-    try {
-      const encodedPath = path ? `/${encodeURIComponent(path)}` : ''
-      const resp = await doFetch(sanApi(`/api/volumes/${volumeId}/browse${encodedPath}`))
-      if (resp.ok) {
-        setEntries(await resp.json())
-      } else {
-        setEntries([])
-      }
-    } catch {
-      setEntries([])
-    }
-    setLoading(false)
-  }
-
   useEffect(() => {
-    if (open) loadDir(currentPath)
-  }, [open, currentPath])
+    if (!open) return
+    const controller = new AbortController()
+    const { signal } = controller
+    const suffix = currentPath ? '/' + encodeURIComponent(currentPath) : ''
+    doFetch(sanApi('/api/volumes/' + volumeId + '/browse' + suffix), { signal })
+      .then(async response => {
+        if (!response.ok) throw Error()
+        const data = await response.json()
+        if (!Array.isArray(data)) throw Error()
+        if (!signal.aborted) setListing({ path: currentPath, entries: data })
+      }).catch(() => { if (!signal.aborted) setListing({ path: currentPath, entries: null }) })
+    return () => controller.abort()
+  }, [open, currentPath, doFetch, sanApi, volumeId, revision])
 
   const navigateUp = () => {
     const parts = currentPath.split('/').filter(Boolean)
@@ -62,26 +66,30 @@ export default function VolumeBrowser({ open, onClose, volumeId, volumeName, san
   }
 
   const handleMkdir = async () => {
-    if (!newDirName.trim()) return
+    if (!newDirName.trim() || (beforeWrite && !await beforeWrite())) return
     const fullPath = currentPath ? `${currentPath}/${newDirName}` : newDirName
-    await doFetch(sanApi(`/api/volumes/${volumeId}/mkdir`), {
+    setWriteError('')
+    const response = await doFetch(sanApi(`/api/volumes/${volumeId}/mkdir`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: fullPath }),
-    })
+    }).catch(() => null)
+    if (!response?.ok) return setWriteError('Folder creation unconfirmed. Check the directory and permissions before retrying.')
     setMkdirOpen(false)
     setNewDirName('')
-    loadDir(currentPath)
+    setRevision(n => n + 1)
   }
 
   const handleDelete = async () => {
-    if (!deleteEntry) return
+    if (!deleteEntry || (beforeWrite && !await beforeWrite())) return
     const fullPath = currentPath ? `${currentPath}/${deleteEntry.name}` : deleteEntry.name
-    await doFetch(sanApi(`/api/volumes/${volumeId}/files/${encodeURIComponent(fullPath)}`), {
+    setWriteError('')
+    const response = await doFetch(sanApi(`/api/volumes/${volumeId}/files/${encodeURIComponent(fullPath)}`), {
       method: 'DELETE',
-    })
+    }).catch(() => null)
+    if (!response?.ok) return setWriteError('Deletion unconfirmed. Check the directory and permissions before retrying.')
     setDeleteEntry(null)
-    loadDir(currentPath)
+    setRevision(n => n + 1)
   }
 
   const [uploadPercent, setUploadPercent] = useState(0)
@@ -108,6 +116,7 @@ export default function VolumeBrowser({ open, onClose, volumeId, volumeName, san
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files
     if (!files || files.length === 0) return
+    setWriteError('')
     setUploading(true)
     setUploadFileTotal(files.length)
 
@@ -118,17 +127,23 @@ export default function VolumeBrowser({ open, onClose, volumeId, volumeName, san
       setUploadFileIdx(i + 1)
       setUploadPercent(0)
 
+      if (!mounted.current) break
+      if (beforeWrite && !await beforeWrite()) break
+      if (!mounted.current) break
       const ok = await uploadFile(
         sanApi(`/api/volumes/${volumeId}/files/${encodeURIComponent(fullPath)}`),
         file,
       )
-      if (!ok) console.error(`Upload failed for ${file.name}`)
+      if (!ok) {
+        setWriteError(`Upload unconfirmed for ${file.name}. Check the directory before retrying. Remaining uploads stopped.`)
+        break
+      }
     }
 
     setUploading(false)
     setUploadFileName('')
     setUploadPercent(0)
-    loadDir(currentPath)
+    setRevision(n => n + 1)
     e.target.value = ''
   }
 
@@ -140,7 +155,7 @@ export default function VolumeBrowser({ open, onClose, volumeId, volumeName, san
     <Dialog open={open} onClose={uploading ? () => {} : onClose} title={`Browse: ${volumeName}`} width="max-w-4xl">
       <div className="space-y-3">
         {/* Breadcrumb + Actions */}
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap gap-2 items-center justify-between">
           <div className="flex items-center gap-1 text-sm">
             <button onClick={() => setCurrentPath('')}
               className="text-vmm-accent hover:underline cursor-pointer font-medium">/</button>
@@ -191,6 +206,10 @@ export default function VolumeBrowser({ open, onClose, volumeId, volumeName, san
         <div className="border border-vmm-border rounded-lg overflow-hidden max-h-[50vh] overflow-y-auto">
           {loading ? (
             <div className="text-center py-8 text-sm text-vmm-text-muted">Loading...</div>
+          ) : listing?.entries === null ? (
+            <p role="alert" className="p-3 text-sm">Cannot read this folder. Check the CoreSAN service and volume access.
+              <Button size="sm" onClick={() => setRevision(n => n + 1)}>Retry</Button>
+            </p>
           ) : entries.length === 0 ? (
             <div className="text-center py-8 text-sm text-vmm-text-muted">
               {currentPath ? 'Empty directory' : 'No files in this volume'}
@@ -241,12 +260,13 @@ export default function VolumeBrowser({ open, onClose, volumeId, volumeName, san
           )}
         </div>
 
+        {writeError && <p role="alert">{writeError}</p>}
         {/* Mkdir inline dialog */}
         {mkdirOpen && (
-          <div className="flex items-center gap-2 p-3 border border-vmm-accent/30 rounded-lg bg-vmm-accent/5">
+          <div className="flex flex-wrap items-center gap-2 p-3 border border-vmm-accent/30 rounded-lg bg-vmm-accent/5">
             <FolderPlus size={16} className="text-vmm-accent shrink-0" />
             <TextInput value={newDirName} onChange={(e) => setNewDirName(e.target.value)}
-              placeholder="Folder name" className="flex-1 !py-1.5" />
+              placeholder="Folder name" aria-label="Folder name" className="flex-1 min-w-0 !py-1.5" />
             <Button variant="primary" size="sm" onClick={handleMkdir} disabled={!newDirName.trim()}>Create</Button>
             <Button variant="ghost" size="sm" onClick={() => setMkdirOpen(false)}>Cancel</Button>
           </div>

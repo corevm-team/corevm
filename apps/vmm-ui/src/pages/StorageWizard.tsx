@@ -121,7 +121,7 @@ export function CoreSanRegistration({ guided = false, onCancel, onRegistered }: 
       {cluster && volumeState === 'ready' && !volumes.length && <p>No CoreSAN volumes available.</p>}
       {!!volumes.length && !volumes.some(v => v.status === 'online') && <p role="status">No online volumes. Check CoreSAN health before registering.</p>}
       <p>To create a volume first, open CoreSAN and choose New Volume. Return here to register it.</p>
-      <Link to="/storage/coresan" className="inline-block text-vmm-accent">Open CoreSAN to manage volumes</Link>
+      <Link to={clusterId ? '/storage/coresan?' + new URLSearchParams({ cluster_id: clusterId }) : '/storage/coresan'} className="inline-block text-vmm-accent">Open CoreSAN to manage volumes</Link>
       {cluster && <fieldset className="min-w-0"><legend>Select at least one online CoreSAN host</legend>
         {!eligible.length && <p role="status">No registered CoreSAN hosts in this cluster.</p>}
         {eligible.map(h => <label key={h.id} className="flex items-center gap-2 min-h-11">

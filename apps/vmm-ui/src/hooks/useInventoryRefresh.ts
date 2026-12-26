@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-export default function useInventoryRefresh(load: () => Promise<void>, interval = 0) {
+export default function useInventoryRefresh(load: () => Promise<void>, interval = 0, revision = 0) {
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading')
   useEffect(() => {
     let active = true
@@ -17,6 +17,6 @@ export default function useInventoryRefresh(load: () => Promise<void>, interval 
     }
     refresh()
     return () => { active = false; clearTimeout(timer) }
-  }, [load, interval])
+  }, [load, interval, revision])
   return state
 }

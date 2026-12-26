@@ -1,3 +1,4 @@
+import { UnconfirmedStart } from '../api/startFailure'
 import { create } from 'zustand'
 import api from '../api/client'
 import { inventory } from '../api/inventory'
@@ -7,7 +8,7 @@ interface VmState {
   vms: ClusterVmSummary[]
   loading: boolean
   fetchVms: () => Promise<void>
-  startVm: (id: string) => Promise<void>
+  startVm: (id: string, managed?: boolean) => Promise<void>
   stopVm: (id: string) => Promise<void>
   forceStopVm: (id: string) => Promise<void>
   deleteVm: (id: string) => Promise<void>
@@ -27,8 +28,11 @@ export const useVmStore = create<VmState>((set, get) => ({
     }
   },
 
-  startVm: async (id) => {
-    await api.post(`/api/vms/${id}/start`)
+  startVm: async (id, managed) => {
+    const { data } = await api.post(`/api/vms/${id}/start`)
+    if (managed && (data?.ok !== true || data.state !== 'starting' || data.error)) {
+      throw new UnconfirmedStart(typeof data?.error === 'string' ? data.error : '')
+    }
     await get().fetchVms()
   },
 

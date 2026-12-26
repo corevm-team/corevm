@@ -1,5 +1,7 @@
+import { registeredVolumes } from '../api/registeredVolumes'
+import { pathPart, volumeQuery } from '../api/coreSan'
 import axios from 'axios'
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { Boxes, HardDrive } from 'lucide-react'
 import api from '../api/client'
 import type { StoragePool, CoreSanVolume } from '../api/types'
@@ -15,25 +17,29 @@ interface Props {
   vmName: string
   vmId: string
   /** Called with the created disk path */
-  onCreated: (path: string) => void
+  onCreated: (path: string, volumeId?: string) => void
   /** In cluster mode: only show pools accessible by all hosts in this cluster */
   clusterId?: string
+  hostId?: string
 }
 
 type StorageTarget =
   | { type: 'pool'; pool: StoragePool }
   | { type: 'san'; volume: CoreSanVolume }
 
-export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreated, clusterId }: Props) {
+export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreated, clusterId, hostId }: Props) {
   const [targets, setTargets] = useState<StorageTarget[]>([])
   const [selectedIdx, setSelectedIdx] = useState(0)
   const [sizeGb, setSizeGb] = useState(32)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
 
-  useEffect(() => {
+  const lifetime = useRef<AbortController | null>(null)
+  useLayoutEffect(() => {
     if (!open) return
-    let active = true
+    const controller = new AbortController()
+    lifetime.current = controller
+    const { signal } = controller
     const results: StorageTarget[] = []
 
     const fetchPools = async () => {
@@ -52,7 +58,7 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
       try {
         const sanBase = clusterId ? '/api/san' : `${window.location.protocol}//${window.location.hostname}:7443/api`
         const vols: CoreSanVolume[] = clusterId
-          ? (await api.get<CoreSanVolume[]>(`${sanBase}/volumes`, { params: { cluster_id: clusterId } })).data
+          ? await registeredVolumes(clusterId, hostId, signal)
           : await fetch(`${sanBase}/volumes`).then(r => r.json())
         for (const v of vols.filter(v => v.status === 'online')) {
           results.push({ type: 'san', volume: v })
@@ -61,12 +67,12 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
     }
 
     Promise.all([fetchPools(), fetchSanVolumes()]).then(() => {
-      if (!active) return
+      if (signal.aborted) return
       setTargets(results)
       setSelectedIdx(index => index < results.length ? index : 0)
     })
-    return () => { active = false }
-  }, [open, clusterId])
+    return () => controller.abort()
+  }, [open, clusterId, hostId])
 
   const selected = targets[selectedIdx]
   const safeName = vmName.replace(/\s/g, '_').replace(/\//g, '_').toLowerCase()
@@ -84,6 +90,8 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
     : 0
 
   const handleCreate = async () => {
+    const signal = lifetime.current?.signal
+    if (!signal || signal.aborted || saving) return
     if (!selected) { setError('Select a storage target'); return }
     if (sizeGb < 1 || sizeGb > 2048) { setError('Choose a size between 1 and 2048 GB'); return }
     setSaving(true)
@@ -104,7 +112,17 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
         // Use the allocate-disk endpoint which creates the file server-side with full size
         const allocUrl = `${sanBase}/volumes/${selected.volume.id}/allocate-disk`
         if (clusterId) {
-          await api.post(allocUrl, { path: diskPath, size_gb: sizeGb })
+          if (!pathPart(safeName)) { setError('Choose a machine name suitable for a disk folder.'); return }
+          const live = await registeredVolumes(clusterId, hostId, signal)
+          if (signal.aborted) return
+          if (!live.some(v => v.id === selected.volume.id && v.name === selected.volume.name)) {
+            setError('CoreSAN registration changed. Close and reopen this dialog to check the available volumes.')
+            return
+          }
+          await api.post(allocUrl, { path: diskPath, size_gb: sizeGb }, {
+            signal, params: volumeQuery(clusterId, selected.volume.name),
+          })
+          if (signal.aborted) return
         } else {
           const response = await fetch(allocUrl, {
             method: 'POST',
@@ -113,23 +131,24 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
           })
           if (!response.ok) throw new Error('Disk allocation failed')
         }
-        onCreated(`/vmm/san/${selected.volume.name}/${diskPath}`)
+        onCreated(`/vmm/san/${selected.volume.name}/${diskPath}`, selected.volume.id)
       }
       onClose()
     } catch (e) {
+      if (signal.aborted) return
       setError(axios.isAxiosError(e) ? e.response?.data?.error || e.message : 'Failed to create disk')
     } finally {
-      setSaving(false)
+      if (!signal.aborted) setSaving(false)
     }
   }
 
   return (
-    <Dialog open={open} onClose={onClose} title="Create VM Disk" width="max-w-lg">
+    <Dialog open={open} onClose={() => { if (!saving) onClose() }} title="Create VM Disk" width="max-w-lg">
       <div className="space-y-4">
         <FormField label="Storage Target">
           <div className="space-y-1.5 max-h-48 overflow-y-auto">
             {targets.length === 0 && (
-              <p className="text-sm text-vmm-text-muted py-3 text-center">No storage targets available</p>
+              <p className="text-sm text-vmm-text-muted py-3 text-center">{clusterId ? 'No confirmed CoreSAN volume. Check the cluster, host, datastore registration and connection.' : 'No storage targets available'}</p>
             )}
             {targets.map((t, i) => {
               const isSan = t.type === 'san'
@@ -163,7 +182,7 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
         </FormField>
 
         <FormField label="Disk Size (GB)">
-          <TextInput type="number" min={1} max={2048} value={sizeGb}
+          <TextInput aria-label="Disk size in GB" type="number" min={1} max={2048} value={sizeGb}
             onChange={(e) => setSizeGb(parseInt(e.target.value) || 1)} />
           {freeBytes > 0 && sizeGb * 1024 * 1024 * 1024 > freeBytes && (
             <p className="text-[10px] text-vmm-warning mt-1">
@@ -174,13 +193,13 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
 
         <div className="bg-vmm-bg-alt border border-vmm-border rounded-lg px-4 py-3">
           <div className="text-xs text-vmm-text-muted">Disk will be created at:</div>
-          <div className="text-sm text-vmm-text font-mono mt-1">{previewPath}</div>
+          <div className="text-sm text-vmm-text font-mono mt-1 wrap-anywhere">{previewPath}</div>
         </div>
 
-        {error && <div className="text-xs text-vmm-danger">{error}</div>}
+        {error && <div role="alert" className="text-xs text-vmm-danger">{error}</div>}
 
         <div className="flex justify-end gap-3 pt-2">
-          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
           <Button variant="primary" onClick={handleCreate} disabled={saving || targets.length === 0}>
             {saving ? 'Creating...' : `Create ${sizeGb} GB Disk`}
           </Button>

@@ -1,3 +1,5 @@
+import VolumeScope from '../components/coresan/VolumeScope'
+import { adminVolumeUrl } from '../api/coreSan'
 import { useState, useEffect } from 'react'
 import { Trash2, Plus } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
@@ -10,6 +12,10 @@ import CreateS3CredentialDialog from '../components/coresan/CreateS3CredentialDi
 import ConfirmDialog from '../components/ConfirmDialog'
 
 export default function StorageObjectStorage() {
+  return <VolumeScope>{clusterId => <StorageView clusterId={clusterId} />}</VolumeScope>
+}
+
+function StorageView({ clusterId }: { clusterId: string }) {
   const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
 
@@ -22,37 +28,34 @@ export default function StorageObjectStorage() {
 
   const sanBase = 'http://localhost:7443'
 
-  const fetchData = async () => {
-    try {
-      let vols: CoreSanVolume[] = []
+  const [revision, refresh] = useState(0)
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    async function read<T>(path: string): Promise<T[]> {
       try {
-        if (isCluster) {
-          const { data } = await api.get<CoreSanVolume[]>('/api/san/volumes')
-          vols = Array.isArray(data) ? data : []
-        } else {
-          const resp = await fetch(`${sanBase}/api/volumes`)
-          if (resp.ok) { const d = await resp.json(); vols = Array.isArray(d) ? d : [] }
-        }
-      } catch {}
-      setVolumes(vols.filter(v => v.access_protocols?.includes('s3')))
-
-      let creds: S3Credential[] = []
-      try {
-        if (isCluster) {
-          const { data } = await api.get<S3Credential[]>('/api/san/s3/credentials')
-          creds = Array.isArray(data) ? data : []
-        } else {
-          const resp = await fetch(`${sanBase}/api/s3/credentials`)
-          if (resp.ok) { const d = await resp.json(); creds = Array.isArray(d) ? d : [] }
-        }
-      } catch {}
-      setCredentials(creds)
-    } catch (e: any) {
-      setError(e.message || 'Failed to load data')
+        const url = path === 'volumes' && isCluster ? adminVolumeUrl('/api/volumes', clusterId) : '/api/san/' + path
+        const data = isCluster ? (await api.get(url, { signal })).data
+          : await fetch(sanBase + '/api/' + path, { signal }).then(r => {
+            if (!r.ok) throw Error()
+            return r.json()
+          })
+        if (!Array.isArray(data)) throw Error()
+        return data
+      } catch {
+        if (!signal.aborted) setError('Cannot read CoreSAN ' + path + '. Check access and connectivity.')
+        return []
+      }
     }
-  }
+    read<CoreSanVolume>('volumes').then(rows => { if (!signal.aborted) setVolumes(rows.filter(v => v.access_protocols?.includes('s3'))) })
+    read<S3Credential>('s3/credentials').then(rows => { if (!signal.aborted) setCredentials(rows) })
+    return () => controller.abort()
+  }, [clusterId, isCluster, revision])
 
-  useEffect(() => { fetchData() }, [isCluster])
+  function fetchData() {
+    setError('')
+    refresh(n => n + 1)
+  }
 
   const handleDeleteCred = async () => {
     if (!deleteCredId) return
@@ -64,8 +67,8 @@ export default function StorageObjectStorage() {
       }
       setDeleteCredId(null)
       fetchData()
-    } catch (e: any) {
-      setError(e.message || 'Failed to delete credential')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to delete credential')
     }
   }
 
@@ -81,6 +84,7 @@ export default function StorageObjectStorage() {
         <h1 className="text-xl font-semibold text-vmm-text">Object Storage</h1>
       </div>
 
+      {isCluster && <p className="text-sm text-vmm-text-muted">The cluster selector filters volumes only. S3 credentials use the controller’s default CoreSAN service.</p>}
       {error && (
         <div className="bg-vmm-danger/10 border border-vmm-danger/30 text-vmm-danger rounded-lg p-3 text-sm">{error}</div>
       )}

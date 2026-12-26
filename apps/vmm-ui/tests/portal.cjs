@@ -8,7 +8,7 @@ const datasets={
 'resource-groups':[{id:1,name:'Finance',vm_count:3},{id:2,name:'Test',vm_count:3}],
 'system/stats':{total_hosts:2,online_hosts:2,total_vms:6,running_vms:4,stopped_vms:2,total_ram_mb:131072,used_ram_mb:65536,total_disk_bytes:512*GiB,used_disk_bytes:128*GiB},
 'network/stats':{total_rx_bytes:7845612},
-'storage/datastores':[{id:'ds1',name:'Archive',store_type:'coresan',mount_source:'coresan://d3961f91-b279-4ee9-aaae-c3743cb2ffc9',mount_path:'/vmm/san/archive',total_bytes:512*GiB,free_bytes:312*GiB,host_mounts:[{mounted:true}],status:'online',cluster_id:'c1'}],
+'storage/datastores':[{id:'ds1',name:'Archive',store_type:'coresan',mount_source:'coresan://d3961f91-b279-4ee9-aaae-c3743cb2ffc9',mount_path:'/vmm/san/archive',total_bytes:512*GiB,free_bytes:312*GiB,host_mounts:[{host_id:'h0',hostname:'berlin-01',mounted:true}],status:'online',cluster_id:'c1'}],
 'storage/pools':[{name:'Local pool',pool_type:'local',path:'/mnt/volumes',id:1,total_bytes:512*GiB,free_bytes:312*GiB}],
 'storage/images':[{name:'billing-db.qcow2',vm_id:'vm0',vm_name:'billing-db',id:1,format:'qcow2',size_bytes:80*GiB}],
 'storage/stats':{total_bytes:512*GiB,free_bytes:312*GiB,used_bytes:200*GiB,vm_disk_bytes:80*GiB,total_pools:1,online_pools:1,total_images:1},
@@ -64,6 +64,10 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
+    if (key.startsWith('san/volumes') && page.url().includes('/storage/coresan')) {
+      const params = new URL(req.url()).searchParams
+      if (!params.get('cluster_id') || params.has('volume_name')) errors.push('Invalid admin scope ' + key)
+    }
     const respond = (json, status = 200) => route.fulfill({ status, json })
     if (key.endsWith('/ha') || key.endsWith('/maintenance') || key.endsWith('/activate')) {
       protectionRequests.push([role, key, req.method(), req.postData() ? req.postDataJSON() : null])
@@ -88,6 +92,19 @@ async function exercise(page, mode) {
         storagePosts.push([key, req.postDataJSON()])
         return respond(...overrides.get(key + ':post'))
       }
+      if (key.endsWith('/allocate-disk') && overrides.has(key)) {
+        storagePosts.push([key, req.method(), Object.fromEntries(new URL(req.url()).searchParams), req.postDataJSON()])
+        return respond(...overrides.get(key))
+      }
+      if (overrides.has('vm-write') && (key === 'vms' || key === 'vms/vm0')) {
+        const body = req.postDataJSON()
+        storagePosts.push([key, req.method(), body.cluster_id, (body.config || body).disk_images])
+        return respond({ error: 'Controller reply for verified images' }, 409)
+      }
+      if (key === 'vms/vm0/start' && overrides.has('managed-start')) {
+        storagePosts.push([key, req.method()])
+        return respond(...overrides.get('managed-start'))
+      }
       writes.push(key)
       if (key === 'vms/vm0/migrate') {
         assert.deepEqual(req.postDataJSON(), { target_host_id: 'h1' })
@@ -102,7 +119,7 @@ async function exercise(page, mode) {
     }
     if (key === 'san/volumes' && overrides.has('san/volumes:c1')) {
       const cid = new URL(req.url()).searchParams.get('cluster_id')
-      if (!cid && !page.url().includes('/storage/coresan')) errors.push('Unscoped volume query')
+      if (!cid) errors.push('Unscoped volume query')
       if (cid) return respond(...await overrides.get(key + ':' + cid))
     }
     if (overrides.has(key)) return respond(...await overrides.get(key))
@@ -128,6 +145,12 @@ async function exercise(page, mode) {
     assert.deepEqual(errors, [])
     console.log(mode, width, 'navigation on VM creation')
     return
+  }
+  if (cluster && (process.argv.includes('--power') || !process.argv.slice(2).length)) {
+    await managedStartChecks(page, visit, button, overrides, storagePosts)
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    if (process.argv.includes('--power')) return
   }
   if (cluster && (process.argv.includes('--storage') || !process.argv.slice(2).length)) {
     await storageChecks(page, visit, button, overrides, storagePosts, value => { role = value })
@@ -375,7 +398,7 @@ async function exercise(page, mode) {
 
   await visit('/vms/vm0')
   await button('Power On').click()
-  await page.getByText('Test action denied').waitFor()
+  await page.getByText(/Test action denied/).waitFor()
   if (cluster) {
     await button('HA policy').click()
     await page.getByLabel('Change policy').selectOption('restart')
@@ -835,11 +858,45 @@ async function setupChecks(page, visit, button, overrides, responses, posts) {
   console.log(width, 'cluster setup and host registration, partial failure, correction and retry')
 }
 
+async function managedStartChecks(page, visit, button, overrides, posts) {
+  const main = page.locator('main')
+  const offline = 'CoreSAN Disk(0) requires an unambiguous online volume'
+  const failedOpen = 'CoreSAN Disk(2) failed to open the native disk service: connection refused'
+  for (const [path, name] of [['/machines/list', 'Power on billing-db'], ['/vms/vm0', 'Power On']]) {
+    await visit(path)
+    for (const [response, expected] of [
+      [[{ error: JSON.stringify({ error: offline }) }, 502], /Disk slot 0 · No unique online CoreSAN volume/],
+      [[{ error: failedOpen }, 502], /Disk slot 2 · CoreSAN OPEN failed/],
+      [[{ ok: false, state: 'starting', error: 'Provisioning failed' }], /Host assignment unconfirmed/],
+      [[{ ok: true }], /Start unconfirmed/],
+    ]) {
+      overrides.set('managed-start', response)
+      await button(name).press('Enter')
+      const alert = main.getByRole('alert').filter({ hasText: expected })
+      await alert.waitFor()
+      assert(await alert.evaluate(el => el === document.activeElement))
+      assert.deepEqual(posts.shift(), ['vms/vm0/start', 'POST'])
+      assert(await button(name).isEnabled())
+      assert.equal(await main.getByText('starting', { exact: true }).count(), 0)
+      if (response[1] === 502) {
+        await page.keyboard.press('Tab')
+        const link = alert.getByRole('link', { name: 'Open datastores' })
+        assert(await link.evaluate(el => el === document.activeElement))
+      }
+      await checkWidth(page)
+    }
+  }
+  overrides.delete('managed-start')
+  assert.deepEqual(posts, [])
+  console.log(page.viewportSize().width, 'managed start, offline CoreSAN, UDS OPEN, assignment rejected and missing state')
+}
+
 async function migrationPolling(page, visit, button, overrides) {
   const name = 'node-' + 'abcdef'.repeat(28)
   const main = page.locator('main')
   const config = { ...vms[0], bios_type: 'uefi', disk_images: ['/vmm/san/archive/billing.raw'] }
   for (const [changes, text] of [[{}, /UEFI migration is blocked/],
+    [{ bios_type: 'seabios', iso_image: '/local/boot.iso' }, /ISO slot requires/],
     [{ bios_type: 'seabios', disk_images: [...config.disk_images, '/local/image'] }, /Disk slot 1 requires/]]) {
     overrides.set('vms/vm0', [{ vm: vms[0], config: { ...config, ...changes } }])
     await visit('/vms/vm0')
@@ -847,8 +904,13 @@ async function migrationPolling(page, visit, button, overrides) {
     await page.getByText(text).waitFor()
     await page.getByText(/A stopped VM stays stopped/).waitFor()
     assert(await button('Next').isDisabled())
+    await page.getByText(/External TPM state cannot be verified/).waitFor()
+    await button('Expert mode').press('Enter')
+    assert(await button('Start cold migration').isDisabled())
     await checkWidth(page)
-    await page.keyboard.press('Escape')
+    await page.getByRole('link', { name: 'Open VM settings' }).press('Enter')
+    await page.getByRole('heading', { name: 'VM Settings', exact: true }).waitFor()
+    assert.equal(new URL(page.url()).pathname, '/vms/vm0/settings')
   }
   overrides.delete('vms/vm0')
   overrides.set('hosts', [hosts.map(h => ({ ...h, hostname: name + h.id }))])
@@ -950,6 +1012,17 @@ async function migrationChecks(page, visit, button, overrides) {
   await page.getByText(/berlin-02 .*Check the agent receipt for installation/).waitFor()
   await page.getByText(/Possible simultaneous disk writers/).waitFor()
   await page.getByText(/Technically possible. No authorization implied/).waitFor()
+  const binding = { code: 'verify_coresan_uds_binding', host_id: 'h1', slot: { disk: 2 } }
+  await show({ ...data, recovery: { ...recovery, firmware_blocker: 'UEFI NVRAM unavailable', next_checks: [
+    binding, { ...binding, host_id: 'h0', slot: 'iso' }, { code: 'verify_persistent_firmware_state', host_id: 'h1' },
+  ] } }, 'Firmware blocker · UEFI NVRAM unavailable')
+  await page.getByText(/berlin-02 .*Disk slot 2 .*Verify the CoreSAN socket/).waitFor()
+  await page.getByText(/berlin-01 .*ISO .*Verify the CoreSAN socket/).waitFor()
+  await show({ ...data, recovery: { ...recovery, storage_blocker: 'Volume identity mismatch', next_checks: [
+    { code: 'preserve_legacy_storage_and_review_ownership', host_id: null },
+  ] } }, 'Storage blocker · Volume identity mismatch')
+  await show({ ...data, recovery: { ...recovery, next_checks: [{ ...binding, slot: { disk: -2 } }] } }, /Controller checks unavailable/)
+  await show({ ...data, recovery, target: observed }, /HA is blocking this VM/)
   await page.getByText(/Agent receipt · install · this task/).waitFor()
   await page.getByText(/Install destination definition · No acknowledgement yet/).waitFor()
   await show({ ...data, recovery: { ...recovery, cluster_start_blocked: false },
@@ -1057,6 +1130,23 @@ async function storageChecks(page, visit, button, overrides, posts, setRole) {
   await submit.press('Enter')
   await main.getByText(/CoreSAN datastore registered/).waitFor()
   assert.deepEqual(posts.shift(), expected)
+  const refresh = button('Refresh datastores')
+  const longHost = 'unreachable-' + 'node'.repeat(27)
+  for (const [status, message] of [['degraded', /Degraded. Check the unconfirmed/],
+    ['offline', /Offline. Restore CoreSAN/], ['online', /All registered hosts confirmed/]]) {
+    overrides.set(direct, [[{ ...data[direct][0], status, host_mounts: [
+      { host_id: 'h0', hostname: 'berlin-01', mounted: status !== 'offline' },
+      { host_id: 'h1', hostname: longHost, mounted: status === 'online' },
+    ] }]])
+    await refresh.press('Enter')
+    await main.getByText(message).waitFor()
+    await main.getByText('Volume · archive').waitFor()
+    await main.getByText(longHost + (status === 'online' ? ' · Confirmed' : ' · Unconfirmed')).waitFor()
+    await main.getByText(/Online status does not grant exclusive write access/).waitFor()
+    assert(await refresh.evaluate(el => el === document.activeElement))
+    await checkWidth(page)
+  }
+  overrides.set(direct, [data[direct]])
   let releaseVolume
   overrides.set('san/volumes:c1', new Promise(resolve => { releaseVolume = resolve }))
   await visit('/storage/wizard')
@@ -1091,13 +1181,28 @@ async function storageChecks(page, visit, button, overrides, posts, setRole) {
   overrides.set('san/volumes:c1', [[{ ...volume, name: '../bad' }]])
   await visit('/storage/wizard?cluster=c1')
   await button('Retry').waitFor()
+  overrides.set('san/volumes:c1', [[volume, { ...volume, id: data['san/volumes:c2'][0].id }]])
+  const duplicate = page.waitForResponse(r => r.url().endsWith('/api/san/volumes?cluster_id=c1'))
+  await button('Retry').press('Enter')
+  await duplicate
+  await form.getByText(/Cannot verify CoreSAN volumes/).waitFor()
+  assert(await select.isDisabled())
   overrides.set('san/volumes:c1', [[]])
   await button('Retry').press('Enter')
   await form.getByText('No CoreSAN volumes available.').waitFor()
   assert(await button('Review registration').isDisabled())
   await button('Cancel').press('Enter')
   await button('CoreSAN wizard').waitFor()
+  const other = { ...data['san/volumes:c2'][0], total_bytes: 100 * GiB, free_bytes: 64 * GiB }
+  const store = { ...data[direct][0], id: 'ds2', cluster_id: 'c2', mount_source: 'coresan://' + other.id,
+    mount_path: '/vmm/san/other-volume', host_mounts: [{ host_id: 'other', mounted: true }] }
+  const root = 'san/volumes/' + other.id + '/browse'
+  overrides.set(root, [[{ name: 'good.raw', is_dir: false, size_bytes: GiB },
+    { name: '../foreign.raw', is_dir: false }, { name: 'boot.iso', is_dir: false }]])
+  overrides.set('san/volumes:c2', [[volume, other]])
+  overrides.set(direct, [[...data[direct], store]])
   await visit('/vms/create')
+  await page.getByLabel('Machine Name').fill('san-test')
   await page.getByLabel('Cluster', { exact: true }).selectOption('c2')
   await button('Expert mode').press('Enter')
   await main.getByRole('button', { name: 'Storage', exact: true }).press('Enter')
@@ -1106,17 +1211,224 @@ async function storageChecks(page, visit, button, overrides, posts, setRole) {
   const browser = page.getByLabel('Storage volume')
   await browser.locator('option').filter({ hasText: 'other-volume' }).first().waitFor({ state: 'attached' })
   assert.equal(await browser.locator('option').count(), 1)
-  await button('Close dialog').press('Enter')
+  await page.getByRole('button', { name: /^good.raw / }).press('Enter')
+  await main.getByText('/vmm/san/other-volume/good.raw').waitFor()
+  await button('Create SAN Disk').press('Enter')
+  await page.getByRole('radio').waitFor()
+  assert.equal(await page.getByRole('radio').count(), 1)
+  await checkWidth(page)
+  overrides.set(direct, [[...data[direct], { ...store, status: 'offline' }]])
+  await button('Create 32 GB Disk').press('Enter')
+  await main.getByText(/CoreSAN registration changed/).waitFor()
+  await page.keyboard.press('Escape')
+  await page.getByRole('dialog').waitFor({ state: 'hidden' })
+  assert(await button('Create SAN Disk').evaluate(el => el === document.activeElement))
+  await button('Create machine').press('Enter')
+  await main.getByText(/Storage changed or is unavailable/).waitFor()
+  overrides.set(direct, [[...data[direct], store]])
+  overrides.set('vm-write', true)
+  await button('Create machine').press('Enter')
+  await main.getByText('Controller reply for verified images').waitFor()
+  assert.deepEqual(posts.shift(), ['vms', 'POST', 'c2', ['/vmm/san/other-volume/good.raw']])
+  overrides.delete('vm-write')
+  const edit = { ...vms[0], host_id: 'other', cluster_id: 'c2' }
+  overrides.set('vms/vm0', [{ vm: edit, config: { name: edit.name, cpu_cores: 2, ram_mb: 2048, disk_images: ['/legacy/existing.raw'] } }])
+  await visit('/vms/vm0/settings')
+  await main.getByRole('button', { name: 'Storage', exact: true }).press('Enter')
+  await main.getByText('/legacy/existing.raw').waitFor()
+  await button('Browse CoreSAN').press('Enter')
+  await page.getByRole('button', { name: /^good.raw / }).press('Enter')
+  await button('Save Configuration').press('Enter')
+  await main.getByText(/Mixed or local images/).waitFor()
+  await button('Detach').first().press('Enter')
+  overrides.set('vm-write', true)
+  await button('Save Configuration').press('Enter')
+  await main.getByText('Controller reply for verified images').waitFor()
+  assert.deepEqual(posts.shift(), ['vms/vm0', 'PUT', undefined, ['/vmm/san/other-volume/good.raw']])
+  overrides.delete('vm-write')
+  overrides.delete('vms/vm0')
+  await visit('/vms/create')
+  await page.getByLabel('Machine Name').fill('guided')
+  await page.getByLabel('Cluster', { exact: true }).selectOption('c2')
+  for (let i = 0; i < 3; i++) await button('Next').press('Enter')
+  await button('Browse CoreSAN').press('Enter')
+  await page.getByRole('button', { name: /^good.raw / }).press('Enter')
+  await button('Next').press('Enter')
+  const changed = { ...other, id: 'aad8f91a-f5d1-4242-aae7-bce0b326a480' }
+  overrides.set('san/volumes:c2', [[changed]])
+  overrides.set(direct, [[...data[direct], { ...store, mount_source: 'coresan://' + changed.id }]])
+  await button('Create machine').press('Enter')
+  await main.getByText(/Storage changed or is unavailable/).waitFor()
+  // Same label on two clusters. The first directory reply arrives after switching.
+  const twin = { ...other, name: volume.name }
+  const firstRoot = 'san/volumes/' + volume.id + '/browse'
+  const allocation = 'san/volumes/' + twin.id + '/allocate-disk'
+  const scope = { cluster_id: 'c2', volume_name: twin.name }
+  // Restore c1 after the empty inventory case before waiting for its browse request.
+  overrides.set('san/volumes:c1', [[volume]])
+  overrides.set('san/volumes:c2', [[twin]])
+  overrides.set(direct, [[...data[direct], { ...store, mount_path: '/vmm/san/archive' }]])
+  let finishOld
+  overrides.set(firstRoot, new Promise(resolve => { finishOld = resolve }))
+  overrides.set(root, [[{ name: 'images', is_dir: true }, { name: 'boot.iso', is_dir: false, size_bytes: GiB }]])
+  overrides.set(root + '/images', [[{ name: 'current.raw', is_dir: false, size_bytes: GiB }]])
+  overrides.set(allocation, [{ ok: true }])
+  await visit('/vms/create')
+  await page.getByLabel('Machine Name').fill('placements')
+  await page.getByLabel('Cluster', { exact: true }).selectOption('c1')
+  const storageStep = async () => { for (let i = 0; i < 3; i++) await button('Next').press('Enter') }
+  const generalStep = async () => { for (let i = 0; i < 3; i++) await button('Back').press('Enter') }
+  const scopedRequest = key => page.waitForRequest(req => new URL(req.url()).pathname === '/api/' + key)
+    .then(req => Object.fromEntries(new URL(req.url()).searchParams))
+  await storageStep()
+  const oldRequest = scopedRequest(firstRoot)
+  await button('Browse CoreSAN').press('Enter')
+  assert.deepEqual(await oldRequest, { ...scope, cluster_id: 'c1' })
+  await page.keyboard.press('Escape')
+  assert(await button('Browse CoreSAN').evaluate(el => el === document.activeElement))
+  await generalStep()
+  await page.getByLabel('Cluster', { exact: true }).selectOption('c2')
+  const currentRequest = scopedRequest(root)
+  await button('Browse').press('Enter')
+  assert.deepEqual(await currentRequest, scope)
+  await page.getByRole('button', { name: /^boot.iso / }).press('Enter')
+  await storageStep()
+  await button('Browse CoreSAN').press('Enter')
+  const folderRequest = scopedRequest(root + '/images')
+  await button('images').press('Enter')
+  assert.deepEqual(await folderRequest, scope)
+  finishOld([[{ name: 'stale.raw', is_dir: false, size_bytes: GiB }]])
+  await page.getByRole('button', { name: /^current.raw / }).press('Enter')
+  await main.getByText('/vmm/san/archive/images/current.raw').waitFor()
+  await generalStep()
+  await page.getByLabel('Target Host').selectOption('other')
+  await main.getByText(/Host changed/).waitFor()
+  assert.equal(await page.getByLabel('ISO Image').inputValue(), '')
+  await storageStep()
+  await main.getByText(/No disks attached/).waitFor()
+  await button('Create SAN Disk').press('Enter')
+  await page.getByRole('radio').waitFor()
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).press('Enter')
+  assert(await button('Create SAN Disk').evaluate(el => el === document.activeElement))
+  await button('Create SAN Disk').press('Enter')
+  await page.getByRole('radio').waitFor()
+  await button('Create 32 GB Disk').press('Enter')
+  await page.getByRole('dialog').waitFor({ state: 'hidden' })
+  await main.getByText('/vmm/san/archive/placements/disk.raw').waitFor()
+  assert.deepEqual(posts.shift(), [allocation, 'POST', scope, { path: 'placements/disk.raw', size_gb: 32 }])
+  await generalStep()
+  await page.getByLabel('Cluster', { exact: true }).selectOption('c1')
+  await main.getByText(/Cluster changed/).waitFor()
+  await storageStep()
+  await main.getByText(/No disks attached/).waitFor()
+  await checkWidth(page)
+  overrides.delete(firstRoot)
+  overrides.delete(allocation)
+  overrides.delete(root + '/images')
+  overrides.delete(root)
+  overrides.set(direct, [data[direct]])
   overrides.set('hosts', [[]])
   overrides.set('san/volumes:c1', [[{ ...volume, status: 'offline' }]])
   await visit('/storage/wizard?cluster=c1')
   await form.getByText(/No registered CoreSAN hosts/).waitFor()
   await form.getByText(/No online volumes/).waitFor()
   assert(await button('Review registration').isDisabled())
+  overrides.set('hosts', [data.hosts])
   await visit('/storage/coresan')
+  const adminCluster = page.getByLabel('CoreSAN cluster')
+  await main.getByText('Choose a cluster to load its CoreSAN volumes.').waitFor()
+  assert.equal(await adminCluster.inputValue(), '')
+  await adminCluster.selectOption('c1')
   await main.getByText(/Cannot reach CoreSAN/).waitFor()
   assert.equal(await button('New Volume').count(), 0)
-  overrides.delete('san/status')
+  const liveVolume = { ...other, ...volume, ftt: 0, backend_count: 1, local_raid: 'stripe', chunk_size_bytes: 1048576 }
+  const node = { running: true, volumes: [], node_id: 'node1', hostname: 'berlin-01', quorum_status: 'active', _host_id: 'h0' }
+  overrides.set('san/status', [[{ ...node, _host_id: 'other', hostname: 'c2-host' }, node]])
+  let oldVolumes
+  overrides.set('san/volumes:c1', new Promise(resolve => { oldVolumes = resolve }))
+  const delayedList = scopedRequest('san/volumes')
+  await button('Retry').press('Enter')
+  assert.deepEqual(await delayedList, { cluster_id: 'c1' })
+  overrides.set('san/volumes:c2', [[{ ...liveVolume, id: other.id }]])
+  await adminCluster.selectOption('c2')
+  await button('Select volume archive ' + other.id).press('Enter')
+  await button('Browse').waitFor()
+  oldVolumes([[liveVolume]])
+  const unregistered = scopedRequest(root)
+  await button('Browse').press('Enter')
+  assert.deepEqual(await unregistered, { cluster_id: 'c2' })
+  await page.keyboard.press('Escape')
+  await checkWidth(page)
+  overrides.set('san/volumes:c1', [[{ ...liveVolume, id: other.id, name: other.name }, liveVolume]])
+  overrides.set('storage/images', [[{ ...datasets['storage/images'][0], pool_id: 'ds1', path: '/vmm/san/archive/billing.raw' }]])
+  await adminCluster.selectOption('c1')
+  const selectVolume = button('Select volume archive ' + volume.id)
+  await selectVolume.press('Enter')
+  const machine = main.getByRole('link', { name: 'billing-db · vm0' })
+  await machine.waitFor()
+  assert.equal(new URL(await machine.getAttribute('href'), origin).searchParams.get('cluster_id'), 'c1')
+  overrides.set('san/volumes/' + volume.id + '/health', [{ status: 'healthy', summary: {} }])
+  const healthRequest = scopedRequest('san/volumes/' + volume.id + '/health')
+  await button('Health').press('Enter')
+  assert.deepEqual(await healthRequest, { cluster_id: 'c1' })
+  await main.getByText('Volume Health', { exact: true }).waitFor()
+  overrides.delete('san/volumes/' + volume.id + '/health')
+  await checkWidth(page)
+  overrides.set('storage/images', [[]])
+  await button('Check VM configurations').press('Enter')
+  await main.getByText('VMs with matching disk paths').waitFor()
+  await machine.press('Enter')
+  const back = main.getByRole('link', { name: 'Return to CoreSAN · archive' })
+  await back.waitFor()
+  assert.equal(new URL(await back.getAttribute('href'), origin).searchParams.get('cluster_id'), 'c1')
+  await main.getByText('/vmm/san/archive/billing.raw').waitFor()
+  await page.goBack()
+  await main.getByText(/No linked VM records/).waitFor()
+  assert.equal(await selectVolume.getAttribute('aria-pressed'), 'true')
+  assert(await main.getByRole('heading', { name: 'Volume · archive' }).evaluate(el => el === document.activeElement))
+  await button('Check VM configurations').press('Enter')
+  await machine.press('Enter')
+  await back.waitFor()
+  overrides.set('san/volumes:c1', [[{ ...liveVolume, id: other.id }]])
+  await back.press('Enter')
+  await main.getByText(/Volume selection changed/).waitFor()
+  assert.equal(await button('Health').count(), 0)
+  assert.equal(await button('Delete').count(), 0)
+  overrides.set('san/volumes:c1', [[{ ...liveVolume, name: 'renamed' }]])
+  await page.reload()
+  await main.getByText(/Volume selection changed/).waitFor()
+  assert.equal(await button('Health').count(), 0)
+  await checkWidth(page)
+  // A stale selection must also fail when the inventory changes inside an open dialog.
+  const refreshVolumes = button('Refresh CoreSAN')
+  const mismatch = main.getByText(/No change sent/)
+  for (const replacement of [
+    [{ ...liveVolume, name: 'renamed' }],
+    [{ ...liveVolume, id: other.id }],
+    [liveVolume, { ...liveVolume, id: other.id }],
+    [],
+  ]) {
+    overrides.set('san/volumes:c1', [[liveVolume]])
+    await refreshVolumes.press('Enter')
+    await button('Edit Volume').press('Enter')
+    await page.getByRole('dialog', { name: 'Edit Volume · archive' }).waitFor()
+    await checkWidth(page)
+    overrides.set('san/volumes:c1', [replacement])
+    await button('Save Changes').press('Enter')
+    await mismatch.waitFor()
+    assert.equal(await button('Edit Volume').count(), 0)
+    assert.equal(await page.getByRole('dialog').count(), 0)
+  }
+  overrides.set('san/volumes:c1', [[liveVolume]])
+  await refreshVolumes.press('Enter')
+  await button('Browse').press('Enter')
+  await button('New Folder').press('Enter')
+  await page.getByLabel('Folder name').fill('safe-test')
+  overrides.set('san/volumes:c1', [{}, 503])
+  await button('Create').press('Enter')
+  await mismatch.waitFor()
+  await checkWidth(page)
+  for (const k of ['san/status', 'san/volumes:c1', 'storage/images']) overrides.delete(k)
   setRole('operator')
   await visit('/storage/wizard')
   await main.getByText(/Administrator access is required/).waitFor()
@@ -1222,9 +1534,9 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const modes = process.argv.includes('--storage') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
+    const modes = process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

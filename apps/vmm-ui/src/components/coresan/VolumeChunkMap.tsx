@@ -1,3 +1,5 @@
+import VolumeScope from './VolumeScope'
+import { adminVolumeUrl, volumeUuid } from '../../api/coreSan'
 import { useEffect, useState, useMemo, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { ArrowLeft, RefreshCw, Pause, Play } from 'lucide-react'
@@ -50,6 +52,13 @@ const healthLabels: Record<ChunkHealth, string> = {
 }
 
 export default function VolumeChunkMap() {
+  const { volumeId } = useParams()
+  return <VolumeScope>{clusterId => clusterId && !volumeUuid(volumeId)
+    ? <p role="alert">Invalid CoreSAN volume ID.</p>
+    : <ChunkMap key={volumeId} clusterId={clusterId} />}</VolumeScope>
+}
+
+function ChunkMap({ clusterId }: { clusterId: string }) {
   const { volumeId } = useParams<{ volumeId: string }>()
   const navigate = useNavigate()
   const { backendMode } = useClusterStore()
@@ -62,7 +71,6 @@ export default function VolumeChunkMap() {
   const [hoveredChunk, setHoveredChunk] = useState<ConsolidatedChunk | null>(null)
 
   const localSanBase = `${window.location.protocol}//${window.location.hostname}:7443`
-  const sanApi = (path: string) => isCluster ? `/api/san${path.replace(/^\/api/, '')}` : `${localSanBase}${path}`
 
   const sanFetch = useCallback((url: string) => {
     if (isCluster) {
@@ -76,7 +84,8 @@ export default function VolumeChunkMap() {
   const fetchData = useCallback(async () => {
     if (!volumeId) return
     try {
-      const res = await sanFetch(sanApi(`/api/volumes/${volumeId}/chunk-map`))
+      const path = `/api/volumes/${encodeURIComponent(volumeId)}/chunk-map`
+      const res = await sanFetch(isCluster ? adminVolumeUrl(path, clusterId) : localSanBase + path)
       if (!res.ok) {
         setError(`Failed to load chunk map: ${res.status}`)
         return
@@ -84,12 +93,12 @@ export default function VolumeChunkMap() {
       const json: ChunkMapResponse = await res.json()
       setData(json)
       setError('')
-    } catch (e: any) {
-      setError(e.message || 'Failed to fetch')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to fetch')
     } finally {
       setLoading(false)
     }
-  }, [volumeId, sanFetch])
+  }, [volumeId, sanFetch, clusterId, localSanBase, isCluster])
 
   useEffect(() => { fetchData() }, [fetchData])
 

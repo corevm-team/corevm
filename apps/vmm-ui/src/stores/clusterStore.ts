@@ -48,6 +48,8 @@ interface ClusterState {
   acknowledgeAlarm: (id: number) => Promise<void>
 }
 
+let datastoreRequest = 0
+
 export const useClusterStore = create<ClusterState>((set, get) => ({
   backendMode: 'standalone',
   clusterUrl: null,
@@ -86,8 +88,10 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   },
 
   fetchDatastores: async () => {
+    const request = ++datastoreRequest
     const { data } = await api.get<Datastore[]>('/api/storage/datastores')
-    set({ datastores: inventory(data, 'name', 'status', 'store_type') })
+    const datastores = inventory(data, 'name', 'status', 'store_type')
+    if (request === datastoreRequest) set({ datastores })
   },
 
   fetchClusterStats: async () => {

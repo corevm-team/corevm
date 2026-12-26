@@ -1,3 +1,5 @@
+import { registeredVolumes } from '../api/registeredVolumes'
+import { pathPart, volumeQuery } from '../api/coreSan'
 import { useEffect, useState } from 'react'
 import { Folder, File, ArrowLeft } from 'lucide-react'
 import api from '../api/client'
@@ -14,17 +16,18 @@ interface Props {
   /** File extension filter (e.g. ".iso", ".raw") */
   filterExt?: string
   /** Called when user selects a file */
-  onSelect: (path: string) => void
+  onSelect: (path: string, volumeId?: string) => void
   title?: string
   /** In cluster mode: only show pools accessible by all hosts in this cluster */
   clusterId?: string
+  hostId?: string
 }
 
 type Source =
   | { type: 'pool'; pool: StoragePool }
   | { type: 'san'; volume: CoreSanVolume }
 
-export default function PoolBrowser({ open, onClose, filterExt, onSelect, title, clusterId }: Props) {
+export default function PoolBrowser({ open, onClose, filterExt, onSelect, title, clusterId, hostId }: Props) {
   const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
 
@@ -33,6 +36,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
   const [files, setFiles] = useState<PoolFile[]>([])
   const [sanEntries, setSanEntries] = useState<{ name: string; is_dir: boolean; size_bytes: number }[]>([])
   const [sanPath, setSanPath] = useState('')
+  const [browseFailed, setBrowseFailed] = useState(false)
   const [loading, setLoading] = useState(false)
 
   const base = isCluster ? '/api/san' : `${window.location.protocol}//${window.location.hostname}:7443/api`
@@ -43,7 +47,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
     const pools = isCluster ? Promise.resolve([]) : api.get<StoragePool[]>('/api/storage/pools', { signal })
       .then(r => r.data).catch(() => [])
     const volumes = isCluster
-      ? api.get<CoreSanVolume[]>(base + '/volumes', { signal, params: { cluster_id: clusterId } }).then(r => r.data)
+      ? registeredVolumes(clusterId!, hostId, signal)
       : fetch(base + '/volumes', { signal }).then(r => r.json() as Promise<CoreSanVolume[]>)
     Promise.all([pools, volumes.catch(() => [])]).then(([local, san]) => {
       if (signal.aborted) return
@@ -57,37 +61,38 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
       setSanPath('')
     })
     return () => controller.abort()
-  }, [open, clusterId, isCluster, base])
+  }, [open, clusterId, hostId, isCluster, base])
 
   useEffect(() => {
     const src = sources[selectedIdx]
-    if (!open || !src) return
+    if (!open || !src || (isCluster && !clusterId)) return
     const controller = new AbortController()
     const signal = controller.signal
     async function load() {
       setLoading(true)
+      setBrowseFailed(false)
       try {
         if (src.type === 'pool') {
           const { data } = await api.get<PoolFile[]>(`/api/storage/pools/${src.pool.id}/browse`, { signal, params: { ext: filterExt } })
           if (!signal.aborted) setFiles(data)
         } else {
           const url = base + '/volumes/' + encodeURIComponent(src.volume.id) + '/browse' + (sanPath ? '/' + encodeURIComponent(sanPath) : '')
-          const entries: typeof sanEntries = isCluster ? (await api.get(url, { signal })).data
+          const entries: typeof sanEntries = isCluster ? (await api.get(url, { signal, params: volumeQuery(clusterId!, src.volume.name) })).data
             : await fetch(url, { signal }).then(r => r.json())
-          if (!signal.aborted) setSanEntries(entries.filter(e => !filterExt || e.is_dir || e.name.toLowerCase().endsWith(filterExt.toLowerCase())))
+          if (!signal.aborted) setSanEntries(entries.filter(e => pathPart(e?.name) && (e.is_dir === true || (e.is_dir === false && (!filterExt || e.name.toLowerCase().endsWith(filterExt.toLowerCase()))))))
         }
       } catch {
-        if (!signal.aborted) { setFiles([]); setSanEntries([]) }
+        if (!signal.aborted) { setFiles([]); setSanEntries([]); setBrowseFailed(isCluster) }
       } finally { if (!signal.aborted) setLoading(false) }
     }
     void load()
     return () => controller.abort()
-  }, [base, isCluster, selectedIdx, sources, open, sanPath, filterExt])
+  }, [base, isCluster, clusterId, selectedIdx, sources, open, sanPath, filterExt])
 
   const selected = sources[selectedIdx]
 
   const handleSelect = (path: string) => {
-    onSelect(path)
+    onSelect(path, selected?.type === 'san' ? selected.volume.id : undefined)
     onClose()
   }
 
@@ -125,7 +130,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
         {/* SAN breadcrumb */}
         {selected?.type === 'san' && sanPath && (
           <div className="flex items-center gap-1 text-sm">
-            <button onClick={sanNavigateUp} className="text-vmm-text-muted hover:text-vmm-text cursor-pointer mr-1">
+            <button aria-label="Parent folder" onClick={sanNavigateUp} className="text-vmm-text-muted hover:text-vmm-text cursor-pointer mr-1">
               <ArrowLeft size={14} />
             </button>
             <button onClick={() => setSanPath('')} className="text-vmm-accent hover:underline cursor-pointer font-medium">
@@ -145,6 +150,8 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
         <div className="border border-vmm-border rounded-lg max-h-80 overflow-y-auto bg-vmm-bg-alt">
           {loading ? (
             <div className="text-vmm-text-muted text-sm py-8 text-center">Loading...</div>
+          ) : browseFailed ? (
+            <p role="alert" className="p-3 text-sm">Cannot read this CoreSAN folder. Check the cluster and volume registration, then reopen the browser.</p>
           ) : selected?.type === 'pool' ? (
             // Local pool files
             files.length === 0 ? (
@@ -177,7 +184,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
               </button>
             ))
           ) : (
-            <div className="text-vmm-text-muted text-sm py-8 text-center">No storage available</div>
+            <div className="text-vmm-text-muted text-sm py-8 text-center">{isCluster ? 'No confirmed CoreSAN volume. Check the cluster, host, datastore registration and connection.' : 'No storage available'}</div>
           )}
         </div>
 

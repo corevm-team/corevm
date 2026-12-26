@@ -1,5 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import VolumeScope from '../components/coresan/VolumeScope'
+import Dialog from '../components/Dialog'
+import { adminVolumeUrl, pathPart, volumeUuid } from '../api/coreSan'
+import VolumeMachines from '../components/coresan/VolumeMachines'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Boxes, Plus, Trash2, RefreshCw, Shield, Zap, WifiOff, HardDrive, Activity, Server, AlertTriangle, Disc, FolderOpen, Grid3x3, Pencil, X } from 'lucide-react'
 import type { CoreSanVolume, CoreSanBackend, CoreSanPeer, CoreSanStatus, CoreSanBenchmarkMatrix, DiscoveredDisk } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
@@ -20,14 +24,33 @@ import SmartDetailDialog from '../components/coresan/SmartDetailDialog'
 import CreateFileDiskDialog from '../components/coresan/CreateFileDiskDialog'
 import EventFeed from '../components/EventFeed'
 
+function uniqueVolume(volumes: CoreSanVolume[], id: string | null, name: string | null) {
+  if (!volumeUuid(id) || !pathPart(name)) return
+  const matches = volumes.filter(v => v?.id === id || v?.name === name)
+  if (matches.length === 1 && matches[0].id === id && matches[0].name === name) return matches[0]
+}
+
 export default function StorageCoresan() {
+  const [query] = useSearchParams()
+  return <VolumeScope>{clusterId => <VolumeInventory key={query.toString()} clusterId={clusterId} />}</VolumeScope>
+}
+
+function VolumeInventory({ clusterId }: { clusterId: string }) {
+  const [query, setQuery] = useSearchParams()
   const navigate = useNavigate()
   const { backendMode, hosts, fetchHosts } = useClusterStore()
   const isCluster = backendMode === 'cluster'
 
   const [status, setStatus] = useState<CoreSanStatus | null>(null)
   const [volumes, setVolumes] = useState<CoreSanVolume[]>([])
-  const [selectedVolume, setSelectedVolume] = useState<string>('')
+  const [localSelection, setLocalSelection] = useState('')
+  const requested = query.get('volume')
+  const sel = isCluster ? uniqueVolume(volumes, requested, query.get('name')) : volumes.find(v => v.id === localSelection)
+  const selectedVolume = sel?.id || ''
+  const activeCheck = useRef<AbortController | null>(null)
+  const [checkError, setCheckError] = useState('')
+  const detail = useRef<HTMLHeadingElement>(null)
+  useEffect(() => { if (requested && selectedVolume) detail.current?.focus() }, [requested, selectedVolume])
   const [backends, setBackends] = useState<CoreSanBackend[]>([])
   const [peers, setPeers] = useState<CoreSanPeer[]>([])
   const [benchmarkMatrix, setBenchmarkMatrix] = useState<CoreSanBenchmarkMatrix | null>(null)
@@ -54,6 +77,7 @@ export default function StorageCoresan() {
   const [createVolumeOpen, setCreateVolumeOpen] = useState(false)
   const [addHostOpen, setAddHostOpen] = useState(false)
   const [deleteVolume, setDeleteVolume] = useState<CoreSanVolume | null>(null)
+  const [deleteError, setDeleteError] = useState('')
   const [forceDeleteVolume, setForceDeleteVolume] = useState(false)
   const [deleteBackend, setDeleteBackend] = useState<CoreSanBackend | null>(null)
 
@@ -105,10 +129,14 @@ export default function StorageCoresan() {
 
   // SAN API helpers
   const localSanBase = `${window.location.protocol}//${window.location.hostname}:7443`
-  const sanApi = (path: string) => isCluster ? `/api/san${path.replace(/^\/api/, '')}` : `${localSanBase}${path}`
-  const sanHosts = isCluster ? hosts.filter(h => h.san_enabled && h.san_address) : []
+  const sanApi = useCallback((path: string) => {
+    if (!isCluster) return localSanBase + path
+    if (path.startsWith('/api/volumes')) return adminVolumeUrl(path, clusterId)
+    return path.replace(/^\/api\//, '/api/san/')
+  }, [isCluster, localSanBase, clusterId])
+  const sanHosts = isCluster ? hosts.filter(h => h.cluster_id === clusterId && h.san_enabled && h.san_address) : []
 
-  const sanFetch = (url: string, init?: RequestInit) => {
+  const sanFetch = useCallback((url: string, init?: RequestInit) => {
     if (isCluster) {
       const token = localStorage.getItem('vmm_token')
       const headers = new Headers(init?.headers)
@@ -116,15 +144,16 @@ export default function StorageCoresan() {
       return fetch(url, { ...init, headers })
     }
     return fetch(url, init)
-  }
+  }, [isCluster])
 
   // ── Data fetching ────────────────────────────────────────────
 
   const currentRequest = useRef(0)
-  const refresh = async () => {
+  const refresh = useCallback(async () => {
     const request = ++currentRequest.current
-    if (isCluster) fetchHosts().catch(() => {})
     try {
+      if (isCluster) await fetchHosts()
+      if (request !== currentRequest.current) return
       const [sRes, vRes, pRes] = await Promise.all([
         sanFetch(sanApi('/api/status')),
         sanFetch(sanApi('/api/volumes')),
@@ -133,14 +162,22 @@ export default function StorageCoresan() {
       if (!sRes.ok || !vRes.ok) throw Error()
       const [statusData, vols, peersData] = await Promise.all([sRes.json(), vRes.json(), pRes.ok ? pRes.json() : []])
       if (request !== currentRequest.current) return
-      const node = Array.isArray(statusData) ? statusData.find(s => s?.running) : statusData
+      const members = useClusterStore.getState().hosts.filter(h => h.cluster_id === clusterId)
+      const node = isCluster
+        ? statusData.find((s: { running: boolean, _host_id: string }) => s?.running && members.some(h => h.id === s._host_id))
+        : statusData
       if (!node?.running || !Array.isArray(node.volumes) || !Array.isArray(vols)) throw Error()
+      setCheckError('')
       setSanAvailable(true)
       setStatus(node)
       setVolumes(vols)
-      setPeers(Array.isArray(peersData) ? peersData : [])
-      if (Array.isArray(vols) && vols.length > 0 && !selectedVolume) setSelectedVolume(vols[0].id)
-      sanFetch(sanApi('/api/disks')).then(r => r.ok ? r.json() : []).then(d => setDisks(Array.isArray(d) ? d : [])).catch(() => setDisks([]))
+      setPeers(Array.isArray(peersData) ? peersData.filter(p => !isCluster ||
+        (p?.node_id && members.some(h => h.san_node_id === p.node_id))) : [])
+      if (!isCluster) setLocalSelection(current => current || vols[0]?.id || '')
+      sanFetch(sanApi('/api/disks')).then(r => r.ok ? r.json() : []).then(rows => {
+        if (request !== currentRequest.current) return
+        setDisks(Array.isArray(rows) ? rows.filter(d => !isCluster || members.some(h => h.id === d?._host_id)) : [])
+      }).catch(() => { if (request === currentRequest.current) setDisks([]) })
       if (isCluster) {
         sanFetch(sanApi('/api/health')).then(r => r.ok ? r.json() : null).then(setSanHealth).catch(() => {})
       }
@@ -150,21 +187,57 @@ export default function StorageCoresan() {
       setSanAvailable(false)
       setLoading(false)
     }
-  }
+  }, [isCluster, clusterId, fetchHosts, sanApi, sanFetch])
 
-  useEffect(() => { refresh() }, [isCluster, sanHosts.length])
+  useEffect(() => {
+    void refresh()
+    const requests = currentRequest
+    return () => { ++requests.current }
+  }, [refresh])
 
   useEffect(() => {
     if (!selectedVolume) return
     sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends`))
-      .then(r => r.json()).then(setBackends).catch(() => setBackends([]))
-  }, [selectedVolume])
+      .then(r => r.ok ? r.json() : []).then(rows => setBackends(Array.isArray(rows) ? rows : [])).catch(() => setBackends([]))
+  }, [selectedVolume, sanApi, sanFetch])
 
   useEffect(() => {
     if (!sanAvailable) return
     sanFetch(sanApi('/api/benchmark/matrix'))
       .then(r => r.json()).then(setBenchmarkMatrix).catch(() => {})
-  }, [sanAvailable])
+  }, [sanAvailable, sanApi, sanFetch])
+
+  useLayoutEffect(() => () => activeCheck.current?.abort(), [selectedVolume, sanAvailable])
+
+  // An open dialog can outlive a volume rename or replacement. Never retarget by name.
+  async function verifySelection() {
+    if (!sel) return false
+    if (!isCluster) return true
+    activeCheck.current?.abort()
+    const check = new AbortController()
+    activeCheck.current = check
+    try {
+      const response = await sanFetch(sanApi('/api/volumes'), {
+        cache: 'no-store', signal: AbortSignal.any([check.signal, AbortSignal.timeout(15000)]),
+      })
+      const current = response.ok ? await response.json() : null
+      if (check.signal.aborted) return false
+      if (Array.isArray(current) && uniqueVolume(current, sel.id, sel.name)) return true
+    } catch {
+      if (check.signal.aborted) return false
+    }
+    ++currentRequest.current
+    setVolumes([])
+    setBrowseVolume(null)
+    setDeleteVolume(null)
+    setForceDeleteVolume(false)
+    setDeleteBackend(null)
+    setEditVolumeOpen(false)
+    setVolumeHealth(null)
+    setRepairResult(null)
+    setCheckError('No change sent. The CoreSAN volume name and UUID could not be verified. Refresh CoreSAN before retrying.')
+    return false
+  }
 
   // ── Handlers ─────────────────────────────────────────────────
 
@@ -180,10 +253,10 @@ export default function StorageCoresan() {
     // No manual backend creation needed.
     try {
       const resp = await sanFetch(sanApi('/api/volumes'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: newVolName, max_size_bytes: newVolSizeGb * 1024 * 1024 * 1024, ftt: newVolFtt, local_raid: newVolRaid, access_protocols: newVolProtocols, dedup: newVolDedup }),
-    })
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newVolName, max_size_bytes: newVolSizeGb * 1024 * 1024 * 1024, ftt: newVolFtt, local_raid: newVolRaid, access_protocols: newVolProtocols, dedup: newVolDedup }),
+      })
       if (!resp.ok) { setNewVolError(await resp.text() || 'Failed to create volume'); return }
     } catch {
       setNewVolError('Creation unconfirmed. Refresh CoreSAN and check the volume list before retrying.')
@@ -207,26 +280,40 @@ export default function StorageCoresan() {
       setAddHostId('')
       refresh()
       sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends`))
-        .then(r => r.json()).then(setBackends).catch(() => {})
+        .then(r => r.ok ? r.json() : []).then(rows => setBackends(Array.isArray(rows) ? rows : [])).catch(() => {})
     } catch (e) {
       setAddHostError(e instanceof Error ? e.message : 'Failed to add host')
     }
   }
 
   const handleDeleteVolume = async () => {
-    if (!deleteVolume) return
+    if (!deleteVolume || deleteVolume.id !== selectedVolume || !await verifySelection()) return
     const url = forceDeleteVolume
       ? sanApi(`/api/volumes/${deleteVolume.id}?force=true`)
       : sanApi(`/api/volumes/${deleteVolume.id}`)
-    await sanFetch(url, { method: 'DELETE' })
+    const signal = activeCheck.current?.signal
+    try {
+      const response = await sanFetch(url, { method: 'DELETE', signal })
+      if (signal?.aborted) return
+      if (!response.ok) {
+        setDeleteError('Deletion rejected. Check permissions and confirm the volume is empty before retrying.')
+        return
+      }
+    } catch {
+      if (!signal?.aborted) setDeleteError('Deletion unconfirmed. Refresh CoreSAN before retrying.')
+      return
+    }
     setDeleteVolume(null)
     setForceDeleteVolume(false)
-    if (selectedVolume === deleteVolume.id) setSelectedVolume('')
+    if (selectedVolume === deleteVolume.id) {
+      if (isCluster) return setQuery({ cluster_id: clusterId }, { replace: true })
+      else setLocalSelection('')
+    }
     refresh()
   }
 
   const handleRepair = async () => {
-    if (!selectedVolume) return
+    if (!await verifySelection()) return
     setRepairRunning(true)
     setRepairResult(null)
     try {
@@ -244,13 +331,16 @@ export default function StorageCoresan() {
     setHealthLoading(true)
     try {
       const resp = await sanFetch(sanApi(`/api/volumes/${volId}/health`))
-      if (resp.ok) setVolumeHealth(await resp.json())
+      if (resp.ok) {
+        const report = await resp.json()
+        setVolumeHealth(typeof report?.status === 'string' ? report : null)
+      }
     } catch { /* ignore */ }
     setHealthLoading(false)
   }
 
   const handleRemoveHost = async (nodeId: string) => {
-    if (!selectedVolume) return
+    if (!await verifySelection()) return
     const resp = await sanFetch(sanApi(`/api/volumes/${selectedVolume}/remove-host`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -276,6 +366,7 @@ export default function StorageCoresan() {
     if (!sel) return
     setEditSaving(true)
     setEditError('')
+    if (!await verifySelection()) { setEditSaving(false); return }
     try {
       const resp = await sanFetch(sanApi(`/api/volumes/${sel.id}`), {
         method: 'PUT',
@@ -297,7 +388,7 @@ export default function StorageCoresan() {
   }
 
   const handleDeleteBackend = async () => {
-    if (!deleteBackend) return
+    if (!deleteBackend || deleteBackend.volume_id !== selectedVolume || !await verifySelection()) return
     await sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends/${deleteBackend.id}`), {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
@@ -305,7 +396,7 @@ export default function StorageCoresan() {
     })
     setDeleteBackend(null)
     sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends`))
-      .then(r => r.json()).then(setBackends).catch(() => {})
+      .then(r => r.ok ? r.json() : []).then(rows => setBackends(Array.isArray(rows) ? rows : [])).catch(() => {})
     refresh()
   }
 
@@ -390,7 +481,6 @@ export default function StorageCoresan() {
 
   // ── Derived state ────────────────────────────────────────────
 
-  const sel = volumes.find(v => v.id === selectedVolume)
   const backendsByNode = backends.reduce<Record<string, CoreSanBackend[]>>((acc, b) => {
     if (!acc[b.node_id]) acc[b.node_id] = []
     acc[b.node_id].push(b)
@@ -398,7 +488,7 @@ export default function StorageCoresan() {
   }, {})
   const totalNodes = 1 + peers.length
   const onlineNodes = 1 + peers.filter(p => p.status === 'online').length
-  const availableHosts = hosts.filter(h => h.status === 'online' && !h.san_enabled)
+  const availableHosts = hosts.filter(h => (!isCluster || h.cluster_id === clusterId) && h.status === 'online' && !h.san_enabled)
 
   // ── Render ───────────────────────────────────────────────────
 
@@ -431,7 +521,7 @@ export default function StorageCoresan() {
   const usedPct = totalBytes > 0 ? (usedBytes / totalBytes) * 100 : 0
 
   return (
-    <div className="p-6 space-y-6 max-w-7xl">
+    <div className="sm:p-6 space-y-6 max-w-7xl wrap-anywhere">
       {/* Header */}
       <div className="flex flex-wrap gap-2 items-center justify-between">
         <div className="flex items-center gap-3">
@@ -538,7 +628,7 @@ export default function StorageCoresan() {
       </div>
 
       {/* Tab Navigation */}
-      <div className="flex items-center gap-1 border-b border-vmm-border">
+      <div className="flex flex-wrap items-center gap-1 border-b border-vmm-border">
         {([
           { key: 'volumes' as const, label: 'Volumes', icon: Boxes },
           { key: 'disks' as const, label: 'Disks & Nodes', icon: HardDrive },
@@ -767,11 +857,12 @@ export default function StorageCoresan() {
       {/* ── Tab: Volumes ───────────────────────────────────────── */}
       {activeTab === 'volumes' && <>
 
+      {checkError && <p role="alert" className="text-vmm-warning">{checkError}</p>}
       {/* Volume List */}
       <div>
         <SectionLabel>Volumes</SectionLabel>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 mt-3">
-          {volumes.length === 0 ? (
+          {checkError ? null : volumes.length === 0 ? (
             <Card><p className="text-sm text-vmm-text-dim text-center py-4">No volumes yet</p></Card>
           ) : volumes.map(vol => {
             const volUsed = vol.total_bytes - vol.free_bytes
@@ -781,8 +872,10 @@ export default function StorageCoresan() {
             return (
               <Card key={vol.id} className={`cursor-pointer transition-all ${selectedVolume === vol.id ? 'ring-1 ring-vmm-accent' : 'hover:border-vmm-accent/30'}`}
                 padding={false}>
-                <div className="p-4" onClick={() => setSelectedVolume(vol.id)}>
-                  <div className="flex items-center justify-between mb-2">
+                <button type="button" className="p-4 w-full text-left" aria-label={'Select volume ' + vol.name + ' ' + vol.id}
+                  aria-pressed={selectedVolume === vol.id}
+                  onClick={() => isCluster ? setQuery({ cluster_id: clusterId, volume: vol.id, name: vol.name }) : setLocalSelection(vol.id)}>
+                  <div className="flex flex-wrap items-center justify-between mb-2">
                     <span className="text-sm font-bold text-vmm-text">{vol.name}</span>
                     <div className="flex items-center gap-1.5">
                       <Badge label={vol.status} color={statusColors[vol.status] || statusColors.offline} />
@@ -808,7 +901,8 @@ export default function StorageCoresan() {
                       )}
                     </>
                   )}
-                </div>
+                  {isCluster && <span className="text-xs text-vmm-text-muted">{vol.id}</span>}
+                </button>
               </Card>
             )
           })}
@@ -820,14 +914,14 @@ export default function StorageCoresan() {
           {sel ? (
             <>
               <Card>
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex flex-wrap gap-2 items-center justify-between mb-4">
                   <div className="flex items-center gap-2">
-                    <SectionLabel>{`Volume: ${sel.name}`}</SectionLabel>
+                    <h2 tabIndex={-1} ref={detail} className="font-semibold">Volume · {sel.name}</h2>
                     <button onClick={openEditVolume} className="p-1 rounded hover:bg-vmm-accent/10 text-vmm-text-muted hover:text-vmm-accent transition-colors cursor-pointer" title="Edit Volume">
                       <Pencil size={13} />
                     </button>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Button variant="outline" onClick={() => { loadVolumeHealth(sel.id) }}>
                       <Activity size={13} /> Health
                     </Button>
@@ -837,17 +931,18 @@ export default function StorageCoresan() {
                         {repairRunning ? 'Repairing...' : 'Repair'}
                       </Button>
                     )}
-                    <Button variant="outline" onClick={() => navigate(`/storage/coresan/volume/${sel.id}/chunks`)}>
+                    <Button variant="outline" onClick={() => navigate(`/storage/coresan/volume/${sel.id}/chunks` + (isCluster ? '?' + new URLSearchParams({ cluster_id: clusterId }) : ''))}>
                       <Grid3x3 size={13} /> Allocation Details
                     </Button>
                     <Button variant="outline" onClick={() => setBrowseVolume(sel)}>
                       <FolderOpen size={13} /> Browse
                     </Button>
-                    <Button variant="danger" onClick={() => setDeleteVolume(sel)}>
+                    <Button variant="danger" onClick={() => { setDeleteError(''); setDeleteVolume(sel) }}>
                       <Trash2 size={13} /> Delete
                     </Button>
                   </div>
                 </div>
+                {isCluster && <VolumeMachines clusterId={clusterId} volume={sel} />}
                 {sel.ftt > 0 && totalNodes < (sel.ftt + 1) && (
                   <div className="flex items-center gap-2 p-3 mb-4 rounded-lg bg-vmm-warning/10 border border-vmm-warning/30 text-sm text-vmm-warning">
                     <AlertTriangle size={16} />
@@ -1031,7 +1126,8 @@ export default function StorageCoresan() {
             </>
           ) : (
             <Card>
-              <p className="text-sm text-vmm-text-dim text-center py-8">Select a volume to view its details, or create a new one.</p>
+              {checkError ? null : isCluster && requested ? <p role="alert">Volume selection changed or is unavailable. Verify the name and UUID before selecting a volume again.</p>
+                : <p className="text-sm text-vmm-text-dim text-center py-8">Select a volume to view its details, or create a new one.</p>}
             </Card>
           )}
 
@@ -1118,12 +1214,13 @@ export default function StorageCoresan() {
       />
 
       <ConfirmDialog
-        open={!!deleteVolume}
+        open={!!deleteVolume && deleteVolume.id === selectedVolume}
         title="Delete Volume"
         message={deleteVolume ? (
           <div className="space-y-3">
+            {deleteError && <p role="alert">{deleteError}</p>}
             <p>Are you sure you want to delete volume "{deleteVolume.name}"?</p>
-            <label className="flex items-center gap-2 text-sm cursor-pointer">
+            {!isCluster && <label className="flex items-center gap-2 text-sm cursor-pointer">
               <input
                 type="checkbox"
                 checked={forceDeleteVolume}
@@ -1131,7 +1228,7 @@ export default function StorageCoresan() {
                 className="rounded"
               />
               <span className="text-vmm-danger font-medium">Force delete — remove all files and chunks</span>
-            </label>
+            </label>}
             {!forceDeleteVolume && (
               <p className="text-xs text-vmm-text-muted">Without force delete, the volume must be empty.</p>
             )}
@@ -1140,17 +1237,17 @@ export default function StorageCoresan() {
         confirmLabel={forceDeleteVolume ? 'Force Delete' : 'Delete'}
         danger
         onConfirm={handleDeleteVolume}
-        onCancel={() => { setDeleteVolume(null); setForceDeleteVolume(false) }}
+        onCancel={() => { activeCheck.current?.abort(); setDeleteVolume(null); setForceDeleteVolume(false) }}
       />
 
       <ConfirmDialog
-        open={!!deleteBackend}
+        open={!!deleteBackend && deleteBackend.volume_id === selectedVolume}
         title="Remove Backend"
         message={deleteBackend ? `Remove backend "${deleteBackend.path}"? If it contains data, it will be drained to other backends first.` : ''}
         confirmLabel="Remove"
         danger
         onConfirm={handleDeleteBackend}
-        onCancel={() => setDeleteBackend(null)}
+        onCancel={() => { activeCheck.current?.abort(); setDeleteBackend(null) }}
       />
 
       <ConfirmDialog
@@ -1163,14 +1260,15 @@ export default function StorageCoresan() {
         onCancel={() => setResetDisk(null)}
       />
 
-      <VolumeBrowser
-        open={!!browseVolume}
-        onClose={() => setBrowseVolume(null)}
+      {browseVolume && browseVolume.id === selectedVolume && <VolumeBrowser
+        open
+        beforeWrite={verifySelection}
+        onClose={() => { activeCheck.current?.abort(); setBrowseVolume(null) }}
         volumeId={browseVolume?.id || ''}
         volumeName={browseVolume?.name || ''}
         sanApi={sanApi}
         sanFetch={sanFetch}
-      />
+      />}
 
       <AutoClaimDialog
         open={autoClaimOpen}
@@ -1210,19 +1308,14 @@ export default function StorageCoresan() {
 
       {/* Edit Volume Dialog */}
       {editVolumeOpen && sel && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={() => setEditVolumeOpen(false)}>
-          <div className="bg-vmm-surface border border-vmm-border rounded-xl shadow-xl w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-base font-bold text-vmm-text">Edit Volume: {sel.name}</h3>
-              <button onClick={() => setEditVolumeOpen(false)} className="p-1 rounded hover:bg-vmm-bg text-vmm-text-muted cursor-pointer">
-                <X size={16} />
-              </button>
-            </div>
+        <Dialog open title={'Edit Volume · ' + sel.name} width="max-w-md"
+          onClose={() => { if (!editSaving) setEditVolumeOpen(false) }}>
+            <div className="mb-3 text-xs">UUID · {sel.id}</div>
             <div className="space-y-4">
               <div>
                 <label className="block text-xs font-medium text-vmm-text-muted mb-1">Failure Tolerance (FTT)</label>
                 <select
-                  value={editFtt}
+                  aria-label="Failure tolerance" value={editFtt}
                   onChange={e => setEditFtt(Number(e.target.value))}
                   className="w-full px-3 py-2 text-sm rounded-lg bg-vmm-bg border border-vmm-border text-vmm-text focus:outline-none focus:ring-1 focus:ring-vmm-accent">
                   <option value={0}>FTT=0 — No redundancy</option>
@@ -1233,7 +1326,7 @@ export default function StorageCoresan() {
               <div>
                 <label className="block text-xs font-medium text-vmm-text-muted mb-1">RAID Mode</label>
                 <select
-                  value={editRaid}
+                  aria-label="Local RAID" value={editRaid}
                   onChange={e => setEditRaid(e.target.value)}
                   className="w-full px-3 py-2 text-sm rounded-lg bg-vmm-bg border border-vmm-border text-vmm-text focus:outline-none focus:ring-1 focus:ring-vmm-accent">
                   <option value="stripe">Stripe — Distribute across disks</option>
@@ -1262,14 +1355,13 @@ export default function StorageCoresan() {
                 <div className="text-sm text-vmm-danger bg-vmm-danger/10 border border-vmm-danger/30 rounded-lg px-3 py-2">{editError}</div>
               )}
               <div className="flex justify-end gap-2 pt-2">
-                <Button variant="ghost" onClick={() => setEditVolumeOpen(false)}>Cancel</Button>
+                <Button variant="ghost" disabled={editSaving} onClick={() => setEditVolumeOpen(false)}>Cancel</Button>
                 <Button variant="primary" onClick={handleEditVolume} disabled={editSaving}>
                   {editSaving ? 'Saving...' : 'Save Changes'}
                 </Button>
               </div>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   )

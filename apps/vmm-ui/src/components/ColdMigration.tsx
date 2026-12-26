@@ -78,8 +78,14 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
         {review ? 'Verify both hosts and plan for downtime.' : 'Only online hosts in this cluster with enough reported CPU and free memory are listed.'}
       </StepHeading>}
       <p className="text-sm text-vmm-warning">{vm.state === 'stopped' ? 'A stopped VM stays stopped on the destination.' : 'A running VM must stop. In-memory state is lost.'} Cold migration does not transfer live memory. Verify the CoreSAN volume identity of every disk slot, exclusive write access and target availability. A mount alone is insufficient.</p>
+      <p className="text-sm text-vmm-text-muted">External TPM state cannot be verified or transferred. If this guest relies on an external TPM, cancel and keep it on the source host.</p>
       {state === 'loading' ? <p role="status">Loading hosts…</p>
-        : blocker ? <p role="alert">{blocker}</p>
+        : blocker ? <div className="space-y-2 wrap-anywhere">
+          <p role="alert">{blocker}</p>
+          {vm.state === 'stopped' && !stale && !busy
+            ? <Link className="text-vmm-accent underline" to={`/vms/${encodeURIComponent(vm.id)}/settings`}>Open VM settings</Link>
+            : <p className="text-sm">Edit settings from the VM overview once the VM is confirmed stopped.</p>}
+        </div>
         : !valid ? <p role="alert">Cannot verify the source host or VM state. Check host connectivity and wait for pending operations.</p>
         : !candidates.length ? <p role="status">No eligible target. Check host capacity, maintenance mode and cluster membership.</p>
         : !review && <label className="block text-sm">Destination host

@@ -216,7 +216,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
                 key={host.id}
                 icon={Server}
                 label={host.hostname}
-                to="/storage/coresan"
+                to={host.cluster_id ? '/storage/coresan?' + new URLSearchParams({ cluster_id: host.cluster_id }) : '/storage/coresan'}
                 statusDot={hostStatus(host)}
                 onNavigate={onNavigate}
                 depth={2}
@@ -225,7 +225,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
                   <TreeNode
                     icon={Disc}
                     label={`${host.san_volumes} Volume${host.san_volumes !== 1 ? 's' : ''}`}
-                    to="/storage/coresan"
+                    to={host.cluster_id ? '/storage/coresan?' + new URLSearchParams({ cluster_id: host.cluster_id }) : '/storage/coresan'}
                     onNavigate={onNavigate}
                     depth={3}
                   />
