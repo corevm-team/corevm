@@ -1,10 +1,10 @@
 import ClusterIdentity from './coresan/ClusterIdentity'
-import { registeredVolumes } from '../api/registeredVolumes'
+import { registeredVolumes, StorageHostLost } from '../api/registeredVolumes'
 import { pathPart, volumeQuery } from '../api/coreSan'
 import { useEffect, useState } from 'react'
 import { Folder, File, ArrowLeft } from 'lucide-react'
 import api from '../api/client'
-import type { StoragePool, PoolFile, CoreSanVolume } from '../api/types'
+import type { Host, StoragePool, PoolFile, CoreSanVolume } from '../api/types'
 import Dialog from './Dialog'
 import Select from './Select'
 import Button from './Button'
@@ -21,6 +21,7 @@ interface Props {
   title?: string
   /** In cluster mode: only show pools accessible by all hosts in this cluster */
   clusterId?: string
+  onHostLost?: (hosts: Host[]) => void
   hostId?: string
   // Reopening an allocation conflict must never fall back to another volume.
   pinned?: Pick<CoreSanVolume, 'id' | 'name'>
@@ -30,7 +31,7 @@ type Source =
   | { type: 'pool'; pool: StoragePool }
   | { type: 'san'; volume: CoreSanVolume }
 
-export default function PoolBrowser({ open, onClose, filterExt, onSelect, title, clusterId, hostId, pinned }: Props) {
+export default function PoolBrowser({ open, onClose, filterExt, onSelect, title, clusterId, hostId, pinned, onHostLost }: Props) {
   const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
 
@@ -39,6 +40,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
   const [files, setFiles] = useState<PoolFile[]>([])
   const [sanEntries, setSanEntries] = useState<{ name: string; is_dir: boolean; size_bytes: number }[]>([])
   const [sanPath, setSanPath] = useState('')
+  const [hostError, setHostError] = useState('')
   const [browseFailed, setBrowseFailed] = useState(false)
   const [loading, setLoading] = useState(false)
 
@@ -52,7 +54,13 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
     const volumes = isCluster
       ? registeredVolumes(clusterId!, hostId, signal)
       : fetch(base + '/volumes', { signal }).then(r => r.json() as Promise<CoreSanVolume[]>)
-    Promise.all([pools, volumes.catch(() => [])]).then(([local, san]) => {
+    Promise.all([pools, volumes.catch((reason: unknown) => {
+      if (!signal.aborted && reason instanceof StorageHostLost) {
+        setHostError(reason.message)
+        onHostLost?.(reason.hosts)
+      }
+      return []
+    })]).then(([local, san]) => {
       if (signal.aborted) return
       const result: Source[] = []
       if (Array.isArray(local)) for (const pool of local) result.push({ type: 'pool', pool })
@@ -65,7 +73,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
       setSanPath('')
     })
     return () => controller.abort()
-  }, [open, clusterId, hostId, isCluster, base, pinned])
+  }, [open, clusterId, hostId, isCluster, base, pinned, onHostLost])
 
   useEffect(() => {
     const src = sources[selectedIdx]
@@ -120,6 +128,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
     <Dialog open={open} onClose={onClose} title={title || 'Browse Storage'} width="max-w-2xl">
       <div className="space-y-4">
         {isCluster && <ClusterIdentity id={clusterId} />}
+        {hostError && <p role="alert">{hostError}</p>}
         {/* Source selector */}
         <Select aria-label="Storage volume"
           options={sources.map((s, i) => ({

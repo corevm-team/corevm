@@ -64,7 +64,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    if ((process.argv.includes('--vm-confirm') || process.argv.includes('--cpu-profile')) && req.method() !== 'GET') {
+    if (['--vm-confirm', '--cpu-profile', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag)) && req.method() !== 'GET') {
       writes.push([req.method(), key])
       return route.abort()
     }
@@ -246,6 +246,92 @@ async function exercise(page, mode) {
     await cancelCheck(button('Delete'), first, second)
     assert.deepEqual(errors, [])
     console.log(mode, width, 'same VM name, ID search, group and detail, cancelled with zero writes')
+    return
+  }
+  if (cluster && process.argv.includes('--ram-help')) {
+    overrides.set('vms/vm0/ha', [{ ...policy, mode: 'ram_mirror', missing_evidence: [],
+      ram_mirror: { available: false, blockers: ['No consistent paused checkpoint'], missing_evidence: [
+        { role: 'source', host_id: 'h0', code: 'consistent_checkpoint' },
+      ] } }])
+    await visit('/vms/vm0?tab=ha')
+    const help = page.locator('main details').filter({ hasText: 'RAM mirroring prerequisites' })
+    const summary = help.locator('summary')
+    await summary.press('Enter')
+    for (const reason of [/Missing predecessor/, /Baseline mismatch/, /Confirmation pending/, /No consistent paused checkpoint/]) {
+      await help.getByText(reason).waitFor()
+    }
+    await page.getByText(/Live replication is unconfirmed/).waitFor()
+    await checkWidth(page)
+    await summary.press('Enter')
+    assert(await summary.evaluate(el => el === document.activeElement && !el.parentElement.open))
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    console.log(width, 'HA RAM checkpoint help, keyboard and no readiness claim')
+    return
+  }
+  if (cluster && process.argv.includes('--disk-host-loss')) {
+    const main = page.locator('main')
+    const volume = { id: datasets['storage/datastores'][0].mount_source.slice('coresan://'.length),
+      name: 'archive', status: 'online', total_bytes: 100 * GiB, free_bytes: 70 * GiB }
+    const nodes = hosts.map(h => ({ ...h, san_enabled: true, san_node_id: h.id }))
+    overrides.set('hosts', [nodes])
+    overrides.set('san/volumes:c1', [[volume]])
+    overrides.set('san/volumes/' + volume.id + '/browse', [[{ name: 'already.raw', is_dir: false, size_bytes: GiB }]])
+    await visit('/vms/create')
+    await page.getByLabel('Machine Name').fill('keep-draft')
+    await page.getByLabel('Cluster', { exact: true }).selectOption('c1')
+    await page.getByLabel('Target Host').selectOption('h0')
+    await button('Expert mode').press('Enter')
+    await main.getByRole('button', { name: 'Storage', exact: true }).press('Enter')
+    await button('Browse CoreSAN').press('Enter')
+    await page.getByRole('button', { name: /^already.raw / }).press('Enter')
+    const disk = main.getByText('/vmm/san/archive/already.raw', { exact: true })
+    await disk.waitFor()
+    const open = button('Create SAN Disk')
+    const dialog = page.getByRole('dialog', { name: 'Create VM Disk' })
+    const cancel = dialog.getByRole('button', { name: 'Cancel' })
+    await open.press('Enter')
+    await dialog.getByRole('radio').waitFor()
+    await dialog.getByLabel('Disk file name').fill('old-draft.raw')
+    await cancel.press('Enter')
+    overrides.set('hosts', [{}, 503])
+    await open.press('Enter')
+    await dialog.getByText(/Cannot verify CoreSAN storage/).waitFor()
+    assert(await button('Create 32 GB Disk').isDisabled())
+    await cancel.press('Enter')
+    await disk.waitFor()
+    // The datastore registration deliberately still names the removed host.
+    overrides.set('hosts', [[nodes[1]]])
+    await open.press('Enter')
+    await dialog.getByText(/Selected host is no longer/).waitFor()
+    assert.equal(await dialog.getByRole('radio').count(), 0)
+    assert.equal(await dialog.getByLabel('Disk file name').inputValue(), 'disk.raw')
+    assert(await button('Create 32 GB Disk').isDisabled())
+    await checkWidth(page)
+    await cancel.press('Enter')
+    assert(await open.evaluate(el => el === document.activeElement))
+    await main.getByText(/No disks attached/).waitFor()
+    assert.equal(await disk.count(), 0)
+    await main.getByRole('button', { name: 'General', exact: true }).press('Enter')
+    assert.equal(await page.getByLabel('Machine Name').inputValue(), 'keep-draft')
+    assert.equal(await page.getByLabel('Target Host').inputValue(), 'h0')
+    await page.getByLabel('Target Host').locator('option:checked').filter({ hasText: 'Unavailable' }).waitFor({ state: 'attached' })
+    await page.getByLabel('Target Host').selectOption('h1')
+    overrides.set('storage/datastores', [[{ ...datasets['storage/datastores'][0],
+      host_mounts: [{ host_id: 'h1', hostname: 'berlin-02', mounted: true }] }]])
+    await main.getByRole('button', { name: 'Storage', exact: true }).press('Enter')
+    await open.press('Enter')
+    await dialog.getByRole('radio').waitFor()
+    overrides.set('hosts', [[]])
+    await button('Browse existing disks').press('Enter')
+    await dialog.getByText(/Selected host is no longer/).waitFor()
+    assert.equal(await dialog.getByRole('radio').count(), 0)
+    assert(await button('Create 32 GB Disk').isDisabled())
+    await cancel.press('Enter')
+    assert.deepEqual(writes, [])
+    assert.deepEqual(storagePosts, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'CoreSAN picker, temporary inventory failure, removed host and no allocation')
     return
   }
   if (cluster && process.argv.includes('--cpu-profile')) {
@@ -3071,7 +3157,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--cpu-profile'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--cpu-profile', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = focused || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]

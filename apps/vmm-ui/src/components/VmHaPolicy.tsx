@@ -198,6 +198,13 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
       {rejected && !hold && (!specialized || !!remaining(rejected, true)?.length) && <section aria-label="Rejected policy"><h3>Requested policy blocked</h3><Evidence vm={vm} gaps={remaining(rejected, true)} /></section>}
       <details className="text-vmm-text-dim"><summary className="cursor-pointer">RAM mirroring prerequisites</summary>
         <p className="my-2">This portal does not enable RAM mirroring.</p>
+        <p>How to interpret RAM checkpoint errors when reported</p>
+        <ul className="list-disc pl-5">
+          <li>Missing predecessor · The previous accepted frame is missing. Verify the frame sequence before applying a delta.</li>
+          <li>Baseline mismatch · The delta belongs to another full memory image. Verify the stream and baseline before continuing.</li>
+          <li>Confirmation pending · The latest frame has no matching acknowledgement. Verify the remote record for the same VM start and stream.</li>
+        </ul>
+        <p className="my-2">A missing checkpoint alone does not identify which step failed or prove recovery readiness.</p>
         {messages(policy.ram_mirror?.blockers) && <ul className="list-disc pl-5">{policy.ram_mirror.blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
         {showEvidence(policy.ram_mirror?.missing_evidence) &&
           <Evidence vm={vm} gaps={remaining(policy.ram_mirror?.missing_evidence)} />}

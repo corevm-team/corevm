@@ -1,6 +1,6 @@
-import { registeredVolumes } from '../api/registeredVolumes'
+import { registeredVolumes, StorageHostLost } from '../api/registeredVolumes'
 import { volumeRoot } from '../api/coreSan'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Info, Monitor, SlidersHorizontal, HardDrive, Cpu, MemoryStick, Search, Plus, Workflow, Boxes } from 'lucide-react'
 import api from '../api/client'
@@ -143,6 +143,17 @@ export default function VmCreate() {
     diagnostics: false, disk_cache_mb: 0, disk_cache_mode: 'none',
   })
 
+  const hostLost = useCallback((current: Host[]) => {
+    setHosts(current)
+    // Only the unsaved creation draft is bound to the selected host.
+    // Never detach existing VM media in response to an inventory read.
+    if (!isEdit) {
+      setBindings({})
+      setForm(previous => ({ ...previous, disk_images: [], iso_image: '' }))
+      setError('Selected host removed. Choose a new host in General and reselect media. No files were deleted.')
+    }
+  }, [isEdit])
+
   // Load existing VM config for edit mode
   useEffect(() => {
     if (isEdit) {
@@ -274,7 +285,10 @@ export default function VmCreate() {
       }
       useVmStore.getState().fetchVms().catch(() => {})
     } catch (e) {
-      setError(axios.isAxiosError(e) ? e.response?.data?.error || e.message : 'Failed to save VM')
+      if (e instanceof StorageHostLost) {
+        hostLost(e.hosts)
+        if (isEdit) setError('The assigned host was removed. Reload the VM configuration before changing storage.')
+      } else setError(axios.isAxiosError(e) ? e.response?.data?.error || e.message : 'Failed to save VM')
     } finally {
       setSaving(false)
     }
@@ -327,6 +341,7 @@ export default function VmCreate() {
                   <Select disabled={saving} aria-label="Target Host"
                     options={[
                       { value: '', label: 'Auto (Best Fit)' },
+                      ...(selectedHostId && !selectedHost ? [{ value: selectedHostId, label: 'Unavailable · ' + selectedHostId }] : []),
                       ...clusterHosts.map(h => ({
                         value: h.id,
                         label: `${h.hostname} (${h.free_ram_mb} MB free)`
@@ -339,7 +354,7 @@ export default function VmCreate() {
                     }}
                   />
                   <p className="text-xs text-vmm-text-muted mt-1">
-                    {selectedHostId ? 'VM will be placed on the selected host' : 'The scheduler selects an eligible host.'}
+                    {selectedHostId ? selectedHost ? 'VM will be placed on the selected host' : 'Choose another host before continuing.' : 'The scheduler selects an eligible host.'}
                   </p>
                 </FormField>
               </div>
@@ -607,7 +622,7 @@ export default function VmCreate() {
       {guided && activeTab === 'review' && <>
         <Review rows={[
           ['Name', form.name],
-          ['Placement', isCluster ? `${clusters.find(c => c.id === selectedClusterId)?.name} · ${selectedClusterId} · ${selectedHost?.hostname || 'Automatic'}` : 'Local server'],
+          ['Placement', isCluster ? `${clusters.find(c => c.id === selectedClusterId)?.name} · ${selectedClusterId} · ${selectedHost?.hostname || (selectedHostId ? 'Unavailable' : 'Automatic')}` : 'Local server'],
           ['Guest', `${guestOsLabel(form.guest_os)} · ${form.guest_arch} · ${form.bios_type}`],
           ['Resources', `${form.cpu_cores} vCPU · ${formatRam(form.ram_mb)}`],
           ['Network', form.net_enabled ? network : 'Disabled'],
@@ -629,17 +644,17 @@ export default function VmCreate() {
       {/* ── Dialogs ───────────────────────────────────────────────── */}
       {isoBrowserOpen && <PoolBrowser key={'iso-' + storageKey} open={isoBrowserOpen} onClose={() => setIsoBrowserOpen(false)}
         filterExt=".iso" title="Select ISO Image"
-        clusterId={isCluster ? selectedClusterId : undefined} hostId={selectedHostId}
+        clusterId={isCluster ? selectedClusterId : undefined} hostId={selectedHostId} onHostLost={hostLost}
         onSelect={(path, volume) => attach(path, volume, true)} />}
 
       {diskBrowserOpen && <PoolBrowser key={'disk-' + storageKey} open={diskBrowserOpen} onClose={() => setDiskBrowserOpen(false)}
         filterExt=".raw" title="Select Disk Image"
-        clusterId={isCluster ? selectedClusterId : undefined} hostId={selectedHostId}
+        clusterId={isCluster ? selectedClusterId : undefined} hostId={selectedHostId} onHostLost={hostLost}
         onSelect={attach} />}
 
       {createDiskOpen && <CreateDiskDialog key={storageKey} open={createDiskOpen} onClose={() => setCreateDiskOpen(false)}
         vmName={form.name || 'new-vm'} vmId={form.uuid}
-        clusterId={isCluster ? selectedClusterId : undefined} hostId={selectedHostId}
+        clusterId={isCluster ? selectedClusterId : undefined} hostId={selectedHostId} onHostLost={hostLost}
         onCreated={attach} />}
 
       {/* CoreSAN Disk Picker */}

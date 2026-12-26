@@ -1,13 +1,13 @@
 import ClusterIdentity from './coresan/ClusterIdentity'
 import PoolBrowser from './PoolBrowser'
 import { allocationConfirmed, allocationFailure, allocationMessages, type AllocationIssue } from '../api/diskAllocation'
-import { registeredVolumes } from '../api/registeredVolumes'
+import { hostLostMessage, registeredVolumes, StorageHostLost } from '../api/registeredVolumes'
 import { pathPart, volumeQuery } from '../api/coreSan'
 import axios from 'axios'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { Boxes, HardDrive } from 'lucide-react'
 import api from '../api/client'
-import type { StoragePool, CoreSanVolume } from '../api/types'
+import type { Host, StoragePool, CoreSanVolume } from '../api/types'
 import { formatBytes } from '../utils/format'
 import Dialog from './Dialog'
 import FormField from './FormField'
@@ -23,6 +23,7 @@ interface Props {
   onCreated: (path: string, volumeId?: string) => void
   /** In cluster mode: only show pools accessible by all hosts in this cluster */
   clusterId?: string
+  onHostLost?: (hosts: Host[]) => void
   hostId?: string
 }
 
@@ -30,7 +31,7 @@ type StorageTarget =
   | { type: 'pool'; pool: StoragePool }
   | { type: 'san'; volume: CoreSanVolume }
 
-export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreated, clusterId, hostId }: Props) {
+export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreated, clusterId, hostId, onHostLost }: Props) {
   const [targets, setTargets] = useState<StorageTarget[]>([])
   const [selectedIdx, setSelectedIdx] = useState(0)
   const [sizeGb, setSizeGb] = useState(32)
@@ -42,6 +43,13 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
   const [fileName, setFileName] = useState('disk.raw')
   const [browse, setBrowse] = useState(false)
   const [saving, setSaving] = useState(false)
+
+  const lostWhileBrowsing = useCallback((nodes: Host[]) => {
+    setBrowse(false)
+    setTargets([])
+    setError(hostLostMessage)
+    onHostLost?.(nodes)
+  }, [onHostLost])
 
   const message = error || (issue && allocationMessages[issue])
   const locked = saving || checking || issue === 'unknown' || issue === 'registration'
@@ -81,7 +89,11 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
         for (const v of vols.filter(v => v.status === 'online')) {
           results.push({ type: 'san', volume: v })
         }
-      } catch { /* SAN not available */ }
+      } catch (reason) {
+        if (signal.aborted || !clusterId) return
+        if (reason instanceof StorageHostLost) onHostLost?.(reason.hosts)
+        setError(reason instanceof StorageHostLost ? reason.message : 'Cannot verify CoreSAN storage. Check host connectivity and registration.')
+      }
     }
 
     Promise.all([fetchPools(), fetchSanVolumes()]).then(() => {
@@ -90,7 +102,7 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
       setSelectedIdx(index => index < results.length ? index : 0)
     })
     return () => controller.abort()
-  }, [open, clusterId, hostId])
+  }, [open, clusterId, hostId, onHostLost])
 
   const selected = targets[selectedIdx]
   const safeName = vmName.replace(/\s/g, '_').replace(/\//g, '_').toLowerCase()
@@ -187,7 +199,11 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
       onClose()
     } catch (e) {
       if (signal.aborted) return
-      if (clusterId) setIssue('registration')
+      if (e instanceof StorageHostLost) {
+        setTargets([])
+        setError(e.message)
+        onHostLost?.(e.hosts)
+      } else if (clusterId) setIssue('registration')
       else setError(axios.isAxiosError(e) ? e.response?.data?.error || e.message : 'Failed to create disk')
     } finally {
       if (!signal.aborted) setSaving(false)
@@ -271,7 +287,7 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
         </div>
       </div>
     </Dialog>
-    {browse && clusterId && selected?.type === 'san' && <PoolBrowser open onClose={() => setBrowse(false)} pinned={selected.volume}
+    {browse && clusterId && selected?.type === 'san' && <PoolBrowser open onClose={() => setBrowse(false)} pinned={selected.volume} onHostLost={lostWhileBrowsing}
       title="Select existing CoreSAN disk" filterExt=".raw" clusterId={clusterId} hostId={hostId}
       onSelect={(path, volume) => { onCreated(path, volume); onClose() }} />}
   </>)
