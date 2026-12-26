@@ -1,0 +1,163 @@
+import { useEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
+import axios from 'axios'
+import api from '../api/client'
+import { drsStatus } from '../api/haEvidence'
+import type { DrsRecommendation } from '../api/types'
+import useAccess from '../hooks/useAccess'
+import { useClusterStore } from '../stores/clusterStore'
+import { useVmStore } from '../stores/vmStore'
+import Button from './Button'
+import Card from './Card'
+import SectionLabel from './SectionLabel'
+
+type Check = ReturnType<typeof drsStatus>
+
+function validId(id: string) {
+  return typeof id === 'string' && id.length > 0 && id.trim() === id && id !== '.' && id !== '..'
+}
+
+async function readStatus(vm: string, signal: AbortSignal) {
+  const { data } = await api.get('/api/vms/' + encodeURIComponent(vm) + '/ha', { signal, timeout: 10000 })
+  const check = drsStatus(vm, data)
+  if (!signal.aborted && (check.close || check.review)) {
+    useVmStore.getState().updateHaHolds(vm, {
+      close: check.close || undefined, review: check.review || undefined,
+    })
+  }
+  return check
+}
+
+function Recommendation({ rec, status, admin, operator }: {
+  rec: DrsRecommendation, status?: Check, admin: boolean, operator: boolean
+}) {
+  const vm = rec.vm_id
+  const href = '/vms/' + encodeURIComponent(vm)
+  const holds = useVmStore(state => state.haHolds.get(vm))
+  const writer = useVmStore(state => state.writerHolds.has(vm))
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [uncertain, setUncertain] = useState(false)
+  const pending = useRef<AbortController | null>(null)
+  useEffect(() => () => pending.current?.abort(), [])
+  const close = holds?.close || status?.close
+  const review = holds?.review || status?.review
+  const remembered = status?.complete && ((holds?.close && !status.close) || (holds?.review && !status.review))
+  const disabled = !status?.complete || review || close || writer || uncertain
+
+  async function act(apply: boolean) {
+    if (!admin || busy || pending.current || uncertain || (apply && disabled)) return
+    const controller = new AbortController()
+    pending.current = controller
+    setBusy(true)
+    setNotice('')
+    let submitted = false
+    try {
+      if (apply) {
+        const fresh = await readStatus(vm, controller.signal)
+        if (controller.signal.aborted) return
+        const state = useVmStore.getState()
+        if (!fresh.complete || fresh.close || fresh.review || state.haHolds.has(vm) || state.writerHolds.has(vm)) {
+          setNotice('The HA check changed or is incomplete. No migration was requested. Refresh recommendations.')
+          setUncertain(true)
+          return
+        }
+      }
+      const store = useClusterStore.getState()
+      if (!store.drsRecommendations.includes(rec) || rec.status !== 'pending') return
+      submitted = true
+      if (apply) await store.applyDrsRecommendation(rec.id)
+      else await store.dismissDrsRecommendation(rec.id)
+    } catch (error) {
+      if (controller.signal.aborted) return
+      setUncertain(true)
+      setNotice(!submitted ? 'HA check failed. No migration was requested. Refresh recommendations.'
+        : axios.isAxiosError(error) && error.response?.status === 409
+          ? 'Controller rejected the request. Review the VM and refresh recommendations.'
+          : 'Outcome unknown. Check tasks and VM status before doing anything else.')
+    } finally {
+      pending.current = null
+      if (!controller.signal.aborted) setBusy(false)
+    }
+  }
+
+  return <Card className="space-y-3 text-sm wrap-anywhere">
+    <article aria-label={'Recommendation ' + rec.id} className="space-y-2">
+      <h3 className="font-semibold">Move {rec.vm_name} · {vm}</h3>
+      <p className="text-vmm-text-dim">Source · {rec.source_host_name} ({rec.source_host_id})</p>
+      <p className="text-vmm-text-dim">Destination · {rec.target_host_name} ({rec.target_host_id})</p>
+      <p>{rec.priority} · {rec.reason}</p>
+      {!admin ? <p>Ask an administrator to check HA and manage this recommendation.</p>
+        : !status ? <p role="status">Checking VM recovery status…</p>
+          : !status.complete && <p role="alert">Cannot verify the HA response for this VM. Refresh recommendations.</p>}
+      {remembered && <p role="status">A previous warning remains. Open Review HA to verify the latest status for this VM.</p>}
+      {review && <p role="alert" className="text-vmm-warning">HA review required. Write ownership or activation is uncertain. Verify both hosts before migration.</p>}
+      {close && <p role="alert" className="text-vmm-warning">CoreSAN CLOSE unresolved. Verify the final FLUSH and CLOSE on every source disk and confirm fencing.</p>}
+      {writer && <p role="alert" className="text-vmm-warning">CoreSAN writer handoff unverified. Review migration diagnosis.</p>}
+      {notice && <p role="alert">{notice}</p>}
+      {operator && <div className="flex flex-wrap gap-x-4 gap-y-2 text-vmm-accent">
+        <Link to={href + '?tab=ha'}>{admin ? 'Review HA' : 'HA information'}</Link>
+        <Link to={href + '?tab=migration'}>Migration diagnosis</Link>
+      </div>}
+      {admin && <div className="flex flex-wrap gap-2">
+        <Button size="sm" disabled={busy || disabled} onClick={() => act(true)}>Apply</Button>
+        <Button size="sm" variant="outline" disabled={busy || uncertain} onClick={() => act(false)}>Dismiss</Button>
+      </div>}
+    </article>
+  </Card>
+}
+
+export default function DrsRecommendations() {
+  const { admin, operator } = useAccess()
+  const { drsRecommendations, fetchDrsRecommendations, placementRevision } = useClusterStore()
+  const [revision, setRevision] = useState(0)
+  const [loaded, setLoaded] = useState<number>()
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let active = true
+    fetchDrsRecommendations().then(() => {
+      if (active) setLoaded(revision)
+    }).catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [fetchDrsRecommendations, revision])
+  return <section className="space-y-3">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <SectionLabel>Pending recommendations</SectionLabel>
+      <Button variant="outline" size="sm" onClick={() => { setFailed(false); setRevision(n => n + 1) }}>Refresh recommendations</Button>
+    </div>
+    <p className="text-sm text-vmm-text-dim">Applying requests a cold migration with downtime. Pending means proposed. The controller checks placement and CoreSAN before migration.</p>
+    {failed ? <p role="alert">Cannot read recommendations. Check access and refresh.</p>
+      : loaded !== revision ? <p role="status">Loading recommendations…</p>
+        : <Pending key={JSON.stringify([admin, placementRevision, drsRecommendations])} rows={drsRecommendations} admin={admin} operator={operator} />}
+  </section>
+}
+
+function Pending({ rows, admin, operator }: { rows: DrsRecommendation[], admin: boolean, operator: boolean }) {
+  const [checks, setChecks] = useState(new Map<string, Check>())
+  const pending = rows.filter(r => r?.status === 'pending')
+  const valid = rows.every(r => typeof r?.status === 'string') &&
+    pending.every(r => Number.isSafeInteger(r.id) && r.id > 0 && validId(r.vm_id) &&
+      validId(r.cluster_id) && validId(r.source_host_id) && validId(r.target_host_id) &&
+      r.source_host_id !== r.target_host_id &&
+      [r.vm_name, r.source_host_name, r.target_host_name, r.reason, r.priority].every(value => typeof value === 'string')) &&
+    new Set(pending.map(r => r.id)).size === pending.length
+  const ids = JSON.stringify(valid ? [...new Set(pending.map(r => r.vm_id))] : [])
+  useEffect(() => {
+    if (!admin) return
+    const controller = new AbortController()
+    const queue: string[] = JSON.parse(ids)
+    async function worker() {
+      while (!controller.signal.aborted && queue.length) {
+        const vm = queue.shift()!
+        const result = await readStatus(vm, controller.signal).catch(() => drsStatus(vm, null))
+        if (!controller.signal.aborted) setChecks(previous => new Map(previous).set(vm, result))
+      }
+    }
+    for (let i = 0; i < 4; i++) void worker()
+    return () => controller.abort()
+  }, [admin, ids])
+  if (!valid) return <p role="alert">Cannot identify pending recommendations. Refresh the list.</p>
+  if (!pending.length) return <p>No pending recommendations.</p>
+  return pending.map(rec => <Recommendation key={JSON.stringify([rec.id, rec.vm_id, rec.source_host_id, rec.target_host_id])}
+    rec={rec} status={checks.get(rec.vm_id)} admin={admin} operator={operator} />)
+}

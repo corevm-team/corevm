@@ -53,6 +53,7 @@ interface ClusterState {
 let hostRequest = 0
 let publishedHosts = 0
 let datastoreRequest = 0
+let drsRequest = 0
 
 export const useClusterStore = create<ClusterState>((set, get) => ({
   backendMode: 'standalone',
@@ -122,8 +123,10 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   },
 
   fetchDrsRecommendations: async () => {
-    const { data } = await api.get<DrsRecommendation[]>('/api/drs/recommendations')
-    set({ drsRecommendations: data })
+    const request = ++drsRequest
+    const { data } = await api.get<DrsRecommendation[]>('/api/drs/recommendations', { timeout: 15000 })
+    if (!Array.isArray(data)) throw Error('Invalid recommendations')
+    if (request === drsRequest) set({ drsRecommendations: data })
   },
 
   fetchAlarms: async () => {

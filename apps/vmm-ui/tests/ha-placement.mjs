@@ -11,7 +11,7 @@ for (const name of ['coreSan', 'firmwareEvidence', 'stopEvidence', 'haPlacement'
   urls.set(name, 'data:text/javascript,' + encodeURIComponent(code))
 }
 const { currentTarget, cvgSource, placementKey } = await import(urls.get('haPlacement'))
-const { evidence, taskSelection, mirrorSummary } = await import(urls.get('haEvidence'))
+const { evidence, taskSelection, mirrorSummary, drsStatus } = await import(urls.get('haEvidence'))
 const gap = { code: 'verify_cvg1_quiescence', role: 'source', host_id: 'a' }
 const target = { code: 'atomic_activation', role: 'target', host_id: 'c' }
 const host = { id: 'c', status: 'online', cluster_id: 'production' }
@@ -94,4 +94,24 @@ test('a disconnected agent invalidates the candidate even before the online flag
   const agent = { ...host, connection_state: 'disconnected' }
   assert.notEqual(placementKey([agent]), placementKey([host]))
   assert.equal(currentTarget([agent], [target]), null)
+})
+
+test('DRS checks exact VM identity, HA review and both independent CLOSE evidence lists', () => {
+  const close = { code: 'verify_coresan_flush_and_close', role: 'source', host_id: 'a' }
+  const base = { vm_id: 'vm0', mode: 'off', recovery_needs_review: false, blockers: ['CLOSE'],
+    missing_evidence: [], ram_mirror: { missing_evidence: [] } }
+  const check = changes => drsStatus('vm0', { ...base, ...changes })
+  const clear = { complete: true, review: false, close: false }
+  assert.deepEqual(check({}), clear)
+  assert.deepEqual(check({ recovery_needs_review: true }), { ...clear, review: true })
+  assert.deepEqual(check({ missing_evidence: [close] }), { ...clear, close: true })
+  assert.deepEqual(check({ recovery_needs_review: true, ram_mirror: { missing_evidence: [close] } }),
+    { complete: true, review: true, close: true })
+  for (const vm_id of [undefined, 'vm0 ', 'vm00', 'VM0']) {
+    assert.deepEqual(check({ vm_id, recovery_needs_review: true, missing_evidence: [close] }), { ...clear, complete: false })
+  }
+  for (const bad of [{ missing_evidence: null }, { ram_mirror: {} }, { recovery_needs_review: 'false' }]) {
+    assert.equal(check(bad).complete, false)
+  }
+  assert.deepEqual(check({ missing_evidence: [close], ram_mirror: null }), { complete: false, close: true, review: false })
 })

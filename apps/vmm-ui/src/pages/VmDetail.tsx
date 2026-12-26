@@ -8,8 +8,8 @@ import useAccess from '../hooks/useAccess'
 import ColdMigration from '../components/ColdMigration'
 import VmHaPolicy from '../components/VmHaPolicy'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
-import { useCallback, useState } from 'react'
-import { Link, useParams, useNavigate, useSearchParams } from 'react-router-dom'
+import { useCallback, useEffect, useState } from 'react'
+import { Link, useLocation, useNavigationType, useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { Power, RefreshCw, Square, Cpu, MemoryStick, HardDrive, Camera, Clock, FileText, Minimize2, Keyboard, Trash2, ArrowRightLeft } from 'lucide-react'
 import { useMobileLandscape } from '../hooks/useMobileLandscape'
 import api from '../api/client'
@@ -43,18 +43,37 @@ export default function VmDetail() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const [vm, setVm] = useState<VmDetailType | null>(null)
-  const [params] = useSearchParams()
+  const [params, setParams] = useSearchParams()
+  const location = useLocation()
+  const navigation = useNavigationType()
   const volume = params.get('volume')
   const name = params.get('name')
   const volumeCluster = params.get('cluster_id')
   const backToVolume = volumeCluster && volumeCluster === vm?.cluster_id && volume && volumeUuid(volume) && name && pathPart(name)
     ? '/storage/coresan?' + new URLSearchParams({ cluster_id: volumeCluster, volume, name }) : null
-  const [activeTab, setActiveTab] = useState(volumeCluster && volume && name ? 'storage' : params.get('tab') === 'logs' ? 'logs' : operator && params.get('tab') === 'ha' ? 'ha' : operator && params.get('tab') === 'migration' ? 'migration' : 'general')
-  const [haContext, setHaContext] = useState<{ key: string, target?: string | null, source?: string | null }>()
   const [activities, setActivities] = useState<AuditEntry[]>([])
   const { startVm, stopVm, forceStopVm, deleteVm, writerHolds, haHolds } = useVmStore()
   const { backendMode, placementRevision } = useClusterStore()
   const isCluster = backendMode === 'cluster'
+  const requested = params.get('tab')
+  const activeTab = requested && (tabs.some(tab => tab.id === requested) ||
+    (isCluster && operator && ['ha', 'migration'].includes(requested)))
+    ? requested : volumeCluster && volume && name ? 'storage' : 'general'
+  type Context = { key: string, target?: string | null, source?: string | null }
+  // Source and destination hints belong only to the transition from a live HA check.
+  const haContext: Context | undefined = navigation === 'PUSH' ? location.state?.haContext : undefined
+  function setActiveTab(tab: string, manual = false, context?: Context) {
+    if (manual && tab === activeTab) return
+    const next = new URLSearchParams(params)
+    next.set('tab', tab)
+    setParams(next, { state: { manual, haContext: context } })
+  }
+  useEffect(() => {
+    if (!vm?.id || (navigation !== 'POP' && location.state?.manual)) return
+    const heading = activeTab === 'migration' ? 'migration-diagnosis' : activeTab === 'ha' ? 'ha-heading'
+      : activeTab === 'logs' ? 'vm-activity' : null
+    if (heading) document.getElementById(heading)?.focus()
+  }, [activeTab, location.key, location.state, navigation, vm?.id])
   const isMobileLandscape = useMobileLandscape()
   const [landscapeExitOverride, setLandscapeExitOverride] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
@@ -186,7 +205,6 @@ export default function VmDetail() {
       {powerError && <PowerNotice message={powerError} cluster={isCluster} vmId={failedStart ? vm.id : undefined}
         onLogs={() => {
           setActiveTab('logs')
-          requestAnimationFrame(() => document.getElementById('vm-activity')?.focus())
         }} />}
       {isCluster && backToVolume && <Link className="text-sm text-vmm-accent wrap-anywhere" to={backToVolume}>Return to CoreSAN · {name}<ClusterIdentity id={volumeCluster} /></Link>}
       {/* ── VM Header ─────────────────────────────────────────────── */}
@@ -208,11 +226,9 @@ export default function VmDetail() {
         {operator && writerHeld && !diagnosis && <Button variant="outline" onClick={() => {
           setPowerError('')
           setActiveTab('migration')
-          requestAnimationFrame(() => document.getElementById('migration-diagnosis')?.focus())
         }}>Review migration · CoreSAN writer handoff</Button>}
         {operator && haHold && !diagnosis && <Button variant="outline" onClick={() => {
           setActiveTab('ha')
-          requestAnimationFrame(() => document.getElementById('ha-heading')?.focus())
         }}>Review HA · {haHold.review ? 'Activation uncertain' : 'CoreSAN handover unresolved'}</Button>}
         {operator && !diagnosis && !held && <div className="flex items-center gap-2 flex-wrap">
           {isStopped ? (
@@ -243,7 +259,7 @@ export default function VmDetail() {
         ...(isCluster && operator ? [{ id: 'migration', label: 'Migration diagnosis' }] : []),
         ...tabs.slice(1),
         ...(isCluster && operator ? [{ id: 'ha', label: admin ? 'HA policy' : 'HA information' }] : []),
-      ]} active={activeTab} onChange={tab => { setHaContext(undefined); setActiveTab(tab) }} />
+      ]} active={activeTab} onChange={tab => setActiveTab(tab, true)} />
 
       {/* ── General Tab ────────────────────────────────────────────── */}
       {activeTab === 'general' && (
@@ -369,12 +385,10 @@ export default function VmDetail() {
       {operator && isCluster && activeTab === 'ha' && (admin ? <VmHaPolicy
         key={policyKey}
         vm={vm} stale={state === 'error'} onDiagnosis={(target, source) => {
-          setHaContext({ key: policyKey, target, source })
-          setActiveTab('migration')
-          requestAnimationFrame(() => document.getElementById('migration-diagnosis')?.focus())
+          setActiveTab('migration', false, { key: policyKey, target, source })
         }} /> :
         <Card className="text-sm space-y-2">
-          <h2 className="font-semibold">High availability</h2>
+          <h2 id="ha-heading" tabIndex={-1} className="font-semibold">High availability</h2>
           <p>Inventory protection flag · {vm.ha_protected === true ? 'Enabled' : vm.ha_protected === false ? 'Disabled' : 'Unknown'}</p>
           <p>This flag cannot confirm recovery readiness. Ask an administrator to verify quorum, source isolation and exclusive access to each disk.</p>
           <Link className="text-vmm-accent" to="/operations/tasks">Review recent tasks</Link>

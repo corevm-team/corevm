@@ -87,3 +87,20 @@ export function mirrorSummary(report: MirrorReport) {
         ? 'Conflicting reports' : 'Available according to controller'
   return { policy, availability, quorumMissing }
 }
+
+// A DRS proposal can outlive a recovery operation. Only the matching VM's
+// live policy can describe these holds. Other HA prerequisites are advisory
+// for cold migration and must not be inferred from translated blocker text.
+export function drsStatus(vmId: string, data: unknown) {
+  const unknown = { complete: false, review: false, close: false }
+  if (!vmId || vmId.trim() !== vmId || !data || typeof data !== 'object') return unknown
+  const p = data as MirrorReport & { vm_id?: unknown, recovery_needs_review?: unknown }
+  if (p.vm_id !== vmId) return unknown
+  const current = p.missing_evidence
+  const ram = p.ram_mirror?.missing_evidence
+  return {
+    complete: typeof p.recovery_needs_review === 'boolean' && evidence(current) && evidence(ram),
+    review: p.recovery_needs_review === true,
+    close: [current, ram].some(list => Array.isArray(list) && list.some(g => g?.code === closeCode)),
+  }
+}

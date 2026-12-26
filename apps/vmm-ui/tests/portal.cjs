@@ -160,6 +160,107 @@ async function exercise(page, mode) {
     assert.deepEqual(storagePosts, [])
     return
   }
+  if (cluster && (process.argv.includes('--drs') || process.argv.includes('--vm-links'))) {
+    const clear = { ...policy, missing_evidence: [], ram_mirror: { ...policy.ram_mirror, missing_evidence: [] } }
+    overrides.set('vms/vm0/ha', [clear])
+    overrides.set('vms/vm0/migration/status', [{}, 404])
+    const main = page.locator('main')
+    const diagnosis = async tab => {
+      await page.waitForURL(origin + '/vms/vm0?tab=' + tab)
+      await page.waitForFunction(id => document.activeElement?.id === id, tab === 'ha' ? 'ha-heading' : 'migration-diagnosis')
+      assert.equal(await button(tab === 'ha' ? 'HA policy' : 'Migration diagnosis').getAttribute('aria-pressed'), 'true')
+      await checkWidth(page)
+    }
+    if (process.argv.includes('--drs')) {
+      const row = i => main.getByRole('article', { name: 'Recommendation ' + i, exact: true })
+      const apply = i => row(i).getByRole('button', { name: 'Apply' })
+      const close = { code: 'verify_coresan_flush_and_close', role: 'source', host_id: 'h0' }
+      const rows = vms.map((vm, i) => ({ id: i + 1, cluster_id: 'c1', vm_id: vm.id, vm_name: 'billing-db'.repeat(10),
+        source_host_id: 'h0', source_host_name: 'berlin-01', target_host_id: 'h1', target_host_name: 'berlin-02',
+        priority: 'high', reason: 'Load', status: 'pending', created_at: '2026-04-04' }))
+      overrides.set('drs/recommendations', [rows])
+      const both = { ...clear, recovery_needs_review: true, ram_mirror: { ...clear.ram_mirror, missing_evidence: [close] } }
+      let release
+      overrides.set('vms/vm0/ha', new Promise(resolve => { release = resolve }))
+      overrides.set('vms/vm1/ha', [{ ...clear, vm_id: 'vm1', recovery_needs_review: true }])
+      overrides.set('vms/vm2/ha', [{ ...clear, vm_id: 'vm2', missing_evidence: [close] }])
+      overrides.set('vms/vm3/ha', [both]) // wrong VM
+      overrides.set('vms/vm4/ha', [{}, 503])
+      overrides.set('vms/vm5/ha', [{ ...clear, vm_id: 'vm5' }])
+      await visit('/cluster/drs')
+      await row(1).getByText(/Checking VM recovery/).waitFor()
+      assert(await apply(1).isDisabled())
+      await row(2).getByText(/HA review required/).waitFor()
+      await row(3).getByText(/CoreSAN CLOSE unresolved/).waitFor()
+      assert.equal(await row(2).getByText(/CoreSAN CLOSE unresolved/).count(), 0)
+      assert.equal(await row(3).getByText(/HA review required/).count(), 0)
+      for (const i of [4, 5]) {
+        await row(i).getByText(/Cannot verify/).waitFor()
+        assert.equal(await row(i).getByText(/HA review required|CoreSAN CLOSE unresolved/).count(), 0)
+      }
+      overrides.set('vms/vm0/ha', [both])
+      release([both])
+      await row(1).getByText(/HA review required/).waitFor()
+      await row(1).getByText(/CoreSAN CLOSE unresolved/).waitFor()
+      for (const i of [1, 2, 3, 4, 5]) assert(await apply(i).isDisabled())
+      await row(6).getByText(/Checking VM recovery/).waitFor({ state: 'hidden' })
+      assert(await apply(6).isEnabled())
+      overrides.set('vms/vm5/ha', [{ ...clear, vm_id: 'vm5', recovery_needs_review: true }])
+      await apply(6).press('Enter')
+      await row(6).getByText(/No migration was requested/).waitFor()
+      assert(await apply(6).isDisabled())
+      assert.deepEqual(writes, [])
+      await checkWidth(page)
+      const ha = row(1).getByRole('link', { name: 'Review HA' })
+      const migration = row(1).getByRole('link', { name: 'Migration diagnosis' })
+      await ha.focus()
+      await page.keyboard.press('Tab')
+      assert(await migration.evaluate(el => el === document.activeElement))
+      await page.keyboard.press('Tab')
+      assert(await row(1).getByRole('button', { name: 'Dismiss' }).evaluate(el => el === document.activeElement))
+      for (const [link, tab] of [[ha, 'ha'], [migration, 'migration']]) {
+        await link.press('Enter')
+        await diagnosis(tab)
+        await page.goBack()
+        await row(1).getByText(/HA review required/).waitFor()
+      }
+      overrides.set('drs/recommendations', [[], 503])
+      await button('Refresh recommendations').press('Enter')
+      await main.getByText(/Cannot read recommendations/).waitFor()
+      assert.equal(await button('Apply').count(), 0)
+      overrides.set('drs/recommendations', [rows])
+      role = 'operator'
+      await visit('/cluster/drs')
+      await row(1).getByText(/Ask an administrator/).waitFor()
+      for (const label of ['Apply', 'Dismiss', 'Add Rule']) assert.equal(await button(label).count(), 0)
+    } else {
+      overrides.set('tasks', [[datasets.tasks[0], { ...datasets.tasks[0], id: 'restore', task_type: 'vm.ha_restore' }]])
+      await visit('/operations/tasks')
+      await main.getByRole('link', { name: 'Review HA', exact: true }).press('Enter')
+      await diagnosis('ha')
+      await button('Migration diagnosis').press('Enter')
+      await page.waitForURL(origin + '/vms/vm0?tab=migration')
+      assert(await button('Migration diagnosis').evaluate(el => el === document.activeElement))
+      await page.goBack()
+      await diagnosis('ha')
+      await page.goForward()
+      await diagnosis('migration')
+      await page.goBack()
+      await diagnosis('ha')
+      await page.goBack()
+      await main.getByRole('link', { name: 'Migration diagnosis', exact: true }).press('Enter')
+      await diagnosis('migration')
+      await page.goBack()
+      await main.getByRole('link', { name: 'Review HA', exact: true }).waitFor()
+      await checkWidth(page)
+    }
+    assert(protectionRequests.every(([role,,method]) => role === 'admin' && method === 'GET'))
+    assert(diagnoses.every(([,,method]) => method === 'GET'))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, process.argv.includes('--drs') ? 'DRS holds, preflight and diagnosis' : 'task diagnosis history and focus')
+    return
+  }
   if (cluster && (process.argv.includes('--quorum') || process.argv.includes('--ha-inventory'))) {
     if (process.argv.includes('--quorum')) await quorumChecks(page, visit, button, overrides)
     else await haInventoryChecks(page, visit, button, overrides)
@@ -2549,7 +2650,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = focused || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]

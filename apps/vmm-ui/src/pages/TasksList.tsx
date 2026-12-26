@@ -110,6 +110,11 @@ function TaskResults({ id }: { id: string }) {
               <Link className="text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}`}>VM · {t.target_id}</Link>
               {!id && operator && backendMode === 'cluster' && haHolds.get(t.target_id)?.review &&
                 <Link className="block text-vmm-warning" to={`/vms/${encodeURIComponent(t.target_id)}?tab=ha`}>Review HA activation</Link>}
+              {!id && operator && backendMode === 'cluster' && !haHolds.get(t.target_id)?.review &&
+                ['vm.ha_restart', 'vm.ha_restore'].includes(t.task_type) &&
+                <Link className="block text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}?tab=ha`}>Review HA</Link>}
+              {!id && operator && backendMode === 'cluster' && t.task_type === 'vm.migrate' &&
+                <Link className="block text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}?tab=migration`}>Migration diagnosis</Link>}
             </div>
             : <span>{t.target_type} · {t.target_id || '—'}</span>],
           ['Progress', t => t.status === 'running' && Number.isFinite(t.progress_pct) && t.progress_pct >= 0 && t.progress_pct <= 100 ? <div>{t.progress_pct}%
