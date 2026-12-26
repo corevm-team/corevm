@@ -72,14 +72,18 @@ fn query_dedup_stats(db: &rusqlite::Connection, volume_id: &str, dedup: bool) ->
         return None;
     }
 
+    // A truncate can move EOF while shared objects are still stored at full
+    // length. Count each visible reference once, independent of its replicas.
     let logical_bytes: u64 = db.query_row(
-        "SELECT COALESCE(SUM(fc.size_bytes), 0)
+        "SELECT COALESCE(SUM(MIN(fc.size_bytes, fm.size_bytes - fc.offset_bytes)), 0)
          FROM file_chunks fc
          JOIN file_map fm ON fm.id = fc.file_id
-         WHERE fm.volume_id = ?1 AND fc.dedup_sha256 IS NOT NULL",
+         WHERE fm.volume_id = ?1 AND fc.dedup_sha256 IS NOT NULL
+           AND fc.offset_bytes < fm.size_bytes",
         rusqlite::params![volume_id], |row| row.get(0),
     ).unwrap_or(0);
 
+    // One stored object per (volume, backend, hash), even after a shrink.
     let physical_bytes: u64 = db.query_row(
         "SELECT COALESCE(SUM(size_bytes), 0) FROM dedup_store WHERE volume_id = ?1",
         rusqlite::params![volume_id], |row| row.get(0),
@@ -316,10 +320,8 @@ pub async fn list(
 ) -> Json<Vec<VolumeResponse>> {
     let db = state.db.read();
 
-    let backend_count: u32 = db.query_row(
-        "SELECT COUNT(*) FROM backends WHERE status = 'online' AND claimed_disk_id != ''",
-        [], |row| row.get(0),
-    ).unwrap_or(0);
+    let backends = capacity_backends(&db).unwrap_or_default();
+    let backend_count = backends.len() as u32;
 
     let mut stmt = db.prepare(
         "SELECT id, name, ftt, local_raid, chunk_size_bytes, status, created_at, max_size_bytes, access_protocols, dedup
@@ -330,7 +332,7 @@ pub async fn list(
         let vol_id: String = row.get(0)?;
         let local_raid: String = row.get(3)?;
         // Calculate RAID-corrected capacity from claimed disks only
-        let (total_bytes, free_bytes) = usable_capacity_for_raid_static(&db, &local_raid);
+        let (total_bytes, free_bytes) = compute_raid_capacity(&backends, &local_raid);
         let protocols_json: String = row.get::<_, String>(8).unwrap_or_else(|_| "[\"fuse\"]".into());
         let access_protocols: Vec<String> = serde_json::from_str(&protocols_json).unwrap_or_else(|_| vec!["fuse".into()]);
         let dedup = row.get::<_, i32>(9).unwrap_or(0) != 0;
@@ -363,18 +365,8 @@ pub async fn get(
 ) -> Result<Json<VolumeResponse>, StatusCode> {
     let db = state.db.read();
 
-    let total_bytes: u64 = db.query_row(
-        "SELECT COALESCE(SUM(total_bytes), 0) FROM backends WHERE status = 'online'",
-        [], |row| row.get(0),
-    ).unwrap_or(0);
-    let free_bytes: u64 = db.query_row(
-        "SELECT COALESCE(SUM(free_bytes), 0) FROM backends WHERE status = 'online'",
-        [], |row| row.get(0),
-    ).unwrap_or(0);
-    let backend_count: u32 = db.query_row(
-        "SELECT COUNT(*) FROM backends WHERE status = 'online'",
-        [], |row| row.get(0),
-    ).unwrap_or(0);
+    let backends = capacity_backends(&db).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let backend_count = backends.len() as u32;
 
     let vol = db.query_row(
         "SELECT id, name, ftt, local_raid, chunk_size_bytes, status, created_at, max_size_bytes, access_protocols, dedup
@@ -382,6 +374,8 @@ pub async fn get(
         rusqlite::params![&id],
         |row| {
             let vol_id: String = row.get(0)?;
+            let local_raid: String = row.get(3)?;
+            let (total_bytes, free_bytes) = compute_raid_capacity(&backends, &local_raid);
             let protocols_json: String = row.get::<_, String>(8).unwrap_or_else(|_| "[\"fuse\"]".into());
             let access_protocols: Vec<String> = serde_json::from_str(&protocols_json).unwrap_or_else(|_| vec!["fuse".into()]);
             let dedup = row.get::<_, i32>(9).unwrap_or(0) != 0;
@@ -390,7 +384,7 @@ pub async fn get(
                 id: vol_id,
                 name: row.get(1)?,
                 ftt: row.get(2)?,
-                local_raid: row.get(3)?,
+                local_raid,
                 chunk_size_bytes: row.get(4)?,
                 status: row.get(5)?,
                 created_at: row.get(6)?,
@@ -1056,19 +1050,15 @@ fn usable_capacity_for_raid(db: &rusqlite::Connection, node_id: &str, local_raid
     compute_raid_capacity(&backends, local_raid)
 }
 
-/// Same as above but without node_id filter — for use inside query_map closures
-/// where the connection is already borrowed.
-fn usable_capacity_for_raid_static(db: &rusqlite::Connection, local_raid: &str) -> (u64, u64) {
-    let backends: Vec<(u64, u64)> = {
-        let mut stmt = db.prepare(
-            "SELECT total_bytes, free_bytes FROM backends
-             WHERE status = 'online' AND claimed_disk_id != ''
-             ORDER BY total_bytes"
-        ).unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap().filter_map(|r| r.ok()).collect()
-    };
-    compute_raid_capacity(&backends, local_raid)
+/// List and detail use the same claimed online disks. Load once per request.
+fn capacity_backends(db: &rusqlite::Connection) -> rusqlite::Result<Vec<(u64, u64)>> {
+    let mut stmt = db.prepare(
+        "SELECT total_bytes, free_bytes FROM backends
+         WHERE status = 'online' AND claimed_disk_id != ''
+         ORDER BY total_bytes"
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
 }
 
 fn compute_raid_capacity(backends: &[(u64, u64)], local_raid: &str) -> (u64, u64) {

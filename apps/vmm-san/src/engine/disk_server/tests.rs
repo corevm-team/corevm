@@ -626,6 +626,7 @@ async fn announced_first_copy_is_not_a_hole_and_rejects_wrong_payload() {
     assert_eq!(read(8).unwrap(), b"expected");
 }
 
+mod allocation;
 mod receipts;
 mod repair;
 

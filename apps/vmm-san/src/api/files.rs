@@ -375,124 +375,100 @@ pub async fn mkdir(
 pub struct AllocateDiskRequest {
     pub path: String,
     pub size_gb: u64,
+    /// Controllers pin the name they resolved. Legacy single-host callers omit it.
+    #[serde(default)]
+    pub expected_volume_name: Option<String>,
 }
 
-/// POST /api/volumes/{id}/allocate-disk — create a pre-allocated raw disk image.
-/// Writes the full size as zero-chunks server-side. This is the correct way to create
-/// VM disk images on CoreSAN — sparse files (ftruncate) don't work reliably over FUSE.
+/// POST /api/volumes/{id}/allocate-disk — create a thin-provisioned raw disk.
+/// Chunks are allocated on first write. This endpoint never resizes an existing disk.
 pub async fn allocate_disk(
     State(state): State<Arc<CoreSanState>>,
     Path(volume_id): Path<String>,
     Json(body): Json<AllocateDiskRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let size_bytes = body.size_gb * 1024 * 1024 * 1024;
-    if size_bytes == 0 || body.size_gb > 4096 {
+    use rusqlite::{params, OptionalExtension, TransactionBehavior};
+
+    if !(1..=4096).contains(&body.size_gb) {
         return Err((StatusCode::BAD_REQUEST, "size_gb must be between 1 and 4096".into()));
     }
+    let size_bytes = body.size_gb << 30;
+    let file_id = deterministic_file_id(&volume_id, &body.path);
+    let db_error = |e: rusqlite::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
 
-    // Check quorum
-    let quorum = *state.quorum_status.read().unwrap();
-    if quorum == crate::state::QuorumStatus::Fenced || quorum == crate::state::QuorumStatus::Sanitizing {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "Node not available for writes".into()));
-    }
-
-    // Verify backend exists and check capacity
     {
-        let db = state.db.read();
-        db.query_row(
-            "SELECT id FROM backends WHERE node_id = ?1 AND status = 'online' AND claimed_disk_id != '' LIMIT 1",
-            rusqlite::params![&state.node_id], |row| row.get::<_, String>(0),
-        ).map_err(|_| (StatusCode::NOT_FOUND, "No claimed disks available".into()))?;
-
-        // Check if volume has a max_size_bytes limit
-        let (vol_max, vol_used): (u64, u64) = db.query_row(
-            "SELECT v.max_size_bytes, COALESCE(SUM(fm.size_bytes), 0)
-             FROM volumes v LEFT JOIN file_map fm ON fm.volume_id = v.id
-             WHERE v.id = ?1 GROUP BY v.id",
-            rusqlite::params![&volume_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap_or((0, 0));
-
-        if vol_max > 0 && vol_used + size_bytes > vol_max {
-            return Err((StatusCode::BAD_REQUEST,
-                format!("Volume size limit exceeded. Max: {} bytes, used: {} bytes, requested: {} bytes",
-                    vol_max, vol_used, size_bytes)));
+        let mut db = state.db.write();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        let quorum = state.quorum_status.read().unwrap();
+        if matches!(*quorum, crate::state::QuorumStatus::Fenced | crate::state::QuorumStatus::Sanitizing) {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "Node not available for writes".into()));
         }
 
-        // Check physical disk capacity
-        let local_raid: String = db.query_row(
-            "SELECT local_raid FROM volumes WHERE id = ?1",
-            rusqlite::params![&volume_id], |row| row.get(0),
-        ).unwrap_or_else(|_| "stripe".into());
+        // Resolve only the requested ID. A reused name must never redirect creation.
+        let (chunk_size, local_raid, vol_max, name_matches): (u64, String, u64, bool) = tx.query_row(
+            "SELECT chunk_size_bytes, local_raid, max_size_bytes, (?2 IS NULL OR name = ?2)
+             FROM volumes WHERE id = ?1",
+            params![&volume_id, &body.expected_volume_name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).optional().map_err(db_error)?
+            .ok_or((StatusCode::NOT_FOUND, "Volume not found".into()))?;
+        if !name_matches {
+            return Err((StatusCode::CONFLICT, "Volume name changed".into()));
+        }
+        if chunk_size == 0 {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Invalid volume chunk size".into()));
+        }
+        let chunk_count = u32::try_from(size_bytes.div_ceil(chunk_size))
+            .map_err(|_| (StatusCode::BAD_REQUEST, "Too many disk chunks".into()))?;
 
-        let free: u64 = {
-            let backends: Vec<(u64, u64)> = db.prepare(
-                "SELECT total_bytes, free_bytes FROM backends WHERE node_id = ?1 AND status = 'online' AND claimed_disk_id != ''"
-            ).unwrap().query_map(rusqlite::params![&state.node_id], |row| Ok((row.get(0)?, row.get(1)?)))
-                .unwrap().filter_map(|r| r.ok()).collect();
-            match local_raid.as_str() {
-                "mirror" => backends.iter().map(|(_, f)| *f).min().unwrap_or(0),
-                "stripe_mirror" => backends.iter().map(|(_, f)| *f).sum::<u64>() / 2,
-                _ => backends.iter().map(|(_, f)| *f).sum(),
+        // Reserve the path first so retries always report a conflict, even at quota.
+        // On any subsequent error the transaction rolls back, including trigger writes.
+        let now = chrono::Utc::now().to_rfc3339();
+        let inserted = tx.execute(
+            "INSERT INTO file_map (id, volume_id, rel_path, size_bytes, sha256, version, chunk_count, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, '', 1, ?5, ?6, ?6)
+             ON CONFLICT DO NOTHING",
+            params![file_id, &volume_id, &body.path, size_bytes, chunk_count, &now],
+        ).map_err(db_error)?;
+        if inserted != 1 {
+            return Err((StatusCode::CONFLICT, "Disk already exists".into()));
+        }
+
+        if vol_max > 0 {
+            let vol_used: u64 = tx.query_row(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM file_map WHERE volume_id = ?1 AND id <> ?2",
+                params![&volume_id, file_id], |row| row.get(0),
+            ).map_err(db_error)?;
+            if size_bytes > vol_max.saturating_sub(vol_used) {
+                return Err((StatusCode::BAD_REQUEST,
+                    format!("Volume size limit exceeded. Max: {} bytes, used: {} bytes, requested: {} bytes",
+                        vol_max, vol_used, size_bytes)));
             }
-        };
+        }
 
+        let (count, free): (u64, u64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(CASE ?2 WHEN 'mirror' THEN MIN(free_bytes)
+                WHEN 'stripe_mirror' THEN SUM(free_bytes) / 2 ELSE SUM(free_bytes) END, 0)
+             FROM backends WHERE node_id = ?1 AND status = 'online' AND claimed_disk_id != ''",
+            params![&state.node_id, &local_raid], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(db_error)?;
+        if count == 0 {
+            return Err((StatusCode::NOT_FOUND, "No claimed disks available".into()));
+        }
         if size_bytes > free {
             return Err((StatusCode::BAD_REQUEST,
                 format!("Not enough disk space. Requested: {} GB, available: {} GB ({} RAID)",
-                    body.size_gb, free / 1024 / 1024 / 1024, local_raid)));
+                    body.size_gb, free >> 30, local_raid)));
         }
+        tx.commit().map_err(db_error)?;
     }
 
-    tracing::info!("Allocating disk {}/{} ({} GB)...", volume_id, body.path, body.size_gb);
-
-    // Register the disk with its full logical size in the metadata.
-    // Chunks are created as metadata-only entries — no physical zero-bytes written.
-    // Reads to unwritten chunks return zeros (sparse/thin provisioning at chunk level).
-    // This is instant regardless of disk size and doesn't waste storage space.
-    let file_id = {
-        let db = state.db.write();
-
-        let chunk_size: u64 = db.query_row(
-            "SELECT chunk_size_bytes FROM volumes WHERE id = ?1",
-            rusqlite::params![&volume_id], |row| row.get(0),
-        ).map_err(|_| (StatusCode::NOT_FOUND, "Volume not found".into()))?;
-
-        let now = chrono::Utc::now().to_rfc3339();
-        let chunk_count = ((size_bytes + chunk_size - 1) / chunk_size) as u32;
-
-        // Create file_map entry with the full logical size
-        let file_id = deterministic_file_id(&volume_id, &body.path);
-        db.execute(
-            "INSERT INTO file_map (id, volume_id, rel_path, size_bytes, sha256, version, chunk_count, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, '', 1, ?5, ?6, ?6)
-             ON CONFLICT(volume_id, rel_path) DO UPDATE SET
-                size_bytes = excluded.size_bytes, version = version + 1,
-                chunk_count = excluded.chunk_count, updated_at = excluded.updated_at",
-            rusqlite::params![file_id, &volume_id, &body.path, size_bytes as i64, chunk_count, &now],
-        ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("file_map: {}", e)))?;
-
-        // True thin provisioning: NO file_chunks entries created upfront.
-        // Chunks are created on-demand when the VM actually writes to them.
-        // This makes allocate-disk instant regardless of disk size.
-
-        tracing::info!("Allocated disk {}/{}: {} bytes (thin provisioned, instant)",
-            volume_id, body.path, size_bytes);
-
-        file_id
-    };
-
-    // Trigger metadata replication to peers (no chunk data to push — thin provisioned)
-    let version = {
-        let db = state.db.read();
-        db.query_row("SELECT version FROM file_map WHERE id = ?1",
-            rusqlite::params![file_id], |row| row.get::<_, i64>(0)).unwrap_or(1)
-    };
+    // Only a committed creation can publish a replication event.
     let _ = state.write_tx.send(crate::engine::push_replicator::WriteEvent {
         volume_id: volume_id.clone(),
         rel_path: body.path.clone(),
         file_id,
-        version,
+        version: 1,
         writer_node_id: state.node_id.clone(),
     });
 
@@ -639,21 +615,18 @@ pub async fn chunk_map(
 ) -> Result<Json<ChunkMapResponse>, (StatusCode, String)> {
     let db = state.db.read();
 
-    // Volume info
-    let (vol_name, chunk_size, total_cap, free_cap): (String, u64, u64, u64) = db.query_row(
+    // IN already has set semantics. Collect participating nodes once, without
+    // building a second DISTINCT index or re-reading replicas for free space.
+    let (vol_name, chunk_size, total_cap, used_bytes): (String, u64, u64, u64) = db.query_row(
         "SELECT v.name, v.chunk_size_bytes,
-                COALESCE((SELECT SUM(b.total_bytes) FROM backends b WHERE b.node_id IN (
-                    SELECT DISTINCT cr.node_id FROM chunk_replicas cr
-                    JOIN file_chunks fc ON fc.id = cr.chunk_id
-                    JOIN file_map fm ON fm.id = fc.file_id
-                    WHERE fm.volume_id = v.id
-                ) OR b.node_id = ?2), 0),
-                COALESCE((SELECT SUM(b.free_bytes) FROM backends b WHERE b.node_id IN (
-                    SELECT DISTINCT cr.node_id FROM chunk_replicas cr
-                    JOIN file_chunks fc ON fc.id = cr.chunk_id
-                    JOIN file_map fm ON fm.id = fc.file_id
-                    WHERE fm.volume_id = v.id
-                ) OR b.node_id = ?2), 0)
+                COALESCE((SELECT SUM(b.total_bytes) FROM backends b WHERE b.node_id = ?2
+                    OR b.node_id IN (
+                        SELECT cr.node_id FROM file_map fm
+                        JOIN file_chunks fc ON fc.file_id = fm.id
+                        JOIN chunk_replicas cr ON cr.chunk_id = fc.id
+                        WHERE fm.volume_id = ?1
+                    )), 0),
+                COALESCE((SELECT SUM(fm.size_bytes) FROM file_map fm WHERE fm.volume_id = ?1), 0)
          FROM volumes v WHERE v.id = ?1",
         rusqlite::params![&volume_id, &state.node_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -738,11 +711,6 @@ pub async fn chunk_map(
     };
 
     let total_chunks = chunks.len() as u64;
-    let used_bytes: u64 = db.query_row(
-        "SELECT COALESCE(SUM(fm.size_bytes), 0) FROM file_map fm WHERE fm.volume_id = ?1",
-        rusqlite::params![&volume_id], |row| row.get(0),
-    ).unwrap_or(0);
-
     Ok(Json(ChunkMapResponse {
         volume_id,
         volume_name: vol_name,
