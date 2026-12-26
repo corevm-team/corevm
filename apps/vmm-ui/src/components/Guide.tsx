@@ -1,11 +1,12 @@
 import { useEffect, useRef, type ReactNode } from 'react'
 
-export function StepHeading({ steps, index, children }: { steps: string[]; index: number; children: ReactNode }) {
+export function StepHeading({ steps, index, children, focusId }: { steps: string[]; index: number; children: ReactNode; focusId?: string }) {
   const title = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
-    title.current?.focus({ preventScroll: true })
-    title.current?.scrollIntoView({ block: 'nearest' })
-  }, [index])
+    const target = (focusId && document.getElementById(focusId)) || title.current
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: 'nearest' })
+  }, [index, focusId])
   return <section className="space-y-2">
     <div className="flex items-center gap-1" aria-hidden="true">
       {steps.map((step, i) => <span key={step} className={`h-1 rounded-full flex-1 ${i <= index ? 'bg-vmm-accent' : 'bg-vmm-border'}`} />)}
