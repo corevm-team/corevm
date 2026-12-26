@@ -182,3 +182,70 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "reads the Linux PCI inventory on a lab host"]
+async fn standalone_and_agent_routes_return_the_same_plan() {
+    use crate::{auth::jwt, state::AppState};
+    use std::sync::{Arc, Mutex};
+    use vmm_core::cluster::ManagedNodeConfig;
+
+    let state = Arc::new(AppState {
+        vms: Default::default(),
+        db: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
+        config: Default::default(),
+        jwt_secret: "test-only".into(),
+        started_at: std::time::Instant::now(),
+        managed_config: Mutex::new(None),
+    });
+    let token = jwt::create_access_token(1, "test", "admin", &state.jwt_secret, 1).unwrap();
+    let app = crate::api::router().with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    // An impossible PCI address keeps the expected result independent of installed cards.
+    let plan = json!({"mode":"corevm_vgpu","bdf":"test-only","assignments":[
+        {"vm_id":"a","time_percent":90,"vram_bytes":1073741824},
+        {"vm_id":"b","time_percent":11,"vram_bytes":2147483648u64}
+    ]});
+    let direct = client
+        .post(format!("{base}/api/system/gpus/check"))
+        .bearer_auth(token)
+        .json(&plan)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        direct,
+        json!({"planning_only":true,"total_time_percent":101,
+        "total_vram_bytes":3221225472u64,"blockers":["TimeOverbooked","DeviceNotFound"]})
+    );
+    *state.managed_config.lock().unwrap() = Some(ManagedNodeConfig {
+        managed: true,
+        cluster_id: "test".into(),
+        cluster_url: String::new(),
+        agent_token: "test-agent".into(),
+        node_id: "b".into(),
+    });
+    let agent = client
+        .post(format!("{base}/agent/gpus/check"))
+        .header("X-Agent-Token", "test-agent")
+        .json(&plan)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(agent, direct);
+    server.abort();
+}
