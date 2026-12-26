@@ -181,9 +181,12 @@ impl FwCfg {
     /// Parses a Linux bzImage, splits it into setup header and protected-mode
     /// kernel, computes load addresses, and populates both legacy fw_cfg
     /// selectors (0x07-0x18) and the `etc/linuxboot` file for linuxboot_dma.bin.
-    pub fn set_kernel(&mut self, bzimage: &[u8], initrd: &[u8], cmdline: &[u8]) {
-        if bzimage.len() < 0x202 {
-            return; // Too small to be a bzImage
+    pub fn set_kernel(&mut self, bzimage: &[u8], initrd: &[u8], cmdline: &[u8]) -> bool {
+        // Validate the entire layout before replacing any existing selectors.
+        if bzimage.len() < 0x230 || &bzimage[0x202..0x206] != b"HdrS"
+            || bzimage[0x1fe..0x200] != [0x55, 0xaa] || bzimage[0x211] & 1 == 0
+        {
+            return false;
         }
 
         // Parse the Linux boot protocol header.
@@ -193,7 +196,33 @@ impl FwCfg {
         let setup_size = (setup_sects + 1) * 512;
 
         // Split bzImage into setup header and protected-mode kernel.
-        let setup_end = (setup_size as usize).min(bzimage.len());
+        let setup_end = setup_size as usize;
+        let line = cmdline.strip_suffix(&[0]).unwrap_or(cmdline);
+        let version = u16::from_le_bytes([bzimage[0x206], bzimage[0x207]]);
+        if setup_end >= bzimage.len() || setup_size > 0x10000 || version < 0x202
+            || line.contains(&0) || line.len() >= 0x70000
+        {
+            return false;
+        }
+        let max_line = if version >= 0x206 {
+            u32::from_le_bytes(bzimage[0x238..0x23c].try_into().unwrap()) as usize
+        } else { 255 };
+        let max_addr = if version >= 0x203 {
+            u32::from_le_bytes(bzimage[0x22c..0x230].try_into().unwrap())
+        } else { 0x37ff_ffff };
+        let kernel_end = 0x100000u64 + (bzimage.len() - setup_end) as u64;
+        if line.len() > max_line || kernel_end > self.ram_size {
+            return false;
+        }
+        let initrd_addr = if initrd.is_empty() {
+            0
+        } else {
+            let top = self.ram_size.min(u64::from(max_addr) + 1);
+            let Some(base) = top.checked_sub(initrd.len() as u64) else { return false };
+            let aligned = base & !0xfff;
+            if aligned < kernel_end { return false; }
+            aligned as u32
+        };
         self.setup_data = bzimage[..setup_end].to_vec();
         self.setup_size = setup_end as u32;
         self.kernel_data = bzimage[setup_end..].to_vec();
@@ -214,11 +243,7 @@ impl FwCfg {
         // Initrd: load at top of low RAM minus initrd size, page-aligned.
         self.initrd_data = initrd.to_vec();
         self.initrd_size = initrd.len() as u32;
-        if !initrd.is_empty() {
-            let ram_top = self.ram_size as u32;
-            let initrd_addr = (ram_top - self.initrd_size) & !0xFFF;
-            self.initrd_addr = initrd_addr;
-        }
+        self.initrd_addr = initrd_addr;
 
         // Patch the setup header with initrd info and cmdline pointer.
         // Offset 0x218: ramdisk_image (4 bytes LE)
@@ -250,7 +275,11 @@ impl FwCfg {
         lb.extend_from_slice(&(self.cmdline_data.len() as u32).to_le_bytes());
         lb.extend_from_slice(&self.initrd_addr.to_le_bytes());
         lb.extend_from_slice(&self.initrd_size.to_le_bytes());
-        self.add_file("etc/linuxboot", lb);
+        if let Some(entry) = self.files.iter_mut().find(|f| f.name.starts_with(b"etc/linuxboot\0")) {
+            entry.data = lb;
+        } else {
+            self.add_file("etc/linuxboot", lb);
+        }
 
         #[cfg(feature = "linux")]
         eprintln!("[fw_cfg] kernel: setup={}B@{:#x} kernel={}B@{:#x} initrd={}B@{:#x} cmdline={}B",
@@ -258,6 +287,7 @@ impl FwCfg {
             self.kernel_size, self.kernel_addr,
             self.initrd_size, self.initrd_addr,
             self.cmdline_data.len());
+        true
     }
 
     /// Add a named file to the fw_cfg file directory.
@@ -557,5 +587,63 @@ impl IoHandler for FwCfg {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "linux"))]
+mod linux_boot {
+    use super::*;
+
+    fn image() -> Vec<u8> {
+        let mut bz = vec![0; 2560];
+        bz[0x1fe..0x200].copy_from_slice(&[0x55, 0xaa]);
+        bz[0x202..0x206].copy_from_slice(b"HdrS");
+        bz[0x206..0x208].copy_from_slice(&0x206u16.to_le_bytes());
+        bz[0x211] = 1;
+        bz[0x22c..0x230].copy_from_slice(&0x1fffffu32.to_le_bytes());
+        bz[0x238..0x23c].copy_from_slice(&255u32.to_le_bytes());
+        bz.extend_from_slice(b"protected");
+        bz
+    }
+
+    #[test]
+    fn linuxboot_dma_reads_patched_setup_kernel_cmdline_and_initrd() {
+        let mut ram = vec![0u8; 4 << 20];
+        let mut fw = FwCfg::new(ram.len() as u64);
+        fw.set_ram(ram.as_mut_ptr(), ram.len());
+        assert!(fw.set_kernel(&image(), b"cpio", b"rdinit=/init"));
+        for (key, address, size) in [(0x18u32, 0x10000u64, 2560u32), (0x11, 0x100000, 9),
+                                     (0x15, 0x20000, 13), (0x12, 0x1ff000, 4)] {
+            ram[16..20].copy_from_slice(&((key << 16) | 10).to_be_bytes());
+            ram[20..24].copy_from_slice(&size.to_be_bytes());
+            ram[24..32].copy_from_slice(&address.to_be_bytes());
+            fw.write(0x514, 4, 0).unwrap();
+            fw.write(0x518, 4, 16u32.to_be()).unwrap();
+            assert_eq!(ram[16..20], [0; 4]);
+        }
+        assert_eq!(&ram[0x10218..0x1021c], &0x1ff000u32.to_le_bytes());
+        assert_eq!(&ram[0x1021c..0x10220], &4u32.to_le_bytes());
+        assert_eq!(&ram[0x10228..0x1022c], &0x20000u32.to_le_bytes());
+        assert_eq!(&ram[0x100000..0x100009], b"protected");
+        assert_eq!(&ram[0x20000..0x2000d], b"rdinit=/init\0");
+        assert_eq!(&ram[0x1ff000..0x1ff004], b"cpio");
+    }
+
+    #[test]
+    fn invalid_layout_does_not_replace_valid_boot() {
+        let mut fw = FwCfg::new(2 << 20);
+        let bz = image();
+        assert!(fw.set_kernel(&bz, b"old", b"ok"));
+        let count = fw.files.len();
+        for n in [0, 0x202, 0x230, 2560] {
+            assert!(!fw.set_kernel(&bz[..n], b"", b""));
+        }
+        assert!(!fw.set_kernel(&bz, &vec![0; 1 << 20], b""));
+        assert!(!fw.set_kernel(&bz, &vec![0; 3 << 20], b""));
+        assert!(!fw.set_kernel(&bz, b"", &[1; 256]));
+        assert_eq!(fw.initrd_data, b"old");
+        assert!(fw.set_kernel(&bz, b"", b"new\0"));
+        assert_eq!(fw.initrd_addr, 0);
+        assert_eq!(fw.files.len(), count);
     }
 }

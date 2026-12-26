@@ -104,6 +104,27 @@ const DEVICE_CFG_SIZE: u64 = 0x40;
 /// BAR0 total size (16 KB).
 pub const VIRTIO_GPU_BAR0_SIZE: u32 = 0x4000;
 
+/// Modern PCI capabilities. cap_len describes the PCI structure, while
+/// length describes the MMIO window in BAR0. Keep both in sync with dispatch.
+pub(crate) fn pci_capabilities(config: &mut [u8; 256]) {
+    config[0x34] = 0x40;
+    config[0x06] |= 0x10;
+    for (base, next, kind, offset, window) in [
+        (0x40, 0x54, 1, COMMON_CFG_OFFSET, COMMON_CFG_SIZE),
+        (0x54, 0x6c, 2, NOTIFY_OFFSET, NOTIFY_SIZE),
+        (0x6c, 0x80, 3, ISR_OFFSET, ISR_SIZE),
+        (0x80, 0x00, 4, DEVICE_CFG_OFFSET, DEVICE_CFG_SIZE),
+    ] {
+        // Notification includes an extra u32 multiplier (zero, shared doorbell).
+        let len = if kind == 2 { 20 } else { 16 };
+        let cap = &mut config[base..base + len];
+        cap.fill(0);
+        cap[..4].copy_from_slice(&[0x09, next, len as u8, kind]);
+        cap[8..12].copy_from_slice(&(offset as u32).to_le_bytes());
+        cap[12..16].copy_from_slice(&(window as u32).to_le_bytes());
+    }
+}
+
 /// Maximum number of virtqueue entries.
 const VIRTQUEUE_MAX_SIZE: u16 = 256;
 
@@ -182,6 +203,10 @@ struct Scanout {
 
 /// VirtIO GPU device.
 pub struct VirtioGpu {
+    #[cfg(all(test, feature = "linux"))]
+    probe_trace: [u64; 3],
+    #[cfg(all(test, feature = "linux"))]
+    pub(crate) first_status: Option<u8>,
     // ── VirtIO transport state ──
 
     #[cfg(feature = "std")]
@@ -240,6 +265,11 @@ pub struct VirtioGpu {
     /// Set when the device has pending data that requires an interrupt.
     pub irq_pending: bool,
 
+    /// Line actually raised by the poller. Kept through device reset until
+    /// the backend has acknowledged lowering it.
+    #[cfg(feature = "linux")]
+    asserted_intx: Option<u32>,
+
     /// Callback to immediately signal an interrupt and kick the vCPU.
     /// Called after writing to the used ring (like QEMU's virtio_notify).
     /// Arguments: none. The callback should pulse the IRQ line and kick the vCPU.
@@ -263,6 +293,10 @@ impl VirtioGpu {
     fn with_framebuffer(framebuffer: Vec<u8>) -> Self {
 
         VirtioGpu {
+            #[cfg(all(test, feature = "linux"))]
+            probe_trace: [0; 3],
+            #[cfg(all(test, feature = "linux"))]
+            first_status: None,
             #[cfg(feature = "std")]
             cvg1: cvg1::Transport::default(),
             device_features: VIRTIO_F_VERSION_1 | VIRTIO_GPU_F_EDID,
@@ -298,9 +332,33 @@ impl VirtioGpu {
             msi_address: 0,
             msi_data: 0,
             irq_pending: false,
+            #[cfg(feature = "linux")]
+            asserted_intx: None,
             #[cfg(feature = "std")]
             notify_callback: None,
         }
+    }
+
+    /// Reconcile the sampled PCI route with the last successful IRQ changes.
+    /// Return the current level and whether this poll raised a line.
+    #[cfg(feature = "linux")]
+    pub(crate) fn update_intx(
+        &mut self,
+        irq: u32,
+        pending: bool,
+        mut set: impl FnMut(u32, bool) -> bool,
+    ) -> (bool, bool) {
+        if let Some(old) = self.asserted_intx {
+            if (pending && old == irq) || !set(old, false) {
+                return (true, false);
+            }
+            self.asserted_intx = None;
+        }
+        let raised = pending && set(irq, true);
+        if raised {
+            self.asserted_intx = Some(irq);
+        }
+        (raised, raised)
     }
 
     /// Fire the notify callback (IRQ pulse + vCPU kick).
@@ -423,6 +481,8 @@ impl VirtioGpu {
         if self.cvg1.pending() && !(1..=qsize).contains(&avail_idx.wrapping_sub(last_avail)) {
             self.cvg1.reset();
             self.status |= VIRTIO_STATUS_FAILED;
+            #[cfg(all(test, feature = "linux"))]
+            self.first_status.get_or_insert(self.status);
             return;
         }
         if avail_idx.wrapping_sub(last_avail) > qsize {
@@ -1178,6 +1238,12 @@ impl VirtioGpu {
 
     // ── Common config register access ──
 
+    #[cfg(all(test, feature = "linux"))]
+    pub(crate) fn linux_probe_snapshot(&self) -> (u8, u64, u64, bool, [u64; 3]) {
+        (self.status, self.offered_features(), self.driver_features,
+            self.queues[0].ready != 0, self.probe_trace)
+    }
+
     fn offered_features(&self) -> u64 {
         #[cfg(feature = "std")]
         if self.cvg1.available() {
@@ -1192,20 +1258,20 @@ impl VirtioGpu {
             0x00 => self.device_feature_sel as u64,
             // device_feature (returns low or high 32 bits based on sel)
             0x04 => {
-                if self.device_feature_sel == 0 {
-                    (self.offered_features() & 0xFFFF_FFFF) as u64
-                } else {
-                    ((self.device_features >> 32) & 0xFFFF_FFFF) as u64
+                match self.device_feature_sel {
+                    0 => self.offered_features() & 0xFFFF_FFFF,
+                    1 => self.device_features >> 32,
+                    _ => 0,
                 }
             }
             // driver_feature_sel
             0x08 => self.driver_feature_sel as u64,
             // driver_feature
             0x0C => {
-                if self.driver_feature_sel == 0 {
-                    (self.driver_features & 0xFFFF_FFFF) as u64
-                } else {
-                    ((self.driver_features >> 32) & 0xFFFF_FFFF) as u64
+                match self.driver_feature_sel {
+                    0 => self.driver_features & 0xFFFF_FFFF,
+                    1 => self.driver_features >> 32,
+                    _ => 0,
                 }
             }
             // msix_config
@@ -1287,7 +1353,7 @@ impl VirtioGpu {
                 if self.driver_feature_sel == 0 {
                     self.driver_features = (self.driver_features & 0xFFFF_FFFF_0000_0000)
                         | (val & 0xFFFF_FFFF);
-                } else {
+                } else if self.driver_feature_sel == 1 {
                     self.driver_features = (self.driver_features & 0xFFFF_FFFF)
                         | ((val & 0xFFFF_FFFF) << 32);
                 }
@@ -1295,17 +1361,24 @@ impl VirtioGpu {
             0x14 => {
                 // device_status
                 let new_status = val as u8;
+                #[cfg(all(test, feature = "linux"))]
+                {
+                    self.probe_trace[1] = (self.probe_trace[1] << 8) | u64::from(new_status);
+                }
                 if new_status == 0 {
                     // Device reset.
                     #[cfg(feature = "std")]
                     self.cvg1.reset();
+                    if self.status & VIRTIO_STATUS_FEATURES_OK != 0 {
+                        self.config_generation = self.config_generation.wrapping_add(1);
+                    }
                     self.irq_pending = false;
                     self.status = 0;
+                    self.device_feature_sel = 0;
+                    self.driver_feature_sel = 0;
                     self.driver_features = 0;
-                    for q in &mut self.queues {
-                        q.ready = 0;
-                        q.last_avail_idx = 0;
-                    }
+                    self.queue_select = 0;
+                    self.queues = [Virtqueue::new(), Virtqueue::new()];
                     self.isr_status = 0;
                     return;
                 }
@@ -1390,7 +1463,11 @@ impl VirtioGpu {
     }
 
     /// Read GPU device-specific config (events_read, events_clear, num_scanouts, num_capsets).
-    fn read_device_cfg(&self, offset: u64, _size: u8) -> u64 {
+    fn read_device_cfg(&mut self, offset: u64, _size: u8) -> u64 {
+        #[cfg(feature = "std")]
+        if offset >= cvg1::PROBE_OFFSET {
+            return self.read_cvg1_probe(offset - cvg1::PROBE_OFFSET, _size);
+        }
         match offset {
             0x00 => 0,                   // events_read
             0x04 => 0,                   // events_clear
@@ -1406,6 +1483,16 @@ impl VirtioGpu {
 
 impl MmioHandler for VirtioGpu {
     fn read(&mut self, offset: u64, size: u8) -> Result<u64> {
+        #[cfg(all(test, feature = "linux"))]
+        {
+            if offset == 4 && self.device_feature_sel < 2 {
+                self.probe_trace[0] |= 1 << self.device_feature_sel;
+            }
+            let start = DEVICE_CFG_OFFSET + cvg1::PROBE_OFFSET;
+            if (start..start + cvg1::PROBE_BYTES as u64).contains(&offset) {
+                self.probe_trace[2] |= 1 << (offset - start);
+            }
+        }
         if offset >= COMMON_CFG_OFFSET && offset < COMMON_CFG_OFFSET + COMMON_CFG_SIZE {
             return Ok(self.read_common_cfg(offset - COMMON_CFG_OFFSET, size));
         }
@@ -1435,6 +1522,12 @@ impl MmioHandler for VirtioGpu {
     fn write(&mut self, offset: u64, size: u8, val: u64) -> Result<()> {
         if offset >= COMMON_CFG_OFFSET && offset < COMMON_CFG_OFFSET + COMMON_CFG_SIZE {
             self.write_common_cfg(offset - COMMON_CFG_OFFSET, size, val);
+            // Capture the effective value after negotiation, even if a reset
+            // arrives before the next test sample. Initial status is zero.
+            #[cfg(all(test, feature = "linux"))]
+            if offset == COMMON_CFG_OFFSET + 0x14 && self.status != 0 {
+                self.first_status.get_or_insert(self.status);
+            }
             return Ok(());
         }
         if offset >= NOTIFY_OFFSET && offset < NOTIFY_OFFSET + NOTIFY_SIZE {

@@ -15,9 +15,33 @@ pub const CAPSET: u32 = u32::from_le_bytes(*b"CVG1");
 pub const VERSION: u32 = 1;
 pub const SUBMIT: u32 = 0xc001;
 pub const OK: u32 = 0xc101;
-pub const FRAME_BYTES: usize = 64 * 64 * 4;
+const SIDE: u32 = 64;
+pub const FRAME_BYTES: usize = (SIDE * SIDE * 4) as usize;
 pub const REQUEST_BYTES: usize = 4 + FRAME_BYTES;
 const HEADER: usize = 24;
+/// Read-only device config following the four standard virtio_gpu_config words.
+/// The first 16 bytes are also the exact payload of GET_CAPSET.
+pub const PROBE_OFFSET: u64 = 0x10;
+pub const PROBE_BYTES: usize = 32;
+const CAPSET_BYTES: usize = 16;
+
+fn probe() -> [u8; PROBE_BYTES] {
+    let mut bytes = [0; PROBE_BYTES];
+    for (word, value) in bytes.chunks_exact_mut(4).zip([
+        CAPSET,
+        SIDE | (SIDE << 16),
+        REQUEST_BYTES as u32,
+        FRAME_BYTES as u32,
+        VERSION,
+        HEADER as u32,
+        SUBMIT,
+        OK,
+    ]) {
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
 const DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,12 +209,40 @@ impl VirtioGpu {
         Ok(())
     }
 
-    pub(super) fn cvg1_enabled(&self) -> bool {
-        let status = VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK;
+    fn cvg1_negotiated(&self) -> bool {
+        let status = super::VIRTIO_STATUS_ACKNOWLEDGE
+            | super::VIRTIO_STATUS_DRIVER
+            | VIRTIO_STATUS_FEATURES_OK;
         let features = FEATURE | VIRTIO_F_VERSION_1;
         self.status & (status | super::VIRTIO_STATUS_FAILED) == status
             && self.driver_features & features == features
+    }
+
+    pub(super) fn cvg1_enabled(&self) -> bool {
+        self.status & VIRTIO_STATUS_DRIVER_OK != 0
+            && self.cvg1_negotiated()
             && self.cvg1.available()
+    }
+
+    // Linux probes device configuration before setting DRIVER_OK. No
+    // virtqueue, DMA, renderer command or guest-selected policy is involved.
+    pub(super) fn read_cvg1_probe(&mut self, offset: u64, size: u8) -> u64 {
+        if !matches!(size, 1 | 2 | 4 | 8)
+            || offset % u64::from(size) != 0
+            || offset >= PROBE_BYTES as u64
+            || !self.cvg1_negotiated()
+        {
+            return 0;
+        }
+        if !self.cvg1.available() {
+            // Invalidate a multi-byte read if the worker vanishes mid-probe.
+            self.fail_cvg1();
+            return 0;
+        }
+        let mut value = [0; 8];
+        let start = offset as usize;
+        value[..size as usize].copy_from_slice(&probe()[start..start + size as usize]);
+        u64::from_le_bytes(value)
     }
 
     fn fail_cvg1(&mut self) {
@@ -250,26 +302,22 @@ impl VirtioGpu {
         }
         let payload = &cmd[HEADER..];
         match op {
-            VIRTIO_GPU_CMD_GET_CAPSET_INFO if payload == [0; 8] && capacity >= HEADER + 16 => {
+            VIRTIO_GPU_CMD_GET_CAPSET_INFO
+                if payload == [0; 8] && capacity >= HEADER + CAPSET_BYTES =>
+            {
                 let mut info = [0u8; 16];
                 info[..4].copy_from_slice(&CAPSET.to_le_bytes());
                 info[4..8].copy_from_slice(&VERSION.to_le_bytes());
-                info[8..12].copy_from_slice(&16u32.to_le_bytes());
+                info[8..12].copy_from_slice(&(CAPSET_BYTES as u32).to_le_bytes());
                 self.write_response(&output, VIRTIO_GPU_RESP_OK_CAPSET_INFO, &info)
             }
             VIRTIO_GPU_CMD_GET_CAPSET
                 if payload.len() == 8
                     && payload[..4] == CAPSET.to_le_bytes()
                     && payload[4..] == VERSION.to_le_bytes()
-                    && capacity >= HEADER + 16 =>
+                    && capacity >= HEADER + CAPSET_BYTES =>
             {
-                let mut data = [0u8; 16];
-                data[..4].copy_from_slice(b"CVG1");
-                data[4..6].copy_from_slice(&64u16.to_le_bytes());
-                data[6..8].copy_from_slice(&64u16.to_le_bytes());
-                data[8..12].copy_from_slice(&(REQUEST_BYTES as u32).to_le_bytes());
-                data[12..].copy_from_slice(&(FRAME_BYTES as u32).to_le_bytes());
-                self.write_response(&output, VIRTIO_GPU_RESP_OK_CAPSET, &data)
+                self.write_response(&output, VIRTIO_GPU_RESP_OK_CAPSET, &probe()[..CAPSET_BYTES])
             }
             SUBMIT
                 if payload.len() == REQUEST_BYTES
@@ -463,6 +511,113 @@ mod tests {
         let mut data = b"CVG1".to_vec();
         data.extend((0..FRAME_BYTES).map(|i| i as u8));
         data
+    }
+
+    #[test]
+    fn linux_probe_follows_pci_caps_before_driver_ok() {
+        let mut config = [0u8; 256];
+        super::super::pci_capabilities(&mut config);
+        assert_ne!(config[6] & 0x10, 0);
+        let mut pos = config[0x34] as usize;
+        let mut windows = Vec::new();
+        for (kind, len) in [(1, 16), (2, 20), (3, 16), (4, 16)] {
+            let cap = &config[pos..pos + len];
+            assert_eq!(cap[0], 9);
+            assert_eq!(cap[2..5], [len as u8, kind, 0]);
+            let word = |i| u32::from_le_bytes(cap[i..i + 4].try_into().unwrap());
+            windows.push((word(8), word(12)));
+            if kind == 2 {
+                assert_eq!(word(16), 0);
+            }
+            pos = cap[1] as usize;
+        }
+        assert_eq!(pos, 0);
+        assert_eq!(windows, [(0, 64), (0x1000, 4), (0x2000, 4), (0x3000, 64)]);
+        let base = windows[3].0 as u64 + 0x10;
+        let mut d = Device::new();
+        d.gpu.attach_cvg1(Box::new(d.peer.clone())).unwrap();
+        d.gpu.write(0x14, 1, 0).unwrap();
+        d.gpu.write(0x14, 1, 3).unwrap();
+        assert_eq!(d.gpu.read(4, 4).unwrap() & (FEATURE | 1), FEATURE);
+        for (sel, bits) in [(0, FEATURE), (1, 1)] {
+            d.gpu.write(8, 4, sel).unwrap();
+            d.gpu.write(12, 4, bits).unwrap();
+        }
+        assert_eq!(d.gpu.read(base, 4).unwrap(), 0);
+        d.gpu.write(0x14, 1, 11).unwrap();
+        assert_eq!(d.gpu.read(0x14, 1).unwrap(), 11);
+        let expected = [
+            0x31475643u32,
+            0x00400040,
+            16388,
+            16384,
+            1,
+            24,
+            0xc001,
+            0xc101,
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
+        for width in [1usize, 2, 4, 8] {
+            let mut raw = Vec::new();
+            for offset in (0..32).step_by(width) {
+                let addr = base + offset as u64;
+                d.gpu.write(addr, width as u8, u64::MAX).unwrap();
+                let value = d.gpu.read(addr, width as u8).unwrap();
+                raw.extend_from_slice(&value.to_le_bytes()[..width]);
+            }
+            assert_eq!(raw, expected);
+        }
+        assert_eq!(d.gpu.read(base + 31, 2).unwrap(), 0);
+        assert_eq!(d.gpu.read(base + 32, 4).unwrap(), 0);
+        assert_eq!(d.gpu.read(base, 3).unwrap(), 0);
+        assert_eq!(d.gpu.read(0x300c, 4).unwrap(), 0);
+        assert!(!d.gpu.cvg1_enabled());
+        assert!(d.peer.0.lock().unwrap().sent.is_empty());
+        assert!(!d.gpu.irq_pending);
+        d.gpu.write(0x14, 1, 15).unwrap();
+        assert!(d.gpu.cvg1_enabled());
+        assert_eq!(d.gpu.read(0x300c, 4).unwrap(), 1);
+        d.gpu.write(0x14, 1, 0).unwrap();
+        assert_eq!(d.gpu.read(base, 4).unwrap(), 0);
+    }
+
+    #[test]
+    fn private_probe_disappears_on_loss_or_incomplete_negotiation() {
+        for (low, high, status) in [
+            (0, 1, 11),
+            (FEATURE, 0, 11),
+            (FEATURE, 1, 8),
+            (FEATURE, 1, 0x8b),
+            (FEATURE | 1, 1, 11),
+        ] {
+            let mut d = Device::new();
+            d.gpu.attach_cvg1(Box::new(d.peer.clone())).unwrap();
+            for (reg, size, value) in [
+                (0x14, 1, 3),
+                (12, 4, low),
+                (8, 4, 1),
+                (12, 4, high),
+                (0x14, 1, status),
+            ] {
+                d.gpu.write(reg, size, value).unwrap();
+            }
+            for off in 0..32 {
+                assert_eq!(d.gpu.read(0x3010 + off, 1).unwrap(), 0);
+            }
+        }
+        let mut d = Device::enabled();
+        let gen = d.gpu.read(0x15, 1).unwrap();
+        assert_eq!(d.gpu.read(0x3010, 1).unwrap(), b'C' as u64);
+        d.peer.0.lock().unwrap().disconnected = true;
+        for off in 0..32 {
+            assert_eq!(d.gpu.read(0x3010 + off, 1).unwrap(), 0);
+        }
+        assert_eq!(d.gpu.read(0x15, 1).unwrap(), (gen + 1) & 255);
+        assert_eq!(d.gpu.read(0x2000, 1).unwrap() & 2, 2);
+        assert_eq!(d.gpu.read(4, 4).unwrap() & FEATURE, 0);
+        assert_eq!(d.gpu.read(0x300c, 4).unwrap(), 0);
+        assert!(d.peer.0.lock().unwrap().sent.is_empty());
     }
 
     #[test]
@@ -730,6 +885,73 @@ mod tests {
             check_cvg1(Some(&d.gpu)),
             Err(RamError::Cvg1(CompletionUnknown))
         );
+    }
+
+    #[test]
+    fn lost_worker_reset_requires_new_negotiation_and_queue_addresses() {
+        let mut d = Device::enabled();
+        d.submit(SUBMIT, &frame(), RESPONSE);
+        d.gpu.process();
+        d.gpu.process();
+        assert_eq!(d.peer.0.lock().unwrap().sent.len(), REQUEST_BYTES);
+        d.peer.0.lock().unwrap().disconnected = true;
+        assert_eq!(d.gpu.read(0x3010, 4).unwrap(), 0);
+        let generation = d.gpu.read(0x15, 1).unwrap();
+        d.gpu.write(0, 4, 1).unwrap();
+        d.gpu.write(0x16, 2, 1).unwrap();
+        d.gpu.write(0x20, 4, 0x500).unwrap();
+        d.gpu.write(0x14, 1, 0).unwrap();
+        assert_ne!(d.gpu.read(0x15, 1).unwrap(), generation);
+        for reg in [0, 4, 8, 12, 0x16] {
+            assert_eq!(
+                d.gpu.read(reg, 4).unwrap() & if reg == 4 { FEATURE } else { u64::MAX },
+                0
+            );
+        }
+        for queue in [1, 0] {
+            d.gpu.write(0x16, 2, queue).unwrap();
+            for reg in [0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34] {
+                assert_eq!(d.gpu.read(reg, 4).unwrap(), 0);
+            }
+        }
+        let next = Peer::default();
+        d.gpu.attach_cvg1(Box::new(next.clone())).unwrap();
+        assert_eq!(d.gpu.read(4, 4).unwrap() & FEATURE, FEATURE);
+        assert_eq!(d.gpu.read(0x3010, 4).unwrap(), 0);
+        // Unknown feature pages cannot select VERSION_1.
+        d.gpu.write(0, 4, 2).unwrap();
+        assert_eq!(d.gpu.read(4, 4).unwrap(), 0);
+        for (reg, size, value) in [
+            (0x14, 1, 3),
+            (12, 4, FEATURE),
+            (8, 4, 2),
+            (12, 4, 1),
+            (0x14, 1, 11),
+        ] {
+            d.gpu.write(reg, size, value).unwrap();
+        }
+        assert_eq!(d.gpu.read(0x3010, 4).unwrap(), 0);
+        d.gpu.write(0x14, 1, 0).unwrap();
+        d.gpu.write(0x14, 1, 3).unwrap();
+        d.gpu.write(12, 4, FEATURE).unwrap();
+        d.gpu.write(8, 4, 1).unwrap();
+        d.gpu.write(12, 4, 1).unwrap();
+        d.gpu.write(0x14, 1, 11).unwrap();
+        assert_eq!(d.gpu.read(0x3010, 4).unwrap(), CAPSET as u64);
+        d.gpu.write(0x1c, 2, 1).unwrap();
+        d.gpu.write(0x14, 1, 15).unwrap();
+        d.gpu.process();
+        d.gpu.process();
+        assert!(next.0.lock().unwrap().sent.is_empty());
+        assert_eq!(d.ram[USED + 2], 0);
+        assert_eq!(
+            d.gpu.cvg1_checkpoint_blocker(),
+            Some(CheckpointBlocker::CompletionUnknown)
+        );
+        let mut other = Device::new();
+        assert_eq!(other.gpu.read(4, 4).unwrap() & FEATURE, 0);
+        assert_eq!(other.gpu.read(0x3010, 4).unwrap(), 0);
+        assert_eq!(other.gpu.cvg1_checkpoint_blocker(), None);
     }
 
     #[test]

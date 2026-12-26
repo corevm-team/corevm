@@ -118,6 +118,19 @@ pub struct Vm {
     pub vmware_backdoor: crate::devices::vmware::VmwareBackdoor,
 }
 
+pub(crate) fn virtio_gpu_pci_device(
+    chipset: &crate::devices::chipset::ChipsetConfig,
+) -> crate::devices::bus::PciDevice {
+    use crate::devices::{bus::PciDevice, virtio_gpu};
+    let mut pci = PciDevice::new(0x1af4, 0x1050, 0x03, 0, 0);
+    pci.device = chipset.slots.virtio_gpu;
+    pci.set_subsystem(0x1af4, 0x1100);
+    pci.set_bar(0, chipset.mmio.virtio_gpu_bar0 as u32, virtio_gpu::VIRTIO_GPU_BAR0_SIZE, true);
+    pci.set_interrupt(chipset.irqs.virtio_gpu, 1);
+    virtio_gpu::pci_capabilities(&mut pci.config_space);
+    pci
+}
+
 impl Vm {
     /// Create a new VM with `ram_size_mb` megabytes of guest RAM.
     /// Uses Q35 chipset by default. Call `new_with_chipset` for a specific chipset.
@@ -724,6 +737,15 @@ impl Vm {
     /// so this fallback ensures the bochs-drm driver always reaches the VBE
     /// registers regardless of where the firmware places BAR2.
     pub fn handle_mmio(&mut self, addr: u64, is_write: bool, size: u8, data: &mut [u8]) {
+        use crate::memory::mmio::MmioHandler;
+        // A relocated GPU BAR can also sit below the catch-all or on the
+        // old VGA proxy. Resolve only the assigned, enabled aperture.
+        let gpu = if self.virtio_gpu_ptr.is_null() {
+            None
+        } else {
+            unsafe { self.pci_mmio_router_ptr.as_mut() }
+                .and_then(|router| router.gpu_window(addr, size))
+        };
         if is_write {
             let val = match size {
                 1 => data[0] as u64,
@@ -735,7 +757,9 @@ impl Vm {
                 ]),
                 _ => 0,
             };
-            if !self.memory.dispatch_mmio_write(addr, size, val) {
+            if let Some((device, offset)) = gpu {
+                let _ = device.write(offset, size, val);
+            } else if !self.memory.dispatch_mmio_write(addr, size, val) {
                 // Fallback: check VGA BAR2 for VBE DISPI registers
                 if let Some(offset) = self.vga_bar2_offset(addr) {
                     self.svga_dispi_write(offset, size, val);
@@ -751,7 +775,11 @@ impl Vm {
                 }
             }
         } else {
-            match self.memory.dispatch_mmio_read(addr, size) {
+            let value = match gpu {
+                Some((device, offset)) => device.read(offset, size).ok(),
+                None => self.memory.dispatch_mmio_read(addr, size),
+            };
+            match value {
                 Some(val) => {
                     let bytes = val.to_le_bytes();
                     for i in 0..size as usize {
@@ -1181,7 +1209,7 @@ impl Vm {
         }
     }
 
-    /// Set up the VirtIO GPU device at PCI slot 00:07.0.
+    /// Set up the VirtIO GPU device at the chipset-selected PCI slot.
     /// Call after `setup_standard_devices()`.
     pub fn setup_virtio_gpu(&mut self, vram_mb: u32) {
         if !self.virtio_gpu_ptr.is_null() {
@@ -1189,7 +1217,6 @@ impl Vm {
         }
 
         use crate::devices::virtio_gpu::VIRTIO_GPU_BAR0_SIZE;
-        use crate::devices::bus::PciDevice;
 
         let gpu = Box::new(VirtioGpu::new(vram_mb));
         let gpu_ptr = &*gpu as *const VirtioGpu as *mut VirtioGpu;
@@ -1214,108 +1241,7 @@ impl Vm {
         if !self.pci_bus_ptr.is_null() {
             let pci_bus = unsafe { &mut *self.pci_bus_ptr };
             pci_bus.remove_device(self.chipset.slots.vga);
-            let mut pci_dev = PciDevice::new(
-                0x1AF4, // VirtIO vendor
-                0x1050, // VirtIO GPU (non-transitional)
-                0x03,   // Display controller
-                0x00,   // VGA compatible controller
-                0x00,   // prog-if
-            );
-            pci_dev.device = self.chipset.slots.virtio_gpu;
-
-            // Subsystem IDs.
-            pci_dev.config_space[0x2C] = 0xF4; // Subsystem vendor ID low (0x1AF4)
-            pci_dev.config_space[0x2D] = 0x1A;
-            pci_dev.config_space[0x2E] = 0x00; // Subsystem device ID low (0x1100)
-            pci_dev.config_space[0x2F] = 0x11;
-
-            // BAR0: MMIO config space (16 KB).
-            pci_dev.set_bar(0, bar0_addr as u32, VIRTIO_GPU_BAR0_SIZE, true);
-
-            // Interrupt: INTA, IRQ from chipset config (dedicated, no sharing).
-            pci_dev.set_interrupt(self.chipset.irqs.virtio_gpu, 1);
-
-            // VirtIO PCI capability list pointer.
-            // Set capabilities pointer (offset 0x34) and status bit.
-            pci_dev.config_space[0x34] = 0x40; // Cap list starts at 0x40
-            pci_dev.config_space[0x06] |= 0x10; // Status: capabilities list bit
-
-            // VirtIO PCI capabilities at 0x40+.
-            // Cap 1: Common configuration (type 1).
-            let cap_base = 0x40usize;
-            pci_dev.config_space[cap_base] = 0x09;     // VirtIO cap ID
-            pci_dev.config_space[cap_base + 1] = 0x54;  // Next cap pointer
-            pci_dev.config_space[cap_base + 2] = 0; // Cap length
-            pci_dev.config_space[cap_base + 3] = 1;     // cfg_type = COMMON_CFG
-            pci_dev.config_space[cap_base + 4] = 0;     // BAR 0
-            // Offset within BAR (little-endian u32 at +8).
-            pci_dev.config_space[cap_base + 8] = 0x00;  // offset = 0x0000
-            pci_dev.config_space[cap_base + 9] = 0x00;
-            pci_dev.config_space[cap_base + 10] = 0x00;
-            pci_dev.config_space[cap_base + 11] = 0x00;
-            // Length (u32 at +12).
-            pci_dev.config_space[cap_base + 12] = 0x40; // 64 bytes
-            pci_dev.config_space[cap_base + 13] = 0x00;
-            pci_dev.config_space[cap_base + 14] = 0x00;
-            pci_dev.config_space[cap_base + 15] = 0x00;
-
-            // Cap 2: Notifications (type 2).
-            let cap2 = 0x54usize;
-            pci_dev.config_space[cap2] = 0x09;
-            pci_dev.config_space[cap2 + 1] = 0x6C; // Next cap
-            pci_dev.config_space[cap2 + 2] = 0;
-            pci_dev.config_space[cap2 + 3] = 2;    // cfg_type = NOTIFY_CFG
-            pci_dev.config_space[cap2 + 4] = 0;    // BAR 0
-            pci_dev.config_space[cap2 + 8] = 0x00; // offset = 0x1000
-            pci_dev.config_space[cap2 + 9] = 0x10;
-            pci_dev.config_space[cap2 + 10] = 0x00;
-            pci_dev.config_space[cap2 + 11] = 0x00;
-            pci_dev.config_space[cap2 + 12] = 0x04; // length = 4
-            pci_dev.config_space[cap2 + 13] = 0x00;
-            pci_dev.config_space[cap2 + 14] = 0x00;
-            pci_dev.config_space[cap2 + 15] = 0x00;
-            // Notify offset multiplier (u32 at +16).
-            pci_dev.config_space[cap2 + 16] = 0x00;
-            pci_dev.config_space[cap2 + 17] = 0x00;
-            pci_dev.config_space[cap2 + 18] = 0x00;
-            pci_dev.config_space[cap2 + 19] = 0x00;
-
-            // Cap 3: ISR status (type 3).
-            let cap3 = 0x6Cusize;
-            pci_dev.config_space[cap3] = 0x09;
-            pci_dev.config_space[cap3 + 1] = 0x80; // Next cap
-            pci_dev.config_space[cap3 + 2] = 0;
-            pci_dev.config_space[cap3 + 3] = 3;    // cfg_type = ISR_CFG
-            pci_dev.config_space[cap3 + 4] = 0;    // BAR 0
-            pci_dev.config_space[cap3 + 8] = 0x00; // offset = 0x2000
-            pci_dev.config_space[cap3 + 9] = 0x20;
-            pci_dev.config_space[cap3 + 10] = 0x00;
-            pci_dev.config_space[cap3 + 11] = 0x00;
-            pci_dev.config_space[cap3 + 12] = 0x04; // length = 4
-            pci_dev.config_space[cap3 + 13] = 0x00;
-            pci_dev.config_space[cap3 + 14] = 0x00;
-            pci_dev.config_space[cap3 + 15] = 0x00;
-
-            // Cap 4: Device-specific config (type 4).
-            let cap4 = 0x80usize;
-            pci_dev.config_space[cap4] = 0x09;
-            pci_dev.config_space[cap4 + 1] = 0x00; // No next cap
-            pci_dev.config_space[cap4 + 2] = 0;
-            pci_dev.config_space[cap4 + 3] = 4;    // cfg_type = DEVICE_CFG
-            pci_dev.config_space[cap4 + 4] = 0;    // BAR 0
-            pci_dev.config_space[cap4 + 8] = 0x00; // offset = 0x3000
-            pci_dev.config_space[cap4 + 9] = 0x30;
-            pci_dev.config_space[cap4 + 10] = 0x00;
-            pci_dev.config_space[cap4 + 11] = 0x00;
-            pci_dev.config_space[cap4 + 12] = 0x40; // length = 64
-            pci_dev.config_space[cap4 + 13] = 0x00;
-            pci_dev.config_space[cap4 + 14] = 0x00;
-            pci_dev.config_space[cap4 + 15] = 0x00;
-
-            // Revision ID (VirtIO 1.0+).
-            pci_dev.config_space[0x08] = 0x01;
-
-            pci_bus.add_device(pci_dev);
+            pci_bus.add_device(virtio_gpu_pci_device(self.chipset));
         }
     }
 
@@ -1391,77 +1317,7 @@ impl Vm {
             // Device 8, INTA: PIRQ = (8+0)%4 = 0 → PIRQA → IRQ 11.
             pci_dev.set_interrupt(11, 1);
 
-            // VirtIO PCI capability list.
-            pci_dev.config_space[0x34] = 0x40;
-            pci_dev.config_space[0x06] |= 0x10;
-
-            // Cap 1: Common configuration (type 1).
-            let cap_base = 0x40usize;
-            pci_dev.config_space[cap_base] = 0x09;
-            pci_dev.config_space[cap_base + 1] = 0x54;
-            pci_dev.config_space[cap_base + 2] = 0;
-            pci_dev.config_space[cap_base + 3] = 1;    // COMMON_CFG
-            pci_dev.config_space[cap_base + 4] = 0;    // BAR 0
-            pci_dev.config_space[cap_base + 8] = 0x00; // offset = 0x0000
-            pci_dev.config_space[cap_base + 9] = 0x00;
-            pci_dev.config_space[cap_base + 10] = 0x00;
-            pci_dev.config_space[cap_base + 11] = 0x00;
-            pci_dev.config_space[cap_base + 12] = 0x40;
-            pci_dev.config_space[cap_base + 13] = 0x00;
-            pci_dev.config_space[cap_base + 14] = 0x00;
-            pci_dev.config_space[cap_base + 15] = 0x00;
-
-            // Cap 2: Notifications (type 2).
-            let cap2 = 0x54usize;
-            pci_dev.config_space[cap2] = 0x09;
-            pci_dev.config_space[cap2 + 1] = 0x6C;
-            pci_dev.config_space[cap2 + 2] = 0;
-            pci_dev.config_space[cap2 + 3] = 2;    // NOTIFY_CFG
-            pci_dev.config_space[cap2 + 4] = 0;
-            pci_dev.config_space[cap2 + 8] = 0x00;
-            pci_dev.config_space[cap2 + 9] = 0x10; // offset = 0x1000
-            pci_dev.config_space[cap2 + 10] = 0x00;
-            pci_dev.config_space[cap2 + 11] = 0x00;
-            pci_dev.config_space[cap2 + 12] = 0x04;
-            pci_dev.config_space[cap2 + 13] = 0x00;
-            pci_dev.config_space[cap2 + 14] = 0x00;
-            pci_dev.config_space[cap2 + 15] = 0x00;
-            pci_dev.config_space[cap2 + 16] = 0x00;
-            pci_dev.config_space[cap2 + 17] = 0x00;
-            pci_dev.config_space[cap2 + 18] = 0x00;
-            pci_dev.config_space[cap2 + 19] = 0x00;
-
-            // Cap 3: ISR status (type 3).
-            let cap3 = 0x6Cusize;
-            pci_dev.config_space[cap3] = 0x09;
-            pci_dev.config_space[cap3 + 1] = 0x80;
-            pci_dev.config_space[cap3 + 2] = 0;
-            pci_dev.config_space[cap3 + 3] = 3;    // ISR_CFG
-            pci_dev.config_space[cap3 + 4] = 0;
-            pci_dev.config_space[cap3 + 8] = 0x00;
-            pci_dev.config_space[cap3 + 9] = 0x20; // offset = 0x2000
-            pci_dev.config_space[cap3 + 10] = 0x00;
-            pci_dev.config_space[cap3 + 11] = 0x00;
-            pci_dev.config_space[cap3 + 12] = 0x04;
-            pci_dev.config_space[cap3 + 13] = 0x00;
-            pci_dev.config_space[cap3 + 14] = 0x00;
-            pci_dev.config_space[cap3 + 15] = 0x00;
-
-            // Cap 4: Device-specific config (type 4).
-            let cap4 = 0x80usize;
-            pci_dev.config_space[cap4] = 0x09;
-            pci_dev.config_space[cap4 + 1] = 0x00; // No next cap
-            pci_dev.config_space[cap4 + 2] = 0;
-            pci_dev.config_space[cap4 + 3] = 4;    // DEVICE_CFG
-            pci_dev.config_space[cap4 + 4] = 0;
-            pci_dev.config_space[cap4 + 8] = 0x00;
-            pci_dev.config_space[cap4 + 9] = 0x30; // offset = 0x3000
-            pci_dev.config_space[cap4 + 10] = 0x00;
-            pci_dev.config_space[cap4 + 11] = 0x00;
-            pci_dev.config_space[cap4 + 12] = 0x10; // length = 16 bytes (MAC + status)
-            pci_dev.config_space[cap4 + 13] = 0x00;
-            pci_dev.config_space[cap4 + 14] = 0x00;
-            pci_dev.config_space[cap4 + 15] = 0x00;
+            setup_virtio_pci_caps(&mut pci_dev, 16);
 
             // Revision ID (VirtIO 1.0+).
             pci_dev.config_space[0x08] = 0x01;
@@ -1509,7 +1365,7 @@ impl Vm {
             pci_dev.set_bar(0, kbd_bar0 as u32, VIRTIO_INPUT_BAR0_SIZE, true);
             pci_dev.set_interrupt(10, 1); // IRQ 10 (PIRQ = (9+0)%4=1 → PIRQB → IRQ 10)
             pci_dev.config_space[0x08] = 0x01; // revision
-            setup_virtio_pci_caps(&mut pci_dev);
+            setup_virtio_pci_caps(&mut pci_dev, 256);
             pci_bus.add_device(pci_dev);
         }
 
@@ -1530,41 +1386,56 @@ impl Vm {
             pci_dev.set_bar(0, tablet_bar0 as u32, VIRTIO_INPUT_BAR0_SIZE, true);
             pci_dev.set_interrupt(10, 2); // IRQ 10, INTB (PIRQ = (10+1)%4=3 → PIRQD)
             pci_dev.config_space[0x08] = 0x01;
-            setup_virtio_pci_caps(&mut pci_dev);
+            setup_virtio_pci_caps(&mut pci_dev, 256);
             pci_bus.add_device(pci_dev);
         }
     }
 }
 
-/// Set up standard VirtIO PCI capability structures in config space.
-/// Shared helper for VirtIO GPU, Net, and Input devices.
-fn setup_virtio_pci_caps(pci_dev: &mut crate::devices::bus::PciDevice) {
-    pci_dev.config_space[0x34] = 0x40;
-    pci_dev.config_space[0x06] |= 0x10;
+/// Net and Input use the same BAR0 layout except for the device window.
+fn setup_virtio_pci_caps(pci_dev: &mut crate::devices::bus::PciDevice, device_len: u32) {
+    let config = &mut pci_dev.config_space;
+    config[0x34] = 0x40;
+    config[0x06] |= 0x10;
+    for (base, next, kind, offset, window) in [
+        (0x40, 0x54, 1, 0u32, 64),
+        (0x54, 0x6c, 2, 0x1000, 4),
+        (0x6c, 0x80, 3, 0x2000, 4),
+        (0x80, 0, 4, 0x3000, device_len),
+    ] {
+        // cap_len includes the shared notification multiplier, not the BAR window.
+        let len = if kind == 2 { 20 } else { 16 };
+        let cap = &mut config[base..base + len];
+        cap.fill(0);
+        cap[..4].copy_from_slice(&[0x09, next, len as u8, kind]);
+        cap[8..12].copy_from_slice(&offset.to_le_bytes());
+        cap[12..16].copy_from_slice(&window.to_le_bytes());
+    }
+}
 
-    // Cap 1: Common Config (type 1)
-    let c1 = 0x40usize;
-    pci_dev.config_space[c1] = 0x09; pci_dev.config_space[c1+1] = 0x54; pci_dev.config_space[c1+3] = 1; pci_dev.config_space[c1+4] = 0;
-    pci_dev.config_space[c1+8] = 0x00; pci_dev.config_space[c1+9] = 0x00; // offset 0x0000
-    pci_dev.config_space[c1+12] = 0x40; // length 64
-
-    // Cap 2: Notifications (type 2)
-    let c2 = 0x54usize;
-    pci_dev.config_space[c2] = 0x09; pci_dev.config_space[c2+1] = 0x6C; pci_dev.config_space[c2+3] = 2; pci_dev.config_space[c2+4] = 0;
-    pci_dev.config_space[c2+8] = 0x00; pci_dev.config_space[c2+9] = 0x10; // offset 0x1000
-    pci_dev.config_space[c2+12] = 0x04; // length 4
-
-    // Cap 3: ISR (type 3)
-    let c3 = 0x6Cusize;
-    pci_dev.config_space[c3] = 0x09; pci_dev.config_space[c3+1] = 0x80; pci_dev.config_space[c3+3] = 3; pci_dev.config_space[c3+4] = 0;
-    pci_dev.config_space[c3+8] = 0x00; pci_dev.config_space[c3+9] = 0x20; // offset 0x2000
-    pci_dev.config_space[c3+12] = 0x04;
-
-    // Cap 4: Device Config (type 4)
-    let c4 = 0x80usize;
-    pci_dev.config_space[c4] = 0x09; pci_dev.config_space[c4+1] = 0x00; pci_dev.config_space[c4+3] = 4; pci_dev.config_space[c4+4] = 0;
-    pci_dev.config_space[c4+8] = 0x00; pci_dev.config_space[c4+9] = 0x30; // offset 0x3000
-    pci_dev.config_space[c4+12] = 0x00; pci_dev.config_space[c4+13] = 0x01; // length 256
+#[test]
+fn net_and_input_report_descriptor_lengths_separately_from_bar_windows() {
+    use crate::devices::bus::{PciBus, PciDevice};
+    for (id, window) in [(0x1041, 16), (0x1052, 256)] {
+        let mut dev = PciDevice::new(0x1af4, id, 0, 0, 0);
+        dev.device = 7;
+        setup_virtio_pci_caps(&mut dev, window);
+        let mut bus = PciBus::new();
+        bus.add_device(dev);
+        let mut read = |reg, size| bus.mmcfg_read(0, 7, 0, reg, size);
+        let mut cap = read(0x34, 1) as usize;
+        for (kind, len, bytes) in [(1, 16, 64), (2, 20, 4), (3, 16, 4), (4, 16, window)] {
+            assert_eq!(read(cap + 2, 2), kind << 8 | len);
+            assert_eq!(read(cap + 4, 1), 0);
+            assert_eq!(read(cap + 8, 4), (kind - 1) * 4096);
+            assert_eq!(read(cap + 12, 4), u64::from(bytes));
+            if kind == 2 {
+                assert_eq!(read(cap + 16, 4), 0);
+            }
+            cap = read(cap + 1, 1) as usize;
+        }
+        assert_eq!(cap, 0);
+    }
 }
 
 // ── ACPI PM proxy ──

@@ -75,6 +75,8 @@
 pub mod config;
 pub mod event;
 mod control_handle;
+#[cfg(all(test, feature = "linux"))]
+mod cvg1_boot;
 mod pause;
 #[cfg(feature = "linux")]
 pub(crate) mod input_state;

@@ -1006,35 +1006,28 @@ pub extern "C" fn corevm_poll_irqs(handle: u64) -> u32 {
                 }
             }
 
-            // VirtIO GPU → IRQ 11 (level-triggered, shares with AHCI/E1000)
-            // Only deliver IRQ if the guest driver is active (DRIVER_OK).
-            // If no driver is loaded (e.g. Windows using standard VGA),
-            // isr_status may be non-zero but nobody reads it to clear it,
-            // causing IRQ 11 to stay permanently asserted → IRQ storm that
-            // makes the kernel disable IRQ 11 entirely, killing AHCI too.
-            // VirtIO GPU — level-triggered IRQ.
-            // Read the actual IRQ line from PCI config space (SeaBIOS may
-            // remap it via PIRQ routing, overriding our initial value).
+            // Sample the ISR and PCI command together. Port I/O uses IO_LOCK,
+            // ECAM and the device registers use MMIO_LOCK. Masking INTx
+            // lowers the line but leaves the ISR pending until the guest reads it.
             if !vm.virtio_gpu_ptr.is_null() {
+                io_lock();
                 mmio_lock();
-                let gpu = unsafe { &mut *vm.virtio_gpu_ptr };
-                let want_asserted = gpu.isr_status != 0;
-                let gpu_irq = if !vm.pci_bus_ptr.is_null() {
-                    let bus = unsafe { &mut *vm.pci_bus_ptr };
-                    let line = bus.mmcfg_read(0, vm.chipset.slots.virtio_gpu, 0, 0x3C, 1);
-                    if line > 0 && line < 256 { line as u32 } else { vm.chipset.irqs.virtio_gpu as u32 }
-                } else {
-                    vm.chipset.irqs.virtio_gpu as u32
+                let pending = unsafe { (*vm.virtio_gpu_ptr).isr_status != 0 };
+                let fallback = vm.chipset.irqs.virtio_gpu;
+                let (gpu_irq, want_asserted) = match unsafe { vm.pci_bus_ptr.as_mut() } {
+                    Some(bus) => bus.intx_level(vm.chipset.slots.virtio_gpu, fallback, pending),
+                    None => (u32::from(fallback), pending),
                 };
+                io_unlock();
                 #[cfg(feature = "linux")]
                 {
-                    if want_asserted && !vm.virtio_gpu_irq_asserted.load(Ordering::Relaxed) {
-                        vm.virtio_gpu_irq_asserted.store(true, Ordering::Relaxed);
-                        let _ = vm.backend.set_irq_line(gpu_irq, true);
+                    let gpu = unsafe { &mut *vm.virtio_gpu_ptr };
+                    let (level, raised) = gpu.update_intx(gpu_irq, want_asserted, |irq, high| {
+                        vm.backend.set_irq_line(irq, high).is_ok()
+                    });
+                    vm.virtio_gpu_irq_asserted.store(level, Ordering::Relaxed);
+                    if raised {
                         injected += 1;
-                    } else if !want_asserted && vm.virtio_gpu_irq_asserted.load(Ordering::Relaxed) {
-                        vm.virtio_gpu_irq_asserted.store(false, Ordering::Relaxed);
-                        let _ = vm.backend.set_irq_line(gpu_irq, false);
                     }
                 }
                 #[cfg(not(feature = "linux"))]
@@ -1693,7 +1686,11 @@ pub extern "C" fn corevm_fw_cfg_set_kernel(
     let cmdline_slice = if cmdline.is_null() || cmdline_len == 0 { &[] }
         else { unsafe { core::slice::from_raw_parts(cmdline, cmdline_len as usize) } };
     let fw_cfg = unsafe { &mut *vm.fw_cfg_ptr };
-    fw_cfg.set_kernel(kernel_slice, initrd_slice, cmdline_slice);
+    if (initrd.is_null() && initrd_len != 0) || (cmdline.is_null() && cmdline_len != 0)
+        || !fw_cfg.set_kernel(kernel_slice, initrd_slice, cmdline_slice)
+    {
+        return -1;
+    }
     0
 }
 
@@ -2155,7 +2152,10 @@ impl PciMmioRouter {
     fn read_bar(&self, slot: u8, bar_offset: usize, align_mask: u64) -> u64 {
         if self.pci_bus.is_null() { return 0; }
         let bus = unsafe { &mut *self.pci_bus };
-        bus.mmcfg_read(0, slot, 0, bar_offset, 4) & align_mask
+        if bar_offset == 4 {
+            return bus.mmcfg_read(0, slot, 0, 4, 4) & align_mask;
+        }
+        bus.mmio_bar32(slot, bar_offset).unwrap_or(0) & align_mask
     }
 
     fn ahci_bar5(&self) -> u64 {
@@ -2191,9 +2191,26 @@ impl PciMmioRouter {
         if self.intel_gpu.is_null() { return 0; }
         self.read_bar(self.chipset.slots.vga, 0x18, 0xFE000000) // 32 MB aligned minimum
     }
-    fn virtio_gpu_bar0(&self) -> u64 {
-        if self.virtio_gpu.is_null() { return 0; }
-        self.read_bar(self.chipset.slots.virtio_gpu, 0x10, 0xFFFFC000)
+    // The advertised ACPI PCI window also covers addresses below the
+    // catch-all router. Resolve the BAR from live PCI state after relocation.
+    pub(crate) fn gpu_window(&mut self, addr: u64, size: u8)
+        -> Option<(&mut crate::devices::virtio_gpu::VirtioGpu, u64)>
+    {
+        use crate::devices::virtio_gpu::VIRTIO_GPU_BAR0_SIZE;
+        let mmio = &self.chipset.mmio;
+        if self.virtio_gpu.is_null() || addr < mmio.pci_mmio_start || addr > mmio.pci_mmio_end {
+            return None;
+        }
+        let slot = self.chipset.slots.virtio_gpu;
+        let span = u64::from(VIRTIO_GPU_BAR0_SIZE);
+        let base = self.read_bar(slot, 0x10, !(span - 1));
+        let offset = addr.checked_sub(base)?;
+        if base < mmio.pci_mmio_start || base + span - 1 > mmio.pci_mmio_end
+            || offset + u64::from(size) > span || self.read_bar(slot, 4, 2) == 0
+        {
+            return None;
+        }
+        Some((unsafe { &mut *self.virtio_gpu }, offset))
     }
     fn virtio_net_bar0(&self) -> u64 {
         if self.virtio_net.is_null() { return 0; }
@@ -2322,13 +2339,8 @@ impl crate::memory::mmio::MmioHandler for PciMmioRouter {
             }
         }
 
-        // Check VirtIO GPU BAR0 (16KB region)
-        if !self.virtio_gpu.is_null() {
-            let gpu_base = self.virtio_gpu_bar0();
-            if gpu_base != 0 && abs_addr >= gpu_base && abs_addr < gpu_base + 0x4000 {
-                let gpu = unsafe { &mut *self.virtio_gpu };
-                return gpu.read(abs_addr - gpu_base, size);
-            }
+        if let Some((gpu, reg)) = self.gpu_window(abs_addr, size) {
+            return gpu.read(reg, size);
         }
 
         // Check VirtIO-Net BAR0 (16KB region)
@@ -2462,13 +2474,8 @@ impl crate::memory::mmio::MmioHandler for PciMmioRouter {
             }
         }
 
-        // Check VirtIO GPU BAR0 (16KB region)
-        if !self.virtio_gpu.is_null() {
-            let gpu_base = self.virtio_gpu_bar0();
-            if gpu_base != 0 && abs_addr >= gpu_base && abs_addr < gpu_base + 0x4000 {
-                let gpu = unsafe { &mut *self.virtio_gpu };
-                return gpu.write(abs_addr - gpu_base, size, val);
-            }
+        if let Some((gpu, reg)) = self.gpu_window(abs_addr, size) {
+            return gpu.write(reg, size, val);
         }
 
         // Check VirtIO-Net BAR0 (16KB region)
@@ -2914,19 +2921,7 @@ pub extern "C" fn corevm_vga_get_lfb_addr(handle: u64) -> u64 {
     let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     if vm.pci_bus_ptr.is_null() { return 0; }
     let pci_bus = unsafe { &*vm.pci_bus_ptr };
-    // VGA device is at bus 0, device 2, function 0
-    for dev in &pci_bus.devices {
-        if dev.bus == 0 && dev.device == 2 && dev.function == 0 {
-            // BAR0 at offset 0x10 (32-bit MMIO BAR)
-            let bar0 = (dev.config_space[0x10] as u32)
-                | ((dev.config_space[0x11] as u32) << 8)
-                | ((dev.config_space[0x12] as u32) << 16)
-                | ((dev.config_space[0x13] as u32) << 24);
-            // Mask off type bits (bits 0-3 for MMIO BAR)
-            return (bar0 & 0xFFFF_FFF0) as u64;
-        }
-    }
-    0
+    pci_bus.vga_lfb_addr(vm.chipset.slots.vga)
 }
 
 /// Get the byte offset into VRAM where the display framebuffer starts.
@@ -3680,20 +3675,13 @@ pub extern "C" fn corevm_setup_virtio_gpu(handle: u64, vram_mb: u32) -> i32 {
         router.virtio_gpu = vm.virtio_gpu_ptr;
     }
 
-    // Register the notify callback: kick vCPU 0 so poll_irqs runs promptly.
-    // Do NOT call set_irq_line here — IRQ 11 is shared between AHCI, E1000,
-    // VirtIO-GPU, and VirtIO-Net. Direct assert/de-assert from the callback
-    // races with poll_irqs and causes either lost AHCI interrupts (if we
-    // de-assert) or stuck IRQ line (if we only assert). Instead, the GPU
-    // sets isr_status in virtio_notify() and poll_irqs handles the shared
-    // IRQ 11 line correctly by checking all devices before assert/de-assert.
+    // Kick the BSP only. The poller samples the current INTx mask and route.
     #[cfg(feature = "linux")]
     if !vm.virtio_gpu_ptr.is_null() {
         let vs = vm.backend.vm_slot;
         let gpu = unsafe { &mut *vm.virtio_gpu_ptr };
         gpu.notify_callback = Some(alloc::boxed::Box::new(move || {
             // Just kick the BSP so it re-enters the poll loop quickly.
-            // poll_irqs will see gpu.isr_status and deliver IRQ 11.
             crate::backend::kvm::cancel_vcpu_kvm(vs, 0);
         }));
     }
@@ -4067,3 +4055,7 @@ pub fn corevm_set_io_activity_callbacks(
         vnet.io_activity_ctx = net_ctx;
     }
 }
+
+
+#[cfg(all(test, feature = "linux"))]
+mod cvg1_pci_tests;

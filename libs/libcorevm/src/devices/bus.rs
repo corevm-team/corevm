@@ -155,8 +155,8 @@ impl PciDevice {
         if size > 0 {
             let mask = !(size - 1);
             self.bar_sizes[bar_index] = (mask & 0xFFFFFFF0) | (bar_lo & 0x0F);
-            // High BAR size mask: all zeros (size fits in 32 bits)
-            self.bar_sizes[bar_index + 1] = 0;
+            // The complement of (size - 1) extends across both dwords.
+            self.bar_sizes[bar_index + 1] = u32::MAX;
         }
     }
 
@@ -186,6 +186,40 @@ impl PciDevice {
                 (mask & 0xFFFFFFFC) | 0x01
             };
         }
+    }
+
+    /// Apply the type-0 resource masks to both ordinary writes and sizing.
+    /// In particular Linux can probe the ROM with 0xffff_f800. Absent
+    /// resources have no writable bits, even for partial writes.
+    fn write_resource(&mut self, reg: usize, size: u8, value: u32) -> bool {
+        let base = reg & !3;
+        let (writable, fixed) = match base {
+            0x10..=0x24 => {
+                let index = (base - 0x10) / 4;
+                let mask = self.bar_sizes[index];
+                // The high half has no type bits, including during sizing.
+                if index > 0 && self.bar_sizes[index - 1] & 7 == 4 {
+                    (mask, 0)
+                } else {
+                    let attrs = if mask & 1 != 0 { 3 } else { 15 };
+                    (mask & !attrs, mask & attrs)
+                }
+            }
+            0x30 => {
+                let mask = self.rom_bar_size & 0xffff_f800;
+                (mask | u32::from(mask != 0), 0)
+            }
+            _ => return false,
+        };
+        let lane = reg - base;
+        if !matches!(size, 1 | 2 | 4) || lane + usize::from(size) > 4 {
+            return true;
+        }
+        let bits = (u32::MAX >> (32 - 8 * size)) << (lane * 8);
+        let old = config_read_u32(&self.config_space, base);
+        let merged = (old & !bits) | ((value << (lane * 8)) & bits);
+        config_write_u32(&mut self.config_space, base, (merged & writable) | fixed);
+        true
     }
 
     /// Set the interrupt line and pin.
@@ -329,6 +363,48 @@ impl PciBus {
         self.devices.retain(|d| d.device != device_slot);
     }
 
+    /// Sample the guest's INTx mask without consuming the device ISR.
+    /// Keep the route available to lower a previously asserted line.
+    pub(crate) fn intx_level(&mut self, slot: u8, fallback: u8, pending: bool) -> (u32, bool) {
+        const INTX_DISABLE: u64 = 1 << 10;
+        let command = self.mmcfg_read(0, slot, 0, 4, 2);
+        let line = self.mmcfg_read(0, slot, 0, 0x3c, 1) as u8;
+        let irq = if matches!(line, 0 | 0xff) { fallback } else { line };
+        (irq.into(), pending && command & INTX_DISABLE == 0)
+    }
+
+    /// Address usable by the 32-bit PCI MMIO router. Keep an unsupported
+    /// high assignment visible in config space without aliasing its low half.
+    pub(crate) fn mmio_bar32(&self, slot: u8, offset: usize) -> Option<u64> {
+        if !(0x10..=0x24).contains(&offset) || offset & 3 != 0 {
+            return None;
+        }
+        let dev = self.devices.iter().find(|d| {
+            d.bus == 0 && d.device == slot && d.function == 0
+        })?;
+        let index = (offset - 0x10) / 4;
+        let mask = dev.bar_sizes[index];
+        if mask == 0 || mask & 1 != 0 {
+            return None;
+        }
+        if mask & 7 == 4 && (index == 5 || config_read_u32(&dev.config_space, offset + 4) != 0) {
+            return None;
+        }
+        Some(u64::from(config_read_u32(&dev.config_space, offset) & !0xf))
+    }
+
+    /// The VGA slot can be empty or reassigned to an Intel GPU. Its MMIO
+    /// registers must never be reported as a Bochs framebuffer.
+    pub(crate) fn vga_lfb_addr(&self, slot: u8) -> u64 {
+        if !self.devices.iter().any(|d| {
+            d.bus == 0 && d.device == slot && d.function == 0
+                && config_read_u32(&d.config_space, 0) == 0x1111_1234
+        }) {
+            return 0;
+        }
+        self.mmio_bar32(slot, 0x10).unwrap_or(0)
+    }
+
     /// Read from PCI config space by explicit BDF and register (MMCONFIG path).
     ///
     /// Returns bytes from the device's 256-byte config space. Registers
@@ -373,59 +449,15 @@ impl PciBus {
                 return;
             }
 
-            // BAR size probing (dword writes to BAR region).
-            if size == 4 && register >= 0x10 && register <= 0x24 {
-                let bar_index = (register - 0x10) / 4;
-                if bar_index < 6 {
-                    let val32 = val as u32;
-                    if val32 == 0xFFFFFFFF {
-                        if dev.bar_sizes[bar_index] != 0 {
-                            config_write_u32(&mut dev.config_space, register, dev.bar_sizes[bar_index]);
-                        }
-                        return;
-                    }
-                    let type_bits = dev.config_space[register] & 0x0F;
-                    let new_val = (val32 & 0xFFFFFFF0) | (type_bits as u32);
-                    config_write_u32(&mut dev.config_space, register, new_val);
-                    return;
-                }
-            }
-
-            // Expansion ROM BAR size probing (offset 0x30).
-            if size == 4 && register == 0x30 {
-                let val32 = val as u32;
-                if val32 == 0xFFFFFFFE || val32 == 0xFFFFFFFF {
-                    if dev.rom_bar_size != 0 {
-                        config_write_u32(&mut dev.config_space, 0x30, dev.rom_bar_size);
-                    }
-                    // rom_bar_size == 0 means no ROM — leave config as 0.
-                    return;
-                }
-                config_write_u32(&mut dev.config_space, 0x30, val32);
+            if dev.write_resource(register, size, val as u32) {
                 return;
             }
 
-            // Sub-dword writes to BAR region: protect type bits in the
-            // lowest byte of each BAR. Without this, byte/word writes via
-            // MMCONFIG could corrupt the I/O/MMIO type indicator bits.
-            if (size == 1 || size == 2) && register >= 0x10 && register <= 0x27 {
-                let bar_base = register & !0x03; // align down to BAR start
-                let bar_index = (bar_base - 0x10) / 4;
-                if bar_index < 6 && register == bar_base {
-                    // Writing to the lowest byte of a BAR — preserve type bits.
-                    let is_io = dev.config_space[bar_base] & 0x01 != 0;
-                    let preserve_mask = if is_io { 0x03u8 } else { 0x0Fu8 };
-                    let type_bits = dev.config_space[bar_base] & preserve_mask;
-                    let new_byte = (val as u8 & !preserve_mask) | type_bits;
-                    dev.config_space[register] = new_byte;
-                    if size == 2 && register + 1 < dev.config_space.len() {
-                        dev.config_space[register + 1] = (val >> 8) as u8;
-                    }
-                    return;
-                }
-                // Writes to non-base bytes of a BAR are allowed through.
-            }
-
+            // The capability-list bit advertises hardware. A command/status
+            // write (including a status clear) cannot remove or invent it.
+            let capability_list = dev.config_space[6] & 0x10;
+            // The pin is wired by the device. Firmware may program the line.
+            let interrupt_pin = dev.config_space[0x3d];
             // Read-only field protection.
             match register {
                 0x00..=0x03 | 0x08..=0x0B => { /* Vendor/Device ID, Class: read-only */ }
@@ -448,6 +480,8 @@ impl PciBus {
                     _ => {}
                 },
             }
+            dev.config_space[6] = (dev.config_space[6] & !0x10) | capability_list;
+            dev.config_space[0x3d] = interrupt_pin;
         }
 
         // Check if PCIEXBAR was written on MCH (device 0, bus 0)
@@ -520,68 +554,9 @@ impl PciBus {
         #[cfg(feature = "std")]
         eprintln!("[pci-wr] bus={} dev={} fn={} reg=0x{:02X} val=0x{:08X}", bus, device_num, function, register, val);
 
-        if let Some(dev) = self.find_device(bus, device_num, function) {
-            // Handle BAR writes: when the guest writes 0xFFFFFFFF to a BAR,
-            // it is probing the BAR size. Return the size mask instead.
-            if register >= 0x10 && register <= 0x24 {
-                let bar_index = (register - 0x10) / 4;
-                if bar_index < 6 {
-                    if val == 0xFFFFFFFF {
-                        if dev.bar_sizes[bar_index] != 0 {
-                            config_write_u32(&mut dev.config_space, register, dev.bar_sizes[bar_index]);
-                        }
-                        return;
-                    }
-                    // Normal BAR write: preserve type bits (bit 0 for I/O,
-                    // bits 0-3 for MMIO).
-                    let is_io = dev.config_space[register] & 0x01 != 0;
-                    let (type_bits, addr_mask) = if is_io {
-                        (dev.config_space[register] & 0x03, 0xFFFF_FFFCu32)
-                    } else {
-                        (dev.config_space[register] & 0x0F, 0xFFFF_FFF0u32)
-                    };
-                    let new_val = (val & addr_mask) | (type_bits as u32);
-                    config_write_u32(&mut dev.config_space, register, new_val);
-                    return;
-                }
-            }
-
-            // Expansion ROM BAR size probing (offset 0x30).
-            if register == 0x30 {
-                if val == 0xFFFFFFFE || val == 0xFFFFFFFF {
-                    if dev.rom_bar_size != 0 {
-                        config_write_u32(&mut dev.config_space, 0x30, dev.rom_bar_size);
-                    }
-                    return;
-                }
-                config_write_u32(&mut dev.config_space, 0x30, val);
-                return;
-            }
-
-            // General config space write.
-            if register + 3 < dev.config_space.len() {
-                // Some fields are read-only (vendor/device ID, class code, etc.).
-                // For simplicity, allow writes to all offsets except identity fields.
-                match register {
-                    0x00..=0x03 => { /* Vendor/Device ID: read-only */ }
-                    0x08..=0x0B => { /* Revision/Class: read-only */ }
-                    _ => {
-                        config_write_u32(&mut dev.config_space, register, val);
-                    }
-                }
-            }
-        }
-
-        // Check if PCIEXBAR was written on MCH (device 0, bus 0)
-        if bus == 0 && device_num == 0 && register >= 0x60 && register <= 0x64 {
-            #[cfg(feature = "std")]
-            {
-                eprintln!("[pci] >>> PCIEXBAR write detected reg=0x{:02X}", register);
-                use std::io::Write;
-                let _ = std::io::stderr().flush();
-            }
-            self.update_pciexbar();
-        }
+        // CF8/CFC subword writes have already been merged into the dword.
+        // Apply the same read-only masks and PCIEXBAR updates as ECAM.
+        self.mmcfg_write(bus, device_num, function, register, 4, u64::from(val));
     }
 
     /// Check if PCIEXBAR changed and update the MMCONFIG MMIO region accordingly.
