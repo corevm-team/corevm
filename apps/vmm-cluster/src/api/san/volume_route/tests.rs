@@ -1,0 +1,230 @@
+use super::*;
+use crate::{api::san, auth::middleware::AuthUser};
+use axum::{
+    extract::{Path, Query, State},
+    routing::{get, post},
+    Json, Router,
+};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+
+const ID: &str = "11223344-1122-4334-8112-123456789012";
+const OTHER: &str = "11223344-1122-4334-8112-123456789013";
+
+fn user() -> AuthUser {
+    AuthUser {
+        id: 1,
+        username: "test".into(),
+        role: "operator".into(),
+    }
+}
+fn scope() -> VolumeQuery {
+    VolumeQuery {
+        cluster_id: Some("c".into()),
+        volume_name: Some("demo".into()),
+    }
+}
+fn report(node: &str, id: &str) -> Value {
+    json!({"running":true,"node_id":node,"address":"local","volumes":[
+        {"volume_id":id,"volume_name":"demo","status":"online","total_bytes":512,"free_bytes":256}]})
+}
+async fn fixture(status: Value, change: bool) -> (Arc<ClusterState>, Arc<Mutex<Vec<String>>>) {
+    let (state, _) = crate::engine::ha::tests::fixture();
+    let state = Arc::new(state);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    state.db.lock().unwrap().execute_batch("
+        DELETE FROM datastore_hosts WHERE host_id!='b';
+        UPDATE hosts SET san_enabled=0 WHERE id IN ('a','c');
+        INSERT INTO datastores(id,name,store_type,mount_source,mount_path,cluster_id,status)
+        VALUES ('other','other','coresan','coresan://11223344-1122-4334-8112-123456789013','/vmm/san/demo','d','online');
+        INSERT INTO datastore_hosts(datastore_id,host_id,san_node_id,mounted,mount_status)
+        VALUES ('other','d','d',1,'mounted');").unwrap();
+    for (host, reply) in [("b", status), ("d", report("d", OTHER))] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE hosts SET san_address=?1 WHERE id=?2",
+                [addr.as_str(), host],
+            )
+            .unwrap();
+        let log = events.clone();
+        let db = state.clone();
+        let service = Router::new()
+            .route(
+                "/api/status",
+                get(move || async move {
+                    if change {
+                        db.db
+                            .lock()
+                            .unwrap()
+                            .execute("UPDATE hosts SET san_node_id='new' WHERE id='b'", [])
+                            .unwrap();
+                    }
+                    Json(reply)
+                }),
+            )
+            .route(
+                "/api/volumes/{id}/browse",
+                get(move |Path(id): Path<String>| async move { Json(json!([host, id])) }),
+            )
+            .route(
+                "/api/volumes/{id}/browse/{*path}",
+                get(move |Path((id, path)): Path<(String, String)>| async move {
+                    Json(json!([host, id, path]))
+                }),
+            )
+            .route(
+                "/api/volumes/{id}/allocate-disk",
+                post(
+                    move |Path(id): Path<String>, Json(body): Json<Value>| async move {
+                        assert_eq!(body["expected_volume_name"], "demo");
+                        log.lock().unwrap().push(format!("{host}/{id}"));
+                        Json(json!({"ok":true}))
+                    },
+                ),
+            );
+        tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    }
+    (state, events)
+}
+
+async fn allocate(
+    state: &Arc<ClusterState>,
+    q: VolumeQuery,
+    id: &str,
+) -> Result<Json<Value>, AppError> {
+    san::allocate_disk(
+        State(state.clone()),
+        user(),
+        Query(q),
+        Path(id.into()),
+        Json(json!({"size_gb":1})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn same_name_never_redirects_browse_or_allocation() {
+    let (s, events) = fixture(report("c", ID), false).await;
+    let result = san::browse_volume_root(State(s.clone()), user(), Query(scope()), Path(ID.into()))
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(result.0, json!(["b", ID]));
+    assert!(allocate(&s, scope(), ID).await.is_ok());
+    assert!(allocate(&s, scope(), OTHER).await.is_err());
+    let other = VolumeQuery {
+        cluster_id: Some("d".into()),
+        ..scope()
+    };
+    assert!(allocate(&s, other, OTHER).await.is_ok());
+    for bad in [
+        VolumeQuery::default(),
+        VolumeQuery {
+            cluster_id: None,
+            ..scope()
+        },
+        VolumeQuery {
+            cluster_id: Some("".into()),
+            ..scope()
+        },
+        VolumeQuery {
+            volume_name: None,
+            ..scope()
+        },
+        VolumeQuery {
+            volume_name: Some("renamed".into()),
+            ..scope()
+        },
+    ] {
+        assert!(allocate(&s, bad, ID).await.is_err());
+    }
+    s.db.lock()
+        .unwrap()
+        .execute("UPDATE hosts SET status='offline' WHERE id='b'", [])
+        .unwrap();
+    assert!(allocate(&s, scope(), ID).await.is_err());
+    assert!(VolumeQuery::default().hosts(&s, Some(OTHER)).is_err());
+    assert_eq!(
+        *events.lock().unwrap(),
+        [format!("b/{ID}"), format!("d/{OTHER}")]
+    );
+}
+
+#[tokio::test]
+async fn changed_host_or_volume_during_probe_stops_before_write() {
+    let mut ambiguous = report("c", ID);
+    ambiguous["volumes"]
+        .as_array_mut()
+        .unwrap()
+        .push(report("c", OTHER)["volumes"][0].clone());
+    let mut offline = report("c", ID);
+    offline["volumes"][0]["status"] = json!("offline");
+    for (status, change) in [
+        (report("c", ID), true),
+        (report("new", ID), false),
+        (report("c", OTHER), false),
+        (ambiguous, false),
+        (offline, false),
+    ] {
+        let (s, events) = fixture(status, change).await;
+        assert!(allocate(&s, scope(), ID).await.is_err());
+        assert!(events.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn unregistered_admin_volume_requires_unambiguous_cluster_and_correct_node() {
+    let (s, events) = fixture(report("c", ID), false).await;
+    let admin = VolumeQuery {
+        volume_name: None,
+        ..scope()
+    };
+    s.db.lock()
+        .unwrap()
+        .execute("DELETE FROM datastores WHERE id='ds'", [])
+        .unwrap();
+    assert!(admin.client(&s, Some(ID), None).await.is_ok());
+    assert!(admin.client(&s, Some(OTHER), None).await.is_err());
+    assert!(admin.client(&s, Some(ID), Some("d")).await.is_err());
+    assert!(allocate(&s, scope(), ID).await.is_err());
+    assert!(VolumeQuery::default()
+        .client(&s, Some(ID), None)
+        .await
+        .is_err());
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stale_member_and_unregistered_new_node_invalidate_the_whole_selection() {
+    let (s, events) = fixture(report("c", ID), false).await;
+    for change in [
+        "UPDATE datastore_hosts SET mounted=0 WHERE host_id='b'",
+        "UPDATE datastore_hosts SET mounted=1, san_node_id='different' WHERE host_id='b'",
+        "UPDATE datastore_hosts SET san_node_id='c' WHERE host_id='b'; UPDATE hosts SET san_enabled=1 WHERE id='c'",
+    ] {
+        s.db.lock().unwrap().execute_batch(change).unwrap();
+        assert!(allocate(&s,scope(),ID).await.is_err());
+    }
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn registered_subdirectory_reaches_the_selected_volume_unchanged() {
+    let (state, _) = fixture(report("c", ID), false).await;
+    let path = "debian #11/媒体 + ? %20";
+    let result = san::browse_volume(
+        State(state),
+        user(),
+        Query(scope()),
+        Path((ID.into(), path.into())),
+    )
+    .await
+    .ok()
+    .unwrap();
+    assert_eq!(result.0, json!(["b", ID, path]));
+}

@@ -39,14 +39,16 @@ pub fn require_coresan(kind: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn identity(source: &str, path: &str) -> Result<(), String> {
-    let id = source
-        .strip_prefix("coresan://")
-        .ok_or("Expected coresan://<volume UUID>")?;
+pub fn volume_id(id: &str) -> Result<(), String> {
     let uuid = uuid::Uuid::parse_str(id).map_err(|_| "Invalid CoreSAN volume UUID")?;
     if uuid.is_nil() || uuid.to_string() != id {
         return Err("Expected a canonical CoreSAN volume UUID".into());
     }
+    Ok(())
+}
+
+pub fn identity(source: &str, path: &str) -> Result<(), String> {
+    volume_id(source.strip_prefix("coresan://").ok_or("Expected coresan://<volume UUID>")?)?;
     let name = path
         .strip_prefix("/vmm/san/")
         .ok_or("Expected /vmm/san/<volume name>")?;

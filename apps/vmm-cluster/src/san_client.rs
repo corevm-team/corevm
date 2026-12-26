@@ -147,8 +147,20 @@ impl SanClient {
 
     // ── Volume File Operations ──────────────────────────────────────
 
+    // Axum already decoded the portal path. Encode each component once for
+    // the next hop, including literal percent signs, query and fragment markers.
+    fn file_suffix(&self, path: &str) -> Result<String, String> {
+        if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err("Expected a relative CoreSAN file path".into());
+        }
+        let mut url = reqwest::Url::parse(&self.base_url).map_err(|e| e.to_string())?;
+        url.path_segments_mut().map_err(|_| "Invalid CoreSAN address")?
+            .clear().extend(path.split('/'));
+        Ok(url.path().to_string())
+    }
+
     pub async fn browse_volume(&self, volume_id: &str, path: &str) -> Result<Value, String> {
-        let encoded = if path.is_empty() { String::new() } else { format!("/{}", path) };
+        let encoded = if path.is_empty() { String::new() } else { self.file_suffix(path)? };
         self.get(&format!("/api/volumes/{}/browse{}", volume_id, encoded)).await
     }
 
@@ -161,11 +173,11 @@ impl SanClient {
     }
 
     pub async fn delete_file(&self, volume_id: &str, path: &str) -> Result<Value, String> {
-        self.delete(&format!("/api/volumes/{}/files/{}", volume_id, path)).await
+        self.delete(&format!("/api/volumes/{}/files{}", volume_id, self.file_suffix(path)?)).await
     }
 
     pub async fn upload_file(&self, volume_id: &str, path: &str, data: Vec<u8>) -> Result<Value, String> {
-        let url = format!("{}/api/volumes/{}/files/{}", self.base_url, volume_id, path);
+        let url = format!("{}/api/volumes/{}/files{}", self.base_url, volume_id, self.file_suffix(path)?);
         let resp = self.http.put(&url)
             .header("Content-Type", "application/octet-stream")
             .body(data)

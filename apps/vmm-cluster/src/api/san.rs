@@ -1,9 +1,12 @@
-//! CoreSAN proxy endpoints — the cluster proxies all vSAN operations.
+//! CoreSAN proxy endpoints for managed clusters.
 //!
 //! The UI talks to vmm-cluster, which forwards requests to the appropriate
 //! vmm-san host(s). Multi-host operations (disks, backends) are fanned out
 //! and aggregated. All mutating operations are logged to the event log.
 
+mod volume_route;
+use volume_route::VolumeQuery;
+use crate::auth::middleware::require_operator;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -18,7 +21,7 @@ use crate::san_client::{SanClient, get_san_hosts, get_san_host_by_id};
 use crate::services::event::EventService;
 use crate::state::ClusterState;
 
-/// Pick any online SAN host to forward a request to (volumes are synced across all).
+/// Global, non-volume operations only. Use VolumeQuery for any volume route.
 fn any_san_client(state: &ClusterState) -> Result<(SanClient, String), AppError> {
     let db = state.db.lock().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let hosts = get_san_hosts(&db);
@@ -89,62 +92,25 @@ pub async fn status(
 
 // ── Volumes ───────────────────────────────────────────────────────
 
-#[derive(Deserialize)]
-pub struct VolumeQuery {
-    pub cluster_id: Option<String>,
-}
-
-/// A scoped request may never fall back to another cluster's inventory.
-fn volume_endpoint(db: &rusqlite::Connection, cluster: &str) -> Result<String, AppError> {
-    use rusqlite::OptionalExtension;
-    if cluster.trim().is_empty() {
-        return Err(AppError(StatusCode::BAD_REQUEST, "Select a cluster".into()));
-    }
-    db.query_row(
-        "SELECT san_address FROM hosts WHERE cluster_id=?1 AND status='online'
-         AND san_enabled=1 AND san_node_id!='' AND san_address!='' ORDER BY id LIMIT 1",
-        [cluster], |row| row.get(0),
-    ).optional().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| AppError(StatusCode::SERVICE_UNAVAILABLE, "No online CoreSAN host in this cluster".into()))
-}
-
 /// GET /api/san/volumes?cluster_id=... — inventory only. Registration rechecks every member.
 pub async fn list_volumes(
     State(state): State<Arc<ClusterState>>,
     _user: AuthUser,
     Query(query): Query<VolumeQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let client = match query.cluster_id {
-        Some(id) => {
-            let db = state.db.lock().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            SanClient::new(&volume_endpoint(&db, &id)?)
-        }
-        None => any_san_client(&state)?.0,
-    };
+    let (client, _) = query.client(&state, None, None).await?;
     client.list_volumes().await.map(Json).map_err(san_err)
-}
-
-#[test]
-fn scoped_volume_inventory_has_no_cross_cluster_or_offline_fallback() {
-    let db = rusqlite::Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE hosts(id,cluster_id,status,san_enabled,san_node_id,san_address);
-        INSERT INTO hosts VALUES('a','other','online',1,'a','other'),
-        ('b','mine','offline',1,'b','stale'),('c','mine','online',1,'c','local');").unwrap();
-    assert_eq!(volume_endpoint(&db, "mine").ok().as_deref(), Some("local"));
-    for cluster in ["", "missing"] {
-        assert!(volume_endpoint(&db, cluster).is_err());
-    }
-    db.execute("UPDATE hosts SET san_enabled=0 WHERE id='c'", []).unwrap();
-    assert!(volume_endpoint(&db, "mine").is_err());
 }
 
 /// POST /api/san/volumes — create volume, log event.
 pub async fn create_volume(
     State(state): State<Arc<ClusterState>>,
-    _user: AuthUser,
+    user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    let (client, host_id) = any_san_client(&state)?;
+    require_operator(&user)?;
+    let (client, host_id) = scope.client(&state, None, None).await?;
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
 
     let result = client.create_volume(&body).await.map_err(san_err)?;
@@ -162,20 +128,23 @@ pub async fn create_volume(
 pub async fn get_volume(
     State(state): State<Arc<ClusterState>>,
     _user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = any_san_client(&state)?;
+    let (client, _) = scope.client(&state, Some(&id), None).await?;
     client.get_volume(&id).await.map(Json).map_err(san_err)
 }
 
 /// PUT /api/san/volumes/{id} — update volume policy, log event.
 pub async fn update_volume(
     State(state): State<Arc<ClusterState>>,
-    _user: AuthUser,
+    user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, host_id) = any_san_client(&state)?;
+    require_operator(&user)?;
+    let (client, host_id) = scope.client(&state, Some(&id), None).await?;
     let result = client.update_volume(&id, &body).await.map_err(san_err)?;
 
     let db = state.db.lock().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -189,10 +158,12 @@ pub async fn update_volume(
 /// DELETE /api/san/volumes/{id} — delete volume, log event.
 pub async fn delete_volume(
     State(state): State<Arc<ClusterState>>,
-    _user: AuthUser,
+    user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, host_id) = any_san_client(&state)?;
+    require_operator(&user)?;
+    let (client, host_id) = scope.client(&state, Some(&id), None).await?;
     let result = client.delete_volume(&id).await.map_err(san_err)?;
 
     let db = state.db.lock().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -205,16 +176,14 @@ pub async fn delete_volume(
 
 // ── Backends ──────────────────────────────────────────────────────
 
-/// GET /api/san/volumes/{id}/backends — fan-out to ALL SAN hosts, merge.
+/// GET /api/san/volumes/{id}/backends — fan-out within the selected cluster, merge.
 pub async fn list_backends(
     State(state): State<Arc<ClusterState>>,
     _user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let hosts = {
-        let db = state.db.lock().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        get_san_hosts(&db)
-    };
+    let hosts = scope.hosts(&state, Some(&id))?;
 
     let futures: Vec<_> = hosts.iter().map(|h| {
         let client = SanClient::new(&h.san_address);
@@ -250,11 +219,13 @@ pub struct AddBackendRequest {
 /// POST /api/san/volumes/{id}/backends — route to specific host, log event.
 pub async fn add_backend(
     State(state): State<Arc<ClusterState>>,
-    _user: AuthUser,
+    user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
     Json(body): Json<AddBackendRequest>,
 ) -> Result<Json<Value>, AppError> {
-    let client = san_client_for_host(&state, &body.host_id)?;
+    require_operator(&user)?;
+    let (client, _) = scope.client(&state, Some(&id), Some(&body.host_id)).await?;
     let san_body = serde_json::json!({ "path": body.path });
     let result = client.add_backend(&id, &san_body).await.map_err(san_err)?;
 
@@ -280,11 +251,13 @@ pub struct HostIdQuery {
 /// DELETE /api/san/volumes/{vid}/backends/{bid} — route to specific host.
 pub async fn remove_backend(
     State(state): State<Arc<ClusterState>>,
-    _user: AuthUser,
+    user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(path): Path<RemoveBackendPath>,
     Json(query): Json<HostIdQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let client = san_client_for_host(&state, &query.host_id)?;
+    require_operator(&user)?;
+    let (client, _) = scope.client(&state, Some(&path.vid), Some(&query.host_id)).await?;
     let result = client.remove_backend(&path.vid, &path.bid).await.map_err(san_err)?;
 
     let db = state.db.lock().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -466,19 +439,14 @@ pub async fn run_benchmark(
 
 // ── Volume File Operations ────────────────────────────────────────
 
-#[derive(Deserialize)]
-pub struct BrowsePath {
-    pub id: String,
-    pub path: String,
-}
-
 /// GET /api/san/volumes/{id}/browse/*path
 pub async fn browse_volume(
     State(state): State<Arc<ClusterState>>,
     _user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path((id, path)): Path<(String, String)>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = any_san_client(&state)?;
+    let (client, _) = scope.client(&state, Some(&id), None).await?;
     client.browse_volume(&id, &path).await.map(Json).map_err(san_err)
 }
 
@@ -486,9 +454,10 @@ pub async fn browse_volume(
 pub async fn browse_volume_root(
     State(state): State<Arc<ClusterState>>,
     _user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = any_san_client(&state)?;
+    let (client, _) = scope.client(&state, Some(&id), None).await?;
     client.browse_volume(&id, "").await.map(Json).map_err(san_err)
 }
 
@@ -505,30 +474,30 @@ pub async fn disk_smart_detail(
 /// POST /api/san/volumes/{id}/allocate-disk — create a pre-allocated disk image on the SAN.
 pub async fn allocate_disk(
     State(state): State<Arc<ClusterState>>,
-    _user: AuthUser,
+    user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = any_san_client(&state)?;
+    require_operator(&user)?;
+    let name = scope.registered_name()?;
+    let request = body.as_object_mut().ok_or_else(||
+        AppError(StatusCode::BAD_REQUEST, "Expected a disk allocation request".into()))?;
+    request.insert("expected_volume_name".into(), Value::String(name.into()));
+    let (client, _) = scope.client(&state, Some(&id), None).await?;
     client.allocate_disk(&id, &body).await.map(Json).map_err(san_err)
 }
 
-/// GET /api/san/volumes/{id}/chunk-map — fan-out to ALL SAN hosts, aggregate chunk maps.
+/// GET /api/san/volumes/{id}/chunk-map — aggregate chunk maps within the selected cluster.
 pub async fn chunk_map(
     State(state): State<Arc<ClusterState>>,
     _user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let hosts = {
-        let db = state.db.lock().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        get_san_hosts(&db)
-    };
+    let hosts = scope.hosts(&state, Some(&id))?;
 
-    if hosts.is_empty() {
-        return Err(AppError(StatusCode::SERVICE_UNAVAILABLE, "No SAN hosts".into()));
-    }
-
-    // Fan-out: query chunk-map from every SAN host
+    // Fan-out: query the selected cluster
     let vol_id = id.clone();
     let futures: Vec<_> = hosts.iter().map(|h| {
         let client = SanClient::new(&h.san_address);
@@ -606,32 +575,38 @@ pub async fn chunk_map(
 /// POST /api/san/volumes/{id}/mkdir
 pub async fn mkdir_volume(
     State(state): State<Arc<ClusterState>>,
-    _user: AuthUser,
+    user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = any_san_client(&state)?;
+    require_operator(&user)?;
+    let (client, _) = scope.client(&state, Some(&id), None).await?;
     client.mkdir_volume(&id, &body).await.map(Json).map_err(san_err)
 }
 
 /// DELETE /api/san/volumes/{id}/files/*path
 pub async fn delete_file(
     State(state): State<Arc<ClusterState>>,
-    _user: AuthUser,
+    user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path((id, path)): Path<(String, String)>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = any_san_client(&state)?;
+    require_operator(&user)?;
+    let (client, _) = scope.client(&state, Some(&id), None).await?;
     client.delete_file(&id, &path).await.map(Json).map_err(san_err)
 }
 
 /// PUT /api/san/volumes/{id}/files/*path
 pub async fn upload_file(
     State(state): State<Arc<ClusterState>>,
-    _user: AuthUser,
+    user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path((id, path)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = any_san_client(&state)?;
+    require_operator(&user)?;
+    let (client, _) = scope.client(&state, Some(&id), None).await?;
     client.upload_file(&id, &path, body.to_vec()).await.map(Json).map_err(san_err)
 }
 
@@ -708,36 +683,41 @@ pub async fn health(
     Ok(Json(snapshot.clone()))
 }
 
-/// GET /api/san/volumes/{id}/health — forward to any SAN host.
+/// GET /api/san/volumes/{id}/health — forward to a SAN host.
 pub async fn volume_health(
     State(state): State<Arc<ClusterState>>,
     _user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = any_san_client(&state)?;
+    let (client, _) = scope.client(&state, Some(&id), None).await?;
     let resp = client.raw_get(&format!("/api/volumes/{}/health", id)).await.map_err(san_err)?;
     Ok(Json(resp))
 }
 
-/// POST /api/san/volumes/{id}/repair — forward to any SAN host.
+/// POST /api/san/volumes/{id}/repair — forward to a SAN host.
 pub async fn volume_repair(
     State(state): State<Arc<ClusterState>>,
-    _user: AuthUser,
+    user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = any_san_client(&state)?;
+    require_operator(&user)?;
+    let (client, _) = scope.client(&state, Some(&id), None).await?;
     let resp = client.raw_post(&format!("/api/volumes/{}/repair", id), &serde_json::json!({})).await.map_err(san_err)?;
     Ok(Json(resp))
 }
 
-/// POST /api/san/volumes/{id}/remove-host — forward to any SAN host.
+/// POST /api/san/volumes/{id}/remove-host — forward to a SAN host.
 pub async fn volume_remove_host(
     State(state): State<Arc<ClusterState>>,
-    _user: AuthUser,
+    user: AuthUser,
+    Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = any_san_client(&state)?;
+    require_operator(&user)?;
+    let (client, _) = scope.client(&state, Some(&id), None).await?;
     let resp = client.raw_post_json(&format!("/api/volumes/{}/remove-host", id), &body).await.map_err(san_err)?;
     Ok(Json(resp))
 }
