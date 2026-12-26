@@ -123,6 +123,41 @@ class IsoMetrics(unittest.TestCase):
                                                     error='check_failed', http={'502': 1}))
         self.assertEqual(rows[-1]['status'], 'failed')
 
+        self.assertEqual(iso_metrics.controller_failure_summary(rows), dict(
+            failed_node='node2', last_successful_coresan=None, host_reboot='not_started', cleanup='failed'))
+
+    def test_registration_abort_reports_last_coresan_before_requested_reboot(self):
+        self.replies[8] = (502, dict(error='secret-response'))
+        with self.assertRaises(SystemExit):
+            self.serial_run(reboot=True)
+        rows = self.records()
+        result = rows[-1]
+        self.assertIs(result['reboot_host'], True)
+        expected = dict(failed_node='node2', last_successful_coresan=dict(phase='coresan_boot', node='controller'),
+                        host_reboot='not_started', cleanup='passed')
+        self.assertEqual(result['registration_progress'], expected)
+        self.assertEqual(iso_metrics.controller_failure_summary(rows), expected)
+        with self.assertRaises(ValueError):
+            iso_metrics.verify(rows)
+        result.pop('registration_progress')
+        self.assertEqual(iso_metrics.controller_failure_summary(rows), expected)
+        with patch.dict(result, registration_progress={'secret': 'forged'}):
+            self.assertIsNone(iso_metrics.controller_failure_summary(rows))
+        boot = next(row for row in rows if row.get('phase') == 'coresan_boot')
+        for change in (dict(run='foreign'), dict(iso_sha256='foreign'),
+                       dict(status='failed'), dict(phase='host_reboot')):
+            with patch.dict(boot, change):
+                self.assertIsNone(iso_metrics.controller_failure_summary(rows))
+        self.assertIsNone(iso_metrics.controller_failure_summary(rows[:-2]+rows[-1:]))
+
+    def test_first_host_registration_interrupted(self):
+        self.replies[7] = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.serial_run(reboot=True)
+        rows = self.records()
+        self.assertEqual(rows[-1]['failure']['error'], 'interrupted')
+        self.assertEqual(iso_metrics.controller_failure_summary(rows)['failed_node'], 'node1')
+
     def test_untrusted_managed_url(self):
         self.replies[-1][1]['cluster_url'] = 'http://user:secret-password@host'
         with self.assertRaises(SystemExit):

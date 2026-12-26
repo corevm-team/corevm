@@ -70,6 +70,7 @@ class Run:
         self.installations = {}
         self.completed_installers = []
         self.cleaned = False
+        self.registration_steps = []
         self.meta = dict(schema='corevm.iso.v2', run=secrets.token_hex(12), accel=args.accel,
                          started_unix_ms=time.time_ns() // 1_000_000,
                          boot='serial_kernel' if args.diagnose_network or args.no_slirp
@@ -113,6 +114,12 @@ class Run:
                 pass  # Preserve the measured outcome if the monitor disappeared.
 
     def emit(self, fields):
+        if self.meta['schema'] == 'corevm.iso.v2':
+            if fields['event'] == 'phase':
+                self.registration_steps.append(fields)
+            elif fields['event'] == 'result' and self.failure and self.failure['phase'] == 'register':
+                fields['registration_progress'] = registration_progress(self.registration_steps, self.failure,
+                                                                        self.meta['boot'])
         line = json.dumps({**self.meta, **fields}, separators=(',', ':'))
         if self.stream is None:
             print('SAN_METRIC' if 'replication' in self.meta else 'ISO_METRIC', line, flush=True)
@@ -731,6 +738,45 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
     return result
 
 
+def registration_progress(phases, failure, boot):
+    """Registration happens before any host reboot. A requested reboot is not an observation."""
+    node = failure.get('node')
+    if node not in ('node1', 'node2') or boot not in ('disk', 'serial_kernel'):
+        return None
+    expected = []
+    if boot == 'serial_kernel':
+        expected.extend(('coresan_boot', guest, 'passed') for guest in ('node1', 'node2', 'controller'))
+    if node == 'node2':
+        expected.append(('register', 'node1', 'passed'))
+    expected.append(('register', node, 'failed'))
+    stages = ('coresan_boot', 'register', 'heartbeats', 'registered_before', 'host_reboot',
+              'coresan_reboot', 'coresan_recheck', 'registered_after', 'cleanup')
+    actual = [(r.get('phase'), r.get('node'), r.get('status')) for r in phases if r.get('phase') in stages]
+    if (actual[:-1] != expected or actual[-1] not in [('cleanup', None, 'passed'), ('cleanup', None, 'failed')]
+            or phases[-1].get('phase') != 'cleanup' or phases[-2].get('phase') != 'register'
+            or any(phases[-2].get(k) != failure.get(k) for k in ('error', 'http'))):
+        return None
+    last = dict(phase='coresan_boot', node='controller') if boot == 'serial_kernel' else None
+    return dict(failed_node=node, last_successful_coresan=last, host_reboot='not_started', cleanup=actual[-1][2])
+
+
+def controller_failure_summary(rows):
+    if len(rows) < 4:
+        return None
+    result = rows[-1]
+    failure = result.get('failure')
+    if (result.get('schema') != 'corevm.iso.v2' or result.get('event') != 'result'
+            or result.get('status') != 'failed' or not isinstance(failure, dict)
+            or failure.get('phase') != 'register' or rows[0].get('event') != 'start'
+            or not result.get('run') or any(r.get('event') != 'phase' for r in rows[1:-1])
+            or any(r['iso_sha256'] != result.get('iso_sha256') for r in rows if 'iso_sha256' in r)
+            or any(r.get(k) != result.get(k) for r in rows
+                   for k in ('schema', 'run', 'started_unix_ms', 'boot', 'reboot_host', 'slirp'))):
+        return None
+    summary = registration_progress(rows[1:-1], failure, result.get('boot'))
+    return summary if result.get('registration_progress', summary) == summary else None
+
+
 def registration_diagnostic(rows):
     """Report only matching, allowlisted phase and result labels."""
     if not rows:
@@ -803,6 +849,9 @@ if __name__ == '__main__':
         lines = args.log.read_text().splitlines()
         events = [line.split(' ', 1)[1] for line in lines if line.startswith(('ISO_METRIC ', 'SAN_METRIC '))]
         rows = [json.loads(line, object_pairs_hook=unique_fields) for line in events or lines]
+        progress = controller_failure_summary(rows)
+        if progress:
+            parser.error('Controller registration failed ' + json.dumps(progress, separators=(',', ':')))
         diagnostic = registration_diagnostic(rows)
         if diagnostic:
             summary = boot_failure_summary(rows)
