@@ -116,7 +116,7 @@ const checkLabels: Record<string, string> = {
   wait_for_vm_operation: 'Wait for the current VM operation to finish, then refresh.',
   inspect_ha_task: 'Check the HA task for a pending or disputed restart.',
   verify_storage_writer_exclusion: 'Verify that only one host can write to the VM disks.',
-  verify_all_image_mounts: 'Verify every disk image and its storage mount.',
+  verify_all_image_mounts: 'Verify CoreSAN identity and exclusive write access for every disk slot. A mount alone is insufficient.',
   inspect_task_and_journal: 'Compare the task ID with the migration journal.',
   reconcile_owner_with_journal: 'Compare the registered host with the last recorded assignment.',
   verify_install_receipt: 'Check the agent receipt for installation of the VM definition.',
@@ -274,14 +274,15 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
   </div>
 }
 
-export default function MigrationDiagnostics({ vm, task }: { vm: string, task?: string }) {
+export default function MigrationDiagnostics({ vm, task, taskStatus }: { vm: string, task?: string, taskStatus?: string }) {
   const [revision, setRevision] = useState(0)
   return <Card className="space-y-3 text-sm wrap-anywhere">
     <div className="flex flex-wrap gap-2 items-center justify-between">
       <h3 className="font-semibold text-base">Cold migration diagnosis</h3>
       <Button size="sm" variant="outline" onClick={() => setRevision(n => n + 1)}>Refresh diagnosis</Button>
     </div>
-    <Diagnosis key={JSON.stringify([vm, task, revision])} vm={vm} task={task} />
+    <p>Cold migration stops a running VM and leaves an already stopped VM stopped. Live memory is never transferred. Verify every disk and attached ISO through CoreSAN.</p>
+    <Diagnosis key={JSON.stringify([vm, task, taskStatus, revision])} vm={vm} task={task} />
   </Card>
 }
 

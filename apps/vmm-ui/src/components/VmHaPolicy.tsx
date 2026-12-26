@@ -4,16 +4,14 @@ import api from '../api/client'
 import { Review } from './Guide'
 import Button from './Button'
 
-interface Gap {
-  code: string
-  role: 'source' | 'target' | 'cluster'
-  host_id?: string | null
-  slot?: number
-}
+import type { VmDetail } from '../api/types'
+import { evidence, matchesVm, type Gap } from '../api/haEvidence'
+import Evidence from './HaEvidence'
 
 interface Policy {
   vm_id: string
   mode: 'off' | 'restart' | 'ram_mirror' | null
+  ha_protected?: boolean
   cluster_ha_enabled?: boolean
   host_monitoring?: boolean
   recovery_needs_review?: boolean
@@ -22,56 +20,25 @@ interface Policy {
   ram_mirror?: { blockers?: string[], missing_evidence?: Gap[] }
 }
 
-const reasons: Record<string, string> = {
-  quorum: 'Proof of cluster quorum',
-  host_fence: 'Proof that the source host is isolated',
-  atomic_activation: 'Proof that the destination can activate the VM only once',
-  consistent_checkpoint: 'Consistent memory and disk checkpoint',
-  disk_inventory: 'Complete disk inventory',
-  exclusive_writer: 'Proof of exclusive disk write access',
-  coresan_identity: 'Verified CoreSAN volume identity',
-  remote_generation: 'Matching replica generation',
-  receipt_verify: 'Verified receipt from the remote host',
-}
-
 function messages(list: unknown): list is string[] {
   return Array.isArray(list) && list.every(item => typeof item === 'string')
-}
-
-function evidence(list: unknown): list is Gap[] {
-  return Array.isArray(list) && list.every(gap => typeof gap?.code === 'string' && gap.code &&
-    ['source', 'target', 'cluster'].includes(gap.role) && (gap.host_id == null || typeof gap.host_id === 'string') &&
-    (gap.slot === undefined || (Number.isSafeInteger(gap.slot) && gap.slot >= 0)))
-}
-
-function Evidence({ gaps }: { gaps?: Gap[] }) {
-  if (!evidence(gaps)) return <p>Detailed evidence is unavailable from this controller.</p>
-  if (!gaps.length) return <p>No evidence gaps reported. Recovery readiness is unconfirmed.</p>
-  return <div className="space-y-1">
-    <h3 className="font-semibold">Missing evidence</h3>
-    <ul className="space-y-2 border-l-2 border-vmm-warning pl-3">
-      {gaps.map((gap, i) => <li key={i}>
-        <span className="block text-xs text-vmm-text-dim">
-          {gap.role === 'cluster' ? 'Cluster' : (gap.role === 'source' ? 'Source' : 'Destination') + ' · ' + (gap.host_id || 'Host unknown')}
-          {gap.slot !== undefined && ' · Disk slot ' + gap.slot}
-        </span>
-        {Object.hasOwn(reasons, gap.code) ? reasons[gap.code] : 'Unrecognized requirement · ' + gap.code}
-      </li>)}
-    </ul>
-  </div>
 }
 
 function enabled(flag?: boolean) {
   return flag === true ? 'Enabled' : flag === false ? 'Disabled' : 'Unknown'
 }
 
-function editable(p: Policy) {
+function editable(p: Policy, vm: VmDetail) {
+  const gaps = [p.missing_evidence, p.ram_mirror?.missing_evidence].filter(list => list !== undefined)
+  if (!gaps.every(evidence) || !matchesVm(gaps.flat(), vm)) return false
+  if (p.ha_protected !== undefined && p.ha_protected !== (p.mode !== 'off')) return false
   return p.recovery_needs_review === false && ['off', 'restart', 'ram_mirror'].includes(p.mode ?? '') &&
     typeof p.cluster_ha_enabled === 'boolean' && typeof p.host_monitoring === 'boolean' &&
-    messages(p.blockers) && (p.missing_evidence === undefined || evidence(p.missing_evidence))
+    messages(p.blockers) && !p.blockers.includes('VM operation pending, running or awaiting review')
 }
 
-export default function VmHaPolicy({ id }: { id: string }) {
+export default function VmHaPolicy({ vm, stale }: { vm: VmDetail, stale: boolean }) {
+  const id = vm.id
   const path = '/api/vms/' + encodeURIComponent(id) + '/ha'
   const [policy, setPolicy] = useState<Policy | null>(null)
   const [choice, setChoice] = useState('')
@@ -99,20 +66,21 @@ export default function VmHaPolicy({ id }: { id: string }) {
   useEffect(() => {
     const controller = new AbortController()
     api.get<Policy>(path, { signal: controller.signal, timeout: 15000 }).then(({ data }) => {
+      if (controller.signal.aborted) return
       if (data?.vm_id !== id) throw new Error('Unexpected VM')
       setPolicy(data)
     }).catch(() => { if (!controller.signal.aborted) setFailed(true) })
     return () => controller.abort()
   }, [path, id, revision])
 
-  const blocked = !policy || !editable(policy) || uncertain || busy
+  const blocked = stale || !policy || !editable(policy, vm) || uncertain || busy
   async function save() {
     if (blocked || !choice || choice === policy.mode) return
     setBusy(true)
     clearFeedback()
     try {
       const { data } = await api.put<Policy>(path, { mode: choice }, { timeout: 15000 })
-      if (data?.vm_id !== id || data.mode !== choice || !editable(data)) throw new Error('Unexpected policy')
+      if (data?.vm_id !== id || data.mode !== choice || !editable(data, vm)) throw new Error('Unexpected policy')
       setPolicy(data)
       setChoice('')
       setMessage('Policy saved. This does not confirm automatic recovery.')
@@ -134,7 +102,7 @@ export default function VmHaPolicy({ id }: { id: string }) {
       <h2 className="text-lg font-semibold">High availability</h2>
       <Button size="sm" variant="outline" aria-disabled={busy} onClick={() => { if (!busy) reload() }}>Refresh HA</Button>
     </div>
-    {failed ? <p role="alert">Cannot read HA policy. Check administrator access and refresh.</p>
+    {stale ? <p role="alert">VM inventory is out of date. Wait for the VM to refresh.</p> : failed ? <p role="alert">Cannot read HA policy. Check administrator access and refresh.</p>
       : !policy ? <p role="status">Loading HA policy…</p> : <>
       <p>Restart HA attempts a new boot after failure. Unsaved memory is lost. A configured policy alone cannot guarantee recovery.</p>
       <Review rows={[
@@ -144,10 +112,10 @@ export default function VmHaPolicy({ id }: { id: string }) {
       ]} />
       {policy.recovery_needs_review === true
         ? <p role="alert" className="text-vmm-warning">Activation is uncertain. Check both hosts and exclusive storage ownership. Do not retry recovery or start either copy.</p>
-        : !editable(policy) && <p role="alert">Incomplete policy or recovery status. Changes are disabled until the controller provides a complete response.</p>}
+        : !editable(policy, vm) && <p role="alert">Incomplete policy or conflicting recovery status. Changes are disabled. Check current operations and refresh HA.</p>}
       {messages(policy.blockers) && !!policy.blockers.length &&
         <ul className="list-disc pl-5 text-vmm-warning">{policy.blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
-      {policy.mode !== 'off' && <Evidence gaps={policy.missing_evidence} />}
+      {policy.mode !== 'off' && <Evidence vm={vm} gaps={policy.missing_evidence} />}
       <div className="flex flex-wrap gap-3 items-end">
         <label>Change policy
           <select className="block mt-1 p-2 rounded-md bg-vmm-surface border border-vmm-border" disabled={blocked}
@@ -161,11 +129,11 @@ export default function VmHaPolicy({ id }: { id: string }) {
       </div>
       {choice && choice !== policy.mode && <p>{choice === 'off' ? 'Saving disables automatic HA recovery for this VM.' : 'Saving requests restart protection. Missing isolation or disk evidence still blocks failover.'}</p>}
       {message && <p role="status">{message}</p>}
-      {rejected && <section aria-label="Rejected policy"><h3>Requested policy blocked</h3><Evidence gaps={rejected} /></section>}
+      {rejected && <section aria-label="Rejected policy"><h3>Requested policy blocked</h3><Evidence vm={vm} gaps={rejected} /></section>}
       <details className="text-vmm-text-dim"><summary className="cursor-pointer">RAM mirroring prerequisites</summary>
         <p className="my-2">This portal does not enable RAM mirroring.</p>
         {messages(policy.ram_mirror?.blockers) && <ul className="list-disc pl-5">{policy.ram_mirror.blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
-        <Evidence gaps={policy.ram_mirror?.missing_evidence} />
+        <Evidence vm={vm} gaps={policy.ram_mirror?.missing_evidence} />
       </details>
     </>}
   </section>

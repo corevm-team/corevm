@@ -52,7 +52,7 @@ export default function CreateDiskDialog({ open, onClose, vmName, vmId, onCreate
       try {
         const sanBase = clusterId ? '/api/san' : `${window.location.protocol}//${window.location.hostname}:7443/api`
         const vols: CoreSanVolume[] = clusterId
-          ? (await api.get<CoreSanVolume[]>(`${sanBase}/volumes`)).data
+          ? (await api.get<CoreSanVolume[]>(`${sanBase}/volumes`, { params: { cluster_id: clusterId } })).data
           : await fetch(`${sanBase}/volumes`).then(r => r.json())
         for (const v of vols.filter(v => v.status === 'online')) {
           results.push({ type: 'san', volume: v })

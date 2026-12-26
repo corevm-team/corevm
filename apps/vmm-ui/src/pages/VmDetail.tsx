@@ -331,7 +331,9 @@ export default function VmDetail() {
       )}
 
       {operator && isCluster && activeTab === 'migration' && <MigrationDiagnostics vm={vm.id} />}
-      {operator && isCluster && activeTab === 'ha' && (admin ? <VmHaPolicy key={vm.id} id={vm.id} /> :
+      {operator && isCluster && activeTab === 'ha' && (admin ? <VmHaPolicy
+        key={JSON.stringify([vm.id, vm.cluster_id, vm.host_id, vm.config.disk_images, state === 'error'])}
+        vm={vm} stale={state === 'error'} /> :
         <Card className="text-sm space-y-2">
           <h2 className="font-semibold">High availability</h2>
           <p>Inventory protection flag · {vm.ha_protected === true ? 'Enabled' : vm.ha_protected === false ? 'Disabled' : 'Unknown'}</p>

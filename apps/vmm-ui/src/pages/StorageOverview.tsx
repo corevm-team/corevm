@@ -30,6 +30,7 @@ export default function Storage() {
   const [deletePool, setDeletePool] = useState<StoragePool | null>(null)
   const [deleteImage, setDeleteImage] = useState<DiskImage | null>(null)
   const [poolError, setPoolError] = useState(false)
+  const [sanUnavailable, setSanUnavailable] = useState(false)
   const [sanStatus, setSanStatus] = useState<CoreSanStatus | null>(null)
 
   // Cluster-mode: cluster selector
@@ -64,13 +65,21 @@ export default function Storage() {
     const sanUrl = isCluster ? '/api/san/status' : `${window.location.protocol}//${window.location.hostname}:7443/api/status`
     const sanHeaders: HeadersInit = isCluster ? { Authorization: `Bearer ${localStorage.getItem('vmm_token') || ''}` } : {}
     fetch(sanUrl, { headers: sanHeaders })
-      .then(r => r.json())
+      .then(r => {
+        if (!r.ok) throw Error()
+        return r.json()
+      })
       .then((data: CoreSanStatus | CoreSanStatus[]) => {
         // A node reports its own view. Combining peer counts would misstate quorum.
         const node = Array.isArray(data) ? data.find(status => status.running) : data
-        setSanStatus(node?.running && Array.isArray(node.volumes) ? node : null)
+        if (request !== poolRequest.current) return
+        if (!node?.running || !Array.isArray(node.volumes)) throw Error()
+        setSanStatus(node)
+        setSanUnavailable(false)
       })
-      .catch(() => setSanStatus(null))
+      .catch(() => {
+        if (request === poolRequest.current) { setSanStatus(null); setSanUnavailable(true) }
+      })
   }, [selectedClusterId, isCluster])
 
   useEffect(() => { refresh() }, [refresh])
@@ -123,12 +132,13 @@ export default function Storage() {
         </div>
         {managePools && <div className="flex flex-wrap items-center gap-3">
           {isCluster && admin && (
-            <Button variant="outline" icon={<HardDrive size={14} />} onClick={() => navigate('/storage/wizard')}>
-              Create Cluster Storage
+            <Button variant="outline" icon={<HardDrive size={14} />} onClick={() => navigate('/storage/wizard?cluster=' + encodeURIComponent(selectedClusterId))}>
+              CoreSAN wizard
             </Button>
           )}
-          <Button disabled={isCluster && !selectedClusterId} variant="primary" icon={<Plus size={14} />} onClick={() => setAddPoolOpen(true)}>
-            {isCluster ? 'Add Datastore' : 'Add Storage Pool'}
+          <Button disabled={isCluster && !selectedClusterId} variant="primary" icon={<Plus size={14} />} onClick={() => isCluster
+            ? navigate('/cluster/datastores?new=1&cluster=' + encodeURIComponent(selectedClusterId)) : setAddPoolOpen(true)}>
+            {isCluster ? 'Register CoreSAN' : 'Add Storage Pool'}
           </Button>
         </div>}
       </div>
@@ -139,8 +149,8 @@ export default function Storage() {
           <Workflow size={16} className="text-vmm-accent flex-shrink-0" />
           <span className="text-sm text-vmm-text-muted flex-shrink-0">Cluster:</span>
           <select
-            value={selectedClusterId}
-            onChange={(e) => { setPools([]); setSelectedClusterId(e.target.value) }}
+            aria-label="Filter pools by cluster" value={selectedClusterId}
+            onChange={(e) => { setPools([]); setSanStatus(null); setSanUnavailable(false); setSelectedClusterId(e.target.value) }}
             className="bg-vmm-bg border border-vmm-border rounded-lg px-3 py-1.5 text-sm text-vmm-text min-w-0 flex-1 max-w-xs"
           >
             {clusters.map(c => (
@@ -148,7 +158,7 @@ export default function Storage() {
             ))}
           </select>
           <span className="text-xs text-vmm-text-muted">
-            Filters the pool list. Capacity and images cover all clusters.
+            Filters the pool list. Capacity and images cover all clusters. CoreSAN reports one responding node.
           </span>
         </div>
       )}
@@ -194,6 +204,7 @@ export default function Storage() {
       </div>
 
       {/* ── CoreSAN Status ────────────────────────────────────────── */}
+      {isCluster && sanUnavailable && <p role="status">CoreSAN live status unavailable. Inventory entries cannot confirm access. <button className="text-vmm-accent" onClick={refresh}>Refresh storage</button></p>}
       {sanStatus && sanStatus.running && (
         <Card>
           <div className="flex flex-wrap gap-2 items-center justify-between mb-3">
@@ -271,7 +282,7 @@ export default function Storage() {
                 {formatBytes(pool.total_bytes - pool.free_bytes)} / {formatBytes(pool.total_bytes)}
                 <progress className="block h-2 w-full accent-vmm-accent" max={pool.total_bytes} value={pool.total_bytes - pool.free_bytes} />
               </div> : 'Unavailable'],
-              managePools && ['Actions', pool => <div className="flex gap-1">
+              managePools && ['Actions', pool => isCluster && pool.pool_type !== 'coresan' ? 'Inventory only' : <div className="flex gap-1">
                 {isCluster && <button title="Rename pool" onClick={() => {
                   const name = prompt('Pool name:', pool.name)?.trim()
                   if (!name || name === pool.name) return
@@ -308,8 +319,7 @@ export default function Storage() {
       </div>}
 
       {/* Dialogs */}
-      <AddPoolDialog key={selectedClusterId} open={addPoolOpen} onClose={() => setAddPoolOpen(false)} onCreated={refresh}
-        clusterId={isCluster ? selectedClusterId : undefined} />
+      {!isCluster && <AddPoolDialog open={addPoolOpen} onClose={() => setAddPoolOpen(false)} onCreated={refresh} />}
 
       <ConfirmDialog
         open={!!deletePool}

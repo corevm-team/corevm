@@ -1,6 +1,9 @@
+import CopyLink from '../components/CopyLink'
+import { selectionEvidence } from '../api/haEvidence'
+import HaEvidence from '../components/HaEvidence'
 import MigrationDiagnostics from '../components/MigrationDiagnostics'
 import useAccess from '../hooks/useAccess'
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import axios from 'axios'
 import api from '../api/client'
 import { inventory } from '../api/inventory'
@@ -22,6 +25,7 @@ function localTime(value: string) {
 function taskLabel(type: string) {
   if (type === 'vm.migrate') return 'Cold migration'
   if (type === 'vm.ha_restart') return 'HA restart'
+  if (type === 'vm.ha_restore') return 'HA restore'
   return type.replace(/[._]/g, ' ')
 }
 
@@ -33,32 +37,58 @@ export default function TasksList() {
 
 function TaskResults({ id }: { id: string }) {
   const [, setParams] = useSearchParams()
+  const heading = useRef<HTMLHeadingElement>(null)
+  useEffect(() => {
+    if (id) heading.current?.focus()
+  }, [id])
+  const [denied, setDenied] = useState(false)
   const [task, setTask] = useState<Task | null>(null)
   const { operator } = useAccess()
   const { tasks, fetchTasks, backendMode } = useClusterStore()
   const load = useCallback(async () => {
-    if (!id) return fetchTasks()
     try {
+      if (!id) {
+        await fetchTasks()
+        setDenied(false)
+        return
+      }
       const { data } = await api.get<Task>(`/api/tasks/${encodeURIComponent(id)}`)
       if (data.id !== id) throw new Error('Unexpected task response')
       setTask(inventory([data], 'status', 'task_type')[0])
+      setDenied(false)
     } catch (error) {
-      if (!axios.isAxiosError(error) || error.response?.status !== 404) throw error
       setTask(null)
+      const code = axios.isAxiosError(error) ? error.response?.status : null
+      setDenied(code === 403)
+      if (!id || code !== 404) throw error
     }
   }, [id, fetchTasks])
   const state = useInventoryRefresh(load, 5000)
+  if (denied) return <div className="space-y-3">
+    <p role="alert">You do not have permission to view {id ? 'this task' : 'tasks'}.</p>
+    <Link className="text-vmm-accent" to={id ? '/operations/tasks' : '/'}>{id ? 'Return to recent tasks' : 'Return to overview'}</Link>
+  </div>
+  const isRecovery = task?.task_type === 'vm.ha_restart' || task?.task_type === 'vm.ha_restore'
 
   return (
     <div className="space-y-5">
-      <h1 className="text-2xl">Tasks</h1>
+      <h1 ref={heading} tabIndex={-1} className="text-2xl">Tasks</h1>
       {!id && <p className="text-sm text-vmm-text-dim">Latest 50 tasks. Open a task to follow its progress or copy its link.</p>}
       {id && <button className="text-sm text-vmm-accent" onClick={() => setParams({})}>Show all recent tasks</button>}
-      {task && <p className="text-sm text-vmm-text-dim wrap-anywhere">Task ID {task.id}</p>}
+      {task && <div className="flex flex-wrap items-center gap-3">
+        <p className="text-sm text-vmm-text-dim wrap-anywhere">Task ID {task.id}</p>
+        <CopyLink label="task" path={'/operations/tasks?id=' + encodeURIComponent(task.id)} />
+      </div>}
       {state === 'ready' && task?.task_type === 'vm.migrate' && task.target_type === 'vm' && task.target_id && operator && backendMode === 'cluster'
-        ? <MigrationDiagnostics key={task.status} vm={task.target_id} task={id} />
+        ? <MigrationDiagnostics taskStatus={task.status} vm={task.target_id} task={id} />
         : task?.task_type === 'vm.migrate' && ['failed', 'needs_review'].includes(task.status) && <p role="alert">Check the source and destination with an operator. Do not start either copy or retry migration.</p>}
-      {task?.task_type !== 'vm.migrate' && task?.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Check the source and destination hosts before retrying this operation.</p>}
+      {state === 'ready' && isRecovery && operator && backendMode === 'cluster' && <section className="space-y-2 text-sm wrap-anywhere">
+        <h2 className="font-semibold">HA checks at destination selection</h2>
+        <p>Historical task evidence only. Ask an administrator to verify the current policy and disk ownership.</p>
+        <HaEvidence gaps={selectionEvidence(task.details_json)} />
+      </section>}
+      {isRecovery && task.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Activation is uncertain. Check both hosts and exclusive disk ownership. Do not start either copy or retry recovery.</p>}
+      {!isRecovery && task?.task_type !== 'vm.migrate' && task?.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Check the source and destination hosts before retrying this operation.</p>}
       {state === 'ready' ? <InventoryTable key={id} label="tasks" items={id ? (task ? [task] : []) : tasks}
         empty={id ? 'Task not found. Check the link or return to recent tasks.' : 'No recent tasks.'}
         status={t => t.status}

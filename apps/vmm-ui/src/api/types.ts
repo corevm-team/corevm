@@ -344,6 +344,7 @@ export interface ClusterStats {
 }
 
 export interface Task {
+  details_json?: string | null
   id: string
   task_type: string
   status: string
@@ -426,6 +427,7 @@ export interface CoreSanVolume {
 }
 
 export interface CoreSanBackend {
+  _host_id?: string
   id: string
   volume_id: string
   node_id: string

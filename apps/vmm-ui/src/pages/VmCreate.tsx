@@ -127,7 +127,8 @@ export default function VmCreate() {
   // Load existing VM config for edit mode
   useEffect(() => {
     if (isEdit) {
-      api.get<VmDetail>(`/api/vms/${id}`).then(({ data }) => {
+      api.get<VmDetail & { vm?: { cluster_id?: string } }>(`/api/vms/${id}`).then(({ data }) => {
+        if (isCluster) setSelectedClusterId(data.vm?.cluster_id || data.cluster_id || '')
         if (!data.config) throw new Error('Missing configuration')
         setForm(current => ({ ...current, ...data.config, disk_images: data.config.disk_images ?? [] }))
         setLoading(false)
@@ -136,7 +137,7 @@ export default function VmCreate() {
         setLoading(false)
       })
     }
-  }, [id, isEdit])
+  }, [id, isEdit, isCluster])
 
   // Load clusters and hosts in cluster mode
   useEffect(() => {
@@ -144,13 +145,13 @@ export default function VmCreate() {
     Promise.all([api.get<Cluster[]>('/api/clusters'), api.get<Host[]>('/api/hosts')])
       .then(([groups, nodes]) => {
         setClusters(groups.data)
-        setSelectedClusterId(current => current || groups.data[0]?.id || '')
+        if (!isEdit) setSelectedClusterId(current => current || groups.data[0]?.id || '')
         setHosts(nodes.data)
         setPlacement('ready')
       }).catch(() => setPlacement('error'))
     api.get<SdnNetwork[]>('/api/networks').then(({ data }) => setSdnNetworks(data)).catch(() => {})
     api.get('/api/viswitches').then(({ data }) => setViSwitches(data)).catch(() => {})
-  }, [isCluster])
+  }, [isCluster, isEdit])
 
   // Filter hosts by selected cluster
   const clusterHosts = hosts.filter(h => h.cluster_id === selectedClusterId && h.status === 'online' && !h.maintenance_mode)
@@ -355,7 +356,7 @@ export default function VmCreate() {
                   <TextInput aria-label="ISO Image" value={form.iso_image} onChange={(e) => set('iso_image', e.target.value)}
                     placeholder="/path/to/image.iso" className="min-w-0 flex-1" />
                   <Button variant="outline" size="md" icon={<Search size={14} />}
-                    onClick={() => setIsoBrowserOpen(true)}>Browse</Button>
+                    disabled={isCluster && !selectedClusterId} onClick={() => setIsoBrowserOpen(true)}>Browse</Button>
                 </div>
               </FormField>
             </div>
@@ -536,13 +537,13 @@ export default function VmCreate() {
                 {isCluster ? 'Create SAN Disk' : 'Create New Disk'}
               </Button>
               <Button variant="outline" size="sm" icon={<Search size={14} />}
-                onClick={() => setDiskBrowserOpen(true)}>
-                {isCluster ? 'Browse datastores' : 'Browse local'}
+                disabled={isCluster && !selectedClusterId} onClick={() => setDiskBrowserOpen(true)}>
+                {isCluster ? 'Browse CoreSAN' : 'Browse local'}
               </Button>
-              <Button variant="outline" size="sm" icon={<Boxes size={14} />}
+              {!isCluster && <Button variant="outline" size="sm" icon={<Boxes size={14} />}
                 onClick={() => setSanDiskBrowserOpen(true)}>
                 Browse SAN
-              </Button>
+              </Button>}
             </div>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mt-5 pt-5 border-t border-vmm-border">
@@ -579,17 +580,17 @@ export default function VmCreate() {
       </div>
 
       {/* ── Dialogs ───────────────────────────────────────────────── */}
-      <PoolBrowser open={isoBrowserOpen} onClose={() => setIsoBrowserOpen(false)}
+      <PoolBrowser key={'iso-' + selectedClusterId} open={isoBrowserOpen} onClose={() => setIsoBrowserOpen(false)}
         filterExt=".iso" title="Select ISO Image"
         clusterId={isCluster ? selectedClusterId : undefined}
         onSelect={(path) => set('iso_image', path)} />
 
-      <PoolBrowser open={diskBrowserOpen} onClose={() => setDiskBrowserOpen(false)}
+      <PoolBrowser key={'disk-' + selectedClusterId} open={diskBrowserOpen} onClose={() => setDiskBrowserOpen(false)}
         filterExt=".raw" title="Select Disk Image"
         clusterId={isCluster ? selectedClusterId : undefined}
         onSelect={(path) => set('disk_images', [...form.disk_images, path])} />
 
-      <CreateDiskDialog open={createDiskOpen} onClose={() => setCreateDiskOpen(false)}
+      <CreateDiskDialog key={selectedClusterId} open={createDiskOpen} onClose={() => setCreateDiskOpen(false)}
         vmName={form.name || 'new-vm'} vmId={form.uuid}
         clusterId={isCluster ? selectedClusterId : undefined}
         onCreated={(path) => set('disk_images', [...form.disk_images, path])} />

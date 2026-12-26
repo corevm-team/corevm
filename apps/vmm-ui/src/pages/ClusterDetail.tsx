@@ -126,7 +126,7 @@ export default function ClusterDetail() {
                         <Link className="text-sm font-medium text-vmm-text hover:text-vmm-accent" to={`/cluster/datastores?id=${encodeURIComponent(ds.id)}`}>{ds.name}</Link>
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-vmm-surface text-vmm-text-muted">{ds.store_type}</span>
                       </div>
-                      <span className="text-[10px] text-vmm-text-muted">{ds.host_mounts.filter(m => m.mounted).length}/{ds.host_mounts.length} mounted</span>
+                      <span className="text-[10px] text-vmm-text-muted">{ds.host_mounts?.length || 0} host records</span>
                     </div>
                     <div className="w-full bg-vmm-bg rounded-full h-1.5 mt-1">
                       <div className={`h-1.5 rounded-full ${dsPct > 90 ? 'bg-vmm-danger' : 'bg-vmm-accent'}`} style={{ width: `${dsPct}%` }} />

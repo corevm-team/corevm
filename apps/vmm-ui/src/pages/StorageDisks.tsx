@@ -1,9 +1,11 @@
+import axios from 'axios'
 /** Disk Management — create, delete, resize disk images. */
 import { useEffect, useState } from 'react'
+import useAccess from '../hooks/useAccess'
 import { useNavigate } from 'react-router-dom'
 import { Plus, HardDrive, Trash2, Link, Maximize2 } from 'lucide-react'
 import api from '../api/client'
-import type { DiskImage, StoragePool } from '../api/types'
+import type { DiskImage, StoragePool, CoreSanVolumeStatus } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
@@ -13,6 +15,7 @@ import ConfirmDialog from '../components/ConfirmDialog'
 import { formatBytes } from '../utils/format'
 
 export default function StorageDisks() {
+  const { operator } = useAccess()
   const navigate = useNavigate()
   const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
@@ -30,14 +33,14 @@ export default function StorageDisks() {
 
   const refresh = () => {
     api.get<DiskImage[]>('/api/storage/images').then(({ data }) => setImages(data))
+    if (isCluster) return
     api.get<StoragePool[]>('/api/storage/pools').then(({ data }) => setPools(data))
     // Fetch CoreSAN volumes for pool dropdown
-    const sanUrl = isCluster ? '/api/san/status' : `${window.location.protocol}//${window.location.hostname}:7443/api/status`
-    const sanHeaders: HeadersInit = isCluster ? { Authorization: `Bearer ${localStorage.getItem('vmm_token') || ''}` } : {}
-    fetch(sanUrl, { headers: sanHeaders }).then(r => r.json()).then(d => {
+    const sanUrl = `${window.location.protocol}//${window.location.hostname}:7443/api/status`
+    fetch(sanUrl).then(r => r.json()).then(d => {
       const status = Array.isArray(d) ? d[0] : d
       if (status?.volumes) {
-        setSanVolumes(status.volumes.map((v: any) => ({ id: v.volume_id, name: v.volume_name })))
+        setSanVolumes(status.volumes.map((v: CoreSanVolumeStatus) => ({ id: v.volume_id, name: v.volume_name })))
       }
     }).catch(() => {})
   }
@@ -53,8 +56,8 @@ export default function StorageDisks() {
       await api.delete(`/api/storage/images/${deleteImage.id}`)
       setDeleteImage(null)
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to delete')
+    } catch (err) {
+      alert(axios.isAxiosError(err) && err.response?.data?.error || 'Failed to delete')
     }
   }
 
@@ -66,8 +69,8 @@ export default function StorageDisks() {
       setCreateName('')
       setCreateSize('20')
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to create disk')
+    } catch (err) {
+      alert(axios.isAxiosError(err) && err.response?.data?.error || 'Failed to create disk')
     }
   }
 
@@ -77,27 +80,28 @@ export default function StorageDisks() {
     try {
       await api.post(`/api/storage/images/${img.id}/resize`, { new_size_gb: parseInt(newSize) })
       refresh()
-    } catch (err: any) {
-      alert(err?.response?.data?.error || 'Failed to resize')
+    } catch (err) {
+      alert(axios.isAxiosError(err) && err.response?.data?.error || 'Failed to resize')
     }
   }
 
   return (
     <div className="space-y-6">
-      <div className="flex items-start justify-between">
+      <div className="flex flex-wrap gap-2 items-start justify-between">
         <div>
           <h1 className="text-2xl font-bold text-vmm-text">Disk Management</h1>
           <p className="text-sm text-vmm-text-muted mt-1">
-            Create, resize, and manage virtual disk images
+            {isCluster ? 'Disk inventory. Create CoreSAN disks in the VM editor.' : 'Create, resize, and manage virtual disk images'}
           </p>
         </div>
+        {isCluster ? operator && <Button onClick={() => navigate('/vms/create')}>Create VM with CoreSAN disk</Button> :
         <Button variant="primary" icon={<Plus size={14} />} onClick={() => setShowCreate(true)}>
           Create Disk
-        </Button>
+        </Button>}
       </div>
 
       {/* Create form */}
-      {showCreate && (
+      {!isCluster && showCreate && (
         <Card>
           <SectionLabel className="mb-4">New Disk Image</SectionLabel>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -161,7 +165,7 @@ export default function StorageDisks() {
         </Card>
       ) : (
         <Card padding={false}>
-          <table className="w-full text-sm">
+          <div className="overflow-x-auto"><table className="w-full text-sm">
             <thead>
               <tr className="border-b border-vmm-border text-[10px] text-vmm-text-muted uppercase tracking-wider">
                 <th className="text-left px-5 py-3">Name</th>
@@ -193,15 +197,15 @@ export default function StorageDisks() {
                   </td>
                   <td className="px-5 py-3 text-vmm-text-muted text-xs">{img.created_at}</td>
                   <td className="px-5 py-3 text-right">
-                    <ContextMenu items={[
+                    {!isCluster && <ContextMenu items={[
                       { label: 'Resize', icon: <Maximize2 size={14} />, onClick: () => handleResize(img) },
                       { label: 'Delete', icon: <Trash2 size={14} />, danger: true, onClick: () => setDeleteImage(img) },
-                    ]} />
+                    ]} />}
                   </td>
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
         </Card>
       )}
 

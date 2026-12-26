@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate, Link } from 'react-router-dom'
 import { useEffect, useState } from 'react'
 import { useAuthStore } from './stores/authStore'
 import { useUiStore } from './stores/uiStore'
@@ -65,6 +65,14 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
   return <>{children}</>
 }
 
+function ClusterLinkUnavailable() {
+  return <div className="space-y-3">
+    <h1 className="text-2xl">Cluster link</h1>
+    <p role="status">Open this link on the cluster controller. Standalone servers do not provide cluster host or task records.</p>
+    <Link to="/" className="text-vmm-accent">Return to local overview</Link>
+  </div>
+}
+
 export default function App() {
   const [detected, setDetected] = useState(false)
   const { loadFromStorage } = useAuthStore()
@@ -108,8 +116,8 @@ export default function App() {
           <Route path="vms/:id/settings" element={<VmCreate />} />
           <Route path="storage" element={<Storage />}>
             <Route path="overview" element={<StorageOverview />} />
-            <Route path="local" element={<StorageLocal />} />
-            <Route path="shared" element={<StorageShared />} />
+            <Route path="local" element={backendMode === 'cluster' ? <Navigate replace to="/cluster/datastores" /> : <StorageLocal />} />
+            <Route path="shared" element={backendMode === 'cluster' ? <Navigate replace to="/cluster/datastores" /> : <StorageShared />} />
             <Route path="disks" element={<StorageDisks />} />
             <Route path="qos" element={<StorageQos />} />
             <Route path="coresan" element={<StorageCoresan />} />
@@ -117,7 +125,7 @@ export default function App() {
             <Route path="object-storage" element={<StorageObjectStorage />} />
             <Route path="block-storage" element={<StorageBlockStorage />} />
           </Route>
-          <Route path="storage/wizard" element={<StorageWizard />} />
+          <Route path="storage/wizard" element={backendMode === 'cluster' ? <StorageWizard /> : <ClusterLinkUnavailable />} />
           {/* Standalone mode: traditional network pages */}
           {backendMode !== 'cluster' && (
             <Route path="networks" element={<Networks />}>
@@ -142,15 +150,15 @@ export default function App() {
           </Route>
           {/* ── Cluster-mode routes (only functional when mode === 'cluster') ── */}
           <Route path="cluster/setup" element={<ClusterSetup />} />
-          <Route path="cluster/hosts" element={<HostsList />} />
+          <Route path="cluster/hosts" element={backendMode === 'cluster' ? <HostsList /> : <ClusterLinkUnavailable />} />
           <Route path="cluster/hosts/add" element={<AddHost />} />
-          <Route path="cluster/hosts/:id" element={<HostDetail />} />
+          <Route path="cluster/hosts/:id" element={backendMode === 'cluster' ? <HostDetail /> : <ClusterLinkUnavailable />} />
           <Route path="cluster/settings" element={<ClusterSettings />} />
           <Route path="cluster/detail/:id" element={<ClusterDetail />} />
-          <Route path="cluster/datastores" element={<DatastoresList />} />
+          <Route path="cluster/datastores" element={backendMode === 'cluster' ? <DatastoresList /> : <ClusterLinkUnavailable />} />
           <Route path="cluster/drs" element={<DrsPage />} />
           <Route path="operations/logs" element={<LogsPage />} />
-          <Route path="operations/tasks" element={<TasksList />} />
+          <Route path="operations/tasks" element={backendMode === 'cluster' ? <TasksList /> : <ClusterLinkUnavailable />} />
           <Route path="operations/events" element={<EventsList />} />
           <Route path="operations/alarms" element={<AlarmsList />} />
           <Route path="operations/notifications" element={<NotificationsPage />} />

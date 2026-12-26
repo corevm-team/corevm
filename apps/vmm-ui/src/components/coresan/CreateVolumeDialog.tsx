@@ -60,15 +60,15 @@ export default function CreateVolumeDialog({
     <Dialog open={open} title="Create Volume" onClose={onClose} width="max-w-xl">
       <div className="space-y-4">
         {newVolError && (
-          <div className="bg-vmm-danger/10 border border-vmm-danger/30 text-vmm-danger rounded-lg p-3 text-sm">
+          <div role="alert" className="bg-vmm-danger/10 border border-vmm-danger/30 text-vmm-danger rounded-lg p-3 text-sm">
             {newVolError}
           </div>
         )}
         <FormField label="Volume Name">
-          <TextInput value={newVolName} onChange={(e) => setNewVolName(e.target.value)} placeholder="e.g. pool-a" />
+          <TextInput aria-label="Volume name" value={newVolName} onChange={(e) => setNewVolName(e.target.value)} placeholder="e.g. pool-a" />
         </FormField>
         <FormField label={`Maximum Size (GB) — up to ${maxSizeGb} GB available`}>
-          <input type="number" min={1} max={maxSizeGb || 999999} value={newVolSizeGb}
+          <input aria-label="Maximum size in GB" type="number" min={1} max={maxSizeGb || 999999} value={newVolSizeGb}
             onChange={(e) => setNewVolSizeGb(Math.max(1, Math.min(maxSizeGb || 999999, Number(e.target.value))))}
             className="w-full px-3 py-2 rounded-lg bg-vmm-input border border-vmm-border text-vmm-text text-sm
               focus:outline-none focus:ring-1 focus:ring-vmm-accent focus:border-vmm-accent" />
@@ -97,14 +97,14 @@ export default function CreateVolumeDialog({
           )}
         </FormField>
         <FormField label="Failures To Tolerate (FTT)">
-          <Select value={String(newVolFtt)} onChange={(e) => setNewVolFtt(Number(e.target.value))} options={[
+          <Select aria-label="Host failures to tolerate" value={String(newVolFtt)} onChange={(e) => setNewVolFtt(Number(e.target.value))} options={[
             { value: '0', label: 'FTT=0 — No protection (data on 1 host only)' },
             { value: '1', label: 'FTT=1 — Tolerates 1 host failure (2 copies)' },
             { value: '2', label: 'FTT=2 — Tolerates 2 host failures (3 copies)' },
           ]} />
         </FormField>
         <FormField label="Local RAID (per host)">
-          <Select value={newVolRaid} onChange={(e) => setNewVolRaid(e.target.value)} options={[
+          <Select aria-label="Local RAID" value={newVolRaid} onChange={(e) => setNewVolRaid(e.target.value)} options={[
             { value: 'stripe', label: `Stripe (RAID-0) — 1+ disk${claimedDisks >= 1 ? '' : ' (need to claim disks!)'}` },
             { value: 'mirror', label: `Mirror (RAID-1) — 2+ disks${claimedDisks >= 2 ? '' : ' (need ' + (2 - claimedDisks) + ' more!)'}` },
             { value: 'stripe_mirror', label: `Stripe+Mirror (RAID-10) — 4+ disks${claimedDisks >= 4 ? '' : ' (need ' + (4 - claimedDisks) + ' more!)'}` },
@@ -222,8 +222,7 @@ export default function CreateVolumeDialog({
         </div>
 
         <p className="text-[10px] text-vmm-text-muted">
-          FUSE mount at <code className="text-vmm-accent">/vmm/san/{newVolName || '<name>'}</code> on each host.
-          Data distributed across claimed disks with {newVolRaid} RAID.
+          CoreSAN inventory path <code className="text-vmm-accent">/vmm/san/{newVolName || '<name>'}</code>. Verify the volume on each host before registration. A path alone cannot confirm migration readiness.
         </p>
 
         <div className="flex justify-end gap-2 pt-2">

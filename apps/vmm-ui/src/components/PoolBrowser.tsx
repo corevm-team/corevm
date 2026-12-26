@@ -35,79 +35,54 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
   const [sanPath, setSanPath] = useState('')
   const [loading, setLoading] = useState(false)
 
-  const sanApi = (path: string) => isCluster ? `/api/san${path.replace(/^\/api/, '')}` : `${window.location.protocol}//${window.location.hostname}:7443${path}`
-  const sanFetch = (url: string, init?: RequestInit) => {
-    if (isCluster) {
-      const token = localStorage.getItem('vmm_token')
-      const headers = new Headers(init?.headers)
-      if (token) headers.set('Authorization', `Bearer ${token}`)
-      return fetch(url, { ...init, headers })
-    }
-    return fetch(url, init)
-  }
-
-  // Load sources on open
+  const base = isCluster ? '/api/san' : `${window.location.protocol}//${window.location.hostname}:7443/api`
   useEffect(() => {
-    if (!open) return
-    const result: Source[] = []
-
-    const fetchPools = async () => {
-      try {
-        const params = clusterId ? `?cluster_id=${encodeURIComponent(clusterId)}` : ''
-        const { data } = await api.get<StoragePool[]>(`/api/storage/pools${params}`)
-        for (const p of data) result.push({ type: 'pool', pool: p })
-      } catch { /* no pools */ }
-    }
-
-    const fetchSan = async () => {
-      try {
-        const resp = await sanFetch(sanApi('/api/volumes'))
-        const vols: CoreSanVolume[] = await resp.json()
-        for (const v of vols.filter(v => v.status === 'online')) {
-          result.push({ type: 'san', volume: v })
-        }
-      } catch { /* SAN not available */ }
-    }
-
-    Promise.all([fetchPools(), fetchSan()]).then(() => {
+    if (!open || (isCluster && !clusterId)) return
+    const controller = new AbortController()
+    const signal = controller.signal
+    const pools = isCluster ? Promise.resolve([]) : api.get<StoragePool[]>('/api/storage/pools', { signal })
+      .then(r => r.data).catch(() => [])
+    const volumes = isCluster
+      ? api.get<CoreSanVolume[]>(base + '/volumes', { signal, params: { cluster_id: clusterId } }).then(r => r.data)
+      : fetch(base + '/volumes', { signal }).then(r => r.json() as Promise<CoreSanVolume[]>)
+    Promise.all([pools, volumes.catch(() => [])]).then(([local, san]) => {
+      if (signal.aborted) return
+      const result: Source[] = []
+      if (Array.isArray(local)) for (const pool of local) result.push({ type: 'pool', pool })
+      if (Array.isArray(san)) for (const volume of san) {
+        if (volume?.status === 'online') result.push({ type: 'san', volume })
+      }
       setSources(result)
-      if (result.length > 0 && selectedIdx >= result.length) setSelectedIdx(0)
+      setSelectedIdx(0)
+      setSanPath('')
     })
-  }, [open, clusterId])
+    return () => controller.abort()
+  }, [open, clusterId, isCluster, base])
 
-  // Load files when source changes
   useEffect(() => {
-    if (!open || sources.length === 0) return
     const src = sources[selectedIdx]
-    if (!src) return
-
-    setLoading(true)
-    if (src.type === 'pool') {
-      const params = filterExt ? `?ext=${encodeURIComponent(filterExt)}` : ''
-      api.get<PoolFile[]>(`/api/storage/pools/${src.pool.id}/browse${params}`)
-        .then(({ data }) => setFiles(data))
-        .catch(() => setFiles([]))
-        .finally(() => setLoading(false))
-    } else {
-      loadSanDir(src.volume.id, sanPath)
-    }
-  }, [selectedIdx, sources, open, sanPath])
-
-  const loadSanDir = async (volumeId: string, path: string) => {
-    setLoading(true)
-    try {
-      const encoded = path ? `/${encodeURIComponent(path)}` : ''
-      const resp = await sanFetch(sanApi(`/api/volumes/${volumeId}/browse${encoded}`))
-      if (resp.ok) {
-        let entries = await resp.json()
-        if (filterExt) {
-          entries = entries.filter((e: any) => e.is_dir || e.name.toLowerCase().endsWith(filterExt.toLowerCase()))
+    if (!open || !src) return
+    const controller = new AbortController()
+    const signal = controller.signal
+    async function load() {
+      setLoading(true)
+      try {
+        if (src.type === 'pool') {
+          const { data } = await api.get<PoolFile[]>(`/api/storage/pools/${src.pool.id}/browse`, { signal, params: { ext: filterExt } })
+          if (!signal.aborted) setFiles(data)
+        } else {
+          const url = base + '/volumes/' + encodeURIComponent(src.volume.id) + '/browse' + (sanPath ? '/' + encodeURIComponent(sanPath) : '')
+          const entries: typeof sanEntries = isCluster ? (await api.get(url, { signal })).data
+            : await fetch(url, { signal }).then(r => r.json())
+          if (!signal.aborted) setSanEntries(entries.filter(e => !filterExt || e.is_dir || e.name.toLowerCase().endsWith(filterExt.toLowerCase())))
         }
-        setSanEntries(entries)
-      } else setSanEntries([])
-    } catch { setSanEntries([]) }
-    setLoading(false)
-  }
+      } catch {
+        if (!signal.aborted) { setFiles([]); setSanEntries([]) }
+      } finally { if (!signal.aborted) setLoading(false) }
+    }
+    void load()
+    return () => controller.abort()
+  }, [base, isCluster, selectedIdx, sources, open, sanPath, filterExt])
 
   const selected = sources[selectedIdx]
 
@@ -136,7 +111,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
     <Dialog open={open} onClose={onClose} title={title || 'Browse Storage'} width="max-w-2xl">
       <div className="space-y-4">
         {/* Source selector */}
-        <Select
+        <Select aria-label="Storage volume"
           options={sources.map((s, i) => ({
             value: String(i),
             label: s.type === 'pool'
@@ -191,15 +166,15 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
                 {sanPath ? 'Empty directory' : 'No files yet'}
               </div>
             ) : sanEntries.map((e, i) => (
-              <div key={i}
+              <button type="button" key={i}
                 onClick={() => handleSanFileClick(e)}
-                className="flex items-center gap-3 px-4 py-2.5 border-b border-vmm-border last:border-b-0 hover:bg-vmm-surface-hover cursor-pointer">
+                className="flex w-full items-center gap-3 px-4 py-2.5 border-b border-vmm-border last:border-b-0 hover:bg-vmm-surface-hover cursor-pointer">
                 {e.is_dir
                   ? <Folder size={14} className="text-vmm-accent" />
                   : <File size={14} className="text-vmm-text-muted" />}
                 <span className={`text-sm flex-1 ${e.is_dir ? 'text-vmm-accent font-medium' : 'text-vmm-text'}`}>{e.name}</span>
                 {!e.is_dir && <span className="text-xs text-vmm-text-muted">{formatBytes(e.size_bytes)}</span>}
-              </div>
+              </button>
             ))
           ) : (
             <div className="text-vmm-text-muted text-sm py-8 text-center">No storage available</div>

@@ -42,7 +42,6 @@ interface ClusterState {
   setMaintenance: (hostId: string, enabled: boolean) => Promise<void>
   createCluster: (name: string, description: string) => Promise<string>
   deleteCluster: (id: string) => Promise<void>
-  createDatastore: (data: { name: string; store_type: string; mount_source: string; mount_opts: string; mount_path: string; cluster_id: string }) => Promise<void>
   migrateVm: (vmId: string, targetHostId: string) => Promise<string | undefined>
   applyDrsRecommendation: (id: number) => Promise<void>
   dismissDrsRecommendation: (id: number) => Promise<void>
@@ -143,11 +142,6 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   deleteCluster: async (id) => {
     await api.delete(`/api/clusters/${id}`)
     await get().fetchClusters()
-  },
-
-  createDatastore: async (data) => {
-    await api.post('/api/storage/datastores', data)
-    await get().fetchDatastores()
   },
 
   migrateVm: async (vmId, targetHostId) => {

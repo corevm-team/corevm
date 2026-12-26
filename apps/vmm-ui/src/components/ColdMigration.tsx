@@ -1,3 +1,4 @@
+import { coldBlocker } from '../api/coreSan'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import axios from 'axios'
@@ -16,7 +17,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   const [expert, setExpert] = useState(false)
   const [review, setReview] = useState(false)
   const [approval, setApproval] = useState('')
-  const fingerprint = JSON.stringify([vm.id, vm.state, vm.host_id, vm.cluster_id, targetId])
+  const fingerprint = JSON.stringify([vm.id, vm.state, vm.host_id, vm.cluster_id, vm.config.disk_images, vm.config.iso_image, vm.config.bios_type, targetId])
   const confirmed = approval === fingerprint
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -25,7 +26,8 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   const candidates = hosts.filter(h => h.id !== vm.host_id && h.cluster_id === vm.cluster_id &&
     h.status === 'online' && !h.maintenance_mode && h.free_ram_mb >= vm.config.ram_mb && h.cpu_cores >= vm.config.cpu_cores)
   const target = candidates.find(host => host.id === targetId)
-  const valid = !stale && state === 'ready' && source && ['online', 'maintenance'].includes(source.status) &&
+  const blocker = coldBlocker(vm.config)
+  const valid = !blocker && !stale && state === 'ready' && source && ['online', 'maintenance'].includes(source.status) &&
     source.cluster_id === vm.cluster_id && ['running', 'stopped'].includes(vm.state)
   const summary = review || expert
 
@@ -75,8 +77,9 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
       {!expert && <StepHeading steps={['Choose destination', 'Review migration']} index={review ? 1 : 0}>
         {review ? 'Verify both hosts and plan for downtime.' : 'Only online hosts in this cluster with enough reported CPU and free memory are listed.'}
       </StepHeading>}
-      <p className="text-sm text-vmm-warning">A running VM must stop. In-memory state is lost. The server checks shared storage and host availability before migration.</p>
+      <p className="text-sm text-vmm-warning">{vm.state === 'stopped' ? 'A stopped VM stays stopped on the destination.' : 'A running VM must stop. In-memory state is lost.'} Cold migration does not transfer live memory. Verify the CoreSAN volume identity of every disk slot, exclusive write access and target availability. A mount alone is insufficient.</p>
       {state === 'loading' ? <p role="status">Loading hosts…</p>
+        : blocker ? <p role="alert">{blocker}</p>
         : !valid ? <p role="alert">Cannot verify the source host or VM state. Check host connectivity and wait for pending operations.</p>
         : !candidates.length ? <p role="status">No eligible target. Check host capacity, maintenance mode and cluster membership.</p>
         : !review && <label className="block text-sm">Destination host
@@ -92,7 +95,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
       ]} />}
       {summary && target && valid && <label className="flex gap-2 items-center text-sm">
         <input type="checkbox" checked={confirmed} disabled={busy} onChange={e => setApproval(e.target.checked ? fingerprint : '')} />
-        I accept downtime and loss of in-memory state.
+        {vm.state === 'stopped' ? 'I confirm the VM should remain stopped.' : 'I accept downtime and loss of in-memory state.'}
       </label>}
       {error && <p role="alert" className="text-sm text-vmm-danger wrap-anywhere">{error}</p>}
       <div className="flex flex-wrap gap-2 justify-end">

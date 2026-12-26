@@ -8,7 +8,7 @@ const datasets={
 'resource-groups':[{id:1,name:'Finance',vm_count:3},{id:2,name:'Test',vm_count:3}],
 'system/stats':{total_hosts:2,online_hosts:2,total_vms:6,running_vms:4,stopped_vms:2,total_ram_mb:131072,used_ram_mb:65536,total_disk_bytes:512*GiB,used_disk_bytes:128*GiB},
 'network/stats':{total_rx_bytes:7845612},
-'storage/datastores':[{id:'ds1',name:'Archive',store_type:'nfs',mount_source:'storage01:/archive',mount_path:'/mnt/archive',total_bytes:512*GiB,free_bytes:312*GiB,host_mounts:[{mounted:true}],status:'online',cluster_id:'c1'}],
+'storage/datastores':[{id:'ds1',name:'Archive',store_type:'coresan',mount_source:'coresan://d3961f91-b279-4ee9-aaae-c3743cb2ffc9',mount_path:'/vmm/san/archive',total_bytes:512*GiB,free_bytes:312*GiB,host_mounts:[{mounted:true}],status:'online',cluster_id:'c1'}],
 'storage/pools':[{name:'Local pool',pool_type:'local',path:'/mnt/volumes',id:1,total_bytes:512*GiB,free_bytes:312*GiB}],
 'storage/images':[{name:'billing-db.qcow2',vm_id:'vm0',vm_name:'billing-db',id:1,format:'qcow2',size_bytes:80*GiB}],
 'storage/stats':{total_bytes:512*GiB,free_bytes:312*GiB,used_bytes:200*GiB,vm_disk_bytes:80*GiB,total_pools:1,online_pools:1,total_images:1},
@@ -32,6 +32,7 @@ async function exercise(page, mode) {
   const protectionRequests = []
   const errors = []
   const writes = []
+  const storagePosts = []
   const button = name => page.getByRole('button', { name, exact: true })
   const visit = async path => {
     await page.goto(origin + path)
@@ -83,6 +84,10 @@ async function exercise(page, mode) {
       return respond(...next)
     }
     if (req.method() !== 'GET') {
+      if (['storage/datastores', 'storage/wizard/setup'].includes(key) && req.method() === 'POST') {
+        storagePosts.push([key, req.postDataJSON()])
+        return respond(...overrides.get(key + ':post'))
+      }
       writes.push(key)
       if (key === 'vms/vm0/migrate') {
         assert.deepEqual(req.postDataJSON(), { target_host_id: 'h1' })
@@ -95,12 +100,17 @@ async function exercise(page, mode) {
       }
       return respond({ error: 'Test action denied' }, 403)
     }
-    if (overrides.has(key)) return respond(...overrides.get(key))
+    if (key === 'san/volumes' && overrides.has('san/volumes:c1')) {
+      const cid = new URL(req.url()).searchParams.get('cluster_id')
+      if (!cid && !page.url().includes('/storage/coresan')) errors.push('Unscoped volume query')
+      if (cid) return respond(...await overrides.get(key + ':' + cid))
+    }
+    if (overrides.has(key)) return respond(...await overrides.get(key))
     if (key === 'system/info') return respond({ mode, cluster_name: 'Berlin', version: '1', platform: 'Linux', arch: 'x86', cpu_count: 32 })
     if (key === 'auth/me') return respond({ username: 'alex', role })
     if (key === 'vms/vm0/ha') return respond(policy)
     if (key === 'vms/vm0') {
-      const config = { ...vms[0], disk_images: ['/shared/billing.raw'] }
+      const config = { ...vms[0], disk_images: ['/vmm/san/archive/billing.raw'] }
       return respond(cluster ? { vm: vms[0], config } : { ...vms[0], config, disks: [] })
     }
     if (key === 'tasks/0') return respond(datasets.tasks[0])
@@ -119,12 +129,34 @@ async function exercise(page, mode) {
     console.log(mode, width, 'navigation on VM creation')
     return
   }
+  if (cluster && (process.argv.includes('--storage') || !process.argv.slice(2).length)) {
+    await storageChecks(page, visit, button, overrides, storagePosts, value => { role = value })
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    if (process.argv.includes('--storage')) return
+  }
+  if (cluster && (process.argv.includes('--migration') || !process.argv.slice(2).length)) {
+    role = 'operator'
+    await migrationPolling(page, visit, button, overrides)
+    role = 'admin'
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    if (width === 320 && process.argv.includes('--migration')) return
+  }
   if (width === 320) {
     if (!process.argv.includes('--gpu')) await mobileChecks(page, visit, button, overrides, cluster)
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
     if (!process.argv.includes('--mobile')) await gpuChecks()
     return
+  }
+  if (!['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg))) {
+    role = 'viewer'
+    await linkChecks(page, visit, button, overrides, cluster)
+    role = 'admin'
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    if (process.argv.includes('--links')) return
   }
   if (cluster && !process.argv.includes('--migration') && !process.argv.includes('--setup')) {
     await protectionChecks(page, visit, button, overrides, protectionRequests, value => { role = value })
@@ -263,15 +295,22 @@ async function exercise(page, mode) {
     console.log(mode, width, path)
     if (path === '/machines/list') {
       const search = page.getByLabel('Search virtual machines')
+      const expectRows = async expected => {
+        await page.waitForFunction(count => document.querySelectorAll('main .inventory tbody tr').length === count, expected)
+        assert.equal(await page.locator('main .inventory tbody tr').count(), expected)
+      }
       await search.fill('billing')
-      assert.equal(await page.locator('tbody tr').count(), 1)
+      await expectRows(1)
       await page.getByTitle('Delete VM').click()
       await button('Cancel').click()
       await search.fill('')
       await page.getByLabel('Filter virtual machines by status').selectOption('running')
-      assert.equal(await page.locator('tbody tr').count(), 4)
+      await expectRows(4)
       await page.getByLabel('Resource group').selectOption('1')
-      assert.equal(await page.locator('tbody tr').count(), 2)
+      // The URL and the inventory update in a React Router transition.
+      await page.waitForURL('**/machines/list?rg=1')
+      await expectRows(2)
+      assert.deepEqual(await page.locator('main .inventory td:first-child a').allTextContents(), ['build-runner', 'mail'])
     }
   }
 
@@ -374,13 +413,109 @@ async function exercise(page, mode) {
   assert.deepEqual(errors, [])
 }
 
+async function linkChecks(page, visit, button, overrides, cluster) {
+  const hostPath = '/cluster/hosts/h1'
+  const taskPath = '/operations/tasks?id=0'
+  const main = page.locator('main')
+  if (!cluster) {
+    const unexpected = []
+    const capture = req => {
+      if (/\/api\/(hosts|tasks)(\/|\?|$)/.test(req.url())) unexpected.push(req.url())
+    }
+    page.on('request', capture)
+    for (const path of [hostPath, taskPath]) {
+      await visit(path)
+      await page.reload()
+      await main.getByText(/Open this link on the cluster controller/).waitFor()
+      await main.getByRole('link', { name: 'Return to local overview' }).press('Enter')
+      await main.getByRole('heading', { name: 'Overview', exact: true }).waitFor()
+      await page.goBack()
+      await main.getByText(/Open this link on the cluster controller/).waitFor()
+      await checkWidth(page)
+    }
+    page.off('request', capture)
+    assert.deepEqual(unexpected, [])
+    return
+  }
+
+  async function checkCopy(kind, path) {
+    const copy = button('Copy ' + kind + ' link')
+    // Test only the disposable page. Do not touch the system clipboard.
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async url => { window.copiedPortalUrl = url },
+    } }))
+    await copy.press('Enter')
+    await main.getByText('Link copied.').waitFor()
+    assert.equal(await page.evaluate(() => window.copiedPortalUrl), origin + path)
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: undefined }))
+    await copy.press('Enter')
+    const field = page.getByLabel(kind + ' link', { exact: true })
+    await field.waitFor()
+    await page.keyboard.press('Tab')
+    assert(await field.evaluate(el => el === document.activeElement && el.selectionEnd - el.selectionStart === el.value.length))
+    assert.equal(await field.inputValue(), origin + path)
+    await checkWidth(page)
+  }
+
+  await visit('/cluster/hosts')
+  await main.locator('a[href="' + hostPath + '"]').press('Enter')
+  await page.waitForURL(origin + hostPath)
+  await page.reload()
+  const heading = main.getByRole('heading', { name: 'berlin-02', exact: true })
+  await heading.waitFor()
+  assert.equal(await button('Enter Maintenance').count(), 0)
+  await checkCopy('host', hostPath)
+  await button('Back to hosts').press('Enter')
+  await page.waitForURL(origin + '/cluster/hosts')
+  await page.goBack()
+  await heading.waitFor()
+  await page.goBack()
+  await main.getByRole('heading', { name: 'Hosts', exact: true }).waitFor()
+  await page.goForward()
+  await heading.waitFor()
+  overrides.set('hosts', [[]])
+  await page.reload()
+  await main.getByText(/Host not found/).waitFor()
+  assert.equal(await button('Copy host link').count(), 0)
+  overrides.set('hosts', [{}, 403])
+  await page.reload()
+  await main.getByText(/permission to view this host/).waitFor()
+  assert.equal(await heading.count(), 0)
+  overrides.delete('hosts')
+
+  await visit('/operations/tasks')
+  await main.locator('a[href="' + taskPath + '"]').press('Enter')
+  await page.waitForURL(origin + taskPath)
+  await page.reload()
+  await main.getByText('Task ID 0').waitFor()
+  await checkCopy('task', taskPath)
+  await button('Show all recent tasks').press('Enter')
+  await main.getByText(/Latest 50 tasks/).waitFor()
+  await page.goBack()
+  await main.getByText('Task ID 0').waitFor()
+  await page.goBack()
+  await main.getByText(/Latest 50 tasks/).waitFor()
+  await page.goForward()
+  await main.getByText('Task ID 0').waitFor()
+  overrides.set('tasks/0', [{}, 403])
+  await page.reload()
+  await main.getByText(/permission to view this task/).waitFor()
+  assert.equal(await button('Copy task link').count(), 0)
+  overrides.set('tasks/0', [{}, 404])
+  await page.reload()
+  await main.getByText(/Task not found/).waitFor()
+  assert.equal(await main.getByText('Task ID 0').count(), 0)
+  overrides.delete('tasks/0')
+  console.log(page.viewportSize().width, 'host and task links, copy, reload, history, 403 and deleted objects')
+}
+
 async function navigationChecks(page, button) {
   await button('Open navigation').focus()
   await page.keyboard.press('Enter')
   await button('Close navigation').waitFor()
   await page.keyboard.press('Escape')
   await button('Close navigation').waitFor({ state: 'hidden' })
-  assert(await button('Open navigation').evaluate(el => document.activeElement === el))
+  await page.waitForFunction(() => document.activeElement === document.querySelector('header button[aria-label="Open navigation"]'))
 }
 
 async function protectionChecks(page, visit, button, overrides, requests, setRole) {
@@ -398,6 +533,24 @@ async function protectionChecks(page, visit, button, overrides, requests, setRol
   await button('HA information').press('Enter')
   await page.getByText('Inventory protection flag · Unknown').waitFor()
   assert.equal(await button('Save policy').count(), 0)
+  const history = { ...datasets.tasks[0], id: 'recovery', task_type: 'vm.ha_restore', status: 'needs_review' }
+  const selection = { source_host: 'h0', target_host: 'h1', missing_evidence_at_selection: [
+    { role: 'source', host_id: 'h0', code: 'disk_inventory', slot: 1 },
+    { role: 'target', host_id: 'h1', code: 'receipt_verify', slot: 0 },
+  ] }
+  overrides.set('tasks/recovery', [{ ...history, details_json: JSON.stringify(selection) }])
+  await visit('/operations/tasks?id=recovery')
+  await page.getByText('Source · h0 · Disk slot 1').waitFor()
+  await page.getByText('Destination · h1 · Disk slot 0').waitFor()
+  await page.getByText(/Do not start either copy or retry recovery/).waitFor()
+  await checkWidth(page)
+  for (const raw of [null, '{', JSON.stringify({ ...selection, target_host: 'other' })]) {
+    overrides.set('tasks/recovery', [{ ...history, details_json: raw }])
+    await visit('/operations/tasks?id=recovery')
+    await page.getByText(/Detailed evidence is unavailable/).waitFor()
+    assert.equal(await page.getByText(/Disk slot 0/).count(), 0)
+  }
+  overrides.delete('tasks/recovery')
   await visit(host)
   const preview = button('Maintenance impact')
   await preview.press('Enter')
@@ -450,6 +603,7 @@ async function protectionChecks(page, visit, button, overrides, requests, setRol
   await page.getByText(/Change could not be confirmed/).waitFor()
   assert(await select.isDisabled())
   overrides.delete(key + ':write')
+  await haVmSwitch(page, visit, button, overrides)
   overrides.delete(key)
 
   await visit(host)
@@ -485,6 +639,62 @@ async function protectionChecks(page, visit, button, overrides, requests, setRol
   overrides.delete('hosts')
   overrides.delete('hosts/h0/maintenance:write')
   console.log(page.viewportSize().width, 'HA evidence, maintenance preview, admin confirmation and keyboard focus')
+}
+
+async function haVmSwitch(page, visit, button, overrides) {
+  const first = 'vms/vm0/ha'
+  const second = 'vms/vm1/ha'
+  const store = datasets['storage/datastores'][0]
+  overrides.set('storage/datastores', [[
+    store, { ...store, id: 'ds2', mount_path: '/vmm/san/data', name: 'Data' },
+    { ...store, id: 'ds3', mount_path: '/vmm/san/data', cluster_id: 'other', name: 'Foreign' },
+    ...['ds4', 'ds5'].map(id => ({ ...store, id, mount_path: '/vmm/san/collision', name: id })),
+  ]])
+  overrides.set('vms/vm1', [{ vm: { ...vms[1], state: 'stopped' }, config: { ...vms[1],
+    disk_images: ['/vmm/san/data/new.raw', '/vmm/san/archive-copy/new.raw', '/vmm/san/collision/disk', '/vmm/san/archive/../old'] } }])
+  const writeGaps = [0, 1, 2, 3].map(slot => ({ role: 'target', code: 'exclusive_writer', host_id: 'h0', slot }))
+  const current = { ...policy, vm_id: 'vm1', mode: 'restart', ha_protected: true, blockers: ['Gateway protection blocked'],
+    missing_evidence: [{ role: 'source', code: 'host_fence', host_id: 'h1' }, ...writeGaps] }
+  const main = page.locator('main')
+  let release
+  overrides.set(first, new Promise(resolve => { release = resolve }))
+  overrides.set(second, [current])
+  await visit('/vms/vm0')
+  const started = page.waitForRequest(req => req.url().endsWith(first))
+  await button('HA policy').press('Enter')
+  await started
+  await page.getByText('Loading HA policy…').waitFor()
+  if (page.viewportSize().width < 1024) await button('Open navigation').press('Enter')
+  await page.locator('aside').getByTitle('gateway', { exact: true }).press('Enter')
+  await page.waitForURL('**/vms/vm1')
+  await main.getByRole('heading', { name: 'gateway', exact: true }).waitFor()
+  await button('HA policy').press('Enter')
+  await page.getByText('Gateway protection blocked').waitFor()
+  release([{ ...policy, blockers: ['Stale VM response'] }])
+  await main.locator('a[href="/cluster/hosts/h1"]').getByText('berlin-02').waitFor()
+  const datastore = main.locator('a[href="/cluster/datastores?id=ds2"]')
+  await datastore.waitFor()
+  assert.equal(await datastore.count(), 1)
+  assert.equal(await main.getByText('Datastore unknown').count(), 3)
+  assert.equal(await main.getByText('Stale VM response').count(), 0)
+  assert.equal(await page.getByLabel('Change policy').inputValue(), '')
+  await checkWidth(page)
+  overrides.set(second, [{ ...current, missing_evidence: [{ role: 'source', host_id: 'h0', code: 'host_fence' }] }])
+  await button('Refresh HA').press('Enter')
+  await page.getByText(/Evidence does not match/).waitFor()
+  assert(await page.getByLabel('Change policy').isDisabled())
+  assert.equal(await datastore.count(), 0)
+  overrides.set(second, [{ ...current, missing_evidence: [{ ...writeGaps[0], slot: -1 }] }])
+  await button('Refresh HA').press('Enter')
+  await page.getByText(/Detailed evidence is unavailable/).first().waitFor()
+  assert(await page.getByLabel('Change policy').isDisabled())
+  overrides.set(second, [{ ...policy, blockers: ['Wrong VM'] }])
+  await button('Refresh HA').press('Enter')
+  await page.getByText(/Cannot read HA policy/).waitFor()
+  assert.equal(await main.getByText('Wrong VM').count(), 0)
+  overrides.delete('vms/vm1')
+  overrides.delete(second)
+  overrides.delete('storage/datastores')
 }
 
 async function setupChecks(page, visit, button, overrides, responses, posts) {
@@ -625,6 +835,56 @@ async function setupChecks(page, visit, button, overrides, responses, posts) {
   console.log(width, 'cluster setup and host registration, partial failure, correction and retry')
 }
 
+async function migrationPolling(page, visit, button, overrides) {
+  const name = 'node-' + 'abcdef'.repeat(28)
+  const main = page.locator('main')
+  const config = { ...vms[0], bios_type: 'uefi', disk_images: ['/vmm/san/archive/billing.raw'] }
+  for (const [changes, text] of [[{}, /UEFI migration is blocked/],
+    [{ bios_type: 'seabios', disk_images: [...config.disk_images, '/local/image'] }, /Disk slot 1 requires/]]) {
+    overrides.set('vms/vm0', [{ vm: vms[0], config: { ...config, ...changes } }])
+    await visit('/vms/vm0')
+    await button('Cold migrate').press('Enter')
+    await page.getByText(text).waitFor()
+    await page.getByText(/A stopped VM stays stopped/).waitFor()
+    assert(await button('Next').isDisabled())
+    await checkWidth(page)
+    await page.keyboard.press('Escape')
+  }
+  overrides.delete('vms/vm0')
+  overrides.set('hosts', [hosts.map(h => ({ ...h, hostname: name + h.id }))])
+  const tasks = Array.from({ length: 50 }, (_, i) => ({ ...datasets.tasks[0], id: 'bulk-' + i }))
+  overrides.set('tasks', [tasks])
+  await visit('/operations/tasks')
+  const last = main.getByTitle('bulk-49')
+  await last.focus()
+  await last.evaluate(el => el.scrollIntoView({ block: 'center' }))
+  const top = await main.evaluate(el => el.scrollTop)
+  assert(top > 0)
+  overrides.set('tasks', [tasks.map(t => ({ ...t, progress_pct: 71 }))])
+  await main.getByText('71%', { exact: true }).last().waitFor()
+  assert(await last.evaluate(el => el === document.activeElement))
+  assert.equal(await main.evaluate(el => el.scrollTop), top)
+  const key = 'vms/vm0/migration/status'
+  const side = host_id => ({ host_id, observation: null, error: 'not_connected' })
+  overrides.set(key, [{ vm_id: 'vm0', migration_type: 'cold', migration_id: 1, status: 'needs_review',
+    vm_operation_active: false, migration_blocked: true, owner_host_id: 'h0', task: { task_id: 'bulk-49', task_status: 'needs_review' },
+    source: side('h0'), target: side('h1') }])
+  overrides.set('tasks/bulk-49', [tasks[49]])
+  await last.press('Enter')
+  await main.getByText('Source · ' + name + 'h0 (h0)').waitFor()
+  const refresh = button('Refresh diagnosis')
+  await refresh.focus()
+  const position = await main.evaluate(el => el.scrollTop)
+  overrides.set('tasks/bulk-49', [{ ...tasks[49], status: 'needs_review' }])
+  await main.locator('td').getByText(/needs review/i).first().waitFor()
+  await main.getByText('Destination · ' + name + 'h1 (h1)').waitFor()
+  assert(await refresh.evaluate(el => el === document.activeElement))
+  assert.equal(await main.evaluate(el => el.scrollTop), position)
+  await checkWidth(page)
+  for (const k of ['hosts','tasks','tasks/bulk-49',key]) overrides.delete(k)
+  console.log(page.viewportSize().width, 'UEFI, mixed storage, 50 tasks, long hosts, polling, scroll and focus')
+}
+
 async function migrationChecks(page, visit, button, overrides) {
   const key = 'vms/vm0/migration/status'
   const side = host => ({
@@ -736,6 +996,140 @@ async function migrationChecks(page, visit, button, overrides) {
   overrides.set(key, [data])
 }
 
+async function storageChecks(page, visit, button, overrides, posts, setRole) {
+  const volume = { id: 'd3961f91-b279-4ee9-aaae-c3743cb2ffc9', name: 'archive', status: 'online' }
+  const main = page.locator('main')
+  const form = main.locator('form')
+  const submit = button('Register datastore')
+  const host = form.getByRole('checkbox', { name: /berlin-01/ })
+  const select = form.getByRole('combobox', { name: 'CoreSAN volume' })
+  const direct = 'storage/datastores'
+  const setup = 'storage/wizard/setup'
+  const legacy = { ...datasets[direct][0], id: 'old', name: 'Old store', store_type: 'nfs', mount_source: 'legacy', mount_path: '/old' }
+  const data = {
+    hosts: [...hosts.map(h => ({ ...h, san_enabled: true, san_node_id: h.id })), { ...hosts[0], id: 'legacy' },
+      { ...hosts[1], id: 'other', cluster_id: 'c2', san_enabled: true }],
+    clusters: [...datasets.clusters, { id: 'c2', name: 'Other' }],
+    [direct]: [...datasets[direct], legacy], 'storage/pools': [{ ...datasets['storage/pools'][0], pool_type: 'nfs' }],
+    'san/volumes:c1': [volume],
+    'san/volumes:c2': [{ ...volume, id: '8557742b-b5f1-4447-b12e-8eb53e4702ab', name: 'other-volume' }],
+  }
+  for (const [k,v] of Object.entries(data)) overrides.set(k, [v])
+  overrides.set(direct + ':post', [{}, 409])
+  overrides.set(setup + ':post', [{ ok: true, id: 'ds1' }])
+  let release
+  overrides.set('san/status', new Promise(resolve => { release = resolve }))
+  await visit('/storage/overview')
+  const filter = main.getByLabel('Filter pools by cluster')
+  await main.getByText('Inventory only').waitFor()
+  overrides.set('san/status', [{}, 503])
+  await filter.selectOption('c2')
+  await main.getByText(/CoreSAN live status unavailable/).waitFor()
+  release([[{ running: true, hostname: 'old-storage', peer_count: 0, volumes: [] }]])
+  await main.getByText('Inventory only').waitFor()
+  await checkWidth(page)
+  assert.equal(await main.getByText(/old-storage/).count(), 0)
+  await filter.selectOption('c1')
+  await main.getByText('Inventory only').waitFor()
+  assert.equal(await main.getByTitle(/Rename pool|Delete pool/).count(), 0)
+  await button('Register CoreSAN').press('Enter')
+  await main.getByText('NFS · Inventory only').waitFor()
+  await select.waitFor()
+  assert(!/NFS|gluster|ceph|mount options|mount source/i.test(await form.innerText()))
+  assert.equal(await form.getByRole('checkbox').count(), 2)
+  await form.getByLabel('Datastore name').fill(' Vault ')
+  await select.selectOption(volume.id)
+  assert(await submit.isDisabled())
+  await host.press('Space')
+  await form.getByRole('combobox', { name: 'Cluster' }).selectOption('c2')
+  assert.equal(await select.inputValue(), '')
+  assert.equal(await form.locator(':checked[type=checkbox]').count(), 0)
+  await form.getByRole('combobox', { name: 'Cluster' }).selectOption('c1')
+  await select.selectOption(volume.id)
+  await host.press('Space')
+  await checkWidth(page)
+  await submit.press('Enter')
+  await form.getByRole('alert').waitFor()
+  const common = { cluster_id: 'c1', mount_path: '/vmm/san/archive', host_ids: ['h0'] }
+  const expected = [direct, { ...common, name: 'Vault', store_type: 'coresan', mount_source: 'coresan://' + volume.id, mount_opts: '' }]
+  assert.deepEqual(posts.shift(), expected)
+  overrides.set(direct + ':post', [{ id: 'ds1' }])
+  await submit.press('Enter')
+  await main.getByText(/CoreSAN datastore registered/).waitFor()
+  assert.deepEqual(posts.shift(), expected)
+  let releaseVolume
+  overrides.set('san/volumes:c1', new Promise(resolve => { releaseVolume = resolve }))
+  await visit('/storage/wizard')
+  await form.getByText('Choose a cluster to load its CoreSAN volumes.').waitFor()
+  assert(await select.isDisabled())
+  const choose = form.getByRole('combobox', { name: 'Cluster' })
+  const pending = page.waitForRequest(req => req.url().endsWith('/api/san/volumes?cluster_id=c1'))
+  await choose.selectOption('c1')
+  await pending
+  await choose.selectOption('c2')
+  await select.selectOption(data['san/volumes:c2'][0].id)
+  releaseVolume([[volume]])
+  await form.getByText('Inventory path · /vmm/san/other-volume').waitFor()
+  assert.equal(await select.locator('option').count(), 2)
+  assert.equal(await select.inputValue(), data['san/volumes:c2'][0].id)
+  overrides.set('san/volumes:c1', [[volume]])
+  await choose.selectOption('c1')
+  await form.getByLabel('Datastore name').fill('Vault')
+  await select.selectOption(volume.id)
+  await host.press('Space')
+  await button('Review registration').press('Enter')
+  await form.getByText('Inventory path · /vmm/san/archive').waitFor()
+  assert(await form.locator('h2').evaluate(el => el === document.activeElement))
+  await checkWidth(page)
+  await button('Back').press('Enter')
+  assert(await host.isChecked())
+  await button('Review registration').press('Enter')
+  await submit.press('Enter')
+  await main.getByText('NFS · Inventory only').waitFor()
+  assert.deepEqual(posts.shift(), [setup, { ...common, datastore_name: 'Vault', fs_type: 'coresan',
+    coresan_volume_id: volume.id, coresan_volume_name: volume.name }])
+  overrides.set('san/volumes:c1', [[{ ...volume, name: '../bad' }]])
+  await visit('/storage/wizard?cluster=c1')
+  await button('Retry').waitFor()
+  overrides.set('san/volumes:c1', [[]])
+  await button('Retry').press('Enter')
+  await form.getByText('No CoreSAN volumes available.').waitFor()
+  assert(await button('Review registration').isDisabled())
+  await button('Cancel').press('Enter')
+  await button('CoreSAN wizard').waitFor()
+  await visit('/vms/create')
+  await page.getByLabel('Cluster', { exact: true }).selectOption('c2')
+  await button('Expert mode').press('Enter')
+  await main.getByRole('button', { name: 'Storage', exact: true }).press('Enter')
+  assert.equal(await button('Browse SAN').count(), 0)
+  await button('Browse CoreSAN').press('Enter')
+  const browser = page.getByLabel('Storage volume')
+  await browser.locator('option').filter({ hasText: 'other-volume' }).first().waitFor({ state: 'attached' })
+  assert.equal(await browser.locator('option').count(), 1)
+  await button('Close dialog').press('Enter')
+  overrides.set('hosts', [[]])
+  overrides.set('san/volumes:c1', [[{ ...volume, status: 'offline' }]])
+  await visit('/storage/wizard?cluster=c1')
+  await form.getByText(/No registered CoreSAN hosts/).waitFor()
+  await form.getByText(/No online volumes/).waitFor()
+  assert(await button('Review registration').isDisabled())
+  await visit('/storage/coresan')
+  await main.getByText(/Cannot reach CoreSAN/).waitFor()
+  assert.equal(await button('New Volume').count(), 0)
+  overrides.delete('san/status')
+  setRole('operator')
+  await visit('/storage/wizard')
+  await main.getByText(/Administrator access is required/).waitFor()
+  setRole('viewer')
+  await visit('/storage/shared')
+  await main.getByText('NFS · Inventory only').waitFor()
+  assert.equal(await button('New Datastore').count(), 0)
+  setRole('admin')
+  for (const k of [...Object.keys(data), direct + ':post', setup + ':post']) overrides.delete(k)
+  assert.deepEqual(posts, [])
+  console.log(page.viewportSize().width, 'CoreSAN only, keyboard, POST, invalid inventory, roles')
+}
+
 async function checkWidth(page) {
   const clipped = await page.locator('header, main, main h1, .inventory, .inventory table, .inventory td, .inventory a, dialog[open], main form, main article').evaluateAll(nodes =>
     nodes.filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -798,9 +1192,10 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
     } else if (key === 'storage/datastores') {
       const opener = button('New Datastore')
       await opener.press('Enter')
-      await focused(page.getByLabel('Datastore name'))
+      await page.getByLabel('Datastore name').waitFor()
+      await focused(page.getByRole('heading', { name: 'Register a CoreSAN volume' }))
       await page.keyboard.press('Tab')
-      await focused(page.getByLabel('Storage type'))
+      await focused(page.getByLabel('Datastore name'))
       await checkWidth(page)
       await page.keyboard.press('Escape')
       await focused(opener)
@@ -827,11 +1222,11 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const modes = ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
+    const modes = process.argv.includes('--storage') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
-      : modes.length === 1 ? [390, 1366] : [320, 1366, 390]
+      : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {
       const page = await browser.newPage({ viewport: { width, height: width === 320 ? 640 : 840 } })
       const live = await require('../../../tools/test-live/browser.cjs')(page, 'Portal · ' + mode)

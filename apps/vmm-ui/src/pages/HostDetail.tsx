@@ -1,8 +1,10 @@
+import CopyLink from '../components/CopyLink'
+import axios from 'axios'
 import GpuDiagnostics from '../components/GpuDiagnostics'
 import useAccess from '../hooks/useAccess'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
-import { useState } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useCallback, useState } from 'react'
+import { Link, useParams, useNavigate } from 'react-router-dom'
 import { Server, Cpu, Circle, Wrench, ArrowLeft, Trash2, Boxes, Check, X, Pencil } from 'lucide-react'
 import HostEditDialog from '../components/HostEditDialog'
 import HostLogs from '../components/HostLogs'
@@ -28,7 +30,17 @@ export default function HostDetail() {
   const { vms, fetchVms } = useVmStore()
   const host = hosts.find(item => item.id === id)
 
-  const hostState = useInventoryRefresh(fetchHosts, 15000)
+  const [denied, setDenied] = useState(false)
+  const load = useCallback(async () => {
+    try {
+      await fetchHosts()
+      setDenied(false)
+    } catch (error) {
+      setDenied(axios.isAxiosError(error) && error.response?.status === 403)
+      throw error
+    }
+  }, [fetchHosts])
+  const hostState = useInventoryRefresh(load, 15000)
   const vmState = useInventoryRefresh(fetchVms, 15000)
   const [actionError, setActionError] = useState('')
   async function runAction(action: () => Promise<void>) {
@@ -40,8 +52,12 @@ export default function HostDetail() {
     }
   }
 
-  if (hostState === 'error') return <p role="alert">Cannot load host. Retrying…</p>
-  if (!host) return <p role="status">{hostState === 'loading' ? 'Loading host…' : 'Host not found.'}</p>
+  if (hostState === 'loading') return <p role="status">Loading host…</p>
+  if (hostState === 'error' || !host) return <div className="space-y-3">
+    <p role="alert">{denied ? 'You do not have permission to view this host.' : hostState === 'error'
+      ? 'Cannot load host. Retrying…' : 'Host not found. It may have been removed from the cluster.'}</p>
+    <Link className="text-vmm-accent" to={denied ? '/' : '/cluster/hosts'}>{denied ? 'Return to overview' : 'Back to hosts'}</Link>
+  </div>
 
   const hostVms = vms.filter(v => v.host_id === id)
   const ramPct = host.total_ram_mb > 0 && Number.isFinite(host.free_ram_mb) && host.free_ram_mb >= 0 && host.free_ram_mb <= host.total_ram_mb
@@ -57,6 +73,7 @@ export default function HostDetail() {
           <h1 className="text-2xl font-bold text-vmm-text">{host.hostname}</h1>
           <p className="text-sm text-vmm-text-muted">{host.address}</p>
         </div>
+        <CopyLink label="host" path={'/cluster/hosts/' + encodeURIComponent(host.id)} />
         {operator && <div className="flex flex-wrap gap-2">
           {admin && <button
             onClick={() => setEditOpen(true)}

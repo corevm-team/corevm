@@ -70,7 +70,7 @@ export default function MaintenanceDialog({ onClose, host, exiting, ready, onAcc
         <label className="block"><input type="radio" name="mode" checked={mode === 'shutdown'} onChange={() => { setMode('shutdown'); setApproval('') }} /> Shut down running VMs</label>
       </fieldset>
       <p className="text-vmm-warning">{mode === 'migrate'
-        ? 'The controller attempts to move all assigned VMs, including stopped VMs. Running VMs stop and lose in-memory state. Missing capacity or shared storage can leave VMs on this host.'
+        ? 'The controller attempts to move all assigned VMs, including stopped VMs. Running VMs stop and lose in-memory state. Insufficient capacity or unverified CoreSAN disks can leave VMs on this host.'
         : 'Only running VMs receive a stop request. No VM is moved. Plan for downtime and a separate restart. Check paused and transitioning VMs individually.'}</p>
       <p>Maintenance mode is set before background work finishes. Verify host events and VM states before servicing the host.</p>
     </>}
