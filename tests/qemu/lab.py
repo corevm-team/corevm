@@ -269,8 +269,9 @@ def boot_identity(reply, name, seen):
              'management': 'san_management_missing', 'sockets': 'san_management_missing',
              'persistence': 'san_persistence_missing', 'active_db': 'san_persistence_missing',
              'marker': 'san_marker_remaining', 'imports': 'san_probe_import_failed',
-             'api': 'san_status_api_failed', 'db_read': 'san_database_unreadable',
-             'header': 'san_database_invalid'}
+             'api': 'san_status_api_failed', 'api_timeout': 'san_status_timeout',
+             'db_read': 'san_database_unreadable',
+             'header': 'san_database_invalid', 'stored_id': 'san_stored_id_mismatch'}
     if reply.startswith('SAN-FAIL '):
         raise RegistrationError(codes.get(reply[9:], 'san_boot_probe_failed'), name)
     match = re.fullmatch(r'SAN-BOOT ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})', reply)
@@ -296,9 +297,10 @@ def check_appliance_san(consoles, nodes, previous=None):
     # No extra NIC, listener, SSH session, filesystem write or volume creation.
     program = probe_program((HERE/'appliance_san.py').read_bytes())
     seen = []
-    for i, name in enumerate(NAMES if previous is None else NAMES[:1]):
+    for i, name in enumerate(NAMES):
         role = 'Cluster' if i == 2 else 'Server'
-        with phase('coresan_boot' if previous is None else 'coresan_reboot', name):
+        stage = 'coresan_boot' if previous is None else ('coresan_reboot' if i == 0 else 'coresan_recheck')
+        with phase(stage, name):
             nodes[i].preview.step('CoreSAN · Dienst, Identität, Datenverzeichnis und Management-UDS')
             command = f'python3 -IB -c {shlex.quote(program)} {role} {name}'
             if len(command) > 3900:
@@ -310,7 +312,7 @@ def check_appliance_san(consoles, nodes, previous=None):
             except (RuntimeError, OSError):
                 raise RegistrationError('san_boot_probe_failed', name) from None
             identity = boot_identity(reply, name, seen)
-            if previous is not None and previous != identity:
+            if previous is not None and previous[i] != identity:
                 raise RegistrationError('san_node_id_changed', name)
             seen.append(identity)
             iso_metrics.boot_observed(role, hashlib.sha256(identity.encode()).hexdigest())
@@ -395,7 +397,7 @@ def reboot_registered(api, cluster, ids, consoles, nodes, password, identities, 
             raise RuntimeError('No new boot ID')
         shell(console, 'for i in {1..90}; do systemctl is-active --quiet vmm-san.service && exit 0; '
               'sleep 1; done; exit 1', timeout=100)
-    check_appliance_san(consoles, nodes, previous=identities[0])
+    check_appliance_san(consoles, nodes, previous=identities)
     with phase('registered_after', NAMES[0]):
         registered_heartbeat(api, cluster, ids, identities, before=before)
 
@@ -435,6 +437,22 @@ def compare_inventory(api, cluster, consoles, identities):
             iso_metrics.inventory_observed(len(volumes))
     print('CoreSAN inventory matched' if volumes else 'CoreSAN inventory empty',
           'volumes', len(volumes), 'disk I/O untested', flush=True)
+
+
+def check_guest_ovmf(console):
+    # The installed verifier checks file types, sizes, layout and the receipt.
+    # Compare both its result and independent file hashes to the lab profile.
+    files = iso_metrics.OVMF['files']
+    script = ('/opt/vmm/check-guest-ovmf && cd /opt/vmm/bios && sha256sum ' + ' '.join(files))
+    try:
+        text = shell(console, script, timeout=30).replace('\r\n', '\n')
+        receipt, end = json.JSONDecoder(object_pairs_hook=iso_metrics.unique_fields).raw_decode(text)
+        expected = ''.join(f"\n{data['sha256']}  {name}" for name, data in files.items())
+        if receipt != iso_metrics.OVMF or text[end:] != expected:
+            raise ValueError
+    except (OSError, RuntimeError, ValueError):
+        raise RuntimeError('Installed OVMF files or provenance mismatch') from None
+    iso_metrics.firmware_observed()
 
 
 def check_build_stamp(console, expected):
@@ -528,6 +546,11 @@ def appliance(root, stack, args):
             for i, name in enumerate(NAMES):
                 with phase('installed_build', name):
                     check_build_stamp(shared[i], stamp)
+        if getattr(args, 'check_guest_ovmf', False):
+            for i, name in enumerate(NAMES):
+                with phase('guest_ovmf', name):
+                    nodes[i].preview.step('Bookworm · OVMF-Dateien und Herkunft prüfen')
+                    check_guest_ovmf(shared[i])
         with phase('local_disk', 'node1'):
             shell(shared[0], 'set -C; : > /tmp/lab-local.raw && truncate -s 8M /tmp/lab-local.raw')
     if not args.no_slirp:
@@ -679,6 +702,8 @@ def main():
                         help='CoreSAN: briefly disconnect the private link after both UDS sessions close')
     parser.add_argument('--require-iso-sha256', action='store_true',
                         help='Require matching builder .iso.sha256 with UTC timestamp before installation')
+    parser.add_argument('--check-guest-ovmf', action='store_true',
+                        help='Future serial ISO only: read installed OVMF templates, implies --require-iso-sha256')
     parser.add_argument('--check-san-inventory', action='store_true',
                         help='Read and compare cluster-scoped CoreSAN volume lists after host reboot')
     parser.add_argument('--require-first-boot-marker', action='store_true',
@@ -691,6 +716,10 @@ def main():
                         help='ISO: enable network diagnostics and use only guest-to-guest networking')
     parser.add_argument('--metrics', type=Path, help='ISO or CoreSAN: new private JSONL file')
     args = parser.parse_args()
+    if args.check_guest_ovmf:
+        if not (args.iso and (args.diagnose_network or args.no_slirp)):
+            parser.error('--check-guest-ovmf requires a serial ISO run')
+        args.require_iso_sha256 = True
     if args.require_iso_sha256 and not args.iso:
         parser.error('--require-iso-sha256 requires --iso')
     if args.check_san_inventory and not args.reboot_host:

@@ -13,7 +13,7 @@ import preview
 
 
 class Lifecycle(unittest.TestCase):
-    def exercise(self, failure, expected, starts=1):
+    def exercise(self, failure, expected, starts=1, *, stop_after_install=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             iso = root / 'fixture.iso'
@@ -53,6 +53,8 @@ class Lifecycle(unittest.TestCase):
                     patch.object(lab.select, 'select', return_value=([1], [], [])), \
                     patch.object(subprocess, 'run'), patch.object(subprocess, 'Popen', launch), \
                     patch.object(sys, 'argv', ['lab.py', '--iso', str(iso)]):
+                if stop_after_install:
+                    self.enterContext(patch.object(lab, 'ethernet', side_effect=KeyboardInterrupt))
                 with self.assertRaises(expected) as caught:
                     lab.main()
                 if starts > 4:
@@ -60,7 +62,7 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(len(procs), starts)
                 self.assertEqual(len(views), starts)
                 self.assertEqual([c.args[0] for c in descriptors.close.call_args_list], [11, 10] * starts)
-                completed = min(starts - 1, len(lab.NAMES))
+                completed = starts if stop_after_install else min(starts - 1, len(lab.NAMES))
                 names = [f'Installation · {name}' for name in lab.NAMES]
                 names.extend(f'Appliance · {name}' for name in ('controller', 'node1', 'node2'))
                 for index, (proc, path, view) in enumerate(zip(procs, paths, views)):
@@ -75,7 +77,11 @@ class Lifecycle(unittest.TestCase):
                     self.assertEqual(info['name'], names[index])
                     if index < completed:
                         self.assertEqual(info['status'], 'passed', info['name'])
-                        self.assertIn('Installer beendet, Bootprüfung folgt', info['step'])
+                        self.assertIn('Installation bestanden', info['step'])
+                        self.assertNotIn('Cluster-Anbindung geprüft', info['step'])
+                        self.assertIn('Testgäste beendet', info['step'])
+                        if stop_after_install:
+                            self.assertIn('Gesamttest abgebrochen', info['step'])
                     else:
                         self.assertEqual(info['status'], 'failed', info['name'])
                 for sig, old in original.items():
@@ -102,6 +108,9 @@ class Lifecycle(unittest.TestCase):
                     return 0
                 proc.wait.side_effect = wait
             self.assertEqual(self.exercise(interrupt, SystemExit).code, 128 + sig)
+
+    def test_interrupt_after_three_installers_before_cluster(self):
+        self.exercise(lambda _: None, KeyboardInterrupt, starts=3, stop_after_install=True)
 
     def test_controller_boot_dies_before_qmp(self):
         def eof(proc):

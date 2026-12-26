@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import time
@@ -89,6 +91,10 @@ def inspect_boot(role, name, root=Path('/')):
     try:
         info = status()
         require(isinstance(info, dict), 'api')
+    except TimeoutError:
+        # ExecStartPost gates activation. A slow response after active carries
+        # no identity evidence. Never retry a returned but contradictory ID.
+        raise RuntimeError('api_timeout') from None
     except (OSError, http.client.HTTPException, ValueError):
         raise RuntimeError('api') from None
     require(info.get('running') is True, 'unit')
@@ -99,6 +105,15 @@ def inspect_boot(role, name, root=Path('/')):
     except ValueError:
         raise RuntimeError('node_id') from None
     require(node.int and str(node) == info['node_id'], 'node_id')
+    # Read the committed setting through SQLite, including any live WAL.
+    # immutable=1 would silently ignore recent commits in the WAL.
+    try:
+        with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=3)) as conn:
+            conn.execute('PRAGMA query_only=ON')
+            saved = conn.execute("SELECT value FROM node_settings WHERE key='node_id'").fetchall()
+    except sqlite3.Error:
+        raise RuntimeError('db_read') from None
+    require(saved == [(str(node),)], 'stored_id')
     require(systemctl('show', '-p', 'MainPID', '--value') == pid, 'unstable')
     return str(node)
 

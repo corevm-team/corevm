@@ -94,6 +94,8 @@ class IsoMetrics(unittest.TestCase):
                 self.assertEqual(rows[name, node]['http'], {'200': 1})
         self.assertEqual(rows['local_migration_guard', None]['http'], {'409': 1, '200': 1})
         self.assertEqual(records[-2]['phase'], 'cleanup')
+        for vm in self.vms[:3]:
+            vm.preview.step.assert_called_with('Installation bestanden · Cluster-Anbindung geprüft · Testgäste beendet')
         for vm in self.vms[3:]:
             vm.preview.finish.assert_called_once_with(True, 'Cluster-Anbindung geprüft')
 
@@ -174,6 +176,8 @@ class IsoMetrics(unittest.TestCase):
         result = self.records()[-1]
         self.assertEqual(result['status'], 'failed')
         self.assertEqual(result['failure'], dict(phase='cleanup', node=None, error='io'))
+        for vm in self.vms[:3]:
+            vm.preview.step.assert_called_with('Installation bestanden · Gesamttest fehlgeschlagen · Bereinigung unbestätigt')
 
     @staticmethod
     def host_log(second):
@@ -203,6 +207,10 @@ class IsoMetrics(unittest.TestCase):
 
         def serial(console, command, **kwargs):
             nonlocal seen_first_boot
+            if command.startswith('/opt/vmm/check-guest-ovmf'):
+                self.assertNotIn('--stage', command)
+                self.assertEqual(command.split('sha256sum ')[1].split(), list(iso_metrics.OVMF['files']))
+                return self.firmware_reply()
             if command.startswith("grep '^BUILD_TIMESTAMP="):
                 return 'BUILD_TIMESTAMP="' + getattr(self, 'installed', '20261226T204942Z') + '"'
             if '127.0.0.1:7443/api/status' in command:
@@ -279,6 +287,21 @@ class IsoMetrics(unittest.TestCase):
         with self.assertRaises(ValueError):
             iso_metrics.verify([r for r in rows if r.get('phase') != 'registered_after'])
 
+    def test_recheck_all_stored_ids_after_single_reboot(self):
+        self.serial_run(reboot=True)
+        rows = self.records()
+        initial = [r for r in rows if r.get('phase') == 'coresan_boot']
+        later = [r for r in rows if r.get('phase') in ('coresan_reboot', 'coresan_recheck')]
+        self.assertEqual([r['node'] for r in later], list(lab.NAMES))
+        self.assertEqual(len({r['stored_node_sha256'] for r in initial}), 3)
+        for before, after in zip(initial, later):
+            self.assertEqual(before['node_sha256'], after['stored_node_sha256'])
+            for row in (before, after):
+                with patch.dict(row, stored_node_sha256='0'*64), self.assertRaises(ValueError):
+                    iso_metrics.verify(rows)
+            with self.assertRaises(ValueError):
+                iso_metrics.verify([r for r in rows if r is not after])
+
     def assert_diagnostic(self, code, node, stage='heartbeats'):
         rows = self.records()
         result = rows[-1]
@@ -348,6 +371,19 @@ class IsoMetrics(unittest.TestCase):
             with self.subTest(label=label), self.assertRaises(iso_metrics.RegistrationError) as err:
                 lab.boot_identity('SAN-FAIL ' + label, 'node1', [])
             self.assertEqual(err.exception.code, code)
+
+    def test_status_timeout_is_not_an_identity_failure(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(boot_error='SAN-FAIL api_timeout')
+        self.assert_diagnostic('san_status_timeout', 'node1', 'coresan_boot')
+        self.vms[4].preview.finish.assert_called_once_with(
+            False, 'CoreSAN aktiv · Zeitlimit der Statusabfrage erreicht')
+
+    def test_stored_id_mismatch_stops_before_registration(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(boot_error='SAN-FAIL stored_id')
+        self.assert_diagnostic('san_stored_id_mismatch', 'node1', 'coresan_boot')
+        self.assertFalse(any(row.get('phase') == 'register' for row in self.records()))
 
     def test_missing_guest_identity(self):
         with self.assertRaises(SystemExit):
@@ -447,7 +483,7 @@ class IsoMetrics(unittest.TestCase):
         rows = self.records()
         iso_metrics.verify(rows, require_first_boot_marker=True, require_scenario='iso_reboot')
         checks = [r for r in rows if 'first_boot_marker' in r]
-        self.assertEqual([r['first_boot_marker'] for r in checks], ['sole_empty_file']*3 + ['absent']*4)
+        self.assertEqual([r['first_boot_marker'] for r in checks], ['sole_empty_file']*3 + ['absent']*6)
         for row in checks:
             with self.subTest(stage=row['phase'], host=row['node']):
                 with self.assertRaises(ValueError):
@@ -500,23 +536,67 @@ class IsoMetrics(unittest.TestCase):
         self.iso.with_suffix('.iso.sha256').write_text(text)
         self.args.append('--require-iso-sha256')
 
-    def test_future_image_combined_acceptance(self):
+    @staticmethod
+    def firmware_reply():
+        return json.dumps(iso_metrics.OVMF, indent=2) + ''.join(
+            f"\n{entry['sha256']}  {name}" for name, entry in iso_metrics.OVMF['files'].items())
+
+    def test_guest_ovmf_serial_only(self):
+        self.args.append('--check-guest-ovmf')
+        with self.assertRaises(SystemExit):
+            lab.cli()
+        self.node.assert_not_called()
+
+    def test_old_firmware_iso_rejected_before_launch(self):
         self.publication()
-        self.args.extend(['--require-first-boot-marker', '--check-san-inventory'])
+        self.args.extend(['--check-guest-ovmf', '--no-slirp'])
+        with patch.object(iso_metrics, 'PRE_OVMF_ISO', hashlib.sha256(self.iso.read_bytes()).hexdigest()):
+            self.publication_rejected()
+
+    def test_ovmf_receipt_and_file_hashes_are_independent(self):
+        reply = self.firmware_reply()
+        for bad in (reply.replace('deb12u2', 'secret-version'), reply[:-1], reply + ' secret-extra',
+                    reply.replace('  OVMF.fd', '  secret-file'), reply.replace('{', '{"suite":"bookworm",', 1)):
+            with patch.object(lab, 'shell', return_value=bad), self.assertRaises(RuntimeError) as err:
+                lab.check_guest_ovmf(Mock())
+            self.assertNotIn('secret', str(err.exception))
+
+    def test_future_ovmf_installed_files_only(self):
+        self.installed = '20261227T204942Z'
+        self.publication(self.installed)
+        self.args.append('--check-guest-ovmf')
+        self.serial_run()
+        rows = self.records()
+        iso_metrics.verify(rows, check_guest_ovmf=True)
+        checks = [r for r in rows if r.get('phase') == 'guest_ovmf']
+        self.assertEqual([r['node'] for r in checks], list(lab.NAMES))
+        self.assertEqual(len(self.vms), 6)
+        for change in (dict(scope='boot'), dict(firmware={}), dict(run='another')):
+            with patch.dict(checks[0], change), self.assertRaises(ValueError):
+                iso_metrics.verify(rows, check_guest_ovmf=True)
+        with self.assertRaises(ValueError):
+            iso_metrics.verify([r for r in rows if r is not checks[-1]], check_guest_ovmf=True)
+        with patch.object(iso_metrics, 'PRE_OVMF_ISO', rows[-1]['iso_sha256']), self.assertRaises(ValueError):
+            iso_metrics.verify(rows, check_guest_ovmf=True)
+
+    def test_future_image_combined_acceptance(self):
+        self.installed = '20261227T204942Z'
+        self.publication(self.installed)
+        self.args.extend(['--require-first-boot-marker', '--check-san-inventory', '--check-guest-ovmf'])
         with patch.object(lab.shared_storage, 'check_first_boot_marker'):
             self.serial_run(reboot=True)
         rows = self.records()
         result = iso_metrics.verify(rows, require_scenario='iso_reboot', require_first_boot_marker=True,
-                                    require_iso_sha256=True, check_san_inventory=True)
+                                    require_iso_sha256=True, check_san_inventory=True, check_guest_ovmf=True)
         self.assertEqual(result['iso_sha256'], result['checksum_iso_sha256'])
-        self.assertEqual(result['build_timestamp'], '20261226T204942Z')
+        self.assertEqual(result['build_timestamp'], self.installed)
         checks = [r for r in rows if r.get('phase') == 'san_inventory']
         self.assertEqual([r['node'] for r in checks], ['controller', 'node1', 'node2'])
         self.assertTrue(all(r['inventory'] == 'empty' and r['disk_io'] == 'untested' for r in checks))
         for change in (dict(volume_count=1), dict(disk_io='verified'), dict(inventory='listed')):
             with patch.dict(checks[1], change), self.assertRaises(ValueError):
                 iso_metrics.verify(rows)
-        for omit in ('san_inventory', 'reboot_build', 'installed_build'):
+        for omit in ('guest_ovmf', 'san_inventory', 'reboot_build', 'installed_build'):
             with self.assertRaises(ValueError):
                 iso_metrics.verify([r for r in rows if r.get('phase') != omit])
         with patch.dict(result, checksum_iso_sha256='0'*64), self.assertRaises(ValueError):

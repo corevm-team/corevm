@@ -33,7 +33,7 @@ class Console:
 class SerialProbe(unittest.TestCase):
     def check_error(self, code, console):
         with self.assertRaises(lab.RegistrationError) as caught:
-            lab.check_appliance_san([console], [Mock()], previous=ID)
+            lab.check_appliance_san([console], [Mock()], previous=[ID])
         self.assertEqual(caught.exception.code, code)
         self.assertNotIn('secret', str(caught.exception))
         self.assertLessEqual(len(console.line), 4096)

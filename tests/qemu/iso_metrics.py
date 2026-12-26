@@ -10,6 +10,21 @@ import secrets
 import subprocess
 import time
 
+# Independently pinned to the Debian Bookworm ovmf archive and its standard pair.
+PRE_OVMF_ISO = '3885f83e979a38c516da834cfde872d21f23f8a4f9c34ec0bfa4829a6dea293f'
+OVMF = {
+    'source': 'https://deb.debian.org/debian/pool/main/e/edk2/ovmf_2022.11-6+deb12u2_all.deb',
+    'suite': 'bookworm', 'component': 'main', 'package': 'ovmf', 'version': '2022.11-6+deb12u2',
+    'architecture': 'all', 'layout': ['OVMF_VARS_4M.fd', 'OVMF_CODE_4M.fd'],
+    'deb_sha256': 'e73d3d1a8799f7f6fc16b73501d913edcdd86237556fbff30693e747e6dc262e',
+    'files': {
+        'OVMF_CODE_4M.fd': dict(bytes=3653632, sha256='b157d97b1f69729514feb7f201d2cbe4957f23ab77920e361fe9f822ba49ca4c'),
+        'OVMF_VARS_4M.fd': dict(bytes=540672, sha256='5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e'),
+        'OVMF.fd': dict(bytes=4194304, sha256='4d0ed399b440c4ffabcde75580ade2fa0e285f161af7f1f79dccf3b37f14989c'),
+    },
+}
+
+
 _current = ContextVar('iso_run', default=None)
 _active = ContextVar('iso_phase', default=None)
 
@@ -20,8 +35,8 @@ class RegistrationError(RuntimeError):
         if code not in {'san_service_missing', 'san_not_reported', 'san_node_id_missing', 'san_serial_frame_invalid',
                         'san_node_id_invalid', 'san_node_id_duplicate', 'san_node_id_changed',
                         'san_heartbeat_missing', 'san_heartbeat_stale', 'san_assignment_changed',
-                        'san_probe_import_failed', 'san_status_api_failed',
-                        'san_database_unreadable', 'san_database_invalid',
+                        'san_probe_import_failed', 'san_status_api_failed', 'san_status_timeout',
+                        'san_database_unreadable', 'san_database_invalid', 'san_stored_id_mismatch',
                         'san_host_set_changed', 'san_boot_probe_failed', 'san_management_missing',
                         'san_persistence_missing', 'san_marker_remaining'} or node not in ('node1', 'node2', 'controller'):
             raise ValueError('Invalid registration diagnostic')
@@ -53,11 +68,13 @@ class Run:
         self.launches = {}
         self.previews = {}
         self.installations = {}
+        self.completed_installers = []
+        self.cleaned = False
         self.meta = dict(schema='corevm.iso.v2', run=secrets.token_hex(12), accel=args.accel,
                          started_unix_ms=time.time_ns() // 1_000_000,
                          boot='serial_kernel' if args.diagnose_network or args.no_slirp
                          else 'disk', slirp=not args.no_slirp)
-        for flag in ('check_san_inventory', 'require_iso_sha256'):
+        for flag in ('check_san_inventory', 'require_iso_sha256', 'check_guest_ovmf'):
             if getattr(args, flag, False):
                 self.meta[flag] = True
         if getattr(args, 'require_first_boot_marker', False):
@@ -77,6 +94,23 @@ class Run:
 
         elif self.meta['boot'] == 'serial_kernel':
             self.meta['probe_protocol'] = 'framed-v1'
+
+    def close_installer_cards(self):
+        # The card status describes installation only. Resolve the pending
+        # boot message after guest teardown, including a stop before launch.
+        if not self.completed_installers:
+            return
+        if self.failure:
+            outcome = ('Gesamttest abgebrochen' if self.failure['error'] == 'interrupted'
+                       else 'Gesamttest fehlgeschlagen')
+        else:
+            outcome = 'Cluster-Anbindung geprüft'
+        cleanup = 'Testgäste beendet' if self.cleaned else 'Bereinigung unbestätigt'
+        for preview in self.completed_installers:
+            try:
+                preview.step(f'Installation bestanden · {outcome} · {cleanup}')
+            except OSError:
+                pass  # Preserve the measured outcome if the monitor disappeared.
 
     def emit(self, fields):
         line = json.dumps({**self.meta, **fields}, separators=(',', ':'))
@@ -106,6 +140,7 @@ def measurements(args):
             run.emit(dict(event='result', status='failed' if run.failure else 'passed',
                           duration_ms=(time.monotonic_ns() - run.start) // 1_000_000,
                           failure=run.failure))
+            run.close_installer_cards()
 
 
 def identify(iso, field="iso_sha256"):
@@ -113,6 +148,8 @@ def identify(iso, field="iso_sha256"):
     if run:
         with iso.open('rb') as stream:
             run.meta[field] = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if run.meta.get('check_guest_ovmf') and run.meta[field] == PRE_OVMF_ISO:
+            raise ValueError('ISO 9342500 predates guest OVMF')
 
 
 def validate_stamp(stamp):
@@ -138,6 +175,12 @@ def check_publication(iso):
     run.meta.update(build_timestamp=stamp, checksum_iso_sha256=digest,
                     sidecar_sha256=hashlib.sha256(data).hexdigest())
     return stamp
+
+
+def firmware_observed():
+    fields = _active.get()
+    if fields is not None:
+        fields.update(firmware=OVMF, scope='files_only')
 
 
 def installed_stamp(stamp):
@@ -184,7 +227,7 @@ def boot_observed(role, identity):
     if fields is not None:
         if _current.get().meta.get('require_first_boot_marker'):
             fields['first_boot_marker'] = 'absent'
-        fields.update(role=role, node_sha256=identity, unit='active', persistence='open',
+        fields.update(role=role, node_sha256=identity, stored_node_sha256=identity, unit='active', persistence='open',
                       management_uds='listening', disk_uds='absent', volumes=0)
         http_status(200)
 
@@ -219,23 +262,27 @@ def bind_appliance_preview(preview, role, serial):
         raise ValueError('Missing preview ID')
     fields.update(role=role, disk_serial=serial, preview_id=key)
     if fields['phase'] == 'install':
-        run.installations[node] = key
+        run.installations[node] = preview
     else:
-        fields['installer_preview_id'] = run.installations[node]
+        fields['installer_preview_id'] = run.installations[node].key
         run.previews[node] = preview
 
 
 def report_appliance_failure(run, fields):
-    labels = {'register': 'Registrierung fehlgeschlagen',
+    labels = {'guest_ovmf': 'OVMF-Dateien oder Herkunft nicht bestätigt',
+              'register': 'Registrierung fehlgeschlagen',
               'heartbeats': 'Registrierung ohne bestätigten Heartbeat',
               'registered_before': 'Registrierung vor Neustart fehlt',
               'host_reboot': 'Neustart nicht bestätigt',
+              'coresan_recheck': 'Gespeicherte CoreSAN-Identität nach Neustart abweichend',
               'coresan_reboot': 'CoreSAN nach Neustart nicht bestätigt',
               'registered_after': 'Registrierung nach Neustart fehlt',
               'managed_identity': 'Controller-Zuordnung fehlt'}
     node = fields['node']
     preview = run.previews.get(node)
     label = labels.get(fields['phase'])
+    if fields.get('error') == 'san_status_timeout':
+        label = 'CoreSAN aktiv · Zeitlimit der Statusabfrage erreicht'
     if preview and label:
         # Never pass guest data, HTTP bodies or exception strings to the web UI.
         try:
@@ -283,6 +330,10 @@ def phase(name, node=None, *, peer=None):
         raise
     finally:
         _active.reset(token)
+        if name == 'install' and fields['status'] == 'passed' and node in run.installations:
+            run.completed_installers.append(run.installations[node])
+        if name == 'cleanup':
+            run.cleaned = fields['status'] == 'passed'
         if fields['phase'] != 'install' and fields['node'] in run.previews:
             fields['preview_id'] = run.previews[fields['node']].key
         fields['duration_ms'] = (time.monotonic_ns() - start) // 1_000_000
@@ -302,7 +353,7 @@ def scenario_name(result):
 
 
 def verify(rows, *, require_scenario=None, require_accel=None, require_first_boot_marker=False, require_iso_sha256=False,
-           check_san_inventory=False):
+           check_san_inventory=False, check_guest_ovmf=False):
     """Check one completed acceptance stream without trusting a lone result line."""
     if len(rows) < 3 or rows[0]['event'] != 'start' or rows[-1]['event'] != 'result':
         raise ValueError('Missing start or result')
@@ -348,7 +399,9 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
 
     publication = result.get('require_iso_sha256', False)
     inventory = result.get('check_san_inventory', False)
-    for flag, enabled, mandatory in [('require_iso_sha256', publication, require_iso_sha256),
+    firmware = result.get('check_guest_ovmf', False)
+    for flag, enabled, mandatory in [('check_guest_ovmf', firmware, check_guest_ovmf),
+                                     ('require_iso_sha256', publication, require_iso_sha256),
                                      ('check_san_inventory', inventory, check_san_inventory)]:
         if (type(enabled) is not bool or mandatory and not enabled or enabled and san
                 or any(row.get(flag, False) is not enabled for row in rows)):
@@ -369,6 +422,19 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
                 checks.append(require('reboot_build', 'node1'))
             if any(row.get('installed_timestamp') != result['build_timestamp'] for row in checks):
                 raise ValueError('Missing installed timestamp')
+    if firmware:
+        if not publication or result['boot'] != 'serial_kernel' or result['iso_sha256'] == PRE_OVMF_ISO:
+            raise ValueError('OVMF requires a newer published serial ISO')
+        order = list(phases)
+        expected = [('guest_ovmf', name, None) for name in ('node1', 'node2', 'controller')]
+        if [key for key in order if key[0] == 'guest_ovmf'] != expected:
+            raise ValueError('Missing firmware phase')
+        for key in expected:
+            row = phases[key]
+            if (row.get('scope') != 'files_only' or row.get('firmware') != OVMF
+                    or not order.index(('installed_build', key[1], None)) < order.index(key)
+                    < order.index(('local_disk', 'node1', None))):
+                raise ValueError('Incorrect firmware evidence')
     if inventory:
         if result.get('reboot_host') is not True:
             raise ValueError('Missing inventory reboot')
@@ -396,6 +462,7 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
         expected_markers = [('installer_marker', name, None, 'sole_empty_file') for name in guests]
         expected_markers.extend(('coresan_boot', name, None, 'absent') for name in guests)
         expected_markers.append(('coresan_reboot', 'node1', None, 'absent'))
+        expected_markers.extend(('coresan_recheck', name, None, 'absent') for name in guests[1:])
         if observations != expected_markers:
             raise ValueError('Incomplete first-boot marker evidence')
         order = list(phases)
@@ -593,21 +660,28 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
     reboot = result.get('reboot_host', False)
     if type(reboot) is not bool or any(r.get('reboot_host', False) is not reboot for r in rows):
         raise ValueError('Inconsistent host reboot settings')
-    stages = ('registered_before', 'host_reboot', 'coresan_reboot', 'registered_after')
-    if [(p, n, peer) for p, n, peer in phases if p in stages] != (
-            [(p, 'node1', None) for p in stages] if reboot else []):
+    stages = [('registered_before', 'node1'), ('host_reboot', 'node1'), ('coresan_reboot', 'node1'),
+              ('coresan_recheck', 'node2'), ('coresan_recheck', 'controller'), ('registered_after', 'node1')]
+    names = [name for name, _ in stages]
+    if [(p, n, peer) for p, n, peer in phases if p in names] != (
+            [(p, n, None) for p, n in stages] if reboot else []):
         raise ValueError('Unexpected host reboot sequence')
     if reboot:
         if result['boot'] != 'serial_kernel':
             raise ValueError('Missing reboot console')
-        before, after = require('coresan_boot', 'node1'), require('coresan_reboot', 'node1')
         order = [r['phase'] for r in phases.values()]
-        sequence = ['heartbeats', 'local_migration_guard', *stages, 'management']
+        sequence = ['heartbeats', 'local_migration_guard', *names, 'management']
         if [p for p in order if p in sequence] != sequence:
             raise ValueError('Unexpected registration order')
-        for field in ('node_sha256', 'role', 'unit', 'persistence', 'management_uds', 'disk_uds', 'volumes', 'http'):
-            if before[field] != after.get(field):
-                raise ValueError('Changed CoreSAN boot evidence')
+        for guest in guests:
+            before = require('coresan_boot', guest)
+            after = require('coresan_reboot' if guest == 'node1' else 'coresan_recheck', guest)
+            if before.get('stored_node_sha256') != before['node_sha256']:
+                raise ValueError('Missing stored CoreSAN identity')
+            for field in ('node_sha256', 'stored_node_sha256', 'role', 'unit', 'persistence',
+                          'management_uds', 'disk_uds', 'volumes', 'http'):
+                if before[field] != after.get(field):
+                    raise ValueError('Changed CoreSAN boot evidence')
     if result['boot'] == 'serial_kernel':
         require('guest_network')
         require('local_disk', 'node1')
@@ -667,7 +741,7 @@ def registration_diagnostic(rows):
         return None
     failure = result['failure']
     stage = failure.get('phase')
-    if stage not in ('coresan_boot', 'coresan_reboot', 'heartbeats', 'registered_before', 'registered_after'):
+    if stage not in ('coresan_boot', 'coresan_reboot', 'coresan_recheck', 'heartbeats', 'registered_before', 'registered_after'):
         return None
     try:
         diagnostic = RegistrationError(failure.get('error'), failure.get('node'))
@@ -719,6 +793,7 @@ if __name__ == '__main__':
     parser.add_argument('log', type=Path)
     parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'generations', 'iso', 'iso_serial', 'iso_reboot'))
     parser.add_argument('--require-iso-sha256', action='store_true', help='Require verified builder checksum')
+    parser.add_argument('--check-guest-ovmf', action='store_true', help='Require installed Bookworm firmware files')
     parser.add_argument('--check-san-inventory', action='store_true', help='Require read-only inventory comparison')
     parser.add_argument('--require-first-boot-marker', action='store_true',
                         help='Require pre-boot installer marker and confirmed absence after both boots')
@@ -736,7 +811,8 @@ if __name__ == '__main__':
             parser.error(diagnostic)
         result = verify(rows, require_scenario=args.require_scenario, require_accel=args.require_accel,
                         require_first_boot_marker=args.require_first_boot_marker,
-                        require_iso_sha256=args.require_iso_sha256, check_san_inventory=args.check_san_inventory)
+                        require_iso_sha256=args.require_iso_sha256, check_san_inventory=args.check_san_inventory,
+                        check_guest_ovmf=args.check_guest_ovmf)
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         parser.error('Failed or incomplete lab run. Inspect phase and result records.')
     if result['schema'] == 'corevm.coresan.v1':
@@ -745,6 +821,8 @@ if __name__ == '__main__':
     else:
         if result.get('require_iso_sha256'):
             print('ISO builder checksum matched', result['build_timestamp'])
+        if result.get('check_guest_ovmf'):
+            print('Bookworm OVMF templates verified on three appliances. UEFI boot and Windows untested.')
         if result.get('check_san_inventory'):
             inventory = next(row for row in rows if row.get('phase') == 'san_inventory')
             print('CoreSAN inventory', inventory['inventory'], inventory['volume_count'], 'disk I/O untested')

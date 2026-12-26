@@ -1,6 +1,8 @@
 """Offline fresh-install fixtures. No guest, sockets or running services."""
 from pathlib import Path
 import stat
+import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,7 +19,6 @@ class ApplianceSan(unittest.TestCase):
         (root/'etc/vmm/appliance.toml').write_text('role="Server"')
         (root/'etc/vmm/vmm-san.toml').write_text('[data]\ndata_dir="/var/lib/vmm-san"\n[server]\nport=7443')
         self.db = root/'var/lib/vmm-san/vmm-san.db'
-        self.db.write_bytes(b'SQLite format 3\0' + bytes(496))
         (root/'proc/123/exe').symlink_to('/opt/vmm/vmm-san')
         for i, target in enumerate(['/var/lib/vmm-san/vmm-san.db', 'socket:[87]', 'socket:[88]']):
             (root/f'proc/123/fd/{i}').symlink_to(target)
@@ -28,6 +29,10 @@ class ApplianceSan(unittest.TestCase):
         self.ctl = self.enterContext(patch.object(san, 'systemctl', side_effect=lambda op, *args:
             'active' if 'ActiveState' in args else {'is-enabled': 'enabled', 'show': '123'}[op]))
         self.info = dict(running=True, hostname='node1', node_id=str(uuid.uuid4()), volumes=[])
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute('CREATE TABLE node_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            conn.execute("INSERT INTO node_settings VALUES ('node_id', ?)", (self.info['node_id'],))
+            conn.commit()
         self.enterContext(patch.object(san, 'status', return_value=self.info))
 
     def probe(self):
@@ -40,6 +45,17 @@ class ApplianceSan(unittest.TestCase):
         self.assertEqual(self.probe(), self.info['node_id'])
         self.assertEqual(before, snapshot())
         self.assertEqual([c.args[0] for c in self.ctl.call_args_list], ['is-enabled', 'show', 'show', 'show'])
+
+    def test_live_wal_and_stale_identity(self):
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute('PRAGMA journal_mode=WAL')
+            new = str(uuid.uuid4())
+            conn.execute("UPDATE node_settings SET value=? WHERE key='node_id'", (new,))
+            conn.commit()
+            with self.assertRaisesRegex(RuntimeError, '^stored_id$'):
+                self.probe()
+            self.info['node_id'] = new
+            self.assertEqual(self.probe(), new)
 
     def test_wrong_role_never_queries_service(self):
         with self.assertRaisesRegex(RuntimeError, 'role'):
@@ -93,10 +109,28 @@ class ApplianceSan(unittest.TestCase):
         return type(self).original_open(path, *args, **kwargs)
 
     def test_api_unreachable_or_invalid(self):
-        for error in (TimeoutError('secret-host'), ValueError('secret-api-body')):
+        for error in (ConnectionRefusedError('secret-host'), ValueError('secret-api-body')):
             san.status.side_effect = error
             with self.assertRaisesRegex(RuntimeError, '^api$'):
                 self.probe()
+
+    def test_activating_waits_before_querying_status(self):
+        self.ctl.side_effect = ['enabled', 'activating', 'activating', 'active', '123', '123']
+        with patch.object(san.time, 'sleep', side_effect=lambda _: san.status.assert_not_called()) as delay:
+            self.assertEqual(self.probe(), self.info['node_id'])
+        self.assertEqual(delay.call_count, 2)
+        san.status.assert_called_once_with()
+
+    def test_first_response_is_decisive(self):
+        for first, reason in [(TimeoutError('secret-host'), 'api_timeout'),
+                              (dict(self.info, node_id='invalid'), 'node_id'),
+                              (dict(self.info, node_id=str(uuid.UUID(int=0))), 'node_id'),
+                              (dict(self.info, node_id=''), 'missing_id'),
+                              (dict(self.info, node_id=str(uuid.uuid4())), 'stored_id')]:
+            with self.subTest(reason=reason), patch.object(san, 'status', side_effect=[first, self.info]) as api:
+                with self.assertRaisesRegex(RuntimeError, '^' + reason + '$'):
+                    self.probe()
+                api.assert_called_once_with()
 
     def test_service_restart_during_probe(self):
         self.ctl.side_effect = ['enabled', 'active', '123', '124']
