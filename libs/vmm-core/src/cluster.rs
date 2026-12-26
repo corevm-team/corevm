@@ -354,6 +354,14 @@ pub struct ColdSanOpen {
 }
 
 impl ColdSanOpen {
+    /// Compare FLUSH identities without changing the exact wire representation.
+    pub fn flush_uuid(&self) -> Result<uuid::Uuid, &'static str> {
+        uuid::Uuid::parse_str(&self.flush_id)
+            .ok()
+            .filter(|id| !id.is_nil())
+            .ok_or("Invalid CoreSAN FLUSH identity")
+    }
+
     /// Pin only alongside the server's actual in-process slot -> OPEN binding.
     /// No new UDS OPEN is allowed to obtain this evidence.
     pub fn check_source(
@@ -374,7 +382,8 @@ impl ColdSanOpen {
             || self.file_id != binding.file_id.to_string()
             || self.version < 0
             || self.writer_epoch < 0
-            || [&self.local_instance_id, &self.session_id, &self.flush_id]
+            || self.flush_uuid().is_err()
+            || [&self.local_instance_id, &self.session_id]
                 .iter()
                 .any(|id| !uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil()))
         {
@@ -386,16 +395,13 @@ impl ColdSanOpen {
     /// The final cache drain creates a fresh FLUSH on the same connection.
     /// A reconnect, writer transfer or file replacement is a different task.
     pub fn after_drain(&self, latest: &Self) -> Result<(), &'static str> {
-        let flush = |open: &Self| {
-            uuid::Uuid::parse_str(&open.flush_id)
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or("Invalid CoreSAN FLUSH identity")
-        };
         let mut expected = self.clone();
         expected.flush_id = latest.flush_id.clone();
         expected.version = latest.version;
-        if expected != *latest || latest.version < self.version || flush(latest)? == flush(self)? {
+        if expected != *latest
+            || latest.version < self.version
+            || latest.flush_uuid()? == self.flush_uuid()?
+        {
             return Err("Missing fresh CoreSAN FLUSH on the original UDS session");
         }
         Ok(())
@@ -690,7 +696,7 @@ impl ColdSanGrant {
         let mut flushes = std::collections::BTreeSet::new();
         for slot in &self.slots {
             receipts.insert(Self::proof_uuid(&slot.confirmed.receipt_id)?);
-            flushes.insert(Self::proof_uuid(&slot.source_open.flush_id)?);
+            flushes.insert(slot.source_open.flush_uuid()?);
         }
         for (old, new) in self.slots.iter().zip(&final_grant.slots) {
             if old.pinned != new.pinned
@@ -699,7 +705,7 @@ impl ColdSanGrant {
                 return Err("Reused CoreSAN receipt or changed attachment");
             }
             old.source_open.after_drain(&new.source_open)?;
-            if flushes.contains(&Self::proof_uuid(&new.source_open.flush_id)?) {
+            if flushes.contains(&new.source_open.flush_uuid()?) {
                 return Err("Reused CoreSAN FLUSH from another slot");
             }
         }
@@ -754,7 +760,7 @@ impl ColdSanGrant {
             if !sessions.insert(Self::proof_uuid(&binding.source_open.session_id)?) {
                 return Err(format!("CoreSAN {:?}: reused OPEN session", image.slot));
             }
-            if !flushes.insert(Self::proof_uuid(&binding.source_open.flush_id)?) {
+            if !flushes.insert(binding.source_open.flush_uuid()?) {
                 return Err(format!("CoreSAN {:?}: reused FLUSH", image.slot));
             }
             if !binding.confirmed.matches(binding, self) {
@@ -1169,6 +1175,32 @@ mod cold_v1_tests {
         slot.source_open.flush_id = flush.clone();
         slot.confirmed.manifest.flush_id = flush;
         slot.verified = slot.confirmed.clone();
+    }
+
+    #[test]
+    fn cold_flush_uuid_normalizes_identity_but_preserves_wire_equality() {
+        let (grant, _) = two_slot_grant(0);
+        let proof = &grant.slots[0];
+        let open = &proof.source_open;
+        let mut alias = proof.clone();
+        alias.source_open.flush_id = open.flush_id.replace('-', "").to_uppercase();
+        assert_ne!(alias.source_open.flush_id, open.flush_id);
+        assert_eq!(
+            alias.source_open.flush_uuid().unwrap(),
+            open.flush_uuid().unwrap()
+        );
+        assert!(open.after_drain(&alias.source_open).is_err());
+        assert!(open.recheck(&alias.source_open).is_err());
+        assert!(!alias.confirmed.matches(&alias, &grant));
+        for invalid in ["", "invalid", "00000000-0000-0000-0000-000000000000"] {
+            alias.source_open.flush_id = invalid.into();
+            assert!(alias.source_open.flush_uuid().is_err());
+            assert!(alias
+                .source_open
+                .check_source(&proof.source, &grant.san_nodes.0, proof.source_pid)
+                .is_err());
+            assert!(open.after_drain(&alias.source_open).is_err());
+        }
     }
 
     #[test]
