@@ -12,6 +12,8 @@ use tokio::time::{interval, Duration};
 pub fn spawn(state: Arc<CoreSanState>) {
     tokio::spawn(async move {
         let mut tick = interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cursor = 0;
         let client = PeerClient::new(&state.config.peer.secret);
 
         loop {
@@ -23,13 +25,14 @@ pub fn spawn(state: Arc<CoreSanState>) {
                 tracing::trace!("Node fenced, skipping replication cycle");
                 continue;
             }
-            process_stale_chunk_replicas(&state, &client).await;
+            cursor = retry_page(&state, &client, cursor).await;
         }
     });
 }
 
 /// Stale chunk replica: a chunk on some node/backend that needs re-syncing.
 struct StaleChunkReplica {
+    rowid: i64,
     chunk_id: i64,
     file_id: i64,
     chunk_index: u32,
@@ -38,26 +41,33 @@ struct StaleChunkReplica {
     node_id: String,
 }
 
-/// Process all stale chunk replicas — re-sync them from a healthy source.
+#[cfg(test)]
 pub(super) async fn process_stale_chunk_replicas(state: &CoreSanState, client: &PeerClient) {
+    retry_page(state, client, 0).await;
+}
+
+// Cursor is only a scheduling hint. The durable stale rows survive cancellation
+// and restart. Wrap at the end so persistent failures cannot starve later rows.
+pub(super) async fn retry_page(state: &CoreSanState, client: &PeerClient, after: i64) -> i64 {
     let stale = {
         let db = state.db.read();
         let mut stmt = db.prepare(
             "SELECT cr.chunk_id, fc.file_id, fc.chunk_index, fm.volume_id,
-                    cr.backend_id, cr.node_id
+                    cr.backend_id, cr.node_id, cr.rowid
              FROM chunk_replicas cr
              JOIN file_chunks fc ON fc.id = cr.chunk_id
              JOIN file_map fm ON fm.id = fc.file_id
              LEFT JOIN backends b ON b.id = cr.backend_id
-             WHERE cr.state = 'stale' AND (
+             WHERE cr.state = 'stale' AND cr.rowid>?2 AND (
                 (cr.node_id=?1 AND b.status='online') OR
                 (cr.node_id<>?1 AND EXISTS (SELECT 1 FROM peers p WHERE p.node_id=cr.node_id AND p.status='online'))
              )
-             ORDER BY fc.file_id, fc.chunk_index
+             ORDER BY cr.rowid
              LIMIT 200"
         ).unwrap();
-        stmt.query_map([&state.node_id], |row| {
+        stmt.query_map(rusqlite::params![state.node_id, after], |row| {
             Ok(StaleChunkReplica {
+                rowid: row.get(6)?,
                 chunk_id: row.get(0)?,
                 file_id: row.get(1)?,
                 chunk_index: row.get(2)?,
@@ -71,14 +81,20 @@ pub(super) async fn process_stale_chunk_replicas(state: &CoreSanState, client: &
         .collect::<Vec<_>>()
     };
 
-    if stale.is_empty() {
-        return;
-    }
+    let next = if stale.len() == 200 {
+        stale.last().unwrap().rowid
+    } else {
+        0
+    };
 
     tracing::debug!("Replication: {} stale chunk replicas to sync", stale.len());
 
     let mut retried = std::collections::HashSet::new();
+    let mut failed = std::collections::HashSet::new();
     for replica in stale {
+        if failed.contains(&replica.node_id) {
+            continue;
+        }
         if replica.node_id == state.node_id {
             sync_local_chunk(state, client, &replica).await;
         } else if retried.insert((replica.file_id, replica.node_id.clone())) {
@@ -98,53 +114,51 @@ pub(super) async fn process_stale_chunk_replicas(state: &CoreSanState, client: &
                 )
                 .await
                 {
+                    failed.insert(replica.node_id.clone());
                     tracing::warn!("Retry to {} failed: {e}", replica.node_id);
                 }
             }
         }
     }
+    next
 }
 
 /// Sync a stale local chunk replica by pulling chunk data from a peer.
 async fn sync_local_chunk(state: &CoreSanState, client: &PeerClient, replica: &StaleChunkReplica) {
-    // Find a peer that has a synced copy of this chunk
-    let source_node_id = {
-        let db = state.db.read();
-        db.query_row(
-            "SELECT cr.node_id FROM chunk_replicas cr
-             WHERE cr.chunk_id = ?1 AND cr.state = 'synced' AND cr.node_id != ?2
-             LIMIT 1",
-            rusqlite::params![replica.chunk_id, &state.node_id],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-    };
-
-    let source_node_id = match source_node_id {
-        Some(id) => id,
-        None => return,
-    };
-
-    let peer_addr = match state.peers.get(&source_node_id) {
-        Some(p) => p.address.clone(),
-        None => return,
-    };
-
     let Ok(generation) = super::verified::Generation::load(&state.db.read(), replica.chunk_id)
     else {
         return;
     };
-    match generation.fetch(client, &peer_addr).await {
-        Ok(data) => {
-            if let Err(e) = generation.install(state, &replica.backend_id, &data) {
-                tracing::warn!("Failed to install chunk {}: {e}", replica.chunk_id);
-            }
+    let mut sources =
+        crate::services::chunk::ChunkService::nodes_with_chunk(&state.db.read(), replica.chunk_id);
+    sources.sort_unstable();
+    for node in sources {
+        if node == state.node_id {
+            continue;
         }
-        Err(e) => tracing::warn!(
-            "Failed to fetch {}/{} idx {}: {e}",
-            replica.volume_id,
-            replica.file_id,
-            replica.chunk_index
-        ),
+        let Some(address) = state
+            .peers
+            .get(&node)
+            .filter(|p| p.status == crate::state::PeerStatus::Online)
+            .map(|p| p.address.clone())
+        else {
+            continue;
+        };
+        let result = match generation.fetch(client, &address).await {
+            Ok(data) => generation.install(state, &replica.backend_id, &data),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => return,
+            Err(e) => tracing::warn!(
+                "Repair {}/{} idx {} from {node}: {e}",
+                replica.volume_id,
+                replica.file_id,
+                replica.chunk_index
+            ),
+        }
+        if generation.current(&state.db.read()).is_err() {
+            return;
+        }
     }
 }

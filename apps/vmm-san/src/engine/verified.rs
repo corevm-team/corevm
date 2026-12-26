@@ -14,6 +14,7 @@ pub(crate) struct Generation {
     pub version: i64,
     epoch: i64,
     tick: i64,
+    tag: [u8; 16],
     pub sha: String,
     pub dedup: Option<String>,
     size: u64,
@@ -23,11 +24,11 @@ pub(crate) struct Generation {
 impl Generation {
     pub fn load(db: &Connection, id: i64) -> Result<Self, String> {
         db.query_row("SELECT fc.file_id,fc.chunk_index,f.volume_id,f.version,f.ownership_epoch,
-            f.ownership_tick,fc.sha256,fc.dedup_sha256,fc.size_bytes,v.chunk_size_bytes
+            f.ownership_tick,fc.sha256,fc.dedup_sha256,fc.size_bytes,v.chunk_size_bytes,f.content_tag
             FROM file_chunks fc JOIN file_map f ON f.id=fc.file_id JOIN volumes v ON v.id=f.volume_id
             WHERE fc.id=?1",[id],|r|Ok(Self{
                 id,file:r.get(0)?,idx:r.get(1)?,volume:r.get(2)?,version:r.get(3)?,
-                epoch:r.get(4)?,tick:r.get(5)?,sha:r.get(6)?,dedup:r.get(7)?,size:r.get(8)?,capacity:r.get(9)?,
+                epoch:r.get(4)?,tick:r.get(5)?,sha:r.get(6)?,dedup:r.get(7)?,size:r.get(8)?,capacity:r.get(9)?,tag:r.get(10)?,
             })).map_err(|e|e.to_string())
     }
 
@@ -72,7 +73,14 @@ impl Generation {
     ) -> Result<Vec<u8>, String> {
         self.path("")?;
         client
-            .pull_chunk(address, &self.volume, self.file, self.idx, self.version)
+            .pull_chunk(
+                address,
+                &self.volume,
+                self.file,
+                self.idx,
+                self.version,
+                self.capacity as usize,
+            )
             .await
     }
 

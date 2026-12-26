@@ -321,6 +321,13 @@ CREATE TABLE IF NOT EXISTS dedup_store (
     PRIMARY KEY (sha256, volume_id, backend_id)
 );
 
+-- One current disk receipt per target file. This is not a VM checkpoint.
+CREATE TABLE IF NOT EXISTS replication_receipts_v1 (
+    file_id INTEGER PRIMARY KEY REFERENCES file_map(id) ON DELETE CASCADE,
+    source_node TEXT NOT NULL REFERENCES peers(node_id) ON DELETE CASCADE,
+    receipt TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_dedup_store_volume ON dedup_store(volume_id);
 CREATE INDEX IF NOT EXISTS idx_dedup_store_ref ON dedup_store(volume_id, ref_count);
 "#;
@@ -337,8 +344,57 @@ pub fn init(db: &Connection) -> Result<(), String> {
 
     // Migrate existing databases (adds columns that may not exist in older schemas)
     migrate(db);
+    install_content_fences(db).map_err(|e| format!("Failed to install content fences: {e}"))?;
 
     Ok(())
+}
+
+// The wire version is not advanced by every local writer. Track logical edits
+// in the same transaction, including shrink/grow and delete/recreate cycles.
+// Placement, identical repairs and deduplication do not change logical data.
+fn install_content_fences(db: &Connection) -> rusqlite::Result<()> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_map') WHERE name='content_tag')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        db.execute_batch("ALTER TABLE file_map ADD COLUMN content_tag BLOB NOT NULL
+            DEFAULT X'00000000000000000000000000000000';")?;
+    }
+    db.execute_batch("
+        CREATE TRIGGER IF NOT EXISTS san_file_created AFTER INSERT ON file_map BEGIN
+            UPDATE file_map SET content_tag=randomblob(16) WHERE id=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS san_file_changed AFTER UPDATE OF
+            volume_id,rel_path,size_bytes,version,chunk_count,ownership_epoch,ownership_tick ON file_map
+        WHEN (OLD.volume_id,OLD.rel_path,OLD.size_bytes,OLD.version,OLD.chunk_count,OLD.ownership_epoch,OLD.ownership_tick)
+          IS NOT (NEW.volume_id,NEW.rel_path,NEW.size_bytes,NEW.version,NEW.chunk_count,NEW.ownership_epoch,NEW.ownership_tick)
+        BEGIN
+            UPDATE file_map SET content_tag=randomblob(16) WHERE id=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS san_chunk_added AFTER INSERT ON file_chunks BEGIN
+            UPDATE file_map SET content_tag=randomblob(16) WHERE id=NEW.file_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS san_chunk_removed AFTER DELETE ON file_chunks BEGIN
+            UPDATE file_map SET content_tag=randomblob(16) WHERE id=OLD.file_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS san_chunk_changed AFTER UPDATE OF
+            file_id,chunk_index,offset_bytes,size_bytes,sha256 ON file_chunks
+        WHEN (OLD.file_id,OLD.chunk_index,OLD.offset_bytes,OLD.size_bytes,OLD.sha256)
+          IS NOT (NEW.file_id,NEW.chunk_index,NEW.offset_bytes,NEW.size_bytes,NEW.sha256)
+        BEGIN
+            UPDATE file_map SET content_tag=randomblob(16) WHERE id IN (OLD.file_id,NEW.file_id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS san_layout_changed AFTER UPDATE OF chunk_size_bytes ON volumes
+        WHEN OLD.chunk_size_bytes IS NOT NEW.chunk_size_bytes BEGIN
+            UPDATE file_map SET content_tag=randomblob(16) WHERE volume_id=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS san_revoke_receipt AFTER UPDATE OF content_tag ON file_map BEGIN
+            DELETE FROM replication_receipts_v1 WHERE file_id=NEW.id;
+        END;")
+}
+
+pub(crate) fn content_tag(db: &Connection, file: i64) -> rusqlite::Result<[u8; 16]> {
+    db.query_row("SELECT content_tag FROM file_map WHERE id=?1", [file], |row| row.get(0))
 }
 
 /// Apply schema migrations for existing databases.

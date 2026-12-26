@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine::push_replicator::WriteEvent;
 use std::path::PathBuf;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 struct TempDir(PathBuf);
 impl Drop for TempDir {
@@ -10,7 +10,7 @@ impl Drop for TempDir {
     }
 }
 
-fn fixture() -> (TempDir, Arc<CoreSanState>, UnboundedReceiver<WriteEvent>) {
+fn fixture() -> (TempDir, Arc<CoreSanState>, Receiver<WriteEvent>) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(format!(".san-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&path).unwrap();
@@ -35,7 +35,7 @@ fn fixture() -> (TempDir, Arc<CoreSanState>, UnboundedReceiver<WriteEvent>) {
         )
         .unwrap();
     }
-    let (write_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (write_tx, rx) = crate::engine::push_replicator::channel();
     let state = Arc::new(CoreSanState {
         db,
         write_tx,
@@ -442,13 +442,13 @@ async fn loopback_retries_remote_placeholder_after_writer_closes() {
     assert_eq!(push().await.unwrap(), 0);
     assert_eq!(
         client
-            .pull_chunk(&address, "v", disk.file_id, 0, 1)
+            .pull_chunk(&address, "v", disk.file_id, 0, 1, 8)
             .await
             .unwrap(),
         b"abcdefgh"
     );
     assert!(client
-        .pull_chunk(&address, "v", disk.file_id, 0, 2)
+        .pull_chunk(&address, "v", disk.file_id, 0, 2, 8)
         .await
         .is_err());
     let mut writer = open(&remote);
@@ -625,4 +625,17 @@ async fn announced_first_copy_is_not_a_hole_and_rejects_wrong_payload() {
     assert_eq!(read(8).unwrap(), b"expected");
 }
 
+mod receipts;
 mod repair;
+
+#[test]
+fn disk_cache_bounds_include_unaligned_maximum_requests() {
+    let mib = 1024 * 1024;
+    for chunk in [mib, 4 * mib, 32 * mib, 63 * mib, 90 * mib, 128 * mib] {
+        let slots = cache_limit(chunk);
+        assert!(slots <= MAX_CHUNK_CACHE);
+        assert!(slots as u64 * chunk <= CACHE_BYTES);
+        assert!(chunk::affected_chunks(chunk - 1, 64 * mib, chunk).len() <= slots);
+    }
+    assert_eq!(cache_limit(128 * mib), 2);
+}

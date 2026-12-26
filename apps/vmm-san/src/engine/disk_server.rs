@@ -11,6 +11,11 @@ use tokio::net::UnixListener;
 use vmm_core::san_disk::*;
 
 const MAX_CHUNK_CACHE: usize = 128;
+const CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+fn cache_limit(chunk_size: u64) -> usize {
+    (CACHE_BYTES / chunk_size).min(MAX_CHUNK_CACHE as u64) as usize
+}
 
 /// Cached chunk in RAM (same concept as FUSE ChunkBuffer).
 struct ChunkBuf {
@@ -21,6 +26,18 @@ struct ChunkBuf {
     last_write: std::time::Instant,
 }
 
+/// Only an explicit successful barrier can expose a generation. Evictions
+/// can commit a subset of dirty chunks and must not create this marker.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FlushPoint {
+    pub version: i64,
+    pub epoch: i64,
+    pub tag: [u8; 16],
+    pub token: uuid::Uuid,
+}
+
+pub(crate) type Writers = Arc<dashmap::DashMap<i64, Option<FlushPoint>>>;
+
 /// Per-connection state.
 struct DiskSession {
     volume_id: String,
@@ -29,7 +46,8 @@ struct DiskSession {
     chunk_size: u64,
     local_raid: String,
     epoch: i64,
-    writers: Arc<dashmap::DashSet<i64>>,
+    tag: [u8; 16],
+    writers: Writers,
     cache: HashMap<u32, ChunkBuf>, // chunk_index -> buffer
 }
 
@@ -316,7 +334,7 @@ impl DiskSession {
         }
         // The DB writer lock serializes opens. A node lease alone admits two
         // connections with independent dirty caches on this process.
-        if state.disk_writers.contains(&file_id) {
+        if state.disk_writers.contains_key(&file_id) {
             return Err(SanStatus::ErrLeaseDenied);
         }
         // A single statement binds the session to the epoch actually acquired.
@@ -337,8 +355,10 @@ impl DiskSession {
             .optional()
             .map_err(|_| SanStatus::ErrIo)?
             .ok_or(SanStatus::ErrLeaseDenied)?;
-        state.disk_writers.insert(file_id);
+        let tag = crate::db::content_tag(&db, file_id).map_err(|_| SanStatus::ErrIo)?;
+        state.disk_writers.insert(file_id, None);
         Ok(Self {
+            tag,
             writers: state.disk_writers.clone(),
             volume_id: volume.into(),
             file_id,
@@ -361,14 +381,15 @@ impl DiskSession {
         db.query_row(
             "SELECT 1 FROM file_map f JOIN volumes v ON f.volume_id=v.id
             WHERE f.id=?1 AND f.write_owner=?2 AND f.ownership_epoch=?3 AND v.status='online'
-            AND v.id=?4 AND f.rel_path=?5 AND v.chunk_size_bytes=?6",
+            AND v.id=?4 AND f.rel_path=?5 AND v.chunk_size_bytes=?6 AND f.content_tag=?7",
             params![
                 self.file_id,
                 state.node_id,
                 self.epoch,
                 self.volume_id,
                 self.rel_path,
-                self.chunk_size
+                self.chunk_size,
+                self.tag
             ],
             |_| Ok(()),
         )
@@ -381,7 +402,8 @@ impl DiskSession {
             return Err("unrepresentable disk range".into());
         }
         if size > 0
-            && (end - 1) / self.chunk_size - offset / self.chunk_size >= MAX_CHUNK_CACHE as u64
+            && (end - 1) / self.chunk_size - offset / self.chunk_size
+                >= cache_limit(self.chunk_size) as u64
         {
             return Err("request spans too many chunks".into());
         }
@@ -420,7 +442,7 @@ impl DiskSession {
                 // Verify once on fill. A read must never force dirty writeback.
                 let buf = self.load(state, r.chunk_index)?;
                 out.extend_from_slice(&buf.data[part]);
-                if self.cache.len() == MAX_CHUNK_CACHE {
+                if self.cache.len() == cache_limit(self.chunk_size) {
                     if let Some(idx) = self
                         .cache
                         .iter()
@@ -431,10 +453,16 @@ impl DiskSession {
                         self.cache.remove(&idx);
                     }
                 }
-                if self.cache.len() < MAX_CHUNK_CACHE {
+                if self.cache.len() < cache_limit(self.chunk_size) {
                     self.cache.insert(r.chunk_index, buf);
                 }
             }
+        }
+        // A foreign write can invalidate even a fully cached read.
+        if crate::db::content_tag(&state.db.read(), self.file_id).map_err(|e| e.to_string())?
+            != self.tag
+        {
+            return Err("disk changed outside session".into());
         }
         Ok(out)
     }
@@ -454,13 +482,13 @@ impl DiskSession {
             })
             .map(|(&idx, _)| idx)
             .collect();
-        self.persist(state, stale)?;
+        self.persist(state, stale, false)?;
         // Prepare all buffers before patching any bytes from this request.
         for r in &ranges {
             if self.cache.contains_key(&r.chunk_index) {
                 continue;
             }
-            if self.cache.len() >= MAX_CHUNK_CACHE {
+            if self.cache.len() >= cache_limit(self.chunk_size) {
                 let victim = self
                     .cache
                     .iter()
@@ -471,7 +499,7 @@ impl DiskSession {
                     .map(|(&idx, _)| idx)
                     .ok_or("cache full")?;
                 if self.cache[&victim].dirty {
-                    self.persist(state, vec![victim])?;
+                    self.persist(state, vec![victim], false)?;
                 }
                 self.cache.remove(&victim);
             }
@@ -479,6 +507,12 @@ impl DiskSession {
             self.cache.insert(r.chunk_index, buf);
         }
         let _quorum = writable(state)?;
+        if !data.is_empty() {
+            *self
+                .writers
+                .get_mut(&self.file_id)
+                .ok_or("writer missing")? = None;
+        }
         let mut pos = 0;
         for r in ranges {
             let b = self.cache.get_mut(&r.chunk_index).unwrap();
@@ -503,14 +537,45 @@ impl DiskSession {
             .filter(|(_, b)| b.dirty)
             .map(|(&idx, _)| idx)
             .collect();
-        if dirty.is_empty() {
-            return self.check_owner(state, &state.db.read());
-        }
-        self.persist(state, dirty)
+        *self
+            .writers
+            .get_mut(&self.file_id)
+            .ok_or("writer missing")? = None;
+        self.persist(state, dirty, true)
     }
 
-    fn persist(&mut self, state: &CoreSanState, indices: Vec<u32>) -> Result<(), String> {
+    fn mark_flushed(&self, version: i64) -> Result<(), String> {
+        *self
+            .writers
+            .get_mut(&self.file_id)
+            .ok_or("writer missing")? = Some(FlushPoint {
+            version,
+            epoch: self.epoch,
+            tag: self.tag,
+            token: uuid::Uuid::new_v4(),
+        });
+        Ok(())
+    }
+
+    fn persist(
+        &mut self,
+        state: &CoreSanState,
+        indices: Vec<u32>,
+        barrier: bool,
+    ) -> Result<(), String> {
         if indices.is_empty() {
+            if barrier {
+                let db = state.db.write();
+                self.check_owner(state, &db)?;
+                let version = db
+                    .query_row(
+                        "SELECT version FROM file_map WHERE id=?1",
+                        [self.file_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.mark_flushed(version)?;
+            }
             return Ok(());
         }
         let mut db = state.db.write();
@@ -543,7 +608,11 @@ impl DiskSession {
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
+        // RETURNING precedes SQLite AFTER triggers. Read the final tag inside
+        // the transaction, and adopt it only if our own commit succeeds.
+        let tag = crate::db::content_tag(&tx, self.file_id).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
+        self.tag = tag;
         state
             .write_tx
             .send(crate::engine::push_replicator::WriteEvent {
@@ -556,6 +625,10 @@ impl DiskSession {
             .map_err(|_| "replication queue closed")?;
         for idx in indices {
             self.cache.get_mut(&idx).unwrap().dirty = false;
+        }
+        if barrier {
+            // Bind the exact version committed above before releasing the DB lock.
+            self.mark_flushed(version)?;
         }
         Ok(())
     }

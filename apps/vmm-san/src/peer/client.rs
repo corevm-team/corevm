@@ -216,7 +216,7 @@ impl PeerClient {
         if !sender_node_id.is_empty() {
             req = req.header("X-CoreSAN-Sender-Node", sender_node_id);
         }
-        let resp = req.body(data)
+        let resp = req.timeout(Duration::from_secs(120)).body(data)
             .send().await
             .map_err(|e| format!("Chunk push failed: {}", e))?;
 
@@ -235,9 +235,11 @@ impl PeerClient {
         file_id: i64,
         chunk_index: u32,
         version: i64,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, String> {
         let url = format!("{}/api/chunks/{}/{}/{}", peer_address, volume_id, file_id, chunk_index);
-        let resp = self.http.get(&url)
+        let mut resp = self.http.get(&url)
+            .timeout(Duration::from_secs(120))
             .header(PEER_SECRET_HEADER, &self.secret)
             .send().await
             .map_err(|e| format!("Chunk pull failed: {}", e))?;
@@ -248,9 +250,14 @@ impl PeerClient {
             if received != Some(version) {
                 return Err("peer generation missing or changed".into());
             }
-            resp.bytes().await
-                .map(|b| b.to_vec())
-                .map_err(|e| format!("Chunk pull read error: {}", e))
+            let mut data = Vec::new();
+            while let Some(part) = resp.chunk().await.map_err(|e| e.to_string())? {
+                if data.len() + part.len() > max_bytes {
+                    return Err("peer chunk exceeds volume capacity".into());
+                }
+                data.extend_from_slice(&part);
+            }
+            Ok(data)
         } else {
             Err(format!("Chunk pull returned status {}", resp.status()))
         }
@@ -264,6 +271,7 @@ impl PeerClient {
     ) -> Result<(), String> {
         let url = format!("{}/api/file-meta/sync", peer_address);
         let resp = self.http.post(&url)
+            .timeout(Duration::from_secs(30))
             .header(PEER_SECRET_HEADER, &self.secret)
             .json(meta)
             .send().await

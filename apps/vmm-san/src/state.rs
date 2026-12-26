@@ -28,7 +28,7 @@ impl DbPool {
     pub fn new(db_path: &std::path::Path) -> Result<Self, String> {
         let write = Connection::open(db_path)
             .map_err(|e| format!("Cannot open write connection: {}", e))?;
-        write.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+        write.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
             .map_err(|e| format!("Write PRAGMA failed: {}", e))?;
         write.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| format!("Write busy_timeout: {}", e))?;
@@ -37,7 +37,7 @@ impl DbPool {
         for i in 0..READ_POOL_SIZE {
             let read = Connection::open(db_path)
                 .map_err(|e| format!("Cannot open read connection {}: {}", i, e))?;
-            read.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA query_only=ON;")
+            read.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA query_only=ON;")
                 .map_err(|e| format!("Read PRAGMA {} failed: {}", i, e))?;
             read.busy_timeout(std::time::Duration::from_secs(5))
                 .map_err(|e| format!("Read busy_timeout {}: {}", i, e))?;
@@ -119,7 +119,7 @@ pub struct CoreSanState {
     pub started_at: std::time::Instant,
     /// Channel to push write events for immediate replication to peers.
     pub write_tx: WriteSender,
-    pub disk_writers: std::sync::Arc<dashmap::DashSet<i64>>,
+    pub disk_writers: crate::engine::disk_server::Writers,
     /// Current quorum status — checked on every write.
     pub quorum_status: std::sync::RwLock<QuorumStatus>,
     /// Whether this node is the elected leader (lowest node_id among active nodes).

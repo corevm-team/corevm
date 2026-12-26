@@ -24,50 +24,104 @@ pub struct WriteEvent {
     pub writer_node_id: String,
 }
 
-/// Channel sender — cloned into FUSE and API handlers.
-pub type WriteSender = mpsc::UnboundedSender<WriteEvent>;
+// These are wakeups. The durable work list is chunk_replicas.state='stale',
+// recorded by write_chunk_image before the local commit. Never block a disk
+// holding the database writer on a consumer that itself needs that lock.
+const QUEUE_LIMIT: usize = 64;
+#[derive(Clone)]
+pub struct WriteSender(mpsc::Sender<WriteEvent>);
+
+pub fn channel() -> (WriteSender, mpsc::Receiver<WriteEvent>) {
+    let (tx, rx) = mpsc::channel(QUEUE_LIMIT);
+    (WriteSender(tx), rx)
+}
+
+impl WriteSender {
+    pub fn send(&self, event: WriteEvent) -> Result<(), WriteEvent> {
+        match self.0.try_send(event) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(event)) => Err(event),
+        }
+    }
+}
 
 /// Spawn the push replicator with an existing receiver (channel created in main).
-pub fn spawn_with_rx(state: Arc<CoreSanState>, rx: mpsc::UnboundedReceiver<WriteEvent>) {
+pub fn spawn_with_rx(state: Arc<CoreSanState>, rx: mpsc::Receiver<WriteEvent>) {
     tokio::spawn(async move {
         run_push_replicator(state, rx).await;
     });
 }
 
-async fn run_push_replicator(
+pub(super) async fn run_push_replicator(
     state: Arc<CoreSanState>,
-    mut rx: mpsc::UnboundedReceiver<WriteEvent>,
+    mut rx: mpsc::Receiver<WriteEvent>,
 ) {
-    let client = PeerClient::new(&state.config.peer.secret);
-
-    while let Some(event) = rx.recv().await {
-        // Skip push if node is fenced
-        let quorum = *state.quorum_status.read().unwrap();
-        if quorum == crate::state::QuorumStatus::Fenced
-            || quorum == crate::state::QuorumStatus::Sanitizing
-        {
-            tracing::trace!("Node fenced, dropping push event");
-            continue;
+    use std::collections::{BTreeSet, HashSet, VecDeque};
+    // Dispatch by peer, not by flush. Never wait for a whole group of peers.
+    // Keep at most one running job and one bounded set of follow-up file IDs
+    // per peer. Dropping the JoinSet cancels outstanding HTTP requests.
+    let client = Arc::new(PeerClient::new(&state.config.peer.secret));
+    let mut jobs = tokio::task::JoinSet::<String>::new();
+    let mut busy = HashSet::new();
+    let mut pending = VecDeque::<(String, BTreeSet<i64>)>::new();
+    let mut batch = Vec::with_capacity(QUEUE_LIMIT);
+    loop {
+        while jobs.len() < 2 {
+            let Some(index) = pending.iter().position(|(peer, _)| !busy.contains(peer)) else {
+                break;
+            };
+            let (peer, files) = pending.remove(index).unwrap();
+            let Some(address) = state
+                .peers
+                .get(&peer)
+                .filter(|p| p.status == crate::state::PeerStatus::Online)
+                .map(|p| p.address.clone())
+            else {
+                continue;
+            };
+            busy.insert(peer.clone());
+            let (state, client) = (state.clone(), client.clone());
+            jobs.spawn(async move {
+                for file in files {
+                    if let Err(e) = push_pending(&state, &client, file, &peer, &address, None).await
+                    {
+                        tracing::warn!("Replication of file {file} to {peer}: {e}");
+                        break;
+                    }
+                }
+                peer
+            });
         }
-
-        // Find all online peers to replicate to
-        let targets: Vec<(String, String)> = state
-            .peers
-            .iter()
-            .filter(|p| p.status == crate::state::PeerStatus::Online)
-            .filter(|p| p.node_id != event.writer_node_id)
-            .map(|p| (p.node_id.clone(), p.address.clone()))
-            .collect();
-
-        if targets.is_empty() {
-            continue;
-        }
-
-        for (peer, address) in targets {
-            if let Err(e) =
-                push_pending(&state, &client, event.file_id, &peer, &address, None).await
-            {
-                tracing::warn!("Replication of {} to {peer}: {e}", event.rel_path);
+        tokio::select! {
+            biased;
+            done = jobs.join_next(), if !jobs.is_empty() => {
+                match done {
+                    Some(Ok(peer)) => { busy.remove(&peer); }
+                    Some(Err(e)) => {
+                        tracing::error!("Replication worker failed: {e}");
+                        jobs.shutdown().await;
+                        busy.clear();
+                    }
+                    None => {}
+                }
+            }
+            n = rx.recv_many(&mut batch, QUEUE_LIMIT), if jobs.len() < 2 => {
+                if n == 0 { break; }
+                if can_replicate(&state) {
+                    for p in state.peers.iter().filter(|p|p.status==crate::state::PeerStatus::Online) {
+                        let index = pending.iter().position(|(peer,_)|peer==&p.node_id)
+                            .unwrap_or_else(|| {
+                                pending.push_back((p.node_id.clone(),BTreeSet::new()));
+                                pending.len()-1
+                            });
+                        let files = &mut pending[index].1;
+                        for event in &batch {
+                            if files.len() == QUEUE_LIMIT {break;}
+                            if event.writer_node_id != p.node_id {files.insert(event.file_id);}
+                        }
+                    }
+                }
+                batch.clear();
             }
         }
     }
@@ -98,7 +152,7 @@ pub(super) async fn push_pending(
     if !can_replicate(state) {
         return Err("node fenced".into());
     }
-    let (mut meta, chunks) = {
+    let (mut meta, chunks, tag) = {
         let mut db = state.db.read();
         let tx = db.transaction().map_err(|e| e.to_string())?;
         let meta = tx.query_row(
@@ -139,7 +193,11 @@ pub(super) async fn push_pending(
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        (meta, rows)
+        (
+            meta,
+            rows,
+            crate::db::content_tag(&tx, file_id).map_err(|e| e.to_string())?,
+        )
     };
     // Describe the pending bytes before publishing the version. An interrupted
     // transfer must not expose old bytes or make a written chunk look sparse.
@@ -189,7 +247,11 @@ pub(super) async fn push_pending(
                 (version, &sha),
             )
             .await?;
-        if !record_ack(&state.db.write(), file_id, idx, version, &sha, peer) {
+        let db = state.db.write();
+        if !can_replicate(state)
+            || crate::db::content_tag(&db, file_id).map_err(|e| e.to_string())? != tag
+            || !record_ack(&db, file_id, idx, version, &sha, peer)
+        {
             return Err("generation changed or acknowledgement failed".into());
         }
         completed = Some(idx);

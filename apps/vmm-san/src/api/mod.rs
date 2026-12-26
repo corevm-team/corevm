@@ -9,6 +9,7 @@ pub mod backends;
 pub mod peers;
 pub mod files;
 pub mod chunks;
+pub(crate) mod receipts;
 pub mod status;
 pub mod benchmark;
 pub mod disks;
@@ -63,6 +64,10 @@ pub fn router() -> Router<Arc<CoreSanState>> {
         .route("/api/chunks/{volume_id}/{file_id}/{chunk_index}",
             get(chunks::read_chunk).put(chunks::write_chunk))
         .route("/api/file-meta/sync", post(chunks::sync_file_meta))
+        .route("/api/replication/v1/confirm", post(receipts::confirm))
+        .route("/api/replication/v1/seal", post(receipts::seal))
+        .route("/api/replication/v1/validate", post(receipts::validate))
+        .route("/api/replication/v1/verify", post(receipts::verify))
 
         // ── S3 Credential Management ─────────────────────
         .route("/api/s3/credentials", get(s3::list).post(s3::create))

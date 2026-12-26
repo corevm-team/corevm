@@ -170,7 +170,7 @@ async fn main() {
 
     // Create push-replication channel before building state.
     // The receiver will be consumed by the push replicator task.
-    let (write_tx, write_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (write_tx, write_rx) = crate::engine::push_replicator::channel();
 
     // Start in Sanitizing state — node is not yet available
     let initial_quorum = crate::state::QuorumStatus::Sanitizing;

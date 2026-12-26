@@ -60,7 +60,7 @@ pub async fn write_chunk(
         .optional()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "unknown file or volume".into()))?;
-    if state.disk_writers.contains(&file_id) {
+    if state.disk_writers.contains_key(&file_id) {
         return Err((StatusCode::CONFLICT, "disk open for local writes".into()));
     }
     if body.is_empty()
@@ -266,7 +266,7 @@ pub async fn sync_file_meta(
 
     if state
         .disk_writers
-        .contains(&chunk::deterministic_file_id(volume_id, rel_path))
+        .contains_key(&chunk::deterministic_file_id(volume_id, rel_path))
     {
         return Err((StatusCode::CONFLICT, "disk open for local writes".into()));
     }
@@ -283,6 +283,41 @@ pub async fn sync_file_meta(
             StatusCode::CONFLICT,
             "incompatible volume or stale file metadata".into(),
         ));
+    }
+
+    // Metadata-only announcements can precede the pending list. Once sealed,
+    // a same-version retry may only repeat the confirmed layout and hashes.
+    use rusqlite::OptionalExtension;
+    let sealed = db
+        .query_row(
+            "SELECT f.id,f.size_bytes,f.chunk_count FROM file_map f
+         JOIN replication_receipts_v1 r ON r.file_id=f.id
+         WHERE f.volume_id=?1 AND f.rel_path=?2 AND f.version=?3",
+            rusqlite::params![volume_id, rel_path, version],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, u32>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some((id, size, count)) = sealed {
+        if (size, count) != (size_bytes, chunk_count) {
+            return Err((StatusCode::CONFLICT, "confirmed disk layout differs".into()));
+        }
+        for (index, sha) in &pending {
+            let matches: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM file_chunks WHERE file_id=?1 AND chunk_index=?2 AND sha256=?3)",
+                rusqlite::params![id,index,sha], |row| row.get(0)
+            ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
+            if !matches {
+                return Err((StatusCode::CONFLICT, "confirmed chunk differs".into()));
+            }
+        }
+        return Ok(StatusCode::OK);
     }
 
     FileService::sync_metadata(
