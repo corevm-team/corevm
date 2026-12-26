@@ -41,18 +41,20 @@ export function assignmentRows(rows: PlanRow[]) {
     const vm_id = ids[i]
     const time_percent = Number(time)
     const { bytes: vram_bytes, error: memoryError } = parseMemory(memory, unit)
-    const error = !vm_id || /\p{Cc}/u.test(vm_id) ? 'Enter a VM ID.'
-      : ids.indexOf(vm_id) !== ids.lastIndexOf(vm_id) ? 'Use each VM ID only once.'
-      : !/^\d+$/.test(time) || time_percent < 1 || time_percent > 100 ? 'Use a whole time percentage from 1 to 100.'
-      : memoryError
-    return { assignment: { vm_id, time_percent, vram_bytes }, error, memoryError }
+    const errors = {
+      vm: !vm_id || /\p{Cc}/u.test(vm_id) ? 'Enter a VM ID.'
+        : ids.indexOf(vm_id) !== ids.lastIndexOf(vm_id) ? 'Use each VM ID only once.' : '',
+      time: !/^\d+$/.test(time) || time_percent < 1 || time_percent > 100 ? 'Use a whole time percentage from 1 to 100.' : '',
+      memory: memoryError,
+    }
+    return { assignment: { vm_id, time_percent, vram_bytes }, errors }
   })
 }
 
 export function planRequest(bdf: string, rows: PlanRow[]) {
   if (!rows.length || rows.length > maxAssignments) return
   const parsed = assignmentRows(rows)
-  if (parsed.some(item => item.error)) return
+  if (parsed.some(item => Object.values(item.errors).some(Boolean))) return
   const assignments = parsed.map(item => item.assignment)
   return { mode: 'corevm_vgpu', bdf, assignments }
 }

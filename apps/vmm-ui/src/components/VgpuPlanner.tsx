@@ -5,6 +5,8 @@ import Button from './Button'
 
 const empty = (key: number): PlanRow => ({ key, vm: '', time: '', memory: '', unit: 'GiB' })
 const field = 'w-full min-w-0 rounded border border-vmm-border bg-vmm-bg p-2'
+const inputs = ['vm', 'time', 'memory'] as const
+const labels = { vm: 'VM ID', time: 'Time limit', memory: 'Video memory' }
 const reasons: Record<string, string> = {
   DeviceNotFound: 'The GPU is no longer listed. Refresh GPUs and check the PCI address.',
   InvalidVm: 'Check the VM IDs in the plan.',
@@ -56,6 +58,11 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
   const focusKey = useRef<number | null>(null)
   const request = useRef<AbortController | null>(null)
   const [result, setResult] = useState<PlanResult | 'loading' | 'failed'>()
+  const form = useRef<HTMLFormElement>(null)
+  const [review, setReview] = useState(0)
+  useLayoutEffect(() => {
+    if (review) form.current?.querySelector<HTMLInputElement>('input[aria-invalid="true"]')?.focus()
+  }, [review])
   const parsed = assignmentRows(rows)
   const body = planRequest(bdf, rows)
   const busy = result === 'loading'
@@ -95,7 +102,7 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
     }
   }
 
-  return <form aria-label="CoreVM vGPU budget" className="space-y-3 border-t border-vmm-border pt-4"
+  return <form ref={form} aria-label="CoreVM vGPU budget" className="space-y-3 border-t border-vmm-border pt-4"
     onSubmit={event => { event.preventDefault(); void check() }}>
     <h4 className="font-semibold">CoreVM vGPU budget · Planning only</h4>
     <p>Plan 1–32 VM IDs on this device without mdev or MIG profiles. This check cannot establish free capacity or reserve hardware.</p>
@@ -109,22 +116,26 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
       Time limits can still be checked.</p>}
     {rows.map((row, index) => {
       const number = index + 1
-      const { error, memoryError } = parsed[index]
-      const unitLocked = !!row.memory && !!memoryError
-      const hint = id + '-hint-' + row.key
-      return <fieldset key={row.key} className="min-w-0 rounded-lg border border-vmm-border p-3" aria-describedby={hint}>
+      const { errors } = parsed[index]
+      const unitLocked = !!row.memory && !!errors.memory
+      function fieldProps(name: typeof inputs[number]) {
+        const input = id + '-' + name + '-' + row.key
+        const invalid = !!errors[name] && (review > 0 || !!row[name])
+        return { id: input, 'aria-invalid': invalid, 'aria-describedby': invalid ? input + '-error' : undefined }
+      }
+      return <fieldset key={row.key} className="min-w-0 rounded-lg border border-vmm-border p-3">
         <legend className="px-1">VM {number}</legend>
         <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-[2fr_1fr_1fr_auto_auto] items-end">
           <label className="min-w-0">VM ID
-            <input id={id + '-vm-' + row.key} aria-label={'VM ID ' + number} required value={row.vm} className={field}
+            <input {...fieldProps('vm')} aria-label={'VM ID ' + number} required value={row.vm} className={field}
               onChange={event => edit(index, { vm: event.target.value })} />
           </label>
           <label className="min-w-0">Time limit (%)
-            <input id={id + '-time-' + row.key} aria-label={'Time limit ' + number + ' (%)'} inputMode="numeric" required value={row.time} className={field}
+            <input {...fieldProps('time')} aria-label={'Time limit ' + number + ' (%)'} inputMode="numeric" required value={row.time} className={field}
               onChange={event => edit(index, { time: event.target.value })} />
           </label>
           <label className="min-w-0">Video memory
-            <input id={id + '-memory-' + row.key} aria-label={'Video memory ' + number} aria-invalid={unitLocked} aria-describedby={hint} inputMode="decimal" required value={row.memory} className={field}
+            <input {...fieldProps('memory')} aria-label={'Video memory ' + number} inputMode="decimal" required value={row.memory} className={field}
               onChange={event => edit(index, { memory: event.target.value })} />
           </label>
           <label>Unit
@@ -136,9 +147,14 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
           {rows.length > 1 && <Button type="button" size="sm" variant="ghost" aria-label={'Remove VM ' + number}
             onClick={() => change(rows.filter(r => r.key !== row.key), (rows[index + 1] ?? rows[index - 1]).key)}>Remove</Button>}
         </div>
-        <p id={hint} className="text-xs text-vmm-warning mt-1" aria-live="polite">{unitLocked
-          ? `${memoryError} Complete or clear the amount in ${row.unit} before switching units.`
-          : (row.vm || row.time || row.memory) && error}</p>
+        <div className="text-xs text-vmm-warning" aria-live="polite">
+          {inputs.map(name => {
+            const hint = fieldProps(name)['aria-describedby']
+            return hint && <p key={name} id={hint} className="mt-1">{labels[name]} · {errors[name]}
+              {name === 'memory' && unitLocked && ` Complete or clear the amount in ${row.unit} before switching units.`}
+            </p>
+          })}
+        </div>
       </fieldset>
     })}
     {balance && <div className="text-sm space-y-1" aria-live="polite">
@@ -153,6 +169,7 @@ function BudgetForm({ endpoint, gpu, rows, setRows }: {
     <div className="flex flex-wrap gap-2">
       <Button type="button" variant="outline" size="sm" disabled={rows.length >= maxAssignments}
         onClick={() => { const row = empty(nextKey.current++); change([...rows, row], row.key) }}>Add VM to plan</Button>
+      {!body && <Button type="button" variant="outline" size="sm" onClick={() => setReview(n => n + 1)}>Go to first error</Button>}
       <Button size="sm" type="submit" disabled={!body} aria-disabled={busy || !body}>Check CoreVM budget</Button>
     </div>
     {(timeOver || memoryOver) && <div className="flex flex-wrap gap-2">

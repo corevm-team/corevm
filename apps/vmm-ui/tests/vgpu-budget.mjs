@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = readFileSync(new URL('../src/api/vgpuBudget.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { changeMemoryUnit, planRequest, planBalance, checkedPlan, GiB } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { assignmentRows, changeMemoryUnit, planRequest, planBalance, checkedPlan, GiB } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const bdf = '0000:01:00.0'
 const a = { key: 0, vm: 'a', time: '35', memory: '2', unit: 'GiB' }
@@ -88,4 +88,17 @@ test('unit selection respects unfinished memory independently of VM and time val
   const draft = { ...a, vm: '', time: '', memory: '' }
   assert.deepEqual(changeMemoryUnit(draft, 'MiB'), { ...draft, unit: 'MiB' })
   assert.deepEqual(changeMemoryUnit({ ...draft, memory: '2' }, 'MiB'), { ...draft, unit: 'MiB', memory: '2048' })
+})
+
+test('duplicate IDs and simultaneous field errors stay tied to their own rows', () => {
+  const values = [a, { ...b, vm: ' a ', time: '101', memory: '2,' }, { ...a, vm: 'a-2' }]
+  const [first, second, third] = assignmentRows(values)
+  assert.match(first.errors.vm, /only once/)
+  assert.equal(first.errors.vm, second.errors.vm)
+  assert.equal(first.errors.time + first.errors.memory, '')
+  assert.match(second.errors.time, /percentage/)
+  assert.match(second.errors.memory, /positive/)
+  assert.deepEqual(third.errors, { vm: '', time: '', memory: '' })
+  const remaining = planRequest(bdf, [values[0], values[2]])
+  assert.deepEqual(remaining.assignments, [first.assignment, third.assignment])
 })
