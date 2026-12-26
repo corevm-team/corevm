@@ -1,10 +1,11 @@
 import ClusterIdentity from './coresan/ClusterIdentity'
 import { registeredVolumes, StorageHostLost } from '../api/registeredVolumes'
 import { pathPart, volumeQuery } from '../api/coreSan'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Folder, File, ArrowLeft } from 'lucide-react'
 import api from '../api/client'
 import type { Host, StoragePool, PoolFile, CoreSanVolume } from '../api/types'
+import PickerRetry from './coresan/PickerRetry'
 import Dialog from './Dialog'
 import Select from './Select'
 import Button from './Button'
@@ -35,6 +36,10 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
   const { backendMode } = useClusterStore()
   const isCluster = backendMode === 'cluster'
 
+  const contents = useRef<HTMLDivElement>(null)
+  const [volumeAttempt, retryVolumes] = useState(0)
+  const [folderAttempt, retryFolder] = useState(0)
+  const [inventory, setInventory] = useState<'loading' | 'failed' | 'ready'>('loading')
   const [sources, setSources] = useState<Source[]>([])
   const [selectedIdx, setSelectedIdx] = useState(0)
   const [files, setFiles] = useState<PoolFile[]>([])
@@ -58,10 +63,14 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
       if (!signal.aborted && reason instanceof StorageHostLost) {
         setHostError(reason.message)
         onHostLost?.(reason.hosts)
+      } else if (isCluster && !signal.aborted) {
+        setInventory('failed')
+        return null
       }
       return []
     })]).then(([local, san]) => {
-      if (signal.aborted) return
+      if (signal.aborted || san === null) return
+      setInventory('ready')
       const result: Source[] = []
       if (Array.isArray(local)) for (const pool of local) result.push({ type: 'pool', pool })
       if (Array.isArray(san)) for (const volume of san) {
@@ -73,7 +82,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
       setSanPath('')
     })
     return () => controller.abort()
-  }, [open, clusterId, hostId, isCluster, base, pinned, onHostLost])
+  }, [open, clusterId, hostId, isCluster, base, pinned, onHostLost, volumeAttempt])
 
   useEffect(() => {
     const src = sources[selectedIdx]
@@ -99,7 +108,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
     }
     void load()
     return () => controller.abort()
-  }, [base, isCluster, clusterId, selectedIdx, sources, open, sanPath, filterExt])
+  }, [base, isCluster, clusterId, selectedIdx, sources, open, sanPath, filterExt, folderAttempt])
 
   const selected = sources[selectedIdx]
 
@@ -108,10 +117,17 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
     onClose()
   }
 
+  const navigate = (path: string) => {
+    if (path === sanPath) return
+    setLoading(true)
+    contents.current?.focus()
+    setSanPath(path)
+  }
+
   const handleSanFileClick = (entry: { name: string; is_dir: boolean }) => {
     const src = selected as { type: 'san'; volume: CoreSanVolume }
     if (entry.is_dir) {
-      setSanPath(sanPath ? `${sanPath}/${entry.name}` : entry.name)
+      navigate(sanPath ? `${sanPath}/${entry.name}` : entry.name)
     } else {
       const filePath = sanPath ? `${sanPath}/${entry.name}` : entry.name
       handleSelect(`/vmm/san/${src.volume.name}/${filePath}`)
@@ -121,7 +137,7 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
   const sanNavigateUp = () => {
     const parts = sanPath.split('/').filter(Boolean)
     parts.pop()
-    setSanPath(parts.join('/'))
+    navigate(parts.join('/'))
   }
 
   return (
@@ -138,34 +154,38 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
               : `${s.volume.name} (CoreSAN)`,
           }))}
           value={String(selectedIdx)}
-          onChange={(e) => { setSelectedIdx(Number(e.target.value)); setSanPath('') }}
+          onChange={(e) => { setLoading(true); setSelectedIdx(Number(e.target.value)); setSanPath('') }}
         />
 
         {/* SAN breadcrumb */}
         {selected?.type === 'san' && sanPath && (
-          <div className="flex items-center gap-1 text-sm">
+          <div className="flex flex-wrap items-center gap-1 text-sm">
             <button aria-label="Parent folder" onClick={sanNavigateUp} className="text-vmm-text-muted hover:text-vmm-text cursor-pointer mr-1">
               <ArrowLeft size={14} />
             </button>
-            <button onClick={() => setSanPath('')} className="text-vmm-accent hover:underline cursor-pointer font-medium">
+            <button onClick={() => navigate('')} className="text-vmm-accent hover:underline cursor-pointer font-medium">
               {selected.volume.name}
             </button>
             {sanPath.split('/').filter(Boolean).map((part, i, arr) => (
-              <span key={i} className="flex items-center gap-1">
+              <span key={i} className="flex min-w-0 items-center gap-1">
                 <span className="text-vmm-text-muted">/</span>
-                <button onClick={() => setSanPath(arr.slice(0, i + 1).join('/'))}
-                  className="text-vmm-accent hover:underline cursor-pointer">{part}</button>
+                <button onClick={() => navigate(arr.slice(0, i + 1).join('/'))}
+                  className="min-w-0 text-left wrap-anywhere text-vmm-accent hover:underline cursor-pointer">{part}</button>
               </span>
             ))}
           </div>
         )}
 
         {/* File list */}
-        <div className="border border-vmm-border rounded-lg max-h-80 overflow-y-auto bg-vmm-bg-alt">
-          {loading ? (
-            <div className="text-vmm-text-muted text-sm py-8 text-center">Loading...</div>
+        <div ref={contents} tabIndex={-1} role="group" aria-label="Folder contents" className="border border-vmm-border rounded-lg max-h-80 overflow-y-auto bg-vmm-bg-alt">
+          {inventory === 'loading' ? (
+            <p role="status" className="p-3">Loading volumes…</p>
+          ) : inventory === 'failed' ? (
+            <PickerRetry retry={() => { setInventory('loading'); retryVolumes(n => n + 1) }} />
+          ) : loading ? (
+            <div role="status" className="text-vmm-text-muted text-sm py-8 text-center">Loading folder…</div>
           ) : browseFailed ? (
-            <p role="alert" className="p-3 text-sm">Cannot read this CoreSAN folder. Check the cluster and volume registration, then reopen the browser.</p>
+            <PickerRetry folder retry={() => { setLoading(true); retryFolder(n => n + 1) }} />
           ) : selected?.type === 'pool' ? (
             // Local pool files
             files.length === 0 ? (
@@ -189,12 +209,12 @@ export default function PoolBrowser({ open, onClose, filterExt, onSelect, title,
             ) : sanEntries.map((e, i) => (
               <button type="button" key={i}
                 onClick={() => handleSanFileClick(e)}
-                className="flex w-full items-center gap-3 px-4 py-2.5 border-b border-vmm-border last:border-b-0 hover:bg-vmm-surface-hover cursor-pointer">
+                className="flex w-full flex-wrap items-center gap-2 px-3 py-2.5 border-b border-vmm-border last:border-b-0 hover:bg-vmm-surface-hover cursor-pointer">
                 {e.is_dir
                   ? <Folder size={14} className="text-vmm-accent" />
                   : <File size={14} className="text-vmm-text-muted" />}
-                <span className={`text-sm flex-1 ${e.is_dir ? 'text-vmm-accent font-medium' : 'text-vmm-text'}`}>{e.name}</span>
-                {!e.is_dir && <span className="text-xs text-vmm-text-muted">{formatBytes(e.size_bytes)}</span>}
+                <span className={`text-sm min-w-0 flex-1 text-left wrap-anywhere ${e.is_dir ? 'text-vmm-accent font-medium' : 'text-vmm-text'}`}>{e.name}</span>
+                {!e.is_dir && <span className="text-xs text-vmm-text-muted shrink-0 max-sm:w-full max-sm:pl-6 text-left">{formatBytes(e.size_bytes)}</span>}
               </button>
             ))
           ) : (

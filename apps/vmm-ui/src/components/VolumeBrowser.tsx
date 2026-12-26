@@ -57,14 +57,22 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
     return () => controller.abort()
   }, [open, currentPath, doFetch, sanApi, volumeId, revision])
 
+  const contents = useRef<HTMLDivElement>(null)
+  const navigate = (path: string) => {
+    if (path === currentPath) return
+    contents.current?.focus()
+    setListing(undefined)
+    setCurrentPath(path)
+  }
+
   const navigateUp = () => {
     const parts = currentPath.split('/').filter(Boolean)
     parts.pop()
-    setCurrentPath(parts.join('/'))
+    navigate(parts.join('/'))
   }
 
   const navigateInto = (name: string) => {
-    setCurrentPath(currentPath ? `${currentPath}/${name}` : name)
+    navigate(currentPath ? `${currentPath}/${name}` : name)
   }
 
   const handleMkdir = async () => {
@@ -159,18 +167,18 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
         <ClusterIdentity id={clusterId} />
         {/* Breadcrumb + Actions */}
         <div className="flex flex-wrap gap-2 items-center justify-between">
-          <div className="flex items-center gap-1 text-sm">
-            <button onClick={() => setCurrentPath('')}
+          <div className="flex flex-wrap min-w-0 items-center gap-1 text-sm">
+            <button onClick={() => navigate('')}
               className="text-vmm-accent hover:underline cursor-pointer font-medium">/</button>
             {pathParts.map((part, i) => (
-              <span key={i} className="flex items-center gap-1">
+              <span key={i} className="flex min-w-0 items-center gap-1">
                 <span className="text-vmm-text-muted">/</span>
-                <button onClick={() => setCurrentPath(pathParts.slice(0, i + 1).join('/'))}
-                  className="text-vmm-accent hover:underline cursor-pointer">{part}</button>
+                <button onClick={() => navigate(pathParts.slice(0, i + 1).join('/'))}
+                  className="min-w-0 text-left wrap-anywhere text-vmm-accent hover:underline cursor-pointer">{part}</button>
               </span>
             ))}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {currentPath && (
               <Button variant="ghost" size="sm" onClick={navigateUp} disabled={uploading}>
                 <ArrowLeft size={13} /> Up
@@ -206,7 +214,7 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
         )}
 
         {/* File List */}
-        <div className="border border-vmm-border rounded-lg overflow-hidden max-h-[50vh] overflow-y-auto">
+        <div ref={contents} role="group" aria-label="Folder contents" tabIndex={-1} className="border border-vmm-border rounded-lg max-h-[50vh] overflow-y-auto">
           {loading ? (
             <div className="text-center py-8 text-sm text-vmm-text-muted">Loading...</div>
           ) : listing?.entries === null ? (
@@ -218,7 +226,7 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
               {currentPath ? 'Empty directory' : 'No files in this volume'}
             </div>
           ) : (
-            <table className="w-full text-sm">
+            <table className="coresan-files w-full text-sm table-fixed">
               <thead>
                 <tr className="border-b border-vmm-border bg-vmm-bg/50">
                   <th className="text-left py-2 px-3 text-xs text-vmm-text-muted font-medium">Name</th>
@@ -229,28 +237,28 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
               </thead>
               <tbody>
                 {entries.map(entry => (
-                  <tr key={entry.name} className="border-b border-vmm-border/50 hover:bg-vmm-surface-hover transition-colors">
+                  <tr key={entry.name} className="border-b border-vmm-border/50 hover:bg-vmm-surface-hover transition-colors max-sm:py-2">
                     <td className="py-2 px-3">
                       {entry.is_dir ? (
                         <button onClick={() => navigateInto(entry.name)}
-                          className="flex items-center gap-2 text-vmm-accent hover:underline cursor-pointer">
-                          <Folder size={14} /> {entry.name}
+                          className="flex w-full items-center gap-2 text-left text-vmm-accent hover:underline cursor-pointer">
+                          <Folder size={14} className="shrink-0" /><span className="min-w-0 wrap-anywhere">{entry.name}</span>
                         </button>
                       ) : (
                         <span className="flex items-center gap-2 text-vmm-text">
-                          <File size={14} className="text-vmm-text-muted" /> {entry.name}
+                          <File size={14} className="text-vmm-text-muted shrink-0" /><span className="min-w-0 wrap-anywhere">{entry.name}</span>
                         </span>
                       )}
                     </td>
-                    <td className="text-right py-2 px-3 text-vmm-text-muted text-xs">
+                    <td className="text-right py-2 px-3 text-vmm-text-muted text-xs max-sm:text-left max-sm:py-1"><span className="file-label">Size · </span>
                       {entry.is_dir ? '—' : formatBytes(entry.size_bytes)}
                     </td>
-                    <td className="text-right py-2 px-3 text-vmm-text-muted text-xs">
+                    <td className="text-right py-2 px-3 text-vmm-text-muted text-xs max-sm:text-left max-sm:py-1"><span className="file-label">Modified · </span>
                       {entry.updated_at ? new Date(entry.updated_at).toLocaleString() : '—'}
                     </td>
-                    <td className="py-2 px-1">
+                    <td className="py-2 px-1 max-sm:text-right max-sm:py-0">
                       {!entry.is_dir && !uploading && (
-                        <button onClick={() => setDeleteEntry(entry)}
+                        <button aria-label={`Delete ${entry.name}`} onClick={() => setDeleteEntry(entry)}
                           className="p-1 rounded hover:bg-vmm-danger/10 text-vmm-text-muted hover:text-vmm-danger transition-colors cursor-pointer">
                           <Trash2 size={12} />
                         </button>

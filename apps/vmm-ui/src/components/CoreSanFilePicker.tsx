@@ -2,9 +2,10 @@
  * CoreSAN file picker — select a file from a CoreSAN volume.
  * Used in VM Create for selecting ISOs and disk images from CoreSAN storage.
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Folder, File, ArrowLeft, Boxes } from 'lucide-react'
 import type { CoreSanVolume } from '../api/types'
+import PickerRetry from './coresan/PickerRetry'
 import Dialog from './Dialog'
 import Button from './Button'
 import Select from './Select'
@@ -35,7 +36,9 @@ export default function CoreSanFilePicker(props: Props) {
   if (!props.open) return null
   return <Dialog open onClose={props.onClose} title={props.title} width="max-w-3xl">
     <VolumeScope picker inherited={props.clusterId}>
-      {clusterId => <PickerContents {...props} clusterId={clusterId} />}
+      {clusterId => <div tabIndex={-1} role="group" aria-label="CoreSAN file browser">
+        <PickerContents {...props} clusterId={clusterId} />
+      </div>}
     </VolumeScope>
     <div className="flex justify-end pt-1">
       <Button variant="ghost" onClick={props.onClose}>Cancel</Button>
@@ -55,6 +58,9 @@ async function readList<T>(path: string, clusterId: string, signal: AbortSignal)
 }
 
 function PickerContents({ clusterId = '', onClose, filterExt, onSelect }: Props) {
+  const contents = useRef<HTMLDivElement>(null)
+  const [volumeAttempt, retryVolumes] = useState(0)
+  const [folderAttempt, retryFolder] = useState(0)
   const [volumes, setVolumes] = useState<CoreSanVolume[]>()
   const [selectedVolume, setSelectedVolume] = useState('')
   const [currentPath, setCurrentPath] = useState('')
@@ -68,13 +74,13 @@ function PickerContents({ clusterId = '', onClose, filterExt, onSelect }: Props)
     const { signal } = controller
     readList<CoreSanVolume>('/api/volumes', clusterId, signal).then(vols => {
       if (signal.aborted) return
-      if (clusterId && vols.some(v => !volumeUuid(v?.id) || !pathPart(v.name) ||
+      if (vols.some(v => !pathPart(v?.id) || (clusterId && !volumeUuid(v.id)) || !pathPart(v.name) ||
         vols.filter(other => other?.id === v.id || other?.name === v.name).length !== 1)) throw Error()
       setVolumes(vols)
       if (vols.length) setSelectedVolume(vols[0].id)
     }).catch(() => { if (!signal.aborted) setFailed(true) })
     return () => controller.abort()
-  }, [clusterId])
+  }, [clusterId, volumeAttempt])
 
   useEffect(() => {
     if (!selectedVolume) return
@@ -89,16 +95,23 @@ function PickerContents({ clusterId = '', onClose, filterExt, onSelect }: Props)
       if (!signal.aborted) setListing({ id: selectedVolume, path: currentPath, files: null })
     })
     return () => controller.abort()
-  }, [clusterId, selectedVolume, currentPath])
+  }, [clusterId, selectedVolume, currentPath, folderAttempt])
 
-  if (failed) return <p role="alert">Cannot verify CoreSAN volumes. Check access and reopen the picker.</p>
+  if (failed) return <PickerRetry retry={() => { setFailed(false); retryVolumes(n => n + 1) }} />
   if (!volumes) return <p role="status">Loading volumes…</p>
   if (!volumes.length) return <p>No CoreSAN volumes available.</p>
+
+  const navigate = (path: string) => {
+    if (path === currentPath) return
+    setListing(undefined)
+    contents.current?.focus()
+    setCurrentPath(path)
+  }
 
   const navigateUp = () => {
     const parts = currentPath.split('/').filter(Boolean)
     parts.pop()
-    setCurrentPath(parts.join('/'))
+    navigate(parts.join('/'))
   }
 
   const selectFile = (name: string) => {
@@ -122,7 +135,7 @@ function PickerContents({ clusterId = '', onClose, filterExt, onSelect }: Props)
       {/* Volume selector */}
       <div className="flex items-center gap-2">
         <Boxes size={16} className="text-vmm-accent shrink-0" />
-        <Select aria-label="CoreSAN volume" value={selectedVolume} onChange={(e) => { setSelectedVolume(e.target.value); setCurrentPath('') }}
+        <Select className="min-w-0" aria-label="CoreSAN volume" value={selectedVolume} onChange={(e) => { setListing(undefined); setSelectedVolume(e.target.value); setCurrentPath('') }}
           options={volumes.map(v => ({ value: v.id, label: v.name }))} />
       </div>
 
@@ -134,25 +147,25 @@ function PickerContents({ clusterId = '', onClose, filterExt, onSelect }: Props)
             <ArrowLeft size={14} />
           </button>
         )}
-        <button onClick={() => setCurrentPath('')}
+        <button onClick={() => navigate('')}
           className="text-vmm-accent hover:underline cursor-pointer font-medium">
           {volName || '/'}
         </button>
         {pathParts.map((part, i) => (
-          <span key={i} className="flex items-center gap-1">
+          <span key={i} className="flex min-w-0 items-center gap-1">
             <span className="text-vmm-text-muted">/</span>
-            <button onClick={() => setCurrentPath(pathParts.slice(0, i + 1).join('/'))}
-              className="text-vmm-accent hover:underline cursor-pointer">{part}</button>
+            <button onClick={() => navigate(pathParts.slice(0, i + 1).join('/'))}
+              className="min-w-0 text-left wrap-anywhere text-vmm-accent hover:underline cursor-pointer">{part}</button>
           </span>
         ))}
       </div>
 
       {/* File list */}
-      <div className="border border-vmm-border rounded-lg overflow-hidden max-h-[40vh] overflow-y-auto">
+      <div ref={contents} tabIndex={-1} role="group" aria-label="Folder contents" className="border border-vmm-border rounded-lg overflow-hidden max-h-[40vh] overflow-y-auto">
         {loading ? (
-          <div className="text-center py-6 text-sm text-vmm-text-muted">Loading...</div>
+          <div role="status" className="text-center py-6 text-sm text-vmm-text-muted">Loading folder…</div>
         ) : listing?.files === null ? (
-          <p role="alert">Cannot read this folder. Check the volume and permissions.</p>
+          <PickerRetry folder retry={() => { setListing(undefined); retryFolder(n => n + 1) }} />
         ) : filteredEntries.length === 0 ? (
           <div className="text-center py-6 text-sm text-vmm-text-muted">
             {entries.length === 0 ? 'Empty directory' : `No ${filterExt || ''} files here`}
@@ -162,17 +175,17 @@ function PickerContents({ clusterId = '', onClose, filterExt, onSelect }: Props)
             {filteredEntries.map(entry => (
               <button
                 key={entry.name}
-                onClick={() => entry.is_dir ? setCurrentPath(currentPath ? `${currentPath}/${entry.name}` : entry.name) : selectFile(entry.name)}
-                className="w-full flex items-center gap-3 px-3 py-2.5 text-left hover:bg-vmm-surface-hover transition-colors cursor-pointer"
+                onClick={() => entry.is_dir ? navigate(currentPath ? `${currentPath}/${entry.name}` : entry.name) : selectFile(entry.name)}
+                className="w-full flex flex-wrap items-center gap-2 px-3 py-2.5 text-left hover:bg-vmm-surface-hover transition-colors cursor-pointer"
               >
                 {entry.is_dir
                   ? <Folder size={14} className="text-vmm-accent shrink-0" />
                   : <File size={14} className="text-vmm-text-muted shrink-0" />}
-                <span className={`text-sm flex-1 truncate ${entry.is_dir ? 'text-vmm-accent' : 'text-vmm-text'}`}>
+                <span className={`text-sm min-w-0 flex-1 wrap-anywhere ${entry.is_dir ? 'text-vmm-accent' : 'text-vmm-text'}`}>
                   {entry.name}
                 </span>
                 {!entry.is_dir && (
-                  <span className="text-xs text-vmm-text-muted shrink-0">{formatBytes(entry.size_bytes)}</span>
+                  <span className="text-xs text-vmm-text-muted shrink-0 max-sm:w-full max-sm:pl-6 text-left">{formatBytes(entry.size_bytes)}</span>
                 )}
               </button>
             ))}

@@ -64,7 +64,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -147,6 +147,18 @@ async function exercise(page, mode) {
     return respond(datasets[key] || [])
   })
 
+  if (process.argv.includes('--san-paths')) {
+    await sanPathChecks(page, visit, button, overrides)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    return
+  }
+  if (process.argv.includes('--picker-retry')) {
+    await pickerRetryChecks(page, visit, button, overrides, cluster)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    return
+  }
   if (process.argv.includes('--navigation')) {
     await visit('/vms/create')
     await page.getByLabel('Machine Name').waitFor()
@@ -1643,6 +1655,188 @@ async function nativeStartChecks(page, visit, button, overrides, posts, cluster)
     }
   }
   console.log(page.viewportSize().width, 'native rejection, missing response, keyboard diagnosis and no retry')
+}
+
+async function sanPathChecks(page, visit, button, overrides) {
+  const id = datasets['storage/datastores'][0].mount_source.slice('coresan://'.length)
+  const volume = { id, name: 'archive', status: 'online', total_bytes: 100 * GiB, free_bytes: 64 * GiB,
+    ftt: 0, backend_count: 1, local_raid: 'stripe', chunk_size_bytes: 1048576 }
+  const prefix = 'installation'.repeat(7)
+  const first = prefix + 'A'
+  const second = prefix + 'B'
+  const files = [prefix + '1.iso', prefix + '2.iso']
+  const updated_at = '2026-03-16T13:20:00Z'
+  const folder = name => ({ name, is_dir: true, size_bytes: 0, updated_at })
+  const root = 'san/volumes/' + id + '/browse'
+  overrides.set('san/status', [[{ running: true, volumes: [], node_id: 'node1', hostname: 'berlin-01', quorum_status: 'active', _host_id: 'h0' }]])
+  overrides.set('san/volumes:c1', [[volume]])
+  overrides.set(root, [[folder(first), folder(second)]])
+  overrides.set(root + '/' + first, [[folder(second)]])
+  overrides.set(root + '/' + encodeURIComponent(first + '/' + second), [files.map((name, i) =>
+    ({ name, is_dir: false, size_bytes: (i + 1) * GiB, updated_at }))])
+  const dialog = page.getByRole('dialog')
+  const contents = dialog.getByRole('group', { name: 'Folder contents' })
+  const focused = item => item.and(page.locator(':focus')).waitFor()
+  const key = value => page.keyboard.press(value)
+  async function checkLayout() {
+    await checkWidth(page)
+    const clipped = await dialog.locator('button, span, td, table, [role=group]').evaluateAll(nodes =>
+      nodes.filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1).map(el => el.tagName + ' ' + el.textContent))
+    assert.deepEqual(clipped, [])
+  }
+  async function readFolders(admin) {
+    await contents.getByRole('button', { name: first, exact: true }).press('Enter')
+    await focused(contents)
+    const next = contents.getByRole('button', { name: second, exact: true })
+    await next.waitFor()
+    await key('Tab')
+    await focused(next)
+    await key('Enter')
+    await focused(contents)
+    const date = await page.evaluate(value => new Date(value).toLocaleString(), updated_at)
+    for (const [i, name] of files.entries()) {
+      const row = contents.locator(admin ? 'tr' : 'button').filter({ hasText: name })
+      await row.getByText(name, { exact: true }).waitFor()
+      assert((await row.innerText()).includes((i + 1) + '.0 GB'))
+      if (admin) assert((await row.innerText()).includes(date))
+    }
+    await dialog.getByRole('button', { name: first, exact: true }).waitFor()
+    await dialog.getByRole('button', { name: second, exact: true }).waitFor()
+    await checkLayout()
+  }
+  await visit('/vms/create')
+  await page.getByLabel('Cluster', { exact: true }).selectOption('c1')
+  await button('Browse').press('Enter')
+  await readFolders(false)
+  for (const name of files) {
+    await key('Tab')
+    await focused(contents.getByRole('button').filter({ hasText: name }))
+  }
+  await key('Enter')
+  await dialog.waitFor({ state: 'hidden' })
+  assert.equal(await page.getByLabel('ISO Image', { exact: true }).inputValue(),
+    '/vmm/san/archive/' + first + '/' + second + '/' + files[1])
+  await visit('/storage/coresan?cluster_id=c1')
+  await button('Select volume archive ' + id).press('Enter')
+  await button('Browse').press('Enter')
+  await readFolders(true)
+  await button('Up').press('Enter')
+  await focused(contents)
+  await contents.getByRole('button', { name: second, exact: true }).waitFor()
+  await checkLayout()
+  await key('Escape')
+  await focused(button('Browse'))
+  console.log(page.viewportSize().width, 'CoreSAN long paths, distinct ISO names, admin metadata and keyboard navigation')
+}
+
+async function pickerRetryChecks(page, visit, button, overrides, cluster) {
+  const first = datasets['storage/datastores'][0]
+  const id = first.mount_source.slice('coresan://'.length)
+  const other = '91a7a755-4674-4f66-990d-c94d1453ab28'
+  overrides.set('clusters', [[...datasets.clusters, { id: 'c2', name: 'Lab', host_count: 1 }]])
+  overrides.set('hosts', [[...hosts, { ...hosts[0], id: 'h2', cluster_id: 'c2' }]])
+  overrides.set('storage/datastores', [[first, { ...first, id: 'ds2', cluster_id: 'c2',
+    mount_source: 'coresan://' + other, host_mounts: [{ host_id: 'h2', mounted: true }] }]])
+  const base = cluster ? origin + '/api/san/volumes' : 'http://portal.test:7443/api/volumes'
+  const root = '/' + id + '/browse'
+  const file = name => ({ name, is_dir: false, size_bytes: GiB })
+  const volume = { id, name: 'archive', status: 'online' }
+  const calls = []
+  const replies = new Map()
+  const respond = (path, json, status = 200) => replies.set(path, { json, status })
+  function delay(path) {
+    let release, finish
+    replies.set(path, new Promise(resolve => { release = resolve }))
+    const sent = new Promise(resolve => { finish = resolve })
+    return async () => {
+      release({ json: [file('stale.raw')], finish })
+      await sent
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    }
+  }
+  await page.route(base + '**', async route => {
+    const req = route.request()
+    if (req.method() !== 'GET') return route.fallback()
+    const url = new URL(req.url())
+    const path = url.pathname.slice(new URL(base).pathname.length)
+    const cid = url.searchParams.get('cluster_id')
+    calls.push([path, Object.fromEntries(url.searchParams)])
+    const reply = cid === 'c2' && !path ? { json: [{ ...volume, id: other }] } : await replies.get(path)
+    try {
+      await route.fulfill({ json: reply?.json ?? [], status: reply?.status ?? 200,
+        headers: { 'Access-Control-Allow-Origin': origin } })
+    } finally { reply?.finish?.() }
+  })
+  respond('', { error: 'Offline' }, 503)
+  respond(root, [{ name: 'images', is_dir: true }])
+  const folder = root + '/images'
+  respond(folder, { error: 'Access denied' }, 403)
+  await visit('/vms/create')
+  await button('Expert mode').press('Enter')
+  const main = page.locator('main')
+  const open = async cid => {
+    if (cluster) await page.getByLabel('Cluster', { exact: true }).selectOption(cid)
+    await main.getByRole('button', { name: 'Storage', exact: true }).press('Enter')
+    await button(cluster ? 'Browse CoreSAN' : 'Browse SAN').press('Enter')
+  }
+  await open('c1')
+  const dialog = page.getByRole('dialog')
+  const focused = item => item.and(page.locator(':focus')).waitFor()
+  const contents = dialog.getByRole('group', { name: 'Folder contents' })
+  const enter = () => page.keyboard.press('Enter')
+  await focused(button('Retry volumes'))
+  await checkWidth(page)
+  respond('', [volume])
+  await enter()
+  await button('images').waitFor()
+  await focused(cluster ? contents : dialog.getByRole('group', { name: 'CoreSAN file browser' }))
+  await button('images').press('Enter')
+  await focused(button('Retry folder'))
+  await checkWidth(page)
+  const lateFolder = delay(folder)
+  const pending = page.waitForRequest(req => req.url().split('?')[0] === base + folder)
+  await enter()
+  await pending
+  await focused(contents)
+  await button('Parent folder').press('Enter')
+  await button('images').waitFor()
+  await lateFolder()
+  assert.equal(await dialog.getByText('stale.raw').count(), 0)
+  respond(folder, { error: 'Unavailable' }, 503)
+  await button('images').press('Enter')
+  await focused(button('Retry folder'))
+  respond(folder, [file('chosen.raw'), file('skip.iso')])
+  await enter()
+  await dialog.getByText('chosen.raw').waitFor()
+  await focused(contents)
+  await enter()
+  assert.equal(await dialog.getByText('skip.iso').count(), 0)
+  await page.keyboard.press('Tab')
+  await focused(dialog.getByRole('button', { name: /chosen\.raw/ }))
+  await checkWidth(page)
+  if (cluster) {
+    const lateRoot = delay(root)
+    const pendingRoot = page.waitForRequest(req => req.url().split('?')[0] === base + root)
+    await button('Parent folder').press('Enter')
+    await pendingRoot
+    await page.keyboard.press('Escape')
+    await main.getByText(/No disks attached/).waitFor()
+    await main.getByRole('button', { name: 'General', exact: true }).press('Enter')
+    respond('/' + other + '/browse', [file('lab.raw')])
+    await open('c2')
+    await dialog.getByText('lab.raw').waitFor()
+    await lateRoot()
+    assert.equal(await dialog.getByText(/stale.raw|chosen.raw/).count(), 0)
+    await dialog.getByRole('button', { name: /lab\.raw/ }).press('Enter')
+  } else await enter()
+  await main.getByText('/vmm/san/archive/' + (cluster ? 'lab.raw' : 'images/chosen.raw'), { exact: true }).waitFor()
+  assert.equal(await button('Detach').count(), 1)
+  const expected = ['', '', root, folder, folder, root, folder, folder].map(path =>
+    [path, !cluster ? {} : path ? { cluster_id: 'c1', volume_name: 'archive' } : { cluster_id: 'c1' }])
+  if (cluster) expected.push([root, { cluster_id: 'c1', volume_name: 'archive' }], ['', { cluster_id: 'c2' }],
+    ['/' + other + '/browse', { cluster_id: 'c2', volume_name: 'archive' }])
+  assert.deepEqual(calls, expected)
+  console.log(cluster ? 'cluster' : 'standalone', page.viewportSize().width, 'CoreSAN picker retries, focus and explicit selection only')
 }
 
 async function vgpuGuideEdgeChecks(page, visit, button, overrides, path, key) {
@@ -4020,10 +4214,10 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

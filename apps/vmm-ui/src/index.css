@@ -75,6 +75,15 @@ body {
   .font-mono { word-break: break-all; }
 }
 
+/* CoreSAN uses inline metadata labels on mobile. Keep the desktop header
+   out of layout instead of positioning a full-width table inside the dialog. */
+.coresan-files .file-label { display: none; }
+@media (max-width: 640px) {
+  .coresan-files thead { display: none; }
+  .coresan-files :is(tbody, tr, td) { display: block; }
+  .coresan-files .file-label { display: inline; }
+}
+
 /* Safe area insets for notched phones */
 @supports (padding: env(safe-area-inset-bottom)) {
   footer { padding-bottom: env(safe-area-inset-bottom); }
