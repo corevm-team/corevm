@@ -106,6 +106,9 @@ async function exercise(page, mode) {
         return respond(...overrides.get('managed-start'))
       }
       writes.push(key)
+      if (req.method() === 'POST' && key === 'drs/1/apply' && overrides.has(key + ':write')) {
+        return respond(...overrides.get(key + ':write'))
+      }
       if (key === 'vms/vm0/migrate') {
         assert.deepEqual(req.postDataJSON(), { target_host_id: 'h1' })
         return respond({ task_id: 'older-task', migration_type: 'cold' })
@@ -158,6 +161,114 @@ async function exercise(page, mode) {
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
     assert.deepEqual(storagePosts, [])
+    return
+  }
+  if (cluster && process.argv.includes('--vm-disconnected')) {
+    const main = page.locator('main')
+    const other = { ...vms[1], name: vms[0].name, state: 'stopped' }
+    overrides.set('vms', [[other, vms[0]]])
+    overrides.set('hosts', [[{ ...hosts[0], connection_state: 'disconnected' }, hosts[1]]])
+    overrides.set('vms/vm0/migration/status', [installedSnapshot()])
+    await visit('/machines/list')
+    const search = main.getByLabel('Search virtual machines')
+    await search.fill('billing-db')
+    const link = name => main.getByRole('link', { name, exact: true })
+    const diagnosis = link('Migration diagnosis for billing-db · vm0')
+    await diagnosis.waitFor()
+    await link('billing-db · vm1').waitFor()
+    assert.equal(await main.getByText('Host connection unavailable').count(), 1)
+    assert.equal(await link('Migration diagnosis for billing-db · vm1').count(), 0)
+    await checkWidth(page)
+    await search.fill('vm0')
+    await link('billing-db · vm1').waitFor({ state: 'hidden' })
+    await link('billing-db · vm0').focus()
+    await page.keyboard.press('Tab')
+    assert(await diagnosis.evaluate(el => el === document.activeElement))
+    await page.keyboard.press('Enter')
+    await page.waitForURL(origin + '/vms/vm0?tab=migration')
+    await main.getByText('VM ID · vm0').waitFor()
+    await main.getByText('Host disconnected.', { exact: true }).waitFor()
+    assert(await main.locator('#migration-diagnosis').evaluate(el => el === document.activeElement))
+    assert.equal(await button('Power On').count(), 0)
+    const refreshed = page.waitForResponse(r => r.url().endsWith('/api/vms/vm0/migration/status'))
+    await button('Refresh diagnosis').press('Enter')
+    await refreshed
+    await main.getByText('Host disconnected.', { exact: true }).waitFor()
+    await checkWidth(page)
+    assert.deepEqual(diagnoses, Array(2).fill(['admin', 'vms/vm0/migration/status', 'GET']))
+    overrides.set('hosts', [{}, 503])
+    await visit('/machines/list')
+    await diagnosis.waitFor()
+    assert.equal(await main.getByText('Host status unknown').count(), 2)
+    role = 'viewer'
+    await visit('/machines/list')
+    await link('billing-db · vm0').waitFor()
+    await main.getByText('Host status unknown').first().waitFor()
+    assert.equal(await diagnosis.count(), 0)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'VM search, disconnected host, exact diagnosis and no power request')
+    return
+  }
+  if (cluster && process.argv.includes('--drs-close')) {
+    const main = page.locator('main')
+    const row = i => main.getByRole('article', { name: 'Recommendation ' + i, exact: true })
+    const apply = i => row(i).getByRole('button', { name: 'Apply' })
+    const code = 'inspect_coresan_close_history'
+    const error = "Cannot read this VM's CoreSAN CLOSE history. Verify the migration journal before retrying."
+    const rows = vms.slice(0, 2).map((vm, i) => ({ id: i + 1, cluster_id: 'c1', vm_id: vm.id, vm_name: 'billing-db',
+      source_host_id: 'h0', source_host_name: 'berlin-01', target_host_id: 'h1', target_host_name: 'berlin-02',
+      priority: 'high', reason: 'Load', status: 'pending', created_at: '2026-04-04' }))
+    overrides.set('drs/recommendations', [rows])
+    for (const { vm_id } of rows) overrides.set('vms/' + vm_id + '/ha', [{ ...policy, vm_id, missing_evidence: [],
+      ram_mirror: { ...policy.ram_mirror, missing_evidence: [] } }])
+    const latest = completedSnapshot(installedSnapshot())
+    overrides.set('vms/vm0/migration/status', [{ ...latest, migration_blocked: true,
+      recovery: { cluster_start_blocked: true, ha_blocked: false, target_start: null,
+        close_blocker: error, next_checks: [{ code, host_id: null }] } }])
+    for (const body of [{ error, code, vm_id: 'vm1' }, { error, vm_id: 'vm0' }, { error, code, vm_id: 'vm0' }]) {
+      overrides.set('drs/1/apply:write', [body, 409])
+      await visit('/cluster/drs')
+      for (const i of [1, 2]) {
+        await apply(i).waitFor()
+        await row(i).getByText(/Checking VM recovery/).waitFor({ state: 'hidden' })
+        assert(await apply(i).isEnabled())
+      }
+      await apply(1).press('Enter')
+      if (body.code && body.vm_id === 'vm0') {
+        const warning = row(1).getByRole('alert').filter({ hasText: 'Apply blocked for VM vm0' })
+        await warning.waitFor()
+        assert(await warning.evaluate(el => el === document.activeElement))
+        assert(await apply(1).isDisabled())
+        assert(await apply(2).isEnabled())
+        assert.equal(await row(2).getByRole('alert').count(), 0)
+        await checkWidth(page)
+        await page.keyboard.press('Tab')
+        assert(await warning.getByRole('link', { name: 'Migration diagnosis' }).evaluate(el => el === document.activeElement))
+        await page.keyboard.press('Enter')
+        await page.waitForURL(origin + '/vms/vm0?tab=migration')
+        await main.getByText(/CoreSAN CLOSE history · Cannot read/).waitFor()
+        await main.getByText(/Review earlier CoreSAN CLOSE/).waitFor()
+        await main.getByText(/Migration #8 · completed/).waitFor()
+        await main.getByText('Source definition retired').waitFor()
+        assert.equal(await main.getByText(/Destination start ·/).count(), 0)
+        assert.equal(await main.getByText(/Inconsistent migration data/).count(), 0)
+        assert.equal(await button('Power On').count(), 0)
+        await checkWidth(page)
+        await page.goBack()
+        await row(1).getByText(/CoreSAN CLOSE unresolved/).waitFor()
+        assert(await apply(1).isDisabled())
+      } else {
+        await row(1).getByText(/Controller rejected the request/).waitFor()
+        assert.equal(await main.getByText(/Apply blocked for VM/).count(), 0)
+        assert.equal(await row(1).getByRole('alert').getByRole('link').count(), 0)
+        assert(await apply(1).isDisabled())
+        assert(await apply(2).isEnabled())
+      }
+      assert.deepEqual(writes.splice(0), ['drs/1/apply'])
+    }
+    assert.deepEqual(errors, [])
+    console.log(width, 'DRS 409, exact VM, earlier CLOSE journal and one intercepted POST per case')
     return
   }
   if (cluster && (process.argv.includes('--drs') || process.argv.includes('--vm-links'))) {
@@ -1150,6 +1261,19 @@ async function targetStartChecks(page, visit, button, overrides) {
   console.log(page.viewportSize().width, 'explicit target start, absent process, missing definition, null and old agent')
 }
 
+function completedSnapshot(data) {
+  const tail = ['target_assigned', 'start_intent', 'start_accepted', 'target_running', 'retire_intent', 'source_retired']
+  const entries = data.ack_journal.entries
+  const side = (node, defined) => ({ host_id: node, local_start: defined ? 'active' : 'undefined', error: null, fence_matches_task: null,
+    observation: { node, vm: 'vm0', defined, runtime: defined ? 'running' : 'absent', fence: { state: 'clear' }, writer_handoff_pending: false } })
+  return { ...data, status: 'completed', migration_blocked: false, owner_host_id: 'h1',
+    task: { ...data.task, task_status: 'completed', progress_pct: 100 }, last_confirmed_step: 'source_retired',
+    ack_journal: { format: 'v1', entries: [...entries, ...tail.map((step, i) =>
+      ({ seq: entries.length + i + 1, step, recorded_at: '2026-03-01T10:01:01Z' }))] },
+    source: side('h0', false), target: side('h1', true),
+    recovery: { ha_blocked: false, cluster_start_blocked: false, target_start: null, next_checks: [] } }
+}
+
 async function dualHoldChecks(page, visit, button, overrides) {
   const key = 'vms/vm0/ha'
   const diagnosis = 'vms/vm0/migration/status'
@@ -1171,16 +1295,7 @@ async function dualHoldChecks(page, visit, button, overrides) {
   await button('Open migration diagnosis').press('Enter')
   await main.getByText(/HA activation requires review/).waitFor()
   await main.getByText(/Destination start · Unconfirmed/).waitFor()
-  const tail = ['target_assigned', 'start_intent', 'start_accepted', 'target_running', 'retire_intent', 'source_retired']
-  const entries = data.ack_journal.entries
-  const side = (node, defined) => ({ host_id: node, local_start: defined ? 'active' : 'undefined', error: null, fence_matches_task: null,
-    observation: { node, vm: 'vm0', defined, runtime: defined ? 'running' : 'absent', fence: { state: 'clear' }, writer_handoff_pending: false } })
-  const complete = { ...data, status: 'completed', migration_blocked: false, owner_host_id: 'h1',
-    task: { ...data.task, task_status: 'completed', progress_pct: 100 }, last_confirmed_step: 'source_retired',
-    ack_journal: { format: 'v1', entries: [...entries, ...tail.map((step, i) =>
-      ({ seq: entries.length + i + 1, step, recorded_at: '2026-03-01T10:01:01Z' }))] },
-    source: side('h0', false), target: side('h1', true),
-    recovery: { ha_blocked: false, cluster_start_blocked: false, target_start: null, next_checks: [] } }
+  const complete = completedSnapshot(data)
   overrides.set(diagnosis, [complete])
   const completedTask = { ...datasets.tasks[0], id: 'transfer', status: 'completed' }
   overrides.set('tasks/transfer', [completedTask])
@@ -2650,7 +2765,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = focused || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]

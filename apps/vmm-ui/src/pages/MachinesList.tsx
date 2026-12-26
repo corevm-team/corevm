@@ -1,6 +1,7 @@
 import DeleteVmDialog from '../components/DeleteVmDialog'
 /** Machines list — all VMs with filtering by resource group. */
-import { useEffect, useState } from 'react'
+import { useClusterStore } from '../stores/clusterStore'
+import { useCallback, useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import api from '../api/client'
 import type { ResourceGroup } from '../api/types'
@@ -17,6 +18,13 @@ export default function MachinesList() {
   const [resourceGroups, setResourceGroups] = useState<ResourceGroup[]>([])
   const [searchParams, setSearchParams] = useSearchParams()
   const state = useInventoryRefresh(fetchVms, 10000)
+  const { backendMode, fetchHosts } = useClusterStore()
+  // The inventory tree is optional. Its host refresh may never run on a direct visit.
+  const cluster = backendMode === 'cluster'
+  const loadHosts = useCallback(async () => {
+    if (cluster) await fetchHosts()
+  }, [cluster, fetchHosts])
+  const hostState = useInventoryRefresh(loadHosts, cluster ? 10000 : 0)
   const filterRg = searchParams.get('rg') ? parseInt(searchParams.get('rg')!) : null
 
   useEffect(() => {
@@ -43,7 +51,7 @@ export default function MachinesList() {
   return (
     <div className="space-y-5">
       <h1 className="text-2xl">Virtual Machines</h1>
-      {state === 'ready' ? <VmTable items={filteredVms} onDelete={vm => setDeleteTarget({ id: vm.id, name: vm.name })}
+      {state === 'ready' ? <VmTable items={filteredVms} hostState={cluster ? hostState : undefined} onDelete={vm => setDeleteTarget({ id: vm.id, name: vm.name })}
         filters={(resourceGroups.length > 0 || filterRg !== null) && (
           <select aria-label="Resource group" value={filterRg ?? ''}
             onChange={e => setSearchParams(e.target.value ? { rg: e.target.value } : {})}>

@@ -2,7 +2,7 @@ import { missingWriter, pendingWriter, targetStartStatus, writerScope, writerSta
 import { useVmStore } from '../stores/vmStore'
 import { cvgCode, cvgHelp } from '../api/haPlacement'
 import { firmwareCode } from '../api/firmwareEvidence'
-import { readCheckpoint } from '../api/stopEvidence'
+import { closeHistory, historyCode, readCheckpoint } from '../api/stopEvidence'
 import axios from 'axios'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
@@ -45,6 +45,7 @@ interface Snapshot {
     target_start?: unknown
     cluster_start_blocked: boolean
     ha_blocked: boolean
+    close_blocker?: string | null
     firmware_blocker?: string | null
     storage_blocker?: string | null
     next_checks: { code: string, role?: string, host_id: string | null, slot?: 'iso' | { disk: number } }[]
@@ -141,6 +142,7 @@ const checkLabels: Record<string, string> = {
   verify_persistent_firmware_state: 'Verify persistent firmware variables. A local UEFI NVRAM copy may be stale even after shutdown.',
   verify_storage_writer_exclusion: 'Verify that only one host can write to the VM disks.',
   verify_all_image_mounts: 'Verify CoreSAN identity and exclusive write access for every disk slot. A mount alone is insufficient.',
+  [historyCode]: 'Review earlier CoreSAN CLOSE and handoff records for this VM. The hosts of the latest migration may differ.',
   inspect_task_and_journal: 'Compare the task ID with the migration journal.',
   reconcile_owner_with_journal: 'Compare the registered host with the last recorded assignment.',
   verify_install_receipt: 'Check the agent receipt for installation of the VM definition.',
@@ -186,6 +188,7 @@ function Checks({ recovery }: { recovery: ReturnType<typeof nextChecks> }) {
     <h4 className="font-semibold">Next checks</h4>
     <p>Cluster start · {recovery.cluster_start_blocked ? 'Blocked' : 'No block reported. This is not authorization to start.'}
       {recovery.ha_blocked && ' HA is blocking this VM.'}</p>
+    {recovery.close_blocker && <p role="alert" className="text-vmm-warning">CoreSAN CLOSE history · {recovery.close_blocker}</p>}
     {recovery.firmware_blocker && <p role="alert">Firmware blocker · {recovery.firmware_blocker}</p>}
     {recovery.storage_blocker && <p role="alert">Storage blocker · {recovery.storage_blocker}</p>}
     {!!recovery.next_checks.length && <ul className="list-disc pl-5 text-vmm-text-dim space-y-1">
@@ -286,7 +289,10 @@ function Warning() {
 
 // A healthy HA policy cannot release a separate writer hold. Only a fresh,
 // coherent migration report can retire this UI warning.
-function WriterGuard({ vm, blocked, settled }: { vm: string, blocked: boolean, settled: boolean }) {
+function WriterGuard({ vm, blocked, settled, history }: { vm: string, blocked: boolean, settled: boolean, history: boolean }) {
+  useEffect(() => {
+    if (history) useVmStore.getState().updateHaHolds(vm, { close: true })
+  }, [vm, history])
   useEffect(() => {
     if (blocked || settled) useVmStore.getState().setWriterHold(vm, blocked)
   }, [vm, blocked, settled])
@@ -294,10 +300,12 @@ function WriterGuard({ vm, blocked, settled }: { vm: string, blocked: boolean, s
 }
 
 function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: string }) {
-  if (!s || s.vm_id !== vm || s.migration_type !== 'cold' || !Number.isSafeInteger(s.migration_id) || s.migration_id < 1 ||
+  const history = closeHistory(s?.recovery)
+  const open = ['pending', 'in_progress', 'needs_review'].includes(s?.status)
+  if (history === null || !s || s.vm_id !== vm || s.migration_type !== 'cold' || !Number.isSafeInteger(s.migration_id) || s.migration_id < 1 ||
     !validId(s.source?.host_id) || !validId(s.target?.host_id) || s.source.host_id === s.target.host_id ||
     !['pending', 'in_progress', 'needs_review', 'completed', 'failed'].includes(s.status) ||
-    typeof s.vm_operation_active !== 'boolean' || s.migration_blocked !== ['pending', 'in_progress', 'needs_review'].includes(s.status) ||
+    typeof s.vm_operation_active !== 'boolean' || s.migration_blocked !== (open || history) ||
     (s.owner_host_id !== null && !validId(s.owner_host_id)) || (s.task && !validId(s.task.task_id))) {
     return <><p>Inconsistent migration data. Refresh the diagnosis.</p><Warning /></>
   }
@@ -309,7 +317,7 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
   const recovery = nextChecks(s)
   const source = observation(s.source, vm, s.task?.task_id, recovery)
   const target = observation(s.target, vm, s.task?.task_id, recovery)
-  const targetStart = targetStartStatus(recovery?.target_start, s.migration_blocked, target?.defined,
+  const targetStart = targetStartStatus(recovery?.target_start, open, target?.defined,
     s.target.observation?.writer_handoff_pending)
   const bothActive = source && target && [source, target].every(info => ['running', 'paused', 'stopping'].includes(info.runtime))
   const checks = s.recovery?.next_checks
@@ -322,7 +330,7 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
     source.defined || source.runtime !== 'absent' || s.source.local_start !== 'undefined' || !target.defined
 
   return <div className="space-y-3">
-    <WriterGuard vm={vm} blocked={writerBlocked} settled={!uncertain && s.source.observation?.writer_handoff_pending === false &&
+    <WriterGuard vm={vm} history={history} blocked={writerBlocked} settled={!uncertain && s.source.observation?.writer_handoff_pending === false &&
       s.target.observation?.writer_handoff_pending === false} />
     <p>Migration #{s.migration_id} · {s.status === 'needs_review' ? 'Manual review required' : s.status.replaceAll('_', ' ')}
       {!task && s.task && <> · <Link className="text-vmm-accent" to={'/operations/tasks?id=' + encodeURIComponent(s.task.task_id)}>View migration task</Link></>}
@@ -353,7 +361,7 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
       <HostObservation label="Source" side={s.source} info={source} />
       <HostObservation label="Destination" side={s.target} info={target}
-        targetStart={s.migration_blocked || s.recovery?.target_start != null ? targetStart : undefined} />
+        targetStart={open || s.recovery?.target_start != null ? targetStart : undefined} />
     </div>
     <Checks recovery={recovery} />
     <p className="text-vmm-text-muted">Agent receipts and host observations do not replace controller confirmations. Neither registration nor local locks prove exclusive storage access.</p>
@@ -370,7 +378,7 @@ export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, h
     </div>
     {holds?.review && <p role="alert" className="text-vmm-warning">HA activation requires review. A completed migration cannot confirm HA write ownership.
       Do not start either copy. Verify both hosts and refresh the VM’s HA policy.</p>}
-    {holds?.close && <p className="text-vmm-warning">The HA policy still requires proof of source FLUSH and CLOSE.</p>}
+    {holds?.close && <p className="text-vmm-warning">CoreSAN FLUSH and CLOSE remain unverified for this VM. Review HA and earlier migration records.</p>}
     {haSource !== undefined && <p className="text-vmm-warning">HA CVG1 source · {haSource ? <HostName id={haSource} /> : 'Host unknown'}.
       {' '}{cvgHelp} This HA check is separate from the last cold migration.</p>}
     {haTarget !== undefined && <p className="text-vmm-warning">HA firmware destination · {haTarget ? <HostName id={haTarget} /> : 'Host unknown'}.

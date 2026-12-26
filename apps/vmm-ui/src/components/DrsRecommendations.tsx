@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import axios from 'axios'
 import api from '../api/client'
+import { drsCloseConflict } from '../api/stopEvidence'
 import { drsStatus } from '../api/haEvidence'
 import type { DrsRecommendation } from '../api/types'
 import useAccess from '../hooks/useAccess'
@@ -37,6 +38,9 @@ function Recommendation({ rec, status, admin, operator }: {
   const writer = useVmStore(state => state.writerHolds.has(vm))
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
+  const [historyBlocked, setHistoryBlocked] = useState(false)
+  const warning = useRef<HTMLParagraphElement>(null)
+  useEffect(() => { if (historyBlocked) warning.current?.focus() }, [historyBlocked])
   const [uncertain, setUncertain] = useState(false)
   const pending = useRef<AbortController | null>(null)
   useEffect(() => () => pending.current?.abort(), [])
@@ -71,6 +75,12 @@ function Recommendation({ rec, status, admin, operator }: {
     } catch (error) {
       if (controller.signal.aborted) return
       setUncertain(true)
+      if (submitted && apply && axios.isAxiosError(error) && error.config?.method === 'post' &&
+        drsCloseConflict(vm, error.response?.status, error.response?.data)) {
+        useVmStore.getState().updateHaHolds(vm, { close: true })
+        setHistoryBlocked(true)
+        return
+      }
       setNotice(!submitted ? 'HA check failed. No migration was requested. Refresh recommendations.'
         : axios.isAxiosError(error) && error.response?.status === 409
           ? 'Controller rejected the request. Review the VM and refresh recommendations.'
@@ -90,14 +100,18 @@ function Recommendation({ rec, status, admin, operator }: {
       {!admin ? <p>Ask an administrator to check HA and manage this recommendation.</p>
         : !status ? <p role="status">Checking VM recovery status…</p>
           : !status.complete && <p role="alert">Cannot verify the HA response for this VM. Refresh recommendations.</p>}
-      {remembered && <p role="status">A previous warning remains. Open Review HA to verify the latest status for this VM.</p>}
+      {historyBlocked && <p role="alert" tabIndex={-1} ref={warning} className="text-vmm-warning">
+        Apply blocked for VM {vm}. CoreSAN CLOSE history is unresolved or unreadable. Check earlier tasks before any further operation.{' '}
+        <Link className="text-vmm-accent" to={href + '?tab=migration'}>Migration diagnosis</Link>
+      </p>}
+      {!historyBlocked && remembered && <p role="status">A previous warning remains. Open Review HA to verify the latest status for this VM.</p>}
       {review && <p role="alert" className="text-vmm-warning">HA review required. Write ownership or activation is uncertain. Verify both hosts before migration.</p>}
-      {close && <p role="alert" className="text-vmm-warning">CoreSAN CLOSE unresolved. Verify the final FLUSH and CLOSE on every source disk and confirm fencing.</p>}
+      {!historyBlocked && close && <p role="alert" className="text-vmm-warning">CoreSAN CLOSE unresolved. Verify the final FLUSH and CLOSE on every source disk and confirm fencing.</p>}
       {writer && <p role="alert" className="text-vmm-warning">CoreSAN writer handoff unverified. Review migration diagnosis.</p>}
       {notice && <p role="alert">{notice}</p>}
       {operator && <div className="flex flex-wrap gap-x-4 gap-y-2 text-vmm-accent">
         <Link to={href + '?tab=ha'}>{admin ? 'Review HA' : 'HA information'}</Link>
-        <Link to={href + '?tab=migration'}>Migration diagnosis</Link>
+        {!historyBlocked && <Link to={href + '?tab=migration'}>Migration diagnosis</Link>}
       </div>}
       {admin && <div className="flex flex-wrap gap-2">
         <Button size="sm" disabled={busy || disabled} onClick={() => act(true)}>Apply</Button>

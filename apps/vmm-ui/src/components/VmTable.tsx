@@ -12,19 +12,33 @@ import InventoryTable, { StateLabel } from './InventoryTable'
 
 interface Props {
   items: ClusterVmSummary[]
+  hostState?: 'loading' | 'ready' | 'error'
   filters?: ReactNode
   onDelete?: (vm: ClusterVmSummary) => void
 }
 
-export default function VmTable({ items, filters, onDelete }: Props) {
+export default function VmTable({ items, filters, onDelete, hostState }: Props) {
   const { operator } = useAccess()
   const { startVm, stopVm, writerHolds, haHolds } = useVmStore()
   const { backendMode, hosts } = useClusterStore()
   const [error, setError] = useState('')
   const [failedStart, setFailedStart] = useState<string>()
   const [busy, setBusy] = useState('')
-  const names = new Map(hosts.map(host => [host.id, host.hostname]))
-  const hostName = (vm: ClusterVmSummary) => vm.host_name || (vm.host_id && (names.get(vm.host_id) || vm.host_id))
+  const duplicates = new Set<string>()
+  const seen = new Set<string>()
+  for (const vm of items) {
+    if (seen.has(vm.name)) duplicates.add(vm.name)
+    seen.add(vm.name)
+  }
+  const label = (vm: ClusterVmSummary) => backendMode === 'cluster' && duplicates.has(vm.name) ? vm.name + ' · ' + vm.id : vm.name
+  const byId = new Map(hosts.map(host => [host.id, host]))
+  function connection(vm: ClusterVmSummary) {
+    if (!hostState || !vm.host_id || hostState === 'loading') return
+    const host = byId.get(vm.host_id)
+    if (hostState === 'error' || !host || (vm.cluster_id && host.cluster_id !== vm.cluster_id)) return 'Host status unknown'
+    if (host.connection_state === 'disconnected' || !['online', 'maintenance'].includes(host.status)) return 'Host connection unavailable'
+  }
+  const hostName = (vm: ClusterVmSummary) => vm.host_name || (vm.host_id && (byId.get(vm.host_id)?.hostname || vm.host_id))
 
   async function power(vm: ClusterVmSummary) {
     setBusy(vm.id)
@@ -35,7 +49,7 @@ export default function VmTable({ items, filters, onDelete }: Props) {
     } catch (reason) {
       if (vm.state === 'stopped') setFailedStart(vm.id)
       setError(vm.state === 'stopped'
-        ? vm.name + ' · ' + startFailure(reason)
+        ? label(vm) + ' · ' + startFailure(reason)
         : `Power operation failed for ${vm.name}. Check permissions and VM status.`)
     } finally {
       setBusy('')
@@ -47,7 +61,17 @@ export default function VmTable({ items, filters, onDelete }: Props) {
     <InventoryTable label="virtual machines" items={items} filters={filters}
       status={vm => vm.state} search={vm => [vm.name, vm.id, vm.guest_os, guestOsLabel(vm.guest_os), hostName(vm)].join(' ')}
       columns={[
-        ['Virtual machine', vm => <Link to={`/vms/${vm.id}`}><Monitor size={16} />{vm.name}</Link>],
+        ['Virtual machine', vm => {
+          const notice = connection(vm)
+          const path = '/vms/' + encodeURIComponent(vm.id)
+          return <div>
+            <Link to={path}><Monitor size={16} /><span>{label(vm)}</span></Link>
+            {notice && <p className="text-xs font-normal text-vmm-warning">{notice}</p>}
+            {notice && operator &&
+              <Link className="text-sm text-vmm-accent py-1" aria-label={'Migration diagnosis for ' + label(vm)}
+                to={path + '?tab=migration'}>Migration diagnosis</Link>}
+          </div>
+        }],
         ['Status', vm => <StateLabel value={vm.state} />],
         ['Guest OS', vm => guestOsLabel(vm.guest_os) || '—'],
         backendMode === 'cluster' && ['Host', vm => vm.host_id
@@ -59,13 +83,13 @@ export default function VmTable({ items, filters, onDelete }: Props) {
           const writer = stopped && writerHolds.has(vm.id)
           const ha = stopped && haHolds.has(vm.id)
           return <div className="flex flex-wrap gap-1">
-            <Link title="Open console" aria-label={`Console for ${vm.name}`} to={`/vms/${vm.id}/console`}><MonitorPlay size={16} /></Link>
-            {operator && writer && <Link className="text-vmm-warning" to={`/vms/${vm.id}?tab=migration`}>Review writer handoff</Link>}
+            <Link title="Open console" aria-label={`Console for ${label(vm)}`} to={`/vms/${vm.id}/console`}><MonitorPlay size={16} /></Link>
+            {operator && writer && !connection(vm) && <Link className="text-vmm-warning" to={`/vms/${vm.id}?tab=migration`}>Review writer handoff</Link>}
             {operator && ha && <Link className="text-vmm-warning" to={`/vms/${vm.id}?tab=ha`}>Review HA</Link>}
             {operator && !writer && !ha && <>
-              <button aria-label={`${vm.state === 'stopped' ? 'Power on' : 'Shut down'} ${vm.name}`} title={vm.state === 'stopped' ? 'Power on' : 'Shut down'}
+              <button aria-label={`${vm.state === 'stopped' ? 'Power on' : 'Shut down'} ${label(vm)}`} title={vm.state === 'stopped' ? 'Power on' : 'Shut down'}
                 disabled={!!busy || !['stopped', 'paused', 'running'].includes(vm.state)} onClick={() => power(vm)}><Power size={16} /></button>
-              {onDelete && vm.state === 'stopped' && <button title="Delete VM" aria-label={`Delete VM ${vm.name}`}
+              {onDelete && vm.state === 'stopped' && <button title="Delete VM" aria-label={`Delete VM ${label(vm)}`}
                 className="hover:text-vmm-danger" onClick={() => onDelete(vm)}><Trash2 size={15} /></button>}
             </>}
           </div>

@@ -214,6 +214,7 @@ export default function VmDetail() {
           <div className="min-w-0">
             <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
               <h1 className="text-lg sm:text-2xl font-bold text-vmm-text wrap-anywhere">{vm.name}</h1>
+              {diagnosis && <span className="text-xs text-vmm-text-muted wrap-anywhere">VM ID · {vm.id}</span>}
               <StatusBadge state={vm.state} size="sm" />
             </div>
             <div className="flex items-center gap-2 text-xs sm:text-sm text-vmm-text-muted mt-0.5">

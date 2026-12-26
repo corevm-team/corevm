@@ -115,3 +115,23 @@ test('DRS checks exact VM identity, HA review and both independent CLOSE evidenc
   }
   assert.deepEqual(check({ missing_evidence: [close], ram_mirror: null }), { complete: false, close: true, review: false })
 })
+
+test('CLOSE history requires the exact DRS VM and a VM-wide check without host or slot', async () => {
+  const { closeHistory, drsCloseConflict } = await import(urls.get('stopEvidence'))
+  const code = 'inspect_coresan_close_history'
+  const response = { vm_id: 'vm0', code }
+  assert(drsCloseConflict('vm0', 409, response))
+  for (const data of [{ code }, { ...response, vm_id: 'vm00' }, { ...response, code: 'other' }, null]) {
+    assert(!drsCloseConflict('vm0', 409, data))
+  }
+  assert(!drsCloseConflict('vm0', 502, response))
+  const check = { code, host_id: null }
+  const recovery = { close_blocker: 'Earlier journal unreadable', cluster_start_blocked: true, next_checks: [check] }
+  assert.equal(closeHistory(recovery), true)
+  assert.equal(closeHistory(undefined), false)
+  assert.equal(closeHistory({ close_blocker: null, next_checks: [] }), false)
+  for (const changes of [{ close_blocker: null }, { cluster_start_blocked: false }, { next_checks: [] },
+    { next_checks: [check, check] }, { next_checks: [{ code, host_id: 'h0' }] }, { next_checks: [{ ...check, slot: 'iso' }] }]) {
+    assert.equal(closeHistory({ ...recovery, ...changes }), null)
+  }
+})
