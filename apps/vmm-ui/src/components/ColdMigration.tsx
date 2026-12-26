@@ -1,3 +1,4 @@
+import { CpuProfile } from './CpuProfile'
 import { cvgHelp } from '../api/haPlacement'
 import { coldBlocker } from '../api/coreSan'
 import { useEffect, useRef, useState } from 'react'
@@ -18,7 +19,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   const [expert, setExpert] = useState(false)
   const [review, setReview] = useState(false)
   const [approval, setApproval] = useState('')
-  const fingerprint = JSON.stringify([vm.id, vm.state, vm.host_id, vm.cluster_id, vm.config.disk_images, vm.config.iso_image, vm.config.bios_type, targetId])
+  const fingerprint = JSON.stringify([vm.id, vm.state, vm.vm_start_id, vm.host_id, vm.cluster_id, vm.config.disk_images, vm.config.iso_image, vm.config.bios_type, targetId])
   const confirmed = approval === fingerprint
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -94,9 +95,10 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
           <select className="block w-full mt-2 rounded-md p-2 bg-vmm-bg border border-vmm-border" disabled={busy}
             value={target?.id || ''} onChange={e => { setTargetId(e.target.value); setApproval(''); setError('') }}>
             <option value="">Select a host…</option>
-            {candidates.map(h => <option key={h.id} value={h.id}>{h.hostname} · {formatRam(h.free_ram_mb)} free</option>)}
+            {candidates.map(h => <option key={h.id} value={h.id}>{h.hostname} · {h.id} · {formatRam(h.free_ram_mb)} free</option>)}
           </select>
         </label>}
+      {target && valid && !busy && <CpuProfile vm={vm} target={target} />}
       {summary && <Review rows={[
         ['Machine', vm.name], ['Current state', vm.state], ['Source', source?.hostname || 'Unavailable'],
         ['Destination', target?.hostname || 'Select a destination'], ['Resources', `${vm.config.cpu_cores} vCPU · ${formatRam(vm.config.ram_mb)}`],

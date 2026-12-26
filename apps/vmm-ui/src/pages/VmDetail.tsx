@@ -1,3 +1,4 @@
+import { CpuProfilePicker } from '../components/CpuProfile'
 import ClusterIdentity from '../components/coresan/ClusterIdentity'
 import PowerNotice from '../components/PowerNotice'
 import { startFailure } from '../api/startFailure'
@@ -296,7 +297,9 @@ export default function VmDetail() {
           </div>
 
           {/* Right column */}
-          <div className="space-y-5">
+          <div className="min-w-0 space-y-5">
+            {isCluster && !pending && !showMigrateDialog && vm.host_id && (isRunning || vm.state === 'paused') &&
+              <Card><CpuProfilePicker key={JSON.stringify([vm.id, vm.cluster_id, vm.host_id])} vm={vm} /></Card>}
             <Card>
               <SectionLabel className="mb-4">System Specifications</SectionLabel>
               <SpecRow icon={<OsIcon guestOs={vm.config.guest_os} size={20} />} label="OS" value={guestOsLabel(vm.config.guest_os)} />

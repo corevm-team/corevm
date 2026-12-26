@@ -86,7 +86,7 @@ export default function ClusterDashboard() {
       <details className="text-sm text-vmm-text-dim wrap-anywhere">
         <summary className="cursor-pointer text-vmm-accent">Live migration · CPU profile guidance</summary>
         <p className="mt-2">Live migration is not approved. Matching CPU model names do not prove compatibility.
-          This overview has no measured profile comparison. DRS proposes cold migration with downtime.</p>
+          Open a running or paused VM and choose CPU profile diagnosis to check a destination. DRS proposes cold migration with downtime.</p>
         <p className="mt-2">How to read a controller’s CPU profile report</p>
         <ul className="list-disc pl-5">
           <li><code>unavailable</code> · No verified source measurement.</li>

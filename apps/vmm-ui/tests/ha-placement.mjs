@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 
 const urls = new Map()
-for (const name of ['coreSan', 'firmwareEvidence', 'stopEvidence', 'haPlacement', 'haEvidence']) {
+for (const name of ['coreSan', 'cpuProfile', 'firmwareEvidence', 'stopEvidence', 'haPlacement', 'haEvidence']) {
   const source = readFileSync(new URL('../src/api/' + name + '.ts', import.meta.url), 'utf8')
   const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
   const code = outputText.replace(/from '\.\/(\w+)'/g, (_, dependency) => 'from ' + JSON.stringify(urls.get(dependency)))
@@ -133,5 +133,33 @@ test('CLOSE history requires the exact DRS VM and a VM-wide check without host o
   for (const changes of [{ close_blocker: null }, { cluster_start_blocked: false }, { next_checks: [] },
     { next_checks: [check, check] }, { next_checks: [{ code, host_id: 'h0' }] }, { next_checks: [{ ...check, slot: 'iso' }] }]) {
     assert.equal(closeHistory({ ...recovery, ...changes }), null)
+  }
+})
+
+test('CPU snapshot binds exact VM, both endpoints and canonical start, negative verdicts only', async () => {
+  const { cpuFinding, cpuProfilePath, cpuFailure } = await import(urls.get('cpuProfile'))
+  const start = 'a0b1c2d3-1111-4333-8111-0123456789ab'
+  const other = 'a0b1c2d3-1111-4333-8111-0123456789ac'
+  const ids = { vm: 'vm 1', source: 'a & b', target: 'b+2' }
+  const bound = { ...ids, start }
+  const body = { vm_id: ids.vm, source_host_id: ids.source, target_host_id: ids.target, vm_start_id: start,
+    cpu_profile: 'unavailable', error: 'Controller explanation' }
+  const url = '/api/vms/vm%201/migration/cpu-profile?source_host_id=a+%26+b&target_host_id=b%2B2'
+  assert.equal(cpuProfilePath(ids), url)
+  assert.equal(cpuProfilePath(bound), url + '&vm_start_id=' + start)
+  assert.equal(cpuFinding(ids, 200, body).start, start)
+  for (const [cpu_profile, message] of [['unavailable', /No verified source/], ['source_only', /Comparison pending/],
+    ['incompatible', /incompatible/]]) {
+    assert.match(cpuFinding(bound, 200, { ...body, cpu_profile }).message, message)
+  }
+  for (const changes of [{ vm_id: 'vm 10' }, { source_host_id: 'a' }, { target_host_id: 'b' },
+    { vm_start_id: undefined }, { vm_start_id: start.toUpperCase() }, { vm_start_id: other },
+    { vm_start_id: '00000000-0000-0000-0000-000000000000' }, { cpu_profile: 'compatible' },
+    { cpu_profile: 'toString' }, { error: '  ' }]) {
+    assert.equal(cpuFinding(bound, 200, { ...body, ...changes }), undefined)
+  }
+  for (const status of [201, 204, 400, 403, 404, 409, 422, 503]) {
+    assert.equal(cpuFinding(bound, status, body), undefined)
+    assert.doesNotMatch(cpuFailure(status), /incompatible/)
   }
 })

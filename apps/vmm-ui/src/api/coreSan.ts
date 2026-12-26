@@ -1,9 +1,11 @@
 import type { CoreSanVolume, Datastore, VmConfig } from './types'
 
-export function volumeUuid(id: unknown) {
+export function canonicalUuid(id: unknown): id is string {
   return typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) &&
     id !== '00000000-0000-0000-0000-000000000000'
 }
+
+export const volumeUuid: (id: unknown) => boolean = canonicalUuid
 
 export function pathPart(name: unknown) {
   return typeof name === 'string' && name.trim() === name && !!name &&

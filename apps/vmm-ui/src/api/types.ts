@@ -59,6 +59,8 @@ export interface DiskInfoApi {
 }
 
 export interface VmDetail {
+  updated_at?: string
+  vm_start_id?: string | null
   ha_protected?: boolean
   host_id?: string | null
   cluster_id?: string

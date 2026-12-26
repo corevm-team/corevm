@@ -64,7 +64,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    if (process.argv.includes('--vm-confirm') && req.method() !== 'GET') {
+    if ((process.argv.includes('--vm-confirm') || process.argv.includes('--cpu-profile')) && req.method() !== 'GET') {
       writes.push([req.method(), key])
       return route.abort()
     }
@@ -246,6 +246,99 @@ async function exercise(page, mode) {
     await cancelCheck(button('Delete'), first, second)
     assert.deepEqual(errors, [])
     console.log(mode, width, 'same VM name, ID search, group and detail, cancelled with zero writes')
+    return
+  }
+  if (cluster && process.argv.includes('--cpu-profile')) {
+    const boot = 'a0b1c2d3-1111-4333-8111-0123456789ab'
+    const nextBoot = 'a0b1c2d3-1111-4333-8111-0123456789ac'
+    const targetB = 'h2 + spare'
+    overrides.set('hosts', [[...hosts, { ...hosts[1], id: targetB }].map(h => ({ ...h, cpu_model: 'Same model' }))])
+    function machine(state, extra = {}) {
+      const vm = { ...vms[0], state, ...extra }
+      overrides.set('vms/vm0', [{ vm, config: { ...vm, disk_images: ['/vmm/san/archive/billing.raw'] } }])
+    }
+    const key = 'vms/vm0/migration/cpu-profile'
+    const section = page.getByRole('region', { name: 'CPU profile diagnosis' })
+    const check = button('Check CPU profile')
+    const report = (target, changes = {}) => ({ vm_id: 'vm0', source_host_id: 'h0', target_host_id: target,
+      vm_start_id: boot, cpu_profile: 'unavailable', error: 'No bound paused profile.', ...changes })
+    const calls = []
+    page.on('request', request => {
+      if (request.url().includes('/migration/cpu-profile')) calls.push(request.method())
+    })
+    async function read(reply, target, start) {
+      overrides.set(key, reply)
+      const pending = page.waitForRequest(req => new URL(req.url()).pathname === '/api/' + key)
+      await check.press('Enter')
+      const request = await pending
+      assert.equal(request.method(), 'GET')
+      assert.deepEqual([...new URL(request.url()).searchParams], [
+        ['source_host_id', 'h0'], ['target_host_id', target], ...(start ? [['vm_start_id', start]] : []),
+      ])
+    }
+    const absent = async () => assert.equal(await section.getByText(/Live migration blocked|VM start ·/).count(), 0)
+    machine('running')
+    await visit('/vms/vm0?tab=logs')
+    await button('Cold migrate').press('Enter')
+    const select = page.getByLabel('Destination host')
+    await select.selectOption('h1')
+    await check.waitFor()
+    await select.focus()
+    await page.keyboard.press('Tab')
+    assert(await check.evaluate(el => el === document.activeElement))
+    assert.deepEqual(calls, [])
+    await read([report('h1')], 'h1')
+    await section.getByText(/No verified source CPU measurement/).waitFor()
+    await section.getByText('VM start · ' + boot).waitFor()
+    await checkWidth(page)
+    let release
+    await read(new Promise(resolve => { release = resolve }), 'h1', boot)
+    await section.getByText(/Checking the VM start/).waitFor()
+    await absent()
+    await select.selectOption(targetB)
+    await read([report(targetB, { cpu_profile: 'source_only', error: 'Source observation only.' })], targetB)
+    await section.getByText(/Target measurement unavailable/).waitFor()
+    release([report('h1', { cpu_profile: 'incompatible', error: 'Obsolete result' })])
+    await checkWidth(page)
+    assert.equal(await section.getByText(/Obsolete result|incompatible/).count(), 0)
+    await section.getByText(/Target measurement unavailable/).waitFor()
+    await button('Expert mode').press('Enter')
+    await select.selectOption('h1')
+    await absent()
+    await read([report('h1', { cpu_profile: 'incompatible', error: 'Measured mismatch.' })], 'h1')
+    await section.getByText(/profiles are incompatible/).waitFor()
+    await read([report('h1', { vm_start_id: nextBoot })], 'h1', boot)
+    await section.getByText(/Unverified response/).waitFor()
+    await absent()
+    for (const [status, text] of [[404, /CPU profile route or VM unavailable/], [503, /Cannot verify this VM start/],
+      [409, /VM start or host selection changed/], [422, /CPU comparison unavailable/]]) {
+      await read([report('h1'), status], 'h1')
+      await section.getByText(text).waitFor()
+      await absent()
+    }
+    assert(await button('Start cold migration').isDisabled())
+    await page.keyboard.press('Escape')
+
+    role = 'viewer'
+    machine('paused')
+    await visit('/vms/vm0')
+    assert.equal(await button('Cold migrate').count(), 0)
+    await button('CPU profile diagnosis').press('Enter')
+    await page.getByLabel('CPU comparison destination').selectOption('h1')
+    await read([report('h1')], 'h1')
+    await section.getByText('VM start · ' + boot).waitFor()
+    machine('paused', { updated_at: '2026-04-04 10:11:12' })
+    await section.getByText('VM start · ' + boot).waitFor({ state: 'hidden' })
+    await read([report('h1', { vm_start_id: nextBoot })], 'h1')
+    await section.getByText('VM start · ' + nextBoot).waitFor()
+    await checkWidth(page)
+    await read([report('h1', { vm_id: 'vm1' })], 'h1', nextBoot)
+    await section.getByText(/Unverified response/).waitFor()
+    await absent()
+    assert(calls.every(method => method === 'GET'))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'CPU profile GET, bound start, host switch, late reply, missing route and read-only viewer')
     return
   }
   if (cluster && (process.argv.includes('--drs-targets') || process.argv.includes('--drs-refresh'))) {
@@ -2978,7 +3071,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--cpu-profile'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = focused || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
