@@ -61,7 +61,12 @@ INITRD_MARKERS[images.IOMEM_DRIVER] = tuple(
     b'append_pci_errno; append_reservation; append_iomem /proc/iomem 2>/dev/null; fail "$driver_error"',
     b'append_iomem() {', b'-f ./cvg1-iomem.awk', b'print "FOREIGN"', b'print "EXACT"',
 )
+INITRD_MARKERS[images.PID1_DRIVER] = INITRD_MARKERS[images.PHASE_DRIVER] + (
+    b'0)  reason=no_result ;;', b'24) reason=queue_ebusy ;;', b'30) reason=misc_register ;;',
+    b'${driver_error}_probe_unavailable', b'probe_reason /sys 2>/dev/null;',
+)
 DIAGNOSTICS = {
+    images.PID1_DRIVER: '1971bc67b81d6d49fde51d7a415f41613d0d5aca45f8736c5867bee8bd90173b',
     images.PHASE_DRIVER: 'a319b635e89f773c6b72381b7b08d59075e060d7ae78096da2ba8143116b14f3',
     images.IOMEM_DRIVER: 'c8a1fa2971758b78a25864d14d58e2533f8012aafe88f4ccc8d001c8d8babc62',
     images.AHCI_DRIVER: '5935ccaeeaa3330b69d28f1f91f748cb3215e04943cbabffe80ce643932d9ef9',
@@ -94,6 +99,10 @@ STATUS_BINARY = images.REPO / 'dist/qa-2358/hv-verified'
 STATUS_SHA256 = 'ffa213a1ff6579cb2f41c2417b0c63b69a661163c133e1210869f44d713db6ef'
 
 
+PID1_BINARY = images.REPO / 'dist/qa-0043/hv-verified'
+PID1_SHA256 = 'c737641af6968680a941e0c81b9c6616776008ecf054d6db0acf2aa7ea89a877'
+
+
 AHCI_BINARY = images.REPO / 'dist/qa-0026/hv-verified'
 AHCI_SHA256 = '8b320d3f483395e99c5cf0715c1599e4d79d6b92d843c574d766ec6e2d71429f'
 
@@ -114,11 +123,13 @@ def identity(info):
 def checked_binary(path, diagnostic):
     if not diagnostic:
         resolved = path.resolve(strict=True)
-        if any(p.exists() and resolved.samefile(p) for p in (PCI_BINARY, BAR_BINARY, STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY)):
+        if any(p.exists() and resolved.samefile(p) for p in (PCI_BINARY, BAR_BINARY, STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY, PID1_BINARY)):
             raise BinaryMismatch('PCI diagnostic variant required')
         yield resolved
         return
-    if diagnostic in AHCI_VARIANTS:
+    if diagnostic == images.PID1_DRIVER:
+        pinned, digest = PID1_BINARY, PID1_SHA256
+    elif diagnostic in AHCI_VARIANTS:
         pinned, digest = AHCI_BINARY, AHCI_SHA256
     elif diagnostic == images.RESERVATION_DRIVER:
         pinned, digest = RESERVATION_BINARY, RESERVATION_SHA256
@@ -145,7 +156,7 @@ def checked_binary(path, diagnostic):
         if diagnostic in INITRD_MARKERS:
             stream.seek(0)
             data = stream.read()
-            markers = AHCI_BINARY_MARKERS if diagnostic in AHCI_VARIANTS else CHILD_BINARY_MARKERS
+            markers = AHCI_BINARY_MARKERS if pinned in (AHCI_BINARY, PID1_BINARY) else CHILD_BINARY_MARKERS
             if any(marker not in data for marker in markers):
                 raise BinaryMismatch('missing CPU diagnostic marker')
             del data
@@ -342,7 +353,7 @@ def cpu_results(root, executable):
             fd, expected, pinned = executable
             if identity(os.fstat(fd)) != expected:
                 return NO_SAMPLE
-            instrumented = pinned in (STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY)
+            instrumented = pinned in (STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY, PID1_BINARY)
         return pci_results(data, instrumented=instrumented)
     except OSError:
         return NO_SAMPLE
@@ -380,7 +391,7 @@ def run(binary, cancelled, *, cpu=False, diagnostic=None):
             except BaseException:
                 code = None
                 try:
-                    code = images.driver_failure((root/'com1.raw').read_bytes())
+                    code = images.driver_failure((root/'com1.raw').read_bytes(), diagnostic)
                 except OSError:
                     pass
                 message = 'CVG1 abgebrochen oder Nachweis unvollständig'

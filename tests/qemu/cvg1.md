@@ -92,3 +92,28 @@ Modul unterstützen. Fehlende Messabdeckung, abweichende PID, Überlauf
 und unerwartete Aufrufe liefern keine Phasenzuordnung. Ein fehlendes Kind
 allein belegt keinen Fehler in register_virtio_device. Keine Wiederholung
 der Belegungsprüfung, keine Treiberneubindung und keine Ausgabe der Tracezeilen.
+
+## PID-1-Variante QZTcii10-phase
+
+Diese separate CPU-Diagnose verwendet zusätzlich `cvg1-probe-pid1.sh`.
+Sie übernimmt die erste PCI-Phasenmessung. Das Gastmodul löscht beim
+Abbau einer Bindung seinen letzten Diagnosewert. Daher bedeutet 0 hier
+`probe_no_result`. Ein fehlendes Attribut ergibt `probe_unavailable`,
+unbekannte oder mehrzeilige Antworten ergeben `probe_unknown`.
+Die übrigen festen Codes 1, 2, 10–17, 20–26 und 30 bleiben erhalten.
+Code 1 allein reicht für keinen Transportnachweis.
+
+```bash
+python3 -B tests/qemu/cvg1_reproduce.py \
+  --rootfs dist/qa-2149/dist/iso-build/rootfs-coresan \
+  --guest dist/qa-0045/dist/qemu-lab/GPU/guest/6.1.0-50-amd64.QZTcii10 \
+  --driver-diagnostic QZTcii10-phase
+```
+
+Der native CPU-Helfer akzeptiert dafür ausschließlich qa-0043/hv-verified
+mit SHA256 `c737641af6968680a941e0c81b9c6616776008ecf054d6db0acf2aa7ea89a877`.
+Das Modul hat SHA256 `d6f7832f08b81372a089538a59718a2476222beac51ed6486454aef7e973ca00`,
+die Initrd `1971bc67b81d6d49fde51d7a415f41613d0d5aca45f8736c5867bee8bd90173b`.
+Bei einer separaten COM1-Auswertung ebenfalls
+`--driver-diagnostic QZTcii10-phase` angeben. Der Aufruf für fXwOR6Ga-phase
+bleibt an qa-0026 gebunden.

@@ -101,8 +101,11 @@ class FirstStatus(unittest.TestCase):
             binary = root/'fixture'
             (root/'pci.log').write_bytes(self.prefix + self.zero)
             for name, variant, expected in [('BAR', native.images.BAR_DRIVER, native.PCI_MISSING),
-                                            ('STATUS', native.FIRST_STATUS, 'PCI_FIRST_STATUS_UNCHANGED_ZERO')]:
+                                            ('STATUS', native.FIRST_STATUS, 'PCI_FIRST_STATUS_UNCHANGED_ZERO'),
+                                            ('PID1', native.images.PID1_DRIVER, 'PCI_FIRST_STATUS_UNCHANGED_ZERO')]:
                 payload = name.encode()
+                if name == 'PID1':
+                    payload += b'\0'.join(native.AHCI_BINARY_MARKERS)
                 binary.write_bytes(payload)
                 binary.chmod(0o700)
                 with patch.object(native, name+'_BINARY', binary), \
@@ -297,6 +300,9 @@ n.supervise(Path(sys.argv[1]), {'COREVM_CVG1_LAB': sys.argv[2]}, lambda: stop, M
     def test_reservation_requires_own_archive_and_unique_guest_markers(self):
         self.check_archive(native.images.RESERVATION_DRIVER)
 
+    def test_pid1_requires_new_archive_and_guest_codes(self):
+        self.check_archive(native.images.PID1_DRIVER)
+
     def test_phase_requires_guest_filter(self):
         self.check_archive(native.images.PHASE_DRIVER)
 
@@ -479,6 +485,9 @@ class DiagnosticBinary(unittest.TestCase):
     def test_reservation_missing_binary_marker_fails_before_kvm(self):
         self.check_binary_markers(native.images.RESERVATION_DRIVER, 'RESERVATION')
 
+    def test_pid1_missing_binary_marker_fails_before_kvm(self):
+        self.check_binary_markers(native.images.PID1_DRIVER, 'PID1')
+
     def test_phase_missing_binary_marker_fails_before_kvm(self):
         self.check_binary_markers(native.images.PHASE_DRIVER, 'AHCI')
 
@@ -496,7 +505,7 @@ class DiagnosticBinary(unittest.TestCase):
 
     def check_binary_markers(self, variant, name='STATUS'):
         binary = self.base/'hv-verified'
-        markers = native.AHCI_BINARY_MARKERS if name == 'AHCI' else native.CHILD_BINARY_MARKERS
+        markers = native.AHCI_BINARY_MARKERS if name in ('AHCI', 'PID1') else native.CHILD_BINARY_MARKERS
         for missing in markers:
             data = b'\0'.join(m for m in markers if m != missing)
             binary.write_bytes(data)
@@ -514,11 +523,12 @@ class DiagnosticBinary(unittest.TestCase):
                                         ('BAR', 'fXwOR6Ga-bar', 'hv-topology'),
                                         ('STATUS', 'fXwOR6Ga-bar-first-status', 'qa-2358/hv-verified'),
                                         ('RESERVATION', 'fXwOR6Ga-reservation', 'qa-0014/hv-verified'),
-                                        ('AHCI', 'fXwOR6Ga-ahci', 'qa-0026/hv-verified')]:
+                                        ('AHCI', 'fXwOR6Ga-ahci', 'qa-0026/hv-verified'),
+                                        ('PID1', 'QZTcii10-phase', 'qa-0043/hv-verified')]:
             path = self.base/filename
             path.parent.mkdir(exist_ok=True)
             data = name.encode()
-            if name == 'AHCI':
+            if name in ('AHCI', 'PID1'):
                 data += b'\0'.join(native.AHCI_BINARY_MARKERS)
             elif name in ('STATUS', 'RESERVATION'):
                 data += b'\0'.join(native.CHILD_BINARY_MARKERS)

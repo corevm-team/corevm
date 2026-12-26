@@ -19,11 +19,13 @@ RESERVATION_DRIVER = PROBE_DRIVER + '-reservation'
 AHCI_DRIVER = PROBE_DRIVER + '-ahci'
 IOMEM_DRIVER = PROBE_DRIVER + '-iomem'
 PHASE_DRIVER = PROBE_DRIVER + '-phase'
+PID1_DRIVER = 'QZTcii10-phase'
 PHASE_CODES = ('ENABLE', 'BAR0', 'AFTER_BAR', 'REGISTER', 'UNKNOWN')
 RESERVATION_CODES = ('PCI_BAR0_RESERVE_FAILED', 'PCI_RESERVATION_UNCONFIRMED')
 IOMEM_CODES = ('EXACT', 'FOREIGN', 'NOT_VISIBLE', 'UNKNOWN')
 PCI_ERRORS = ('EINVAL', 'ENOMEM', 'EBUSY', 'ENODEV', 'EIO', 'unknown')
 DRIVERS = {
+    PID1_DRIVER: 'd6f7832f08b81372a089538a59718a2476222beac51ed6486454aef7e973ca00',
     PROBE_DRIVER: '820cedb55e8af6b25322ce4a3a3fa80583c72ad6bae92b8b1d455fb50bb94b57',
     'nnMjGgdz': '47aee04f36605039bcab9dd14267a489040e9bd5bb1786d9e7b8c04bc0a4e87e',
     'wOh9Rmcz': 'ab2163adea0cebf71bc5570157750614e967309cbfe300556bf8ab0f96fcdc9f',
@@ -55,7 +57,10 @@ PROBE_CODES = ('not_called', 'bound', 'pending', 'no_parent', 'pci_id', 'feature
                'queue_other', 'misc_register', 'unknown')
 
 
-def driver_failure(data):
+PID1_CODES = ('no_result', *PROBE_CODES[1:], 'unavailable')
+
+
+def driver_failure(data, diagnostic=None):
     """Return only an allowlisted pre-BEGIN failure, never guest text."""
     lines = data.replace(b'\r\n', b'\n').split(b'\n')
     records = [line for line in lines if b'CVG1' in line]
@@ -81,7 +86,7 @@ def driver_failure(data):
         prefix = b'CVG1 FAIL ' + stage.encode()
         if record == prefix:
             return stage + suffix
-        for reason in PROBE_CODES:
+        for reason in (PID1_CODES if diagnostic == PID1_DRIVER else PROBE_CODES):
             if record == prefix + b'_probe_' + reason.encode():
                 return stage + '_probe_' + reason + suffix
     return None
@@ -160,7 +165,9 @@ def assemble(guest, reopen=False, diagnostic=None, *, rootfs=ROOT):
         raise ValueError('Missing init driver hook')
     # Both guests use the same probe sequence. Preserve qa-0014's original filter.
     reservation_filter = 'cvg1-reservation-v1.awk'
-    phase = diagnostic == PHASE_DRIVER
+    # Keep the original module pin even when sharing an older hook sequence.
+    revision = diagnostic or ('nnMjGgdz' if reopen else None)
+    phase = diagnostic in (PHASE_DRIVER, PID1_DRIVER)
     if phase:
         required = ('CONFIG_KPROBES=y', 'CONFIG_KRETPROBES=y', 'CONFIG_KPROBE_EVENTS=y', 'CONFIG_TRACING=y')
         if not set(required).issubset(config):
@@ -178,7 +185,8 @@ def assemble(guest, reopen=False, diagnostic=None, *, rootfs=ROOT):
             binding = b'. ./cvg1-driver.sh 2>/dev/null || fail driver_script\n'
             binding += b'check_driver /sys /dev 2>/dev/null || '
             if diagnostic in (PROBE_DRIVER, PCI_DRIVER, BAR_DRIVER, CHILD_DRIVER, ERRNO_DRIVER, RESERVATION_DRIVER):
-                files['guest/cvg1-driver.sh'] += Path(__file__).with_name('cvg1-probe.sh').read_bytes()
+                probe = 'cvg1-probe-pid1.sh' if revision == PID1_DRIVER else 'cvg1-probe.sh'
+                files['guest/cvg1-driver.sh'] += Path(__file__).with_name(probe).read_bytes()
                 binding += b'{ '
                 if diagnostic in (PCI_DRIVER, BAR_DRIVER, CHILD_DRIVER, ERRNO_DRIVER, RESERVATION_DRIVER):
                     errno = diagnostic in (ERRNO_DRIVER, RESERVATION_DRIVER)
@@ -235,7 +243,6 @@ def assemble(guest, reopen=False, diagnostic=None, *, rootfs=ROOT):
     names = ('corevm_cvg1.ko', 'cvg1-test', 'guest-test.sh')
     for name in names:
         files['guest/' + name] = (guest / name).read_bytes()
-    revision = diagnostic or ('nnMjGgdz' if reopen else None)
     if revision and sha(files['guest/corevm_cvg1.ko']) != DRIVERS[revision]:
         raise ValueError('Unexpected guest driver')
     if sums != ''.join(sha(files['guest/' + name]) + '  ' + name + '\n' for name in names).encode():
@@ -277,7 +284,7 @@ def main():
     args = parser.parse_args()
     if args.serial:
         serial = args.serial.read_bytes()
-        code = driver_failure(serial)
+        code = driver_failure(serial, args.driver_diagnostic)
         if code:
             raise ValueError('CVG1 failed: ' + code)
         check_serial(serial)

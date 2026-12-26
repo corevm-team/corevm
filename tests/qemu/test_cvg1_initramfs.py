@@ -52,17 +52,18 @@ class DriverBinding(unittest.TestCase):
         self.node.symlink_to('/dev/null')
         self.script = Path(__file__).with_name('cvg1-driver.sh')
 
-    def check(self, expected=None):
+    def check(self, expected=None, *, diagnostic=None):
+        probe = 'cvg1-probe-pid1.sh' if diagnostic == cvg.PID1_DRIVER else 'cvg1-probe.sh'
         cmd = ('bb=busybox; . "$1"; . "$2"; '
                'check_driver "$3" "$3" 2>/dev/null || { probe_reason "$3"; '
                'echo "CVG1 FAIL $driver_error"; exit 1; }')
         result = subprocess.run(['busybox', 'sh', '-c', cmd, 'fixture', self.script.resolve(),
-                                 self.script.with_name('cvg1-probe.sh').resolve(), self.root],
+                                 self.script.with_name(probe).resolve(), self.root],
                                 capture_output=True)
         self.assertEqual(result.returncode, int(expected is not None))
         self.assertEqual(result.stderr, b'')
         self.assertEqual(result.stdout, f'CVG1 FAIL {expected}\n'.encode() if expected else b'')
-        self.assertEqual(cvg.driver_failure(result.stdout), expected)
+        self.assertEqual(cvg.driver_failure(result.stdout, diagnostic), expected)
 
     def test_driver_links_and_node(self):
         self.check()
@@ -115,6 +116,31 @@ class DriverBinding(unittest.TestCase):
                 self.check('virtio_driver_probe_' + code)
         attr.unlink()
         self.check('virtio_driver')
+
+    def test_pid1_probe_codes_and_reset(self):
+        attr = self.root/'module/corevm_cvg1/parameters/probe_code'
+        attr.parent.mkdir(parents=True)
+        attr.write_text('24\n')
+        self.check(diagnostic=cvg.PID1_DRIVER)
+        (self.virtio/'driver').unlink()
+        values = [0, 1, 2, *range(10,18), *range(20,27), 30, 'secret']
+        for value, code in zip(values, ('no_result', *cvg.PROBE_CODES[1:]), strict=True):
+            with self.subTest(value=value):
+                attr.write_text(f'{value}\n')
+                self.check('virtio_driver_probe_' + code, diagnostic=cvg.PID1_DRIVER)
+        for malformed in ('24', '24\nsecret\n', '12\n30', ''):
+            attr.write_text(malformed)
+            self.check('virtio_driver_probe_unknown', diagnostic=cvg.PID1_DRIVER)
+        attr.unlink()
+        self.check('virtio_driver_probe_unavailable', diagnostic=cvg.PID1_DRIVER)
+        prefix = b'CVG1 FAIL pci_probe_failed_bar_assigned_none_reg_probe_'
+        suffix = b'_errno_EBUSY_PHASE_ENABLE\n'
+        new = prefix + b'no_result' + suffix
+        old = prefix + b'not_called' + suffix
+        self.assertIsNone(cvg.driver_failure(old, cvg.PID1_DRIVER))
+        self.assertIsNone(cvg.driver_failure(new, cvg.PHASE_DRIVER))
+        self.assertEqual(cvg.driver_failure(new, cvg.PID1_DRIVER),
+                         'pci_probe_failed_bar_assigned_none_reg_probe_no_result_errno_EBUSY_PHASE_ENABLE')
 
     def test_no_raw_or_ambiguous_diagnostics(self):
         one = b'CVG1 FAIL pci_driver\r\n'
