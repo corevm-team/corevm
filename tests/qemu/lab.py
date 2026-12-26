@@ -26,7 +26,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import iso_metrics
-from iso_metrics import phase, http_status, RegistrationError
+from iso_metrics import phase, http_status, RegistrationError, SerialFrameError
 import shared_storage
 import network_check
 import probe_link
@@ -92,10 +92,6 @@ def pipe_network(root, stack):
     stack.callback(thread.join)
     stack.callback(done.set)
     return args
-
-
-class SerialFrameError(RuntimeError):
-    pass
 
 
 def shell(console, script, timeout=120, *, probe=False):

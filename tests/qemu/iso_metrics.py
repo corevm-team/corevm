@@ -33,6 +33,10 @@ REGISTRATION_PHASES = ('coresan_boot', 'coresan_reboot', 'coresan_recheck', 'hea
                        'registered_before', 'registered_after')
 
 
+class SerialFrameError(RuntimeError):
+    pass
+
+
 class RegistrationError(RuntimeError):
     """Only fixed diagnostic labels can enter the measurement stream."""
     def __init__(self, code, node):
@@ -54,6 +58,8 @@ class RegistrationError(RuntimeError):
 
 
 def error_kind(exc):
+    if isinstance(exc, SerialFrameError):
+        return 'serial_frame_invalid'
     if isinstance(exc, RegistrationError):
         return exc.code
     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
@@ -115,6 +121,8 @@ class Run:
                        else 'Gesamttest fehlgeschlagen')
         else:
             outcome = 'Cluster-Anbindung geprüft'
+        if self.failure and 'last_coresan_node' in self.failure:
+            outcome += ' · CoreSAN zuletzt bestätigt auf ' + self.failure['last_coresan_node']
         cleanup = 'Testgäste beendet' if self.cleaned else 'Bereinigung unbestätigt'
         for preview in self.completed_installers:
             try:
@@ -305,6 +313,9 @@ def report_appliance_failure(run, fields):
         label = diagnostic.label()
     if fields.get('error') == 'san_status_timeout':
         label = 'CoreSAN aktiv · Zeitlimit der Statusabfrage erreicht'
+    if 'last_coresan_node' in fields:
+        preview = preview or run.previews.get('controller')
+        label = 'Serielle Prüfung fehlgeschlagen · CoreSAN zuletzt bestätigt auf ' + fields['last_coresan_node']
     if preview and label:
         # Never pass guest data, HTTP bodies or exception strings to the web UI.
         try:
@@ -321,6 +332,16 @@ def failed_check(error='check_failed'):
     run = _current.get()
     if run.failure is None:
         run.failure = {key: fields[key] for key in ('phase', 'node', 'peer', 'error', 'http') if key in fields}
+        if error in ('san_serial_frame_invalid', 'serial_frame_invalid'):
+            for step in reversed(run.registration_steps):
+                if step['status'] != 'passed':
+                    continue
+                if step['phase'] == 'heartbeats':
+                    break
+                if (step['phase'] == 'coresan_boot' and step['node'] in ('node1', 'node2', 'controller')
+                        and step.get('node_sha256') and step['node_sha256'] == step.get('stored_node_sha256')):
+                    fields['last_coresan_node'] = run.failure['last_coresan_node'] = step['node']
+                    break
         report_appliance_failure(run, fields)
 
 

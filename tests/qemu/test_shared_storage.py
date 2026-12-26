@@ -26,12 +26,19 @@ class InstallerMarker(unittest.TestCase):
 
     @unittest.skipUnless(all(shutil.which(x) for x in ('mkfs.ext4', 'debugfs', 'qemu-img')), 'needs disk utilities')
     def test_read_only_root_slice(self):
+        for dirname in ('vmm-san', 'vmm-san-old'):
+            with self.subTest(dirname=dirname):
+                self.check_marker_location(dirname)
+
+    def check_marker_location(self, dirname):
         # Private miniature disk, no mounts, real qcow2 reader and ext4 listing.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data = root/'tree/var/lib/vmm-san'
             data.mkdir(parents=True)
-            (data/'.corevm-first-boot').touch()
+            marker_dir = data.parent/dirname
+            marker_dir.mkdir(exist_ok=True)
+            (marker_dir/'.corevm-first-boot').touch()
             part = root/'part'
             subprocess.run(['mkfs.ext4', '-q', '-d', root/'tree', part, '8M'], check=True)
             header = bytearray(34*512)
@@ -49,7 +56,11 @@ class InstallerMarker(unittest.TestCase):
             subprocess.run(['qemu-img', 'convert', '-f', 'raw', '-O', 'qcow2', raw, disk], check=True)
             before = disk.read_bytes()
             files = set(root.iterdir())
-            shared.check_first_boot_marker(root, disk)
+            if marker_dir == data:
+                shared.check_first_boot_marker(root, disk)
+            else:
+                with self.assertRaisesRegex(RuntimeError, 'CoreSAN installer marker'):
+                    shared.check_first_boot_marker(root, disk)
             self.assertEqual(disk.read_bytes(), before)
             self.assertEqual(set(root.iterdir()), files)
 

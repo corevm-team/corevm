@@ -221,7 +221,7 @@ class IsoMetrics(unittest.TestCase):
                      san_enabled=True, san_node_id=f'11223344-1122-4334-8112-12345678901{i}',
                      last_heartbeat=f'2026-12-26 20:00:{second:02d}') for i in range(2)]
 
-    def serial_run(self, duplicate=False, reboot=False, boot_error=None, change=None, reboot_error=None, same_boot=False, reboot_ticks=(12, 13, 14), reboot_error_node=0):
+    def serial_run(self, duplicate=False, reboot=False, boot_error=None, change=None, reboot_error=None, same_boot=False, reboot_ticks=(12, 13, 14), reboot_error_node=0, disconnect=None):
         self.args.append('--diagnose-network')
         boot_ids = iter(['11223344-1122-4334-8112-123456789011', '11223344-1122-4334-8112-123456789012'])
         self.enterContext(patch.object(lab.time, 'sleep'))
@@ -242,6 +242,12 @@ class IsoMetrics(unittest.TestCase):
 
         def serial(console, command, **kwargs):
             nonlocal seen_first_boot
+            if disconnect == 'node2' and command.startswith('python3 -IB') and console.index == 1:
+                raise lab.SerialFrameError('secret-link')
+            if disconnect == 'reboot' and command.endswith('/boot_id'):
+                raise lab.SerialFrameError('secret-link')
+            if disconnect == 'local_disk' and command.startswith('set -C;'):
+                raise lab.SerialFrameError('secret-link')
             if command.startswith('/opt/vmm/check-guest-ovmf'):
                 self.assertNotIn('--stage', command)
                 self.assertEqual(command.split('sha256sum ')[1].split(), list(iso_metrics.OVMF['files']))
@@ -308,6 +314,70 @@ class IsoMetrics(unittest.TestCase):
         self.assertEqual(rows[-1]['failure']['node'], 'node2')
         self.assertEqual(rows[-1]['failure']['error'], 'san_node_id_duplicate')
         self.assertNotIn('register', [r.get('phase') for r in rows])
+
+    def test_reboot_reorders_controller_rows_by_host_id(self):
+        real = lab.registered_heartbeat
+
+        def reversed_after(api, *args, **kwargs):
+            if kwargs.get('before') and kwargs.get('fresh', True):
+                return real(lambda route: api(route)[::-1], *args, **kwargs)
+            return real(api, *args, **kwargs)
+
+        with patch.object(lab, 'registered_heartbeat', side_effect=reversed_after):
+            self.serial_run(reboot=True)
+        rows = self.records()
+        iso_metrics.verify(rows, require_scenario='iso_reboot')
+        after = next(row for row in rows if row.get('phase') == 'registered_after')
+        expected = [r['stored_node_sha256'] for r in rows if r.get('phase') in
+                    ('coresan_reboot', 'coresan_recheck') and r.get('node') != 'controller']
+        self.assertEqual(after['registered_sha256'], expected)
+        with patch.dict(after, registered_sha256=expected[::-1]), self.assertRaises(ValueError):
+            iso_metrics.verify(rows, require_scenario='iso_reboot')
+
+    def test_reboot_rejects_swapped_identities_for_unchanged_host_ids(self):
+        hosts = self.host_log(14)
+        ids = [row['id'] for row in hosts]
+        identities = [row['san_node_id'] for row in hosts]
+        hosts[0]['san_node_id'], hosts[1]['san_node_id'] = identities[::-1]
+        api = Mock(return_value=hosts[::-1])
+        with self.assertRaises(iso_metrics.RegistrationError) as failure:
+            lab.registered_heartbeat(api, 'cluster', ids, identities, before=[lab.datetime(2026, 12, 26, 20, 0, 12)] * 2)
+        self.assertEqual(failure.exception.args, ('san_node_id_changed', 'node1'))
+        api.assert_called_once_with('hosts')
+
+    def test_serial_disconnect_during_second_identity(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(reboot=True, disconnect='node2')
+        rows = self.records()
+        self.assertEqual(rows[-1]['failure'], dict(phase='coresan_boot', node='node2',
+                          error='san_serial_frame_invalid', last_coresan_node='node1'))
+        self.vms[5].preview.finish.assert_called_once_with(
+            False, 'Serielle Prüfung fehlgeschlagen · CoreSAN zuletzt bestätigt auf node1')
+        self.assertNotIn('secret-', self.report.read_text())
+
+    def test_disconnect_after_heartbeat_keeps_reboot_diagnosis(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(reboot=True, disconnect='reboot')
+        self.assertEqual(self.records()[-1]['failure'], dict(phase='host_reboot', node='node1',
+                          error='serial_frame_invalid'))
+        self.vms[4].preview.finish.assert_called_once_with(False, 'Neustart nicht bestätigt')
+
+    def test_serial_disconnect_before_first_heartbeat(self):
+        with self.assertRaises(SystemExit):
+            self.serial_run(reboot=True, disconnect='local_disk')
+        rows = self.records()
+        self.assertEqual(rows[-2]['status'], 'passed')
+        self.assertEqual(rows[-1]['status'], 'failed')
+        self.assertEqual(rows[-2]['phase'], 'cleanup')
+        self.assertEqual(rows[-1]['failure'], dict(phase='local_disk', node='node1',
+                          error='serial_frame_invalid', last_coresan_node='controller'))
+        self.vms[4].preview.finish.assert_called_once_with(
+            False, 'Serielle Prüfung fehlgeschlagen · CoreSAN zuletzt bestätigt auf controller')
+        self.assertNotIn('secret-', self.report.read_text())
+        self.assertNotIn('secret-', str(self.vms[4].preview.mock_calls))
+        self.assertFalse(any(r.get('phase') == 'heartbeats' for r in rows))
+        with self.assertRaises(ValueError):
+            iso_metrics.verify(rows, require_scenario='iso_reboot')
 
     def test_registered_host_reboot_retains_identity_and_registration(self):
         with patch.object(lab.time, 'sleep'):
