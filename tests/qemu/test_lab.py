@@ -62,7 +62,7 @@ class LabContract(unittest.TestCase):
         # Exercise all entry points with an isolated fixture lock, never
         # reserving the real cluster for a simulated contention test.
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for rel in ('tests/qemu/lab.py', 'tests/qemu/network_check.py', 'tests/qemu/probe_link.py',
+        for rel in ('tests/qemu/lab.py', 'tests/qemu/iso_metrics.py', 'tests/qemu/network_check.py', 'tests/qemu/probe_link.py',
                     'tests/qemu/shared_storage.py', 'tests/qemu/windows11.py',
                     'tools/test-live/preview.py', 'tools/qemu-debian-migration.py'):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -81,28 +81,50 @@ class LabContract(unittest.TestCase):
             pass
 
     def test_migration_never_overlaps_and_stops_on_error(self):
-        events = []
+        run = lab.qemu['run']
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source, target = 'Debian · Quelle', 'Debian · Ziel'
 
         def launch(stack, disk, accel, name, args):
+            self.assertFalse(active)
+            active.add(name)
             events.append(('start', name))
+            stack.callback(active.remove, name)
             stack.callback(events.append, ('stop', name))
             return Mock(), Mock()
 
         def command(vm, name, **kwargs):
             if name == 'query-migrate':
-                return {'status': 'completed'}
+                return {'status': migration}
             if name == 'query-status':
-                return {'status': 'postmigrate', 'running': True}
+                if source in active:
+                    return {'status': state}
+                return {'running': resumed}
             return {}
 
-        run = lab.qemu['run']
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        with patch.dict(run.__globals__, LOCK=root / 'fixture.lock', node=launch, command=command, login=Mock(),
-                        expect=Mock(), overlay=Mock(), boot_id=Mock(side_effect=['a', 'b'])):
-            with self.assertRaisesRegex(RuntimeError, 'migration state'):
-                run(None, 'tcg')
-        self.assertEqual(events, [('start', 'Debian · Quelle'), ('stop', 'Debian · Quelle'),
-                                  ('start', 'Debian · Ziel'), ('stop', 'Debian · Ziel')])
+        for migration, state, resumed, error, target_expected in [
+                ('active', 'running', False, TimeoutError, False),
+                ('failed', 'running', False, RuntimeError, False),
+                ('cancelled', 'running', False, RuntimeError, False),
+                ('completed', 'running', False, RuntimeError, False),
+                ('completed', 'postmigrate', False, TimeoutError, True),
+                ('completed', 'postmigrate', True, RuntimeError, True)]:
+            active, events = set(), []
+            with self.subTest(migration=migration, state=state, resumed=resumed), patch.dict(
+                    run.__globals__, LOCK=root / 'fixture.lock', node=launch, command=command,
+                    login=Mock(), expect=Mock(), overlay=Mock(), time=Mock(),
+                    boot_id=Mock(side_effect=['a', 'b'])):
+                with self.assertRaises(error) as failure:
+                    run(None, 'tcg')
+                if resumed:
+                    self.assertIn('migration state', str(failure.exception))
+                expected = [('start', source), ('stop', source)]
+                if target_expected:
+                    expected.extend([('start', target), ('stop', target)])
+                self.assertEqual(events, expected)
+                self.assertFalse(active)
+                with lab.qemu['cluster_lock']():
+                    pass
 
     def test_kill_if_termination_times_out(self):
         proc = Mock()

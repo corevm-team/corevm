@@ -11,6 +11,8 @@ import compare_network
 import probe_link
 import socket
 import network_check
+from types import SimpleNamespace
+import iso_metrics
 
 
 class NetworkDiagnosis(unittest.TestCase):
@@ -51,6 +53,24 @@ class NetworkDiagnosis(unittest.TestCase):
         self.assertEqual(len(self.calls), 8)
         self.assertEqual([(i, j) for i, j, login in self.calls if login], [(2, 0), (2, 1)])
         self.assertNotIn('password', self.log.getvalue())
+
+    def test_failed_serial_login_identifies_peer_without_echoing_shell(self):
+        def guest(i, command):
+            return 'secret-session-token ' + self.guest(i, command) + ' secret-response'
+
+        self.fail_login = True
+        args = SimpleNamespace(accel='kvm', metrics=None, diagnose_network=True,
+                               no_slirp=True, shared_nfs=False)
+        with self.assertRaisesRegex(RuntimeError, 'auth/login'), iso_metrics.measurements(args):
+            with iso_metrics.phase('guest_network'):
+                network_check.diagnose(guest, lab.NAMES, lab.IPS, lab.MACS)
+        log = self.log.getvalue()
+        self.assertNotIn('secret-', log)
+        rows = [json.loads(row[11:]) for row in log.splitlines() if row.startswith('ISO_METRIC ')]
+        self.assertEqual(len([r for r in rows if r.get('phase') == 'guest_http']), 6)
+        self.assertEqual(rows[-1]['failure'], dict(phase='guest_login', node='controller',
+                                                  peer='node1', error='check_failed'))
+        self.assertEqual(len(self.calls), 8)
 
     def test_catches_misrouted_guest_or_failed_post(self):
         self.wrong_mac = True

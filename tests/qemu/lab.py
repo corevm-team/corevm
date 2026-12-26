@@ -19,6 +19,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from pathlib import Path
 
+import iso_metrics
+from iso_metrics import phase, http_status
 import shared_storage
 import network_check
 import probe_link
@@ -177,26 +179,31 @@ def register(console=None, endpoint=None, shared=None):
                 raise RuntimeError(f'{path}: invalid HTTP response')
             status = int(match[1])
             response = json.JSONDecoder().raw_decode(match[2].lstrip())[0]
+        http_status(status)
         if status != expected:
-            raise RuntimeError(path, status, response.get('error', '') if isinstance(response, dict) else '')
+            raise RuntimeError('Unexpected controller HTTP status', status)
         return response
 
-    token = api('auth/login', dict(username='admin', password='admin'))['access_token']
-    cluster = api('clusters', dict(name='lab'))['id']
+    with phase('controller_login', 'controller'):
+        token = api('auth/login', dict(username='admin', password='admin'))['access_token']
+    with phase('cluster_create', 'controller'):
+        cluster = api('clusters', dict(name='lab'))['id']
     ids = []
-    for ip in IPS[:2]:
-        host = api('hosts', dict(address=f'http://{ip}:8443', cluster_id=cluster,
-                   admin_username='admin', admin_password='admin'))
-        ids.append(host['id'])
-        print('Registered', ip, host['id'], flush=True)
-    for _ in range(40):
-        hosts = api('hosts')
-        if len(set(ids)) == 2 and {h['id'] for h in hosts if h['status'] == 'online'} == set(ids):
-            break
-        time.sleep(2)
-    else:
-        raise RuntimeError('No confirmed heartbeat', [h['status'] for h in hosts])
-    print('Both hosts online', flush=True)
+    for i, ip in enumerate(IPS[:2]):
+        with phase('register', NAMES[i]):
+            host = api('hosts', dict(address=f'http://{ip}:8443', cluster_id=cluster,
+                       admin_username='admin', admin_password='admin'))
+            ids.append(host['id'])
+            print('Registered', ip, flush=True)
+    with phase('heartbeats'):
+        for _ in range(40):
+            hosts = api('hosts')
+            if len(set(ids)) == 2 and {h['id'] for h in hosts if h['status'] == 'online'} == set(ids):
+                break
+            time.sleep(2)
+        else:
+            raise RuntimeError('No confirmed heartbeat', [h['status'] for h in hosts])
+        print('Both hosts online', flush=True)
 
     # A local-only image must never be accepted for a shared-storage migration.
     config = dict(uuid=secrets.token_hex(16), name='local-only', guest_os='debian',
@@ -206,16 +213,19 @@ def register(console=None, endpoint=None, shared=None):
                   net_host_nic='', mac_mode='dynamic', mac_address='', audio_enabled=False,
                   usb_tablet=False, ram_alloc='ondemand', diagnostics=False,
                   disk_cache_mb=0, disk_cache_mode='none')
-    vm = api('vms', dict(name=config['name'], cluster_id=cluster, host_id=ids[0], config=config))
-    path = 'vms/' + vm['id']
-    error = api(path + '/migrate', dict(target_host_id=ids[1]), expected=409)['error']
-    if 'shared storage' not in error or api(path)['vm']['host_id'] != ids[0]:
-        raise RuntimeError('Unexpected migration decision', error)
-    print('Migration rejected, source assignment preserved:', error, flush=True)
+    with phase('local_provision', 'node1'):
+        vm = api('vms', dict(name=config['name'], cluster_id=cluster, host_id=ids[0], config=config))
+        path = 'vms/' + vm['id']
+    with phase('local_migration_guard'):
+        error = api(path + '/migrate', dict(target_host_id=ids[1]), expected=409)['error']
+        if 'shared storage' not in error or api(path)['vm']['host_id'] != ids[0]:
+            raise RuntimeError('Unexpected migration decision')
+        print('Migration rejected, source assignment preserved (local storage)', flush=True)
     if shared is not None:
         def run(index, command):
             return shell(shared[index], command, timeout=60)
-        shared_storage.migrate(api, run, IPS, cluster, ids, config)
+        with phase('shared_migration'):
+            shared_storage.migrate(api, run, IPS, cluster, ids, config)
 
 
 def nic(index):
@@ -223,43 +233,47 @@ def nic(index):
 
 
 def appliance(root, stack, args):
-    iso = args.iso.resolve(strict=True)
-    if not iso.is_file() or iso.suffix.lower() != '.iso':
-        raise ValueError('Expected regular appliance ISO')
-    # A private name also avoids QEMU option parsing of commas in user paths.
-    (root / 'boot.iso').symlink_to(iso)
+    with phase('iso_check'):
+        iso = args.iso.resolve(strict=True)
+        if not iso.is_file() or iso.suffix.lower() != '.iso':
+            raise ValueError('Expected regular appliance ISO')
+        # A private name also avoids QEMU option parsing of commas in user paths.
+        iso_metrics.identify(iso)
+        (root / 'boot.iso').symlink_to(iso)
     diagnostic = args.diagnose_network or args.shared_nfs or args.no_slirp
     disks = []
     passwords = []
     direct_boot = []
     for i, name in enumerate(NAMES):
-        disk = root / f'{name}.qcow2'
-        subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', disk, '16G'], check=True)
-        disks.append(disk)
-        serial = f'corevm-test{i+1}'
-        password = secrets.token_hex(24)
-        request = root / f'{name}.json'
-        with os.fdopen(os.open(request, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as f:
-            json.dump(dict(role='Cluster' if i == 2 else 'Server', hostname=name,
-                           disk_serial=serial, confirm_erase='/dev/vda',
-                           root_password=password, address=IPS[i] + '/24'), f)
-        with ExitStack() as install:
-            install.callback(request.unlink)
-            options = ['-no-reboot', '-boot', 'order=d', '-drive',
-                       f'file={root}/boot.iso,media=cdrom,format=raw,readonly=on',
-                       '-fw_cfg', f'name=opt/corevm/install,file={request}',
-                       '-netdev', 'hubport,id=lan,hubid=0', *nic(i)]
-            vm, _ = qemu['node'](install, disk, args.accel, 'Installation · ' + name,
-                                 options, memory=4096, serial=serial)
-            vm.preview.step('Installation auf temporäre VirtIO-Disk')
-            if vm.proc.wait(timeout=1200):
-                raise RuntimeError(f'{name}: installer exited unsuccessfully')
-            vm.preview.step('Ausgeschaltet, Prüfung folgt beim Festplattenstart')
-            print(name, 'installer exited', flush=True)
+        with phase('install', name):
+            disk = root / f'{name}.qcow2'
+            subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', disk, '16G'], check=True)
+            disks.append(disk)
+            serial = f'corevm-test{i+1}'
+            password = secrets.token_hex(24)
+            request = root / f'{name}.json'
+            with os.fdopen(os.open(request, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as f:
+                json.dump(dict(role='Cluster' if i == 2 else 'Server', hostname=name,
+                               disk_serial=serial, confirm_erase='/dev/vda',
+                               root_password=password, address=IPS[i] + '/24'), f)
+            with ExitStack() as install:
+                install.callback(request.unlink)
+                options = ['-no-reboot', '-boot', 'order=d', '-drive',
+                           f'file={root}/boot.iso,media=cdrom,format=raw,readonly=on',
+                           '-fw_cfg', f'name=opt/corevm/install,file={request}',
+                           '-netdev', 'hubport,id=lan,hubid=0', *nic(i)]
+                vm, _ = qemu['node'](install, disk, args.accel, 'Installation · ' + name,
+                                     options, memory=4096, serial=serial)
+                vm.preview.step('Installation auf temporäre VirtIO-Disk')
+                if vm.proc.wait(timeout=1200):
+                    raise RuntimeError(f'{name}: installer exited unsuccessfully')
+                vm.preview.step('Ausgeschaltet, Prüfung folgt beim Festplattenstart')
+                print(name, 'installer exited', flush=True)
 
         if diagnostic:
             passwords.append(password)
-            direct_boot.append(shared_storage.serial_boot(root, disk))
+            with phase('extract_kernel', name):
+                direct_boot.append(shared_storage.serial_boot(root, disk))
 
     network = ethernet(root, not args.no_slirp)
     shared = [None] * 3 if diagnostic else None
@@ -269,48 +283,55 @@ def appliance(root, stack, args):
     nodes = [None] * 3
     check_link = None
     for i in (2, 0, 1):
-        options = network[i] + ['-boot', 'order=c', '-no-reboot']
-        if diagnostic:
-            options.extend(direct_boot[i])
-        vm, console = qemu['node'](stack, disks[i], args.accel, 'Appliance · ' + NAMES[i], options,
-                                   memory=2048, serial=f'corevm-test{i+1}')
-        vm.preview.step('Installierter Kernel mit serieller Konsole' if diagnostic
-                        else 'Festplattenstart ohne ISO')
-        nodes[i] = vm
-        if i == 2 and not args.no_slirp:
-            check_link = stack.enter_context(probe_link.connect(root, IPS))
-        if diagnostic:
-            shared[i] = console
+        with phase('launch', NAMES[i]):
+            options = network[i] + ['-boot', 'order=c', '-no-reboot']
+            if diagnostic:
+                options.extend(direct_boot[i])
+            vm, console = qemu['node'](stack, disks[i], args.accel, 'Appliance · ' + NAMES[i], options,
+                                       memory=2048, serial=f'corevm-test{i+1}')
+            vm.preview.step('Installierter Kernel mit serieller Konsole' if diagnostic
+                            else 'Festplattenstart ohne ISO')
+            nodes[i] = vm
+            if i == 2 and not args.no_slirp:
+                check_link = stack.enter_context(probe_link.connect(root, IPS))
+            if diagnostic:
+                shared[i] = console
     if diagnostic:
         for i, console in enumerate(shared):
-            try:
-                qemu['expect'](console, b'login:', 180)
-                console.sendall(b'root\r')
-                qemu['expect'](console, b'Password:', 15)
-                console.sendall(passwords[i].encode() + b'\r')
-                qemu['expect'](console, b'# ', 30)
-                console.sendall(b"stty -echo; PS1=''; echo SHELL-$$\r")
-                qemu['expect'](console, rb'SHELL-\d+', 10)
-            except (OSError, RuntimeError):
-                raise RuntimeError(f'{NAMES[i]}: private serial login failed') from None
+            with phase('serial_login', NAMES[i]):
+                try:
+                    qemu['expect'](console, b'login:', 180)
+                    console.sendall(b'root\r')
+                    qemu['expect'](console, b'Password:', 15)
+                    console.sendall(passwords[i].encode() + b'\r')
+                    qemu['expect'](console, b'# ', 30)
+                    console.sendall(b"stty -echo; PS1=''; echo SHELL-$$\r")
+                    qemu['expect'](console, rb'SHELL-\d+', 10)
+                except (OSError, RuntimeError):
+                    raise RuntimeError(f'{NAMES[i]}: private serial login failed') from None
         passwords.clear()
-        shell(shared[0], 'set -C; : > /tmp/lab-local.raw && truncate -s 8M /tmp/lab-local.raw')
+        with phase('local_disk', 'node1'):
+            shell(shared[0], 'set -C; : > /tmp/lab-local.raw && truncate -s 8M /tmp/lab-local.raw')
     if not args.no_slirp:
-        wait_for_services(root, nodes, check_link)
+        with phase('services'):
+            wait_for_services(root, nodes, check_link)
     if diagnostic:
         def run(index, command):
             return shell(shared[index], command, timeout=20)
         nodes[2].preview.step('Adressen, Routen, Nachbarn und API im Gast prüfen')
-        network_check.diagnose(run, NAMES, IPS, MACS, wait=True)
+        with phase('guest_network'):
+            network_check.diagnose(run, NAMES, IPS, MACS, wait=True, serial_only=args.no_slirp)
     nodes[2].preview.step('Registrierung, Heartbeats und Migrationsschutz prüfen')
     register(console=shared[2] if args.no_slirp else None,
              endpoint=None if args.no_slirp else root / 'api2',
              shared=shared if args.shared_nfs else None)
-    check_managed(root, shared if args.no_slirp else None)
-    if check_link:
-        check_link()
-    for vm in nodes:
-        vm.preview.finish(True, 'Cluster-Anbindung geprüft')
+    with phase('management'):
+        check_managed(root, shared if args.no_slirp else None)
+        if check_link:
+            check_link()
+    with phase('preview_finish'):
+        for vm in nodes:
+            vm.preview.finish(True, 'Cluster-Anbindung geprüft')
 
 
 def ethernet(root, probe):
@@ -348,54 +369,66 @@ def request_unix(endpoint, request, timeout=100):
 
 def check_managed(root, consoles=None):
     for i, ip in enumerate(IPS[:2]):
-        if consoles is None:
-            status, info = request_unix(root / f'api{i}', 'GET /api/system/info HTTP/1.0\r\n\r\n', 5)
-        else:
-            # Local guest reads over the existing serial consoles. No probe
-            # port on the hub and no management traffic between guests.
-            out = shell(consoles[i], "curl -q --noproxy '*' -fsS --max-time 5 "
-                        f"-w '\\nSTATUS=%{{http_code}}' http://{ip}:8443/api/system/info")
-            info, _ = json.JSONDecoder().raw_decode(out[out.index('{'):])
-            status = int(out.rsplit('STATUS=', 1)[-1])
-        identity = (info.get('hostname'), info.get('mode'), info.get('cluster_url'))
-        print('Managed identity', ip, status, identity, flush=True)
-        if status != 200 or identity != (NAMES[i], 'managed', f'http://{IPS[2]}:9443'):
-            raise RuntimeError('Unexpected management endpoint', ip, identity)
+        with phase('managed_identity', NAMES[i]):
+            if consoles is None:
+                status, info = request_unix(root / f'api{i}', 'GET /api/system/info HTTP/1.0\r\n\r\n', 5)
+            else:
+                # Local guest reads over the existing serial consoles. No probe
+                # port on the hub and no management traffic between guests.
+                out = shell(consoles[i], "curl -q --noproxy '*' -fsS --max-time 5 "
+                            f"-w '\\nSTATUS=%{{http_code}}' http://{ip}:8443/api/system/info")
+                info, _ = json.JSONDecoder().raw_decode(out[out.index('{'):])
+                status = int(out.rsplit('STATUS=', 1)[-1])
+            identity = (info.get('hostname'), info.get('mode'), info.get('cluster_url'))
+            http_status(status)
+            if status != 200 or identity != (NAMES[i], 'managed', f'http://{IPS[2]}:9443'):
+                raise RuntimeError('Unexpected management endpoint', ip)
+            print('Managed identity', ip, status, identity, flush=True)
 
 
 def wait_for_services(root, nodes, check_link=None):
     waiting = set(range(3))
+    last_status = {}
     deadline = time.monotonic() + 240
     while waiting and time.monotonic() < deadline:
         if check_link:
             check_link()
-        if any(vm.proc.poll() is not None for vm in nodes):
-            raise RuntimeError('Appliance stopped during startup')
+        for i, vm in enumerate(nodes):
+            if vm.proc.poll() is not None:
+                with phase('api_ready', NAMES[i]):
+                    raise RuntimeError('Appliance stopped during startup')
         for i in list(waiting):
             try:
                 status, info = request_unix(root / f'api{i}',
                                          'GET /api/system/info HTTP/1.0\r\n\r\n', 2)
             except (OSError, http.client.HTTPException, ValueError):
                 continue
+            last_status[i] = status
             if status == 200:
-                print('Unix probe', IPS[i], status, info.get('hostname'), info.get('mode'), flush=True)
-                if (info.get('mode') != ('cluster' if i == 2 else 'standalone')
-                        or (i != 2 and info.get('hostname') != NAMES[i])):
-                    raise RuntimeError('Wrong API endpoint', IPS[i])
+                with phase('api_ready', NAMES[i]):
+                    http_status(status)
+                    if (info.get('mode') != ('cluster' if i == 2 else 'standalone')
+                            or (i != 2 and info.get('hostname') != NAMES[i])):
+                        raise RuntimeError('Wrong API endpoint', IPS[i])
+                    print('Unix probe', IPS[i], status, NAMES[i], info['mode'], flush=True)
                 if i != 2:
-                    body = json.dumps(dict(username='admin', password='admin'))
-                    code, login = request_unix(root / f'api{i}',
-                        'POST /api/auth/login HTTP/1.0\r\nContent-Type: application/json\r\n'
-                        f'Content-Length: {len(body)}\r\n\r\n{body}', 15)
-                    print('Unix login probe', IPS[i], code, flush=True)
-                    if code != 200 or not login.get('access_token'):
-                        raise RuntimeError('Unix login failed', IPS[i], code)
+                    with phase('server_login', NAMES[i]):
+                        body = json.dumps(dict(username='admin', password='admin'))
+                        code, login = request_unix(root / f'api{i}',
+                            'POST /api/auth/login HTTP/1.0\r\nContent-Type: application/json\r\n'
+                            f'Content-Length: {len(body)}\r\n\r\n{body}', 15)
+                        http_status(code)
+                        print('Unix login probe', IPS[i], code, flush=True)
+                        if code != 200 or not login.get('access_token'):
+                            raise RuntimeError('Unix login failed', IPS[i], code)
                 nodes[i].preview.step('HTTP-API erreichbar')
                 waiting.remove(i)
         if waiting:
             time.sleep(1)
     if waiting:
-        raise TimeoutError([NAMES[i] for i in waiting])
+        with phase('api_ready', NAMES[min(waiting)]):
+            http_status(last_status.get(min(waiting)))
+            raise TimeoutError([NAMES[i] for i in waiting])
 
 
 def main():
@@ -411,17 +444,36 @@ def main():
                         help='ISO: verify actual addresses, routes, ARP and inter-guest HTTP over serial')
     parser.add_argument('--no-slirp', action='store_true',
                         help='ISO: enable network diagnostics and use only guest-to-guest networking')
+    parser.add_argument('--metrics', type=Path, help='ISO: new private JSONL file instead of ISO_METRIC lines')
     args = parser.parse_args()
+    if args.metrics and not args.iso:
+        parser.error('--metrics requires --iso')
     if not args.iso and (args.diagnose_network or args.no_slirp):
         parser.error('--diagnose-network and --no-slirp require --iso')
-    if args.iso and (args.shared_nfs or args.diagnose_network or args.no_slirp) and not shutil.which('debugfs'):
-        parser.error('ISO diagnostics require debugfs for serial boot')
-    with qemu['cluster_lock'](), tempfile.TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
-        if args.iso:
-            appliance(Path(tmp), stack, args)
-        else:
+    if args.iso:
+        with iso_metrics.measurements(args), ExitStack() as resources:
+            with phase('lock'):
+                resources.enter_context(qemu['cluster_lock']())
+            with phase('setup'):
+                if (args.shared_nfs or args.diagnose_network or args.no_slirp) and not shutil.which('debugfs'):
+                    raise RuntimeError('ISO diagnostics require debugfs for serial boot')
+                root = Path(resources.enter_context(tempfile.TemporaryDirectory(dir='/tmp')))
+            with iso_metrics.GuestStack() as stack:
+                appliance(root, stack, args)
+    else:
+        with qemu['cluster_lock'](), tempfile.TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
             debian(Path(tmp), stack, args)
 
 
+def cli():
+    try:
+        main()
+    except FileExistsError:
+        raise SystemExit('Output already exists. Choose a new metrics file.') from None
+    except Exception as exc:
+        # Never render an untrusted guest response or a serial command traceback.
+        raise SystemExit(f'QEMU lab failed ({iso_metrics.error_kind(exc)}). Check the phase log.') from None
+
+
 if __name__ == '__main__':
-    main()
+    cli()
