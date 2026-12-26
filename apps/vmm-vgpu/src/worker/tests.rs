@@ -14,7 +14,7 @@ fn run(
         streams,
         0,
         |_| unreachable!(),
-        |_| (),
+        |_| Ok(()),
         |vm, _, frame| render(vm, frame),
         |_| {},
     )?;
@@ -25,6 +25,7 @@ fn run(
 fn config(vm: u64, mode: Mode) -> Config {
     Config {
         vm,
+        epoch: None,
         mode,
         limit: 4 << 30,
         percent: 20,
@@ -166,7 +167,7 @@ fn lavapipe_sessions() {
     let gpu = crate::Vulkan::new(adapter).unwrap();
     let configs = vec![config(1, Mode::Weighted), config(2, Mode::Cap)];
     let pool = reserve(8 << 30, &configs).unwrap();
-    let buffers = [gpu.buffers(), gpu.buffers()];
+    let buffers = [gpu.buffers().unwrap(), gpu.buffers().unwrap()];
     let (a, sa) = pair();
     let (b, sb) = pair();
     let first = thread::spawn(move || client(a, 7, 10));
@@ -332,7 +333,7 @@ fn partial_abort_relogin_and_resource_return_while_peer_is_busy() {
         move |c| Ok(next.lock().unwrap().remove(&c.vm).unwrap()),
         |vm| {
             assert!(live.lock().unwrap().insert(vm));
-            Resource(vm, live.clone())
+            Ok(Resource(vm, live.clone()))
         },
         |vm, r, f| {
             assert_eq!(vm, r.0);
@@ -384,7 +385,7 @@ fn aborted_capped_reply_cannot_bypass_cooldown() {
         vec![stream],
         1,
         move |_| Ok(slot.lock().unwrap().take().unwrap()),
-        |_| (),
+        |_| Ok(()),
         |_, _, f| {
             times.push(Instant::now());
             if f[0] == 12 {
@@ -438,7 +439,7 @@ fn overloaded_nonreader_does_not_block_peer() {
         vec![sa, sb],
         0,
         |_| unreachable!(),
-        |_| (),
+        |_| Ok(()),
         |vm, _, f| {
             if vm == 1 {
                 slow_count += 1;
@@ -513,7 +514,7 @@ fn same_private_listener_three_generations_and_replacement_rejected() {
         vec![first],
         2,
         move |cfg| pinned(cfg, pin),
-        |_| (),
+        |_| Ok(()),
         |_, _, f| Ok((invert(f), 1_000_000)),
         |s| releases.push(s),
     )
@@ -532,3 +533,6 @@ fn same_private_listener_three_generations_and_replacement_rejected() {
     fs::rename(replacement, &c.path).unwrap();
     assert!(pinned(&c, pin).is_err());
 }
+
+mod budgets;
+mod lifecycle;

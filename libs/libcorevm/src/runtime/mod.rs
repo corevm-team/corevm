@@ -76,6 +76,8 @@ pub mod config;
 pub mod event;
 mod control_handle;
 mod pause;
+#[cfg(feature = "linux")]
+pub(crate) mod input_state;
 pub use pause::{PauseError, VcpuPause};
 pub(crate) mod loop_core;
 pub(crate) mod smp;
@@ -97,6 +99,11 @@ use alloc::vec::Vec;
 
 /// Thread-safe control flags shared between all runtime threads.
 pub(crate) struct RuntimeControl {
+    #[cfg(feature = "linux")]
+    registry_lease: Mutex<Option<crate::ffi::RuntimeLease>>,
+    #[cfg(feature = "linux")]
+    registry_key: Option<(u64,u64)>,
+    input_queue: Arc<Mutex<Vec<InputEvent>>>,
     cancel_worker: std::sync::OnceLock<thread::Thread>,
     cancel_done: AtomicBool,
     workers_left: std::sync::atomic::AtomicU32,
@@ -113,8 +120,13 @@ pub(crate) struct RuntimeControl {
 }
 
 impl RuntimeControl {
-    fn new(num_cpus: u32) -> Self {
+    pub(crate) fn new(num_cpus: u32) -> Self {
         Self {
+            input_queue: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(feature = "linux")]
+            registry_lease: Mutex::new(None),
+            #[cfg(feature = "linux")]
+            registry_key: None,
             cancel_worker: std::sync::OnceLock::new(),
             cancel_done: AtomicBool::new(false),
             workers_left: std::sync::atomic::AtomicU32::new(num_cpus.max(1)),
@@ -135,9 +147,10 @@ impl RuntimeControl {
 /// injection and lifecycle control. See [module-level documentation](self)
 /// for architecture overview and usage examples.
 pub struct VmRuntime {
+    #[cfg(feature = "linux")]
+    generation: Result<u64, crate::ffi::PrestartError>,
     config: VmRuntimeConfig,
     control: Arc<RuntimeControl>,
-    input_queue: Arc<Mutex<Vec<InputEvent>>>,
     handler: Option<Box<dyn EventHandler>>,
     bsp_thread: Option<thread::JoinHandle<()>>,
     ap_threads: Vec<thread::JoinHandle<()>>,
@@ -149,10 +162,19 @@ impl VmRuntime {
     ///
     /// Does NOT start execution — call [`start`](Self::start) to spawn threads.
     pub fn new(config: VmRuntimeConfig, handler: impl EventHandler) -> Self {
+        let control = RuntimeControl::new(config.num_cpus);
+        #[cfg(feature = "linux")]
+        let generation = crate::ffi::prestart_generation(config.handle);
+        #[cfg(feature = "linux")]
+        let control = RuntimeControl {
+            registry_key: generation.ok().map(|g| (config.handle, g)),
+            ..control
+        };
         Self {
-            control: Arc::new(RuntimeControl::new(config.num_cpus)),
+            #[cfg(feature = "linux")]
+            generation,
+            control: Arc::new(control),
             config,
-            input_queue: Arc::new(Mutex::new(Vec::new())),
             handler: Some(Box::new(handler)),
             bsp_thread: None,
             ap_threads: Vec::new(),
@@ -177,6 +199,29 @@ impl VmRuntime {
     pub fn start(&mut self) {
         assert!(self.bsp_thread.is_none(), "VmRuntime::start() called twice");
 
+        #[cfg(feature = "linux")]
+        if let Err(error) = self.generation.and_then(|g| self.start_for_generation(g)) {
+            *self.control.exit_reason.lock().unwrap() = format!("VM start rejected: {error:?}");
+            self.control.exited.store(true, Ordering::Release);
+        }
+        #[cfg(not(feature = "linux"))]
+        self.spawn_workers();
+    }
+
+    /// Use the original token from creation, not one looked up after a
+    /// blocking worker probe. A stale, busy or stopped VM spawns no threads.
+    #[cfg(feature = "linux")]
+    pub fn start_for_generation(&mut self, generation: u64) -> Result<(), crate::ffi::PrestartError> {
+        if self.generation? != generation {
+            return Err(crate::ffi::PrestartError::StaleGeneration);
+        }
+        let pin = crate::ffi::begin_runtime(self.config.handle, generation, &self.control)?;
+        *self.control.registry_lease.lock().unwrap() = Some(pin);
+        self.spawn_workers();
+        Ok(())
+    }
+
+    fn spawn_workers(&mut self) {
         let handle = self.config.handle;
         let num_cpus = self.config.num_cpus;
 
@@ -217,7 +262,7 @@ impl VmRuntime {
         // Spawn BSP thread (vCPU 0).
         let config = self.config.clone();
         let control = self.control.clone();
-        let input_queue = self.input_queue.clone();
+        let input_queue = self.control.input_queue.clone();
         let mut handler = self.handler.take().expect("handler already consumed");
 
         self.bsp_thread = Some(
@@ -266,6 +311,15 @@ impl VmRuntime {
     /// Call [`request_stop`](Self::request_stop) first, or wait for the VM
     /// to exit naturally (shutdown, error, reboot).
     pub fn wait(mut self) {
+        self.join_workers();
+    }
+
+    fn join_workers(&mut self) {
+        // An unsuccessful generation check never owned this VM. Do not
+        // stop a replacement on wait/drop of the rejected runtime.
+        if self.bsp_thread.is_none() && self.ap_threads.is_empty() && self.cancel_thread.is_none() {
+            return;
+        }
         if let Some(t) = self.bsp_thread.take() {
             let _ = t.join();
         }
@@ -275,6 +329,8 @@ impl VmRuntime {
             let _ = t.join();
         }
         self.finish_cancel();
+        #[cfg(feature = "linux")]
+        self.control.registry_lease.lock().unwrap().take();
     }
 
     fn finish_cancel(&mut self) {
@@ -311,7 +367,7 @@ impl VmRuntime {
     ///
     /// Can be called from any thread. Events are drained each BSP iteration.
     pub fn inject_input(&self, event: InputEvent) {
-        self.input_queue.lock().unwrap().push(event);
+        self.control.input_queue.lock().unwrap().push(event);
     }
 
     /// Convenience: inject a PS/2 key press scancode.
@@ -352,7 +408,46 @@ impl VmRuntime {
 
 impl Drop for VmRuntime {
     fn drop(&mut self) {
-        self.request_stop();
-        self.finish_cancel();
+        // Keep the cancel worker and registry pin until the vCPUs have left.
+        if self.bsp_thread.is_some() || !self.ap_threads.is_empty() || self.cancel_thread.is_some() {
+            self.request_stop();
+            self.join_workers();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_runtime_joins_parked_worker_before_cancel_shutdown() {
+        let mut rt = VmRuntime::new(VmRuntimeConfig::default(), NullEventHandler);
+        rt.request_pause();
+        let control = rt.control.clone();
+        let worker = control.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        rt.bsp_thread = Some(thread::spawn(move || {
+            let _exit = pause::WorkerExit(&worker);
+            tx.send(()).unwrap();
+            worker.park_if_requested();
+        }));
+        rx.recv().unwrap();
+        drop(rt);
+        assert!(control.stop.load(Ordering::Acquire));
+        assert_eq!(control.workers_left.load(Ordering::Acquire), 0);
+        assert!(control.cancel_done.load(Ordering::Acquire));
+    }
+
+    #[cfg(feature = "linux")]
+    #[test]
+    fn rejected_generation_is_not_an_owner_on_drop() {
+        let mut rt = VmRuntime::new(VmRuntimeConfig::default(), NullEventHandler);
+        rt.generation = Ok(9);
+        let control = rt.control.clone();
+        assert_eq!(rt.start_for_generation(8), Err(crate::ffi::PrestartError::StaleGeneration));
+        rt.wait();
+        assert!(!control.stop.load(Ordering::Acquire));
+        assert!(control.registry_lease.lock().unwrap().is_none());
     }
 }

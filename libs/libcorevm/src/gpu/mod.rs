@@ -6,6 +6,8 @@ use core::convert::Infallible;
 
 #[cfg(all(feature = "linux", target_os = "linux"))]
 mod linux;
+#[cfg(all(feature = "linux", target_os = "linux"))]
+pub mod ffi;
 pub mod scheduler;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -230,7 +232,11 @@ pub enum CreateError {
 
 /// Opt-in replacement for ffi::corevm_create for callers with GPU configuration.
 /// Never retry a rejected request with None.
-pub fn create_vm(ram_mb: u32, gpu: Option<Request<'_>>) -> Result<u64, CreateError> {
+///
+/// # Safety
+/// Creation mutates the global VM registry. The caller must serialize every
+/// registry operation and ensure no outstanding references into the VM list.
+pub unsafe fn create_vm(ram_mb: u32, gpu: Option<Request<'_>>) -> Result<u64, CreateError> {
     create_checked(gpu, || crate::ffi::corevm_create(ram_mb))
 }
 

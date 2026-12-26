@@ -688,6 +688,18 @@ enum RunBoundary {
     Incomplete,
 }
 
+impl RunBoundary {
+    // EINTR can arrive before an IO/MMIO re-entry has completed. Neither
+    // immediate_exit nor the stale exit_reason then proves completion.
+    fn after_run(self, result: Result<u32, i64>) -> Self {
+        match result {
+            Ok(KVM_EXIT_HLT | KVM_EXIT_IRQ_WINDOW_OPEN | KVM_EXIT_DEBUG) => Self::Complete,
+            Err(-4) if self != Self::Incomplete => Self::Complete,
+            _ => Self::Incomplete,
+        }
+    }
+}
+
 struct KvmVcpu {
     runner: slots::Runner,
     boundary: RunBoundary,
@@ -1828,7 +1840,7 @@ impl VmBackend for KvmBackend {
         let fd = vcpu.fd;
         let run = vcpu.kvm_run;
 
-        vcpu.boundary = RunBoundary::Incomplete;
+        let previous = core::mem::replace(&mut vcpu.boundary, RunBoundary::Incomplete);
         let ret = vcpu.runner.run(vm_slot, unsafe { &(*run).immediate_exit }, || {
             unsafe { sys_ioctl(fd, KVM_RUN, 0) }
         });
@@ -1836,7 +1848,7 @@ impl VmBackend for KvmBackend {
             let errno = (-ret) as i32;
             // EINTR means we were cancelled via immediate_exit — not an error
             if errno == 4 { // EINTR
-                vcpu.boundary = RunBoundary::Complete;
+                vcpu.boundary = previous.after_run(Err(ret));
                 return Ok(VmExitReason::Cancelled);
             }
             return Err(VmError::BackendError(errno));
@@ -1844,10 +1856,7 @@ impl VmBackend for KvmBackend {
 
         unsafe {
             let exit_reason = (*run).exit_reason;
-            // IO/MMIO completions become architectural state on re-entry.
-            if matches!(exit_reason, KVM_EXIT_HLT | KVM_EXIT_IRQ_WINDOW_OPEN | KVM_EXIT_DEBUG) {
-                vcpu.boundary = RunBoundary::Complete;
-            }
+            vcpu.boundary = previous.after_run(Ok(exit_reason));
             match exit_reason {
                 KVM_EXIT_IO => {
                     let io = &*((*run).exit_data.as_ptr() as *const KvmRunExitIo);

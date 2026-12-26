@@ -889,6 +889,13 @@ impl Vm {
         }
     }
 
+    /// The controller is owned by IoDispatch. As with ps2(), callers must
+    /// exclude external FFI access and park workers for the entire borrow.
+    #[cfg(feature = "linux")]
+    pub(crate) fn ps2_ref(&self) -> Option<&Ps2Controller> {
+        unsafe { self.ps2_ptr.as_ref() }
+    }
+
     /// Get a mutable reference to the PS/2 controller, if set up.
     pub fn ps2(&mut self) -> Option<&mut Ps2Controller> {
         if self.ps2_ptr.is_null() {

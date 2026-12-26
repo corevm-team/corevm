@@ -380,7 +380,7 @@ pub fn load_ovmf(
 
     // Mark VM as UEFI boot — this skips the legacy VBE LFB KVM mapping at
     // 0xE0000000 which would conflict with OVMF's PCIEXBAR relocation.
-    if let Some(vm) = crate::ffi::get_vm(handle) {
+    if let Some(vm) = crate::ffi::get_vm(handle).as_deref_mut() {
         vm.uefi_boot = true;
     }
 

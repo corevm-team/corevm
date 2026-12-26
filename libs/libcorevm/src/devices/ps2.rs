@@ -23,6 +23,8 @@
 use alloc::collections::VecDeque;
 use crate::error::Result;
 use crate::io::IoHandler;
+#[cfg(feature = "linux")]
+pub(crate) mod state;
 
 /// Intel 8042-compatible PS/2 controller.
 #[derive(Debug)]

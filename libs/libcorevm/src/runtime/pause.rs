@@ -67,6 +67,25 @@ impl Drop for VcpuPause {
 }
 
 impl VcpuPause {
+    /// Only checkpoint operations that also verify with_parked may enter.
+    #[cfg(feature = "linux")]
+    pub(crate) fn registered<R>(
+        &self,
+        f: impl for<'a> FnOnce(&'a mut crate::vm::Vm) -> R,
+    ) -> Result<R, crate::ffi::PrestartError> {
+        let (handle, generation) = self
+            .0
+            .registry_key
+            .ok_or(crate::ffi::PrestartError::InvalidHandle)?;
+        crate::ffi::checkpoint_vm(handle, generation, &self.0, f)
+    }
+
+    /// Hold across compound capture/import so injection cannot interleave.
+    #[cfg(feature = "linux")]
+    pub(crate) fn inputs(&self) -> Option<std::sync::MutexGuard<'_, Vec<super::InputEvent>>> {
+        self.0.input_queue.lock().ok()
+    }
+
     /// Serialize with stop and verify that this lease covers this exact
     /// backend and all its workers. External FFI access still needs fencing.
     #[cfg(feature = "linux")]
@@ -150,9 +169,13 @@ impl RuntimeControl {
         self.exited.store(true, Ordering::Release);
     }
 
-    pub(super) fn stop_all(&self) {
+    pub(crate) fn stop_all(&self) {
         let _state = self.pause.state.lock().unwrap();
         self.stop.store(true, Ordering::Release);
+        #[cfg(feature = "linux")]
+        if let Some((handle, generation)) = self.registry_key {
+            crate::ffi::stop_runtime(handle, generation, self);
+        }
         self.wake_cancel();
         self.pause.changed.notify_all();
     }
@@ -322,6 +345,43 @@ mod tests {
         let next = h.pause_vcpus(Duration::from_secs(2)).unwrap();
         h.control.stop_all();
         assert_eq!(next.with_parked(&identity, 1, || ()), None);
+        bsp.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "linux")]
+    fn pause_owns_the_injection_queue_without_draining_it() {
+        use crate::runtime::{InputEvent, NullEventHandler, VmRuntime, VmRuntimeConfig};
+        let runtime = VmRuntime::new(
+            VmRuntimeConfig {
+                num_cpus: 1,
+                ..Default::default()
+            },
+            NullEventHandler,
+        );
+        let h = runtime.control_handle();
+        let identity = Arc::new(AtomicBool::new(false));
+        h.control.pause.bind(identity.clone(), 1);
+        let bsp = worker(&h);
+        runtime.inject_ps2_key_press(12);
+        runtime.inject_serial_input(b"after");
+        let pause = h.pause_vcpus(Duration::from_secs(2)).unwrap();
+        let expected = [
+            InputEvent::Ps2KeyPress(12),
+            InputEvent::SerialInput(b"after".to_vec()),
+        ];
+        pause
+            .with_parked(&identity, 1, || {
+                let queue = pause.inputs().unwrap();
+                assert_eq!(queue.as_slice(), expected);
+                assert!(matches!(
+                    h.control.input_queue.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+            })
+            .unwrap();
+        assert_eq!(h.control.input_queue.lock().unwrap().as_slice(), expected);
+        runtime.request_stop();
         bsp.join().unwrap();
     }
 

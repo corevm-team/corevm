@@ -19,7 +19,8 @@ use std::{
 
 pub const PAYLOAD: u64 = STAGING + PIXELS as u64 + 16;
 const DEPTH: usize = 4;
-const MAX_SESSIONS: usize = 32;
+use libcorevm::gpu::ffi::broker::MAX_SESSIONS;
+const _: () = assert!(PAYLOAD == libcorevm::gpu::ffi::broker::REQUIRED_BYTES);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
@@ -30,6 +31,7 @@ enum Mode {
 #[derive(Clone)]
 struct Config {
     vm: u64,
+    epoch: Option<u64>,
     percent: u8,
     limit: u64,
     mode: Mode,
@@ -44,7 +46,23 @@ impl Config {
                 .next()
                 .ok_or("Expected VM:PERCENT:BYTES:weighted|cap:SOCKET")
         };
-        let vm = next()?.parse().map_err(|_| "Invalid VM")?;
+        let identity = next()?;
+        let (vm, epoch) = match identity.split_once('@') {
+            Some((vm, generation)) => {
+                let epoch = generation
+                    .parse::<u64>()
+                    .map_err(|_| "Invalid VM generation")?;
+                if epoch == 0 {
+                    return Err("Invalid VM generation".into());
+                }
+                (vm, Some(epoch))
+            }
+            None => (identity, None),
+        };
+        let vm = vm.parse().map_err(|_| "Invalid VM")?;
+        if epoch.is_some() && vm == 0 {
+            return Err("Invalid VM".into());
+        }
         let percent = next()?.parse().map_err(|_| "Invalid percent")?;
         let limit = next()?.parse().map_err(|_| "Invalid bytes")?;
         let mode = match next()? {
@@ -58,6 +76,7 @@ impl Config {
         }
         Ok(Self {
             vm,
+            epoch,
             percent,
             limit,
             mode,
@@ -165,6 +184,53 @@ fn pinned(c: &Config, pin: (u64, u64)) -> Result<Channel, String> {
     Ok(stream)
 }
 
+// A blocking Unix connect can otherwise hang forever in a full accept
+// queue, before the worker has a socket it could signal during shutdown.
+fn connect_broker(path: &std::path::Path) -> std::io::Result<UnixStream> {
+    use std::{
+        io,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::ffi::OsStrExt,
+        },
+    };
+    let bytes = path.as_os_str().as_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    address.sun_family = libc::AF_UNIX as _;
+    for (dst, src) in address.sun_path.iter_mut().zip(bytes) {
+        *dst = *src as _;
+    }
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Own the descriptor before any fallible operation. Linux local stream
+    // connect either completes immediately or fails (EAGAIN on saturation).
+    let socket = unsafe { UnixStream::from_raw_fd(fd) };
+    if unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            std::ptr::addr_of!(address).cast(),
+            len as _,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    socket.set_nonblocking(false)?;
+    Ok(socket)
+}
+
 struct Channel {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
@@ -172,7 +238,7 @@ struct Channel {
 }
 impl Channel {
     fn open(path: &PathBuf) -> std::io::Result<Self> {
-        let socket = UnixStream::connect(path)?;
+        let socket = connect_broker(path)?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         Ok(Self {
             reader: Box::new(socket.try_clone()?),
@@ -210,6 +276,7 @@ impl Single {
         let mut capacity = 4 << 30;
         let mut config = Config {
             vm: 1,
+            epoch: None,
             percent: 20,
             limit: 4 << 30,
             mode: Mode::Weighted,
@@ -262,3 +329,6 @@ impl Single {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod transport_test;

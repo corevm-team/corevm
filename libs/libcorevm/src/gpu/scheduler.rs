@@ -21,6 +21,7 @@ pub enum Error {
     InvalidTicket,
     WrongPool,
     MissingMeasurement,
+    Closed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -99,7 +100,21 @@ impl Scheduler {
         })
     }
 
+    /// Terminal teardown of a dedicated worker ledger. Never reuse capacity
+    /// after a backend failure with uncertain completion. This is not a fence.
+    pub fn close(&mut self) {
+        self.clients.clear();
+        self.running = None;
+        self.used = 0;
+        self.reserved = 0;
+        self.weight = 0;
+        self.capacity = 0;
+    }
+
     pub fn register(&mut self, vm: u64, weight: u8, limit_bytes: u64) -> Result<(), Error> {
+        if self.capacity == 0 {
+            return Err(Error::Closed);
+        }
         if self.clients.contains_key(&vm) {
             return Err(Error::DuplicateVm);
         }

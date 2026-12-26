@@ -1,6 +1,6 @@
 //! Native RAM staging for an exclusively owned, quiescent Linux VM.
 //!
-//! Frames are RAM only. The caller must fence external FFI access and DMA,
+//! RAM and optional coordinated register/COM1 staging. The caller must fence external FFI access and DMA,
 //! authenticate frames and bind each unique stream ID to a VM/configuration.
 //! A runtime pause alone cannot establish those guarantees. Never run a
 //! destination based on a successful RAM import.
@@ -66,7 +66,9 @@ fn read_u64(input: &mut &[u8]) -> Result<u64, RamError> {
     Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
 }
 
-pub(crate) fn check_cvg1(gpu: Option<&crate::devices::virtio_gpu::VirtioGpu>) -> Result<(), RamError> {
+pub(crate) fn check_cvg1(
+    gpu: Option<&crate::devices::virtio_gpu::VirtioGpu>,
+) -> Result<(), RamError> {
     match gpu.and_then(|gpu| gpu.cvg1_checkpoint_blocker()) {
         Some(reason) => Err(RamError::Cvg1(reason)),
         None => Ok(()),
@@ -255,6 +257,281 @@ impl RamMirror {
     }
 }
 
+pub use crate::devices::serial::state::{SerialError, VERSION as SERIAL_VERSION};
+use crate::{
+    backend::kvm::register_state::{self, Generation, RegisterError},
+    devices::serial::{state, Serial},
+    runtime::VcpuPause,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ComponentDataError {
+    Version,
+    Generation,
+    Malformed,
+    TooLarge,
+    Allocation,
+}
+
+pub(crate) fn component_header(magic: &[u8; 8], version: u32, g: Generation) -> [u8; 44] {
+    let mut h = [0; 44];
+    h[..8].copy_from_slice(magic);
+    h[8..12].copy_from_slice(&version.to_le_bytes());
+    h[12..28].copy_from_slice(&g.stream.id);
+    h[28..36].copy_from_slice(&g.stream.epoch.to_le_bytes());
+    h[36..44].copy_from_slice(&g.sequence.to_le_bytes());
+    h
+}
+pub(crate) fn component_body<'a>(
+    frame: &'a [u8],
+    magic: &[u8; 8],
+    version: u32,
+    g: Generation,
+) -> Result<&'a [u8], ComponentDataError> {
+    let h = component_header(magic, version, g);
+    if frame.get(..12) != Some(&h[..12]) {
+        return Err(ComponentDataError::Version);
+    }
+    frame
+        .strip_prefix(h.as_slice())
+        .ok_or(ComponentDataError::Generation)
+}
+use crate::devices::ahci::binding;
+pub use crate::devices::ahci::binding::{BindingError, CoreSanPort, VERSION as BINDING_VERSION};
+pub use crate::devices::cmos::state::VERSION as RTC_VERSION;
+use crate::devices::cmos::{state as rtc, Cmos};
+use crate::devices::ps2::state as ps2;
+pub use crate::devices::ps2::state::VERSION as PS2_VERSION;
+pub use crate::runtime::input_state::VERSION as INPUT_VERSION;
+use crate::runtime::{input_state, InputEvent};
+/// Partial generation. Authenticate all fields together. None is optional.
+/// This type never grants permission to resume.
+pub struct Components {
+    pub ram: Vec<u8>,
+    pub registers: Vec<u8>,
+    pub com1: Vec<u8>,
+    pub ps2: Vec<u8>,
+    pub inputs: Vec<u8>,
+    pub rtc: Vec<u8>,
+    pub ahci_binding: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ComponentError {
+    Registry(crate::ffi::PrestartError),
+    NotPaused,
+    Ram(RamError),
+    Registers(RegisterError),
+    MissingCom1,
+    MissingPs2,
+    MissingRtc,
+    Binding(BindingError),
+    Rtc(ComponentDataError),
+    QueueUnavailable,
+    DestinationInputPending,
+    Ps2(ComponentDataError),
+    Inputs(ComponentDataError),
+    Serial(SerialError),
+}
+
+#[derive(Debug)]
+struct Staged<T> {
+    serial: Serial,
+    controller: ps2::Decoded,
+    inputs: Vec<InputEvent>,
+    rtc: Cmos,
+    banks: T,
+}
+
+impl RamMirror {
+    /// Local evidence only. A diskless test VM can transfer components
+    /// but is never admitted by this cluster inventory call.
+    pub fn coresan_ports(pause: &VcpuPause) -> Result<Vec<CoreSanPort>, ComponentError> {
+        pause
+            .registered(|vm| {
+                let identity = vm.backend.register_import.clone();
+                pause
+                    .with_parked(&identity, vm.backend.cpu_count, || {
+                        binding::required_disks(vm.ahci().as_deref())
+                            .map_err(ComponentError::Binding)
+                    })
+                    .ok_or(ComponentError::NotPaused)?
+            })
+            .map_err(ComponentError::Registry)?
+    }
+
+    /// Registry-bound entry points reject concurrent FFI calls, a retiring
+    /// handle or a foreign pause. Raw DMA and external input still need fencing.
+    pub fn new_registered(pause: &VcpuPause, stream: Stream) -> Result<Self, ComponentError> {
+        pause
+            .registered(|vm| {
+                pause
+                    .with_parked(&vm.backend.register_import, vm.backend.cpu_count, || {
+                        Self::new(vm, stream).map_err(ComponentError::Ram)
+                    })
+                    .ok_or(ComponentError::NotPaused)?
+            })
+            .map_err(ComponentError::Registry)?
+    }
+
+    pub fn capture_registered(&self, pause: &VcpuPause) -> Result<Components, ComponentError> {
+        pause
+            .registered(|vm| self.capture_components(vm, pause))
+            .map_err(ComponentError::Registry)?
+    }
+
+    pub fn restore_registered_only(
+        &mut self,
+        pause: &VcpuPause,
+        frame: &Components,
+    ) -> Result<(), ComponentError> {
+        pause
+            .registered(|vm| self.restore_components_only(vm, pause, frame))
+            .map_err(ComponentError::Registry)?
+    }
+
+    fn generation(&self) -> Result<Generation, ComponentError> {
+        Ok(Generation {
+            stream: self.stream,
+            sequence: self.next().map_err(ComponentError::Ram)?,
+        })
+    }
+
+    /// Fence host input, console drains, FFI and DMA for the entire call.
+    /// Apply the RAM field to the sender mirror only after acknowledgement.
+    pub fn capture_components(
+        &self,
+        vm: &mut Vm,
+        pause: &VcpuPause,
+    ) -> Result<Components, ComponentError> {
+        let identity = vm.backend.register_import.clone();
+        pause
+            .with_parked(&identity, vm.backend.cpu_count, || {
+                let g = self.generation()?;
+                let queue = pause.inputs().ok_or(ComponentError::QueueUnavailable)?;
+                let ahci_binding =
+                    binding::encode(vm.ahci().as_deref(), g).map_err(ComponentError::Binding)?;
+                let inputs = input_state::encode(&queue, g).map_err(ComponentError::Inputs)?;
+                let registers = vm
+                    .backend
+                    .capture_parked(g)
+                    .map_err(ComponentError::Registers)?;
+                let com1 = state::encode(vm.serial().ok_or(ComponentError::MissingCom1)?, g)
+                    .map_err(ComponentError::Serial)?;
+                let rtc = rtc::encode(vm.cmos_mut().ok_or(ComponentError::MissingRtc)?, g)
+                    .map_err(ComponentError::Rtc)?;
+                let controller = vm.ps2_ref().ok_or(ComponentError::MissingPs2)?;
+                let ps2 = {
+                    let pending = vm
+                        .pending_mouse
+                        .lock()
+                        .map_err(|_| ComponentError::QueueUnavailable)?;
+                    ps2::encode(controller, &pending, g).map_err(ComponentError::Ps2)?
+                };
+                let ram = self.capture_ram(vm).map_err(ComponentError::Ram)?;
+                Ok(Components {
+                    ram,
+                    registers,
+                    com1,
+                    ahci_binding,
+                    ps2,
+                    inputs,
+                    rtc,
+                })
+            })
+            .ok_or(ComponentError::NotPaused)?
+    }
+
+    // Only the staging mirror changes here, after the last fallible decode.
+    fn stage<T>(
+        &mut self,
+        frame: &Components,
+        prepare: impl FnOnce(Generation, &[u8]) -> Result<T, RegisterError>,
+    ) -> Result<Staged<T>, ComponentError> {
+        let g = self.generation()?;
+        let serial = state::decode(&frame.com1, g).map_err(ComponentError::Serial)?;
+        let controller = ps2::decode(&frame.ps2, g).map_err(ComponentError::Ps2)?;
+        let inputs = input_state::decode(&frame.inputs, g).map_err(ComponentError::Inputs)?;
+        let rtc = rtc::decode(&frame.rtc, g).map_err(ComponentError::Rtc)?;
+        let banks = prepare(g, &frame.registers).map_err(ComponentError::Registers)?;
+        self.apply_ram(&frame.ram).map_err(ComponentError::Ram)?;
+        Ok(Staged {
+            serial,
+            controller,
+            inputs,
+            rtc,
+            banks,
+        })
+    }
+
+    /// Import into an isolated, never-run target. Once staging advances the
+    /// mirror, discard both target and mirror on failure. No KVM_RUN after import.
+    pub fn restore_components_only(
+        &mut self,
+        vm: &mut Vm,
+        pause: &VcpuPause,
+        frame: &Components,
+    ) -> Result<(), ComponentError> {
+        let identity = vm.backend.register_import.clone();
+        pause
+            .with_parked(&identity, vm.backend.cpu_count, || {
+                if layout(vm).map_err(ComponentError::Ram)? != self.slots
+                    || vm.memory.ram_size() != self.size
+                {
+                    return Err(ComponentError::Ram(RamError::Layout));
+                }
+                if vm.serial().is_none() {
+                    return Err(ComponentError::MissingCom1);
+                }
+                if vm.cmos_mut().is_none() {
+                    return Err(ComponentError::MissingRtc);
+                }
+                if vm.ps2().is_none() {
+                    return Err(ComponentError::MissingPs2);
+                }
+                if !vm
+                    .pending_mouse
+                    .get_mut()
+                    .map_err(|_| ComponentError::QueueUnavailable)?
+                    .is_empty()
+                {
+                    return Err(ComponentError::DestinationInputPending);
+                }
+                binding::verify(
+                    &frame.ahci_binding,
+                    vm.ahci().as_deref(),
+                    self.generation()?,
+                )
+                .map_err(ComponentError::Binding)?;
+                let mut queue = pause.inputs().ok_or(ComponentError::QueueUnavailable)?;
+                if !queue.is_empty() {
+                    return Err(ComponentError::DestinationInputPending);
+                }
+                let Staged {
+                    serial,
+                    controller,
+                    inputs,
+                    rtc,
+                    banks,
+                } = self.stage(frame, |g, bytes| vm.backend.prepare_parked(g, bytes))?;
+                register_state::latch(&identity).map_err(ComponentError::Registers)?;
+                self.restore(&mut vm.memory, self.stream, self.sequence)
+                    .map_err(ComponentError::Ram)?;
+                *vm.serial().ok_or(ComponentError::MissingCom1)? = serial;
+                *vm.ps2().ok_or(ComponentError::MissingPs2)? = controller.controller;
+                *vm.pending_mouse
+                    .get_mut()
+                    .map_err(|_| ComponentError::QueueUnavailable)? = controller.pending;
+                *vm.cmos_mut().ok_or(ComponentError::MissingRtc)? = rtc;
+                *queue = inputs;
+                vm.backend
+                    .install_parked(banks)
+                    .map_err(ComponentError::Registers)
+            })
+            .ok_or(ComponentError::NotPaused)?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +655,82 @@ mod tests {
         let blockers = require_native_checkpoint().unwrap_err();
         assert!(blockers.contains(&Blocker::IncompleteVcpuState));
         assert!(blockers.contains(&Blocker::MissingDeviceState));
+    }
+
+    #[test]
+    fn mixed_components_rejected_before_commit() {
+        let mut m = mirror();
+        let mem = GuestMemory::new(3 * PAGE);
+        let mut com = Serial::new();
+        com.send_input(b"pending");
+        let g = m.generation().unwrap();
+        let mut frame = Components {
+            ram: m.encode(&mem).unwrap(),
+            com1: state::encode(&com, g).unwrap(),
+            registers: vec![1],
+            ahci_binding: binding::encode(None, g).unwrap(),
+            rtc: rtc::encode(&Cmos::new(3 * PAGE), g).unwrap(),
+            inputs: input_state::encode(&[], g).unwrap(),
+            ps2: ps2::encode(&crate::devices::ps2::Ps2Controller::new(), &[], g).unwrap(),
+        };
+        let prepare = |generation: Generation, bytes: &[u8]| {
+            assert_eq!(generation, g);
+            if bytes == [1] {
+                Ok(42)
+            } else {
+                Err(RegisterError::Generation)
+            }
+        };
+        frame.com1[36] ^= 1;
+        assert_eq!(
+            m.stage(&frame, prepare).unwrap_err(),
+            ComponentError::Serial(SerialError::Generation)
+        );
+        frame.com1[36] ^= 1;
+        frame.ps2[36] ^= 1;
+        assert_eq!(
+            m.stage(&frame, prepare).unwrap_err(),
+            ComponentError::Ps2(ComponentDataError::Generation)
+        );
+        frame.ps2[36] ^= 1;
+        frame.inputs[8] ^= 1;
+        assert_eq!(
+            m.stage(&frame, prepare).unwrap_err(),
+            ComponentError::Inputs(ComponentDataError::Version)
+        );
+        frame.inputs[8] ^= 1;
+        frame.rtc[36] ^= 1;
+        assert_eq!(
+            m.stage(&frame, prepare).unwrap_err(),
+            ComponentError::Rtc(ComponentDataError::Generation)
+        );
+        frame.rtc[36] ^= 1;
+        frame.registers.clear();
+        assert_eq!(
+            m.stage(&frame, prepare).unwrap_err(),
+            ComponentError::Registers(RegisterError::Generation)
+        );
+        frame.registers.push(1);
+        let last = frame.ram.pop().unwrap();
+        assert_eq!(
+            m.stage(&frame, prepare).unwrap_err(),
+            ComponentError::Ram(RamError::Malformed)
+        );
+        assert_eq!(m.sequence(), 0);
+        assert!(m.image.is_empty());
+        frame.ram.push(last);
+        let Staged {
+            serial: com,
+            banks: bank,
+            ..
+        } = m.stage(&frame, prepare).unwrap();
+        assert_eq!(bank, 42);
+        assert_eq!(com.input, b"pending".as_slice());
+        assert_eq!(m.sequence(), 1);
+        assert_eq!(
+            m.stage(&frame, prepare).unwrap_err(),
+            ComponentError::Serial(SerialError::Generation)
+        );
+        assert!(require_native_checkpoint().is_err());
     }
 }

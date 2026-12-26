@@ -24,6 +24,8 @@
 
 use crate::error::Result;
 use crate::io::IoHandler;
+#[cfg(feature = "linux")]
+pub(crate) mod state;
 #[cfg(feature = "host_test")]
 use core::sync::atomic::{AtomicU32, Ordering};
 

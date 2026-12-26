@@ -84,8 +84,10 @@ impl Vulkan {
         })
     }
 
-    fn buffers(&self) -> Buffers {
+    fn buffers(&self) -> Result<Buffers, String> {
         let device = &self.device;
+        device.push_error_scope(ErrorFilter::OutOfMemory);
+        device.push_error_scope(ErrorFilter::Validation);
         let buffer = |size, usage| {
             device.create_buffer(&BufferDescriptor {
                 label: None,
@@ -106,12 +108,17 @@ impl Vulkan {
                 resource: pixels.as_entire_binding(),
             }],
         });
-        Buffers {
+        let validation = pollster::block_on(device.pop_error_scope());
+        let allocation = pollster::block_on(device.pop_error_scope());
+        if let Some(e) = allocation.or(validation) {
+            return Err(format!("Session buffers: {e}"));
+        }
+        Ok(Buffers {
             pixels,
             timing,
             staging,
             bind,
-        }
+        })
     }
 
     fn render(&self, resources: &Buffers, frame: &[u8; PIXELS]) -> Result<(Vec<u8>, u64), String> {
@@ -208,7 +215,7 @@ fn main() -> Result<(), String> {
     let single = worker::Single::parse(args)?;
     let frame = request(io::stdin().lock()).map_err(|e| e.to_string())?;
     let gpu = hardware(&name)?;
-    let buffers = gpu.buffers();
+    let buffers = gpu.buffers()?;
     let (result, ns) = single.execute(|| gpu.render(&buffers, &frame))?;
     eprintln!("Vulkan adapter={name} gpu_ns={ns}");
     io::stdout().write_all(&result).map_err(|e| e.to_string())

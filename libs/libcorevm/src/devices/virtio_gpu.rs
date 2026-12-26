@@ -1309,7 +1309,19 @@ impl VirtioGpu {
                     self.isr_status = 0;
                     return;
                 }
+                #[cfg(feature = "std")]
+                if self.cvg1.pending() && (new_status & self.status != self.status
+                    || new_status & VIRTIO_STATUS_FAILED != 0)
+                {
+                    self.cvg1.reset();
+                    self.status |= VIRTIO_STATUS_FAILED;
+                    return;
+                }
+                if self.status & VIRTIO_STATUS_FAILED != 0 {
+                    return; // Only a reset can make this queue usable again.
+                }
                 if new_status & VIRTIO_STATUS_FEATURES_OK != 0
+                    && self.status & VIRTIO_STATUS_FEATURES_OK == 0
                     && self.driver_features & !self.offered_features() != 0
                 {
                     self.status = new_status & !(VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK);

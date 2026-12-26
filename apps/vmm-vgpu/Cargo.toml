@@ -8,6 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
+libc = "0.2"
 wgpu = { version = "0.19.4", default-features = false, features = ["wgsl"] }
 pollster = "0.3"
 libcorevm = { path = "../../libs/libcorevm", default-features = false, features = ["linux"] }

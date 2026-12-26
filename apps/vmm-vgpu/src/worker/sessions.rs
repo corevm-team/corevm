@@ -1,13 +1,14 @@
 use super::*;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Condvar, Mutex, Weak,
 };
 
 #[derive(Default, Debug)]
 pub(super) struct Metrics {
     pub vm: u64,
     pub generation: u32,
+    pub vm_generation: u64,
     pub frames: u64,
     pub gpu_ns: u128,
     pub throttled: u64,
@@ -35,6 +36,35 @@ enum Event {
     End(u64, &'static str, SyncSender<()>),
 }
 
+// Keep only weak references. A completed generation must not leave a
+// descriptor behind while another client is idle or reconnecting.
+#[derive(Default)]
+struct Stop {
+    state: Mutex<(bool, BTreeMap<u64, Weak<UnixStream>>)>,
+    wake: Condvar,
+}
+impl Stop {
+    fn abort(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        for stream in state.1.values().filter_map(Weak::upgrade) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        self.wake.notify_all();
+    }
+    fn wait(&self, release: Instant) -> bool {
+        let mut state = self.state.lock().unwrap();
+        while !state.0 {
+            let delay = release.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                return true;
+            }
+            state = self.wake.wait_timeout(state, delay).unwrap().0;
+        }
+        false
+    }
+}
+
 // One reader owns the connection generation. Closing its response queue
 // drains the writer before a subsequent generation may submit anything.
 fn connection(
@@ -42,6 +72,7 @@ fn connection(
     generation: u32,
     channel: Channel,
     input: &SyncSender<Event>,
+    stop: Arc<Stop>,
 ) -> Result<(), String> {
     let vm = c.vm;
     let depth = if c.mode == Mode::Cap { 1 } else { DEPTH };
@@ -55,6 +86,16 @@ fn connection(
         writer: mut socket,
         shutdown,
     } = channel;
+    let shutdown = shutdown.map(Arc::new);
+    {
+        let mut state = stop.state.lock().unwrap();
+        if state.0 {
+            return Err("Worker stopped".into());
+        }
+        if let Some(stream) = &shutdown {
+            state.1.insert(vm, Arc::downgrade(stream));
+        }
+    }
     let failed = Arc::new(AtomicBool::new(false));
     let failure = failed.clone();
     let writer = thread::Builder::new()
@@ -62,7 +103,9 @@ fn connection(
         .spawn(move || {
             let mut delivered = 0u64;
             for reply in results {
-                thread::sleep(reply.release.saturating_duration_since(Instant::now()));
+                if !stop.wait(reply.release) {
+                    break;
+                }
                 if socket.write_all(&reply.data).is_err() {
                     failure.store(true, Ordering::Release);
                     break;
@@ -78,49 +121,53 @@ fn connection(
         .map_err(|e| e.to_string())?;
     let mut output = Some(output);
     let mut backpressure = 0u64;
-    let reason = loop {
-        match available.try_recv() {
-            Ok(()) => {}
-            Err(mpsc::TryRecvError::Disconnected) => break "write_error",
-            Err(mpsc::TryRecvError::Empty) => {
-                backpressure += 1;
-                if available.recv().is_err() {
-                    break "write_error";
+    let result = (|| -> Result<_, String> {
+        let reason = loop {
+            match available.try_recv() {
+                Ok(()) => {}
+                Err(mpsc::TryRecvError::Disconnected) => break "write_error",
+                Err(mpsc::TryRecvError::Empty) => {
+                    backpressure += 1;
+                    if available.recv().is_err() {
+                        break "write_error";
+                    }
                 }
             }
-        }
-        if failed.load(Ordering::Acquire) {
-            break "write_error";
-        }
-        let frame = match next_request(&mut read) {
-            Ok(Some(f)) => Box::new(f),
-            Ok(None) => break "eof",
-            Err(e) => {
-                break match e.kind() {
-                    std::io::ErrorKind::InvalidData => "invalid_opcode",
-                    std::io::ErrorKind::UnexpectedEof => "truncated",
-                    _ => "read_error",
-                }
+            if failed.load(Ordering::Acquire) {
+                break "write_error";
             }
-        };
-        if let Some(tx) = output.take() {
+            let frame = match next_request(&mut read) {
+                Ok(Some(f)) => Box::new(f),
+                Ok(None) => break "eof",
+                Err(e) => {
+                    break match e.kind() {
+                        std::io::ErrorKind::InvalidData => "invalid_opcode",
+                        std::io::ErrorKind::UnexpectedEof => "truncated",
+                        _ => "read_error",
+                    }
+                }
+            };
+            if let Some(tx) = output.take() {
+                input
+                    .send(Event::Open(c.clone(), generation, tx, failed.clone()))
+                    .map_err(|_| "Worker stopped")?;
+            }
             input
-                .send(Event::Open(c.clone(), generation, tx, failed.clone()))
+                .send(Event::Frame(vm, frame))
                 .map_err(|_| "Worker stopped")?;
+        };
+        if output.is_none() {
+            let (ack, done) = mpsc::sync_channel(1);
+            input
+                .send(Event::End(vm, reason, ack))
+                .map_err(|_| "Worker stopped")?;
+            done.recv().map_err(|_| "Worker stopped")?;
         }
-        input
-            .send(Event::Frame(vm, frame))
-            .map_err(|_| "Worker stopped")?;
-    };
-    if output.is_none() {
-        let (ack, done) = mpsc::sync_channel(1);
-        input
-            .send(Event::End(vm, reason, ack))
-            .map_err(|_| "Worker stopped")?;
-        done.recv().map_err(|_| "Worker stopped")?;
-    }
+        Ok(reason)
+    })();
     drop(output);
     let delivered = writer.join().map_err(|_| "Writer failed")?;
+    let reason = result?;
     let reason = if failed.load(Ordering::Acquire) {
         "write_error"
     } else {
@@ -136,36 +183,79 @@ pub(super) fn serve<B>(
     streams: Vec<Channel>,
     reconnects: u16,
     reopen: impl Fn(&Config) -> Result<Channel, String> + Send + Sync + 'static,
-    mut allocate: impl FnMut(u64) -> B,
+    allocate: impl FnMut(u64) -> Result<B, String>,
+    render: impl FnMut(u64, &B, &[u8; PIXELS]) -> Result<(Vec<u8>, u64), String>,
+    report: impl FnMut(Metrics),
+) -> Result<(), String> {
+    if pool.reserved_bytes() != 0 || configs.len() != streams.len() {
+        return Err("Expected dedicated empty pool and one channel per session".into());
+    }
+    let stop = Arc::new(Stop::default());
+    let mut readers = Vec::new();
+    // A Vulkan backend can also unwind. Never resume the pool in that
+    // case. Clean up the connection threads before propagating the panic.
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
+            let (input, events) = mpsc::sync_channel(configs.len() * (DEPTH + 2));
+            let reopen = Arc::new(reopen);
+            for (c, first) in configs.into_iter().zip(streams) {
+                let input = input.clone();
+                let reopen = reopen.clone();
+                let stop = stop.clone();
+                readers.push(
+                    thread::Builder::new()
+                        .name(format!("vgpu-in-{}", c.vm))
+                        .spawn(move || {
+                            connection(&c, 1, first, &input, stop.clone())?;
+                            for generation in 2..=u32::from(reconnects) + 1 {
+                                if stop.state.lock().unwrap().0 {
+                                    break;
+                                }
+                                let stream = reopen(&c)
+                                    .map_err(|e| format!("vm={} reconnect: {e}", c.vm))?;
+                                connection(&c, generation, stream, &input, stop.clone())?;
+                            }
+                            Ok::<_, String>(())
+                        })
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            drop(input);
+            process(pool, events, allocate, render, report)
+        }));
+    // Drop queues and buffers before waking blocked readers and writers.
+    // Always join every connection, preserving the original backend error.
+    if !matches!(result, Ok(Ok(()))) {
+        pool.close();
+        stop.abort();
+    }
+    let mut outcome = Ok(());
+    for reader in readers {
+        let joined = reader
+            .join()
+            .unwrap_or_else(|_| Err("Reader failed".into()));
+        outcome = outcome.and(joined);
+    }
+    match result {
+        Ok(engine) => engine.and(outcome),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn process<B>(
+    pool: &mut Scheduler,
+    events: mpsc::Receiver<Event>,
+    mut allocate: impl FnMut(u64) -> Result<B, String>,
     mut render: impl FnMut(u64, &B, &[u8; PIXELS]) -> Result<(Vec<u8>, u64), String>,
     mut report: impl FnMut(Metrics),
 ) -> Result<(), String> {
-    let (input, events) = mpsc::sync_channel(configs.len() * (DEPTH + 2));
     let mut sessions: BTreeMap<u64, Session<B>> = BTreeMap::new();
-    let mut readers = Vec::new();
     let mut detached = BTreeMap::new();
-    let reopen = Arc::new(reopen);
-    for (c, first) in configs.into_iter().zip(streams) {
-        let input = input.clone();
-        let reopen = reopen.clone();
-        readers.push(
-            thread::Builder::new()
-                .name(format!("vgpu-in-{}", c.vm))
-                .spawn(move || {
-                    connection(&c, 1, first, &input)?;
-                    for generation in 2..=u32::from(reconnects) + 1 {
-                        let stream =
-                            reopen(&c).map_err(|e| format!("vm={} reconnect: {e}", c.vm))?;
-                        connection(&c, generation, stream, &input)?;
-                    }
-                    Ok::<_, String>(())
-                })
-                .map_err(|e| e.to_string())?,
-        );
-    }
-    drop(input);
     loop {
-        let first = if sessions.values().all(|s| s.pending.is_empty()) {
+        let first = if sessions
+            .values()
+            .all(|s| s.pending.is_empty() && s.released.is_none())
+        {
             match events.recv() {
                 Ok(event) => Some(event),
                 Err(_) => break,
@@ -177,13 +267,14 @@ pub(super) fn serve<B>(
             match event {
                 Event::Open(config, generation, output, failed) => {
                     let vm = config.vm;
+                    let vm_generation = config.epoch.unwrap_or_default();
                     if let Some(prior) = detached.remove(&vm) {
                         schedule(pool.reattach(prior))?;
                     } else {
                         schedule(pool.register(vm, config.percent, config.limit))?;
                     }
                     let allocation = schedule(pool.allocate(vm, PAYLOAD))?;
-                    let buffers = allocate(vm);
+                    let buffers = allocate(vm)?;
                     sessions.insert(
                         vm,
                         Session {
@@ -196,6 +287,7 @@ pub(super) fn serve<B>(
                             pending: VecDeque::new(),
                             metrics: Metrics {
                                 vm,
+                                vm_generation,
                                 generation,
                                 ..Default::default()
                             },
@@ -241,8 +333,8 @@ pub(super) fn serve<B>(
             detached.insert(vm, schedule(pool.detach(vm))?);
             metrics.pool_used = pool.used_bytes();
             metrics.pool_reserved = pool.reserved_bytes();
-            eprintln!("vgpu_release vm={} generation={} frames={} gpu_ns={} throttled={} queue_peak={} discarded={} reason={} pool_used_bytes={} pool_reserved_bytes={}",
-                metrics.vm,metrics.generation,metrics.frames,metrics.gpu_ns,metrics.throttled,metrics.high_water,metrics.discarded,metrics.reason,metrics.pool_used,metrics.pool_reserved);
+            eprintln!("vgpu_release vm={} generation={} frames={} gpu_ns={} throttled={} queue_peak={} discarded={} reason={} pool_used_bytes={} pool_reserved_bytes={} vm_generation={}",
+                metrics.vm,metrics.generation,metrics.frames,metrics.gpu_ns,metrics.throttled,metrics.high_water,metrics.discarded,metrics.reason,metrics.pool_used,metrics.pool_reserved,metrics.vm_generation);
             report(metrics);
             drop(output);
             let _ = released.unwrap().send(());
@@ -278,9 +370,6 @@ pub(super) fn serve<B>(
         eprintln!("vm={vm} generation={} mode={:?} percent={} limit_bytes={} used_bytes={PAYLOAD} gpu_ns={ns} total_gpu_ns={} min_interval_ns={} frames={} throttled={} queued={}",
             s.metrics.generation,s.config.mode,s.config.percent,s.config.limit,s.metrics.gpu_ns,delay.as_nanos(),s.metrics.frames,s.metrics.throttled,s.pending.len());
     }
-    for reader in readers {
-        reader.join().map_err(|_| "Reader failed")??;
-    }
     Ok(())
 }
 
@@ -292,6 +381,7 @@ mod tests {
         for (mode, depth) in [(Mode::Cap, 1), (Mode::Weighted, DEPTH)] {
             let cfg = Config {
                 vm: 1,
+                epoch: None,
                 mode,
                 limit: PAYLOAD,
                 percent: 10,
@@ -308,7 +398,9 @@ mod tests {
                 shutdown: None,
             };
             let (input, events) = mpsc::sync_channel(10);
-            let reader = thread::spawn(move || connection(&cfg, 1, channel, &input).unwrap());
+            let reader = thread::spawn(move || {
+                connection(&cfg, 1, channel, &input, Arc::default()).unwrap()
+            });
             let next = || events.recv_timeout(Duration::from_secs(2)).unwrap();
             let Event::Open(_, _, output, _) = next() else {
                 panic!("missing session")

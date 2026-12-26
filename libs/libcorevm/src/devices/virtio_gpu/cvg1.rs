@@ -200,6 +200,7 @@ impl VirtioGpu {
         self.cvg1.disconnect();
         self.config_generation = self.config_generation.wrapping_add(1);
         self.isr_status |= 2;
+        self.irq_pending = true;
     }
 
     // Reject overlapping writable buffers and queue metadata. The readable
@@ -762,6 +763,27 @@ mod tests {
             d.peer.0.lock().unwrap().reply.extend(vec![7; FRAME_BYTES]);
             d.gpu.process();
             assert_eq!(d.ram[USED + 2], 0);
+            assert_eq!(
+                d.gpu.cvg1_checkpoint_blocker(),
+                Some(CheckpointBlocker::CompletionUnknown)
+            );
+        }
+    }
+
+    #[test]
+    fn status_loss_requires_reset_and_cannot_replay_pending_dma() {
+        for status in [3, 11, 0x8f] {
+            let mut d = Device::enabled();
+            d.submit(SUBMIT, &frame(), RESPONSE);
+            d.gpu.process();
+            d.gpu.process();
+            d.gpu.write(0x14, 1, status).unwrap();
+            d.gpu.write(0x14, 1, 15).unwrap();
+            d.peer.0.lock().unwrap().reply.extend(vec![1; FRAME_BYTES]);
+            d.gpu.process();
+            assert_ne!(d.gpu.status & super::super::VIRTIO_STATUS_FAILED, 0);
+            assert_eq!(d.ram[USED + 2], 0);
+            assert_eq!(d.ram[OUTPUT], 0xaa);
             assert_eq!(
                 d.gpu.cvg1_checkpoint_blocker(),
                 Some(CheckpointBlocker::CompletionUnknown)

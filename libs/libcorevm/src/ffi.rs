@@ -184,18 +184,52 @@ pub(crate) fn current_io_vcpu() -> u32 {
 
 // ── Global VM registry ──────────────────────────────────────────────────────
 
+#[cfg(feature = "linux")]
+mod registry;
+#[cfg(feature = "linux")]
+pub use registry::PrestartError;
+#[cfg(feature = "linux")]
+pub(crate) use registry::{begin_runtime, checkpoint_vm, stop_runtime, get_vm, prestart_generation, with_prestart_vm, RuntimeLease};
+#[cfg(feature = "linux")]
+use registry::{run as execution_vm, setup as setup_vm, finalize as finalize_vm};
+#[cfg(not(feature = "linux"))]
+use self::get_vm as finalize_vm;
+#[cfg(not(feature = "linux"))]
+use self::get_vm as setup_vm;
+#[cfg(not(feature = "linux"))]
+use self::get_vm as execution_vm;
+
+#[cfg(feature = "linux")]
+thread_local! {
+    static ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(feature = "linux")]
+fn set_last_error(msg: String) {
+    ERROR.with(|e| *e.borrow_mut() = Some(msg));
+}
+#[cfg(feature = "linux")]
+fn clear_last_error() {
+    ERROR.with(|e| *e.borrow_mut() = None);
+}
+
+#[cfg(not(feature = "linux"))]
 static mut VMS: Option<Vec<Option<Vm>>> = None;
+#[cfg(not(feature = "linux"))]
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+#[cfg(not(feature = "linux"))]
 static mut LAST_ERROR: Option<String> = None;
 
+#[cfg(not(feature = "linux"))]
 fn set_last_error(msg: String) {
     unsafe { LAST_ERROR = Some(msg); }
 }
 
+#[cfg(not(feature = "linux"))]
 fn clear_last_error() {
     unsafe { LAST_ERROR = None; }
 }
 
+#[cfg(not(feature = "linux"))]
 fn vm_list() -> &'static mut Vec<Option<Vm>> {
     unsafe {
         if VMS.is_none() {
@@ -205,6 +239,7 @@ fn vm_list() -> &'static mut Vec<Option<Vm>> {
     }
 }
 
+#[cfg(not(feature = "linux"))]
 pub fn get_vm(handle: u64) -> Option<&'static mut Vm> {
     if handle == 0 {
         return None;
@@ -301,25 +336,26 @@ pub extern "C" fn corevm_create(ram_mb: u32) -> u64 {
     match Vm::new(ram_mb) {
         Ok(vm) => {
             #[cfg(feature = "linux")]
-            let token = vm.backend.vm_slot;
-            let list = vm_list();
-            // Reuse a previously destroyed slot (None) to avoid unbounded vector growth.
-            // This prevents handle/index accumulation after many start/stop cycles.
-            let handle = if let Some(idx) = list.iter().position(|slot| slot.is_none()) {
-                list[idx] = Some(vm);
-                (idx + 1) as u64
-            } else {
-                let handle = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
-                let idx = (handle - 1) as usize;
-                while list.len() <= idx {
-                    list.push(None);
-                }
-                list[idx] = Some(vm);
+            return registry::insert(vm);
+            #[cfg(not(feature = "linux"))]
+            {
+                let list = vm_list();
+                // Reuse a previously destroyed slot (None) to avoid unbounded vector growth.
+                // This prevents handle/index accumulation after many start/stop cycles.
+                let handle = if let Some(idx) = list.iter().position(|slot| slot.is_none()) {
+                    list[idx] = Some(vm);
+                    (idx + 1) as u64
+                } else {
+                    let handle = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
+                    let idx = (handle - 1) as usize;
+                    while list.len() <= idx {
+                        list.push(None);
+                    }
+                    list[idx] = Some(vm);
+                    handle
+                };
                 handle
-            };
-            #[cfg(feature = "linux")]
-            crate::backend::kvm::slots::bind_handle(token, handle);
-            handle
+            }
         }
         Err(e) => {
             set_last_error(format!("{}", e));
@@ -331,11 +367,16 @@ pub extern "C" fn corevm_create(ram_mb: u32) -> u64 {
 /// Destroy a VM and release all resources.
 #[no_mangle]
 pub extern "C" fn corevm_destroy(handle: u64) {
-    if handle == 0 { return; }
-    let idx = (handle - 1) as usize;
-    if let Some(slot) = vm_list().get_mut(idx) {
-        if let Some(mut vm) = slot.take() {
-            vm.destroy_backend();
+    #[cfg(feature = "linux")]
+    registry::retire(handle);
+    #[cfg(not(feature = "linux"))]
+    {
+        if handle == 0 { return; }
+        let idx = (handle - 1) as usize;
+        if let Some(slot) = vm_list().get_mut(idx) {
+            if let Some(mut vm) = slot.take() {
+                vm.destroy_backend();
+            }
         }
     }
 }
@@ -344,6 +385,9 @@ pub extern "C" fn corevm_destroy(handle: u64) {
 /// string, or null if no error. The pointer is valid until the next FFI call.
 #[no_mangle]
 pub extern "C" fn corevm_last_error() -> *const u8 {
+    #[cfg(feature = "linux")]
+    return ERROR.with(|e| e.borrow().as_ref().map_or(core::ptr::null(), |s| s.as_ptr()));
+    #[cfg(not(feature = "linux"))]
     unsafe {
         match &LAST_ERROR {
             Some(s) => s.as_ptr(),
@@ -356,6 +400,9 @@ pub extern "C" fn corevm_last_error() -> *const u8 {
 /// Returns 0 if no error.
 #[no_mangle]
 pub extern "C" fn corevm_last_error_len() -> u32 {
+    #[cfg(feature = "linux")]
+    return ERROR.with(|e| e.borrow().as_ref().map_or(0, |s| s.len() as u32));
+    #[cfg(not(feature = "linux"))]
     unsafe {
         match &LAST_ERROR {
             Some(s) => s.len() as u32,
@@ -367,7 +414,7 @@ pub extern "C" fn corevm_last_error_len() -> u32 {
 /// Reset the VM. Returns 0 on success, -1 on error.
 #[no_mangle]
 pub extern "C" fn corevm_reset(handle: u64) -> i32 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => if vm.reset().is_ok() { 0 } else { -1 },
         None => -1,
     }
@@ -377,7 +424,7 @@ pub extern "C" fn corevm_reset(handle: u64) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn corevm_create_vcpu(handle: u64, vcpu_id: u32) -> i32 {
-    match get_vm(handle) {
+    match setup_vm(handle).as_deref_mut() {
         Some(vm) => match vm.create_vcpu(vcpu_id) {
             Ok(()) => {
                 // APs (vcpu_id > 0): set to INIT_RECEIVED so they wait
@@ -411,7 +458,7 @@ pub extern "C" fn corevm_create_vcpu(handle: u64, vcpu_id: u32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn corevm_destroy_vcpu(handle: u64, vcpu_id: u32) -> i32 {
-    match get_vm(handle) {
+    match setup_vm(handle).as_deref_mut() {
         Some(vm) => if vm.destroy_vcpu(vcpu_id).is_ok() { 0 } else { -1 },
         None => -1,
     }
@@ -420,7 +467,8 @@ pub extern "C" fn corevm_destroy_vcpu(handle: u64, vcpu_id: u32) -> i32 {
 /// Run a vCPU until it exits. Fills `exit` with the exit reason.
 #[no_mangle]
 pub extern "C" fn corevm_run_vcpu(handle: u64, vcpu_id: u32, exit: *mut CExitReason) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = execution_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     match vm.run_vcpu(vcpu_id) {
         Ok(reason) => {
             if !exit.is_null() {
@@ -436,7 +484,8 @@ pub extern "C" fn corevm_run_vcpu(handle: u64, vcpu_id: u32, exit: *mut CExitRea
 
 #[no_mangle]
 pub extern "C" fn corevm_get_vcpu_regs(handle: u64, vcpu_id: u32, regs: *mut VcpuRegs) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if regs.is_null() { return -1; }
     match vm.get_vcpu_regs(vcpu_id) {
         Ok(r) => { unsafe { *regs = r; } 0 }
@@ -446,14 +495,16 @@ pub extern "C" fn corevm_get_vcpu_regs(handle: u64, vcpu_id: u32, regs: *mut Vcp
 
 #[no_mangle]
 pub extern "C" fn corevm_set_vcpu_regs(handle: u64, vcpu_id: u32, regs: *const VcpuRegs) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if regs.is_null() { return -1; }
     if vm.set_vcpu_regs(vcpu_id, unsafe { &*regs }).is_ok() { 0 } else { -1 }
 }
 
 #[no_mangle]
 pub extern "C" fn corevm_get_vcpu_sregs(handle: u64, vcpu_id: u32, sregs: *mut VcpuSregs) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if sregs.is_null() { return -1; }
     match vm.get_vcpu_sregs(vcpu_id) {
         Ok(s) => { unsafe { *sregs = s; } 0 }
@@ -463,7 +514,8 @@ pub extern "C" fn corevm_get_vcpu_sregs(handle: u64, vcpu_id: u32, sregs: *mut V
 
 #[no_mangle]
 pub extern "C" fn corevm_set_vcpu_sregs(handle: u64, vcpu_id: u32, sregs: *const VcpuSregs) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => { set_last_error("no VM handle".into()); return -1 } };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => { set_last_error("no VM handle".into()); return -1 } };
     if sregs.is_null() { set_last_error("null sregs".into()); return -1; }
     match vm.set_vcpu_sregs(vcpu_id, unsafe { &*sregs }) {
         Ok(()) => 0,
@@ -475,7 +527,8 @@ pub extern "C" fn corevm_set_vcpu_sregs(handle: u64, vcpu_id: u32, sregs: *const
 /// Only available on Linux/KVM. Returns 0 on success, -1 on error.
 #[no_mangle]
 pub extern "C" fn corevm_get_lapic(handle: u64, vcpu_id: u32, buf: *mut u8) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if buf.is_null() { return -1; }
     #[cfg(feature = "linux")]
     {
@@ -492,7 +545,8 @@ pub extern "C" fn corevm_get_lapic(handle: u64, vcpu_id: u32, buf: *mut u8) -> i
 /// chip_id: 0=PIC master, 1=PIC slave, 2=IOAPIC.
 #[no_mangle]
 pub extern "C" fn corevm_get_irqchip(handle: u64, chip_id: u32, buf: *mut u8) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if buf.is_null() { return -1; }
     #[cfg(feature = "linux")]
     {
@@ -513,7 +567,7 @@ pub extern "C" fn corevm_get_irqchip(handle: u64, chip_id: u32, buf: *mut u8) ->
 
 #[no_mangle]
 pub extern "C" fn corevm_inject_interrupt(handle: u64, vcpu_id: u32, vector: u8) -> i32 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => if vm.inject_interrupt(vcpu_id, vector).is_ok() { 0 } else { -1 },
         None => -1,
     }
@@ -547,7 +601,7 @@ pub extern "C" fn corevm_pit_advance(handle: u64, ticks: u32) -> u32 {
         // Sync channel 2 config from in-kernel PIT, then tick userspace PIT.
         // The in-kernel PIT handles port 0x40-0x43 writes (mode, count config),
         // but port 0x61 reads the userspace PIT's channel 2 output.
-        match get_vm(handle) {
+        match get_vm(handle).as_deref_mut() {
             Some(vm) => {
                 let (count, _status, mode, gate, ret) = vm.backend.get_pit2_debug();
                 if ret >= 0 {
@@ -578,7 +632,7 @@ pub extern "C" fn corevm_pit_advance(handle: u64, ticks: u32) -> u32 {
     }
 
     #[cfg(not(feature = "linux"))]
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => {
             let fires = if let Some(pit) = vm.pit_mut() {
                 pit.advance(ticks)
@@ -607,7 +661,7 @@ pub extern "C" fn corevm_pit_advance(handle: u64, ticks: u32) -> u32 {
 /// Return PIT channel 0 debug info: mode | (enabled << 8) | (output << 9) | (current << 16)
 #[no_mangle]
 pub extern "C" fn corevm_pit_debug(handle: u64) -> u64 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => {
             if let Some(pit) = vm.pit_mut() {
                 let ch = &pit.channels[0];
@@ -627,7 +681,7 @@ pub extern "C" fn corevm_pit_debug(handle: u64) -> u64 {
 /// On KVM, raises IRQ 8 via KVM_IRQ_LINE when the periodic timer fires.
 #[no_mangle]
 pub extern "C" fn corevm_cmos_advance(handle: u64, ticks_32768: u64) -> u32 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => {
             let fired = if let Some(cmos) = vm.cmos_mut() {
                 cmos.advance(ticks_32768)
@@ -661,7 +715,7 @@ pub extern "C" fn corevm_cmos_advance(handle: u64, ticks_32768: u64) -> u32 {
 /// Must be called after `corevm_setup_standard_devices` and before starting the VM.
 #[no_mangle]
 pub extern "C" fn corevm_cmos_set_boot_order(handle: u64, first: u8, second: u8) -> i32 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => {
             if let Some(cmos) = vm.cmos_mut() {
                 cmos.set_boot_order(first, second);
@@ -685,7 +739,7 @@ pub extern "C" fn corevm_cmos_set_boot_order(handle: u64, first: u8, second: u8)
 /// The in-kernel PIC/IOAPIC/LAPIC handles vector injection automatically.
 #[no_mangle]
 pub extern "C" fn corevm_poll_irqs(handle: u64) -> u32 {
-    let result = match get_vm(handle) {
+    let result = match get_vm(handle).as_deref_mut() {
         Some(vm) => {
             let mut injected = 0u32;
 
@@ -1099,7 +1153,8 @@ pub extern "C" fn corevm_poll_irqs(handle: u64) -> u32 {
 pub extern "C" fn corevm_ahci_poll_irq(handle: u64) {
     // Called from BSP and AP threads after MMIO exits. AHCI_LOCK serialises
     // access to AHCI device state and ahci_irq_asserted.
-    let vm = match get_vm(handle) { Some(v) => v, None => { return } };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => { return } };
     if vm.ahci_ptr.is_null() { return; }
     ahci_lock();
 
@@ -1217,7 +1272,7 @@ pub extern "C" fn corevm_ahci_poll_irq(handle: u64) {
 /// Returns 1 if reset was requested (and clears the flag), 0 otherwise.
 #[no_mangle]
 pub extern "C" fn corevm_check_reset(handle: u64) -> i32 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => {
             // Check PS/2 controller reset request (0xFE to port 0x64)
             if let Some(ps2) = vm.ps2() {
@@ -1241,7 +1296,8 @@ pub extern "C" fn corevm_check_reset(handle: u64) -> i32 {
 /// Returns 1 if shutdown was requested (and clears the flag), 0 otherwise.
 #[no_mangle]
 pub extern "C" fn corevm_check_acpi_shutdown(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     if vm.acpi_pm_ptr.is_null() { return 0; }
     let acpi = unsafe { &mut *vm.acpi_pm_ptr };
     if acpi.shutdown_requested {
@@ -1255,7 +1311,7 @@ pub extern "C" fn corevm_check_acpi_shutdown(handle: u64) -> i32 {
 /// bits 0-7: IRR, 8-15: IMR, 16-23: ISR, 24: icw_step>0
 #[no_mangle]
 pub extern "C" fn corevm_pic_debug(handle: u64) -> u32 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => {
             if vm.pic_ptr.is_null() { return 0xDEAD; }
             let pic = unsafe { &*vm.pic_ptr };
@@ -1294,7 +1350,7 @@ pub extern "C" fn corevm_lapic_debug(handle: u64, out_initial: *mut u32, out_cur
 #[no_mangle]
 pub extern "C" fn corevm_inject_exception(handle: u64, vcpu_id: u32, vector: u8, error_code: i64) -> i32 {
     let ec = if error_code < 0 { None } else { Some(error_code as u32) };
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => if vm.inject_exception(vcpu_id, vector, ec).is_ok() { 0 } else { -1 },
         None => -1,
     }
@@ -1302,7 +1358,7 @@ pub extern "C" fn corevm_inject_exception(handle: u64, vcpu_id: u32, vector: u8,
 
 #[no_mangle]
 pub extern "C" fn corevm_inject_nmi(handle: u64, vcpu_id: u32) -> i32 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => if vm.inject_nmi(vcpu_id).is_ok() { 0 } else { -1 },
         None => -1,
     }
@@ -1310,7 +1366,7 @@ pub extern "C" fn corevm_inject_nmi(handle: u64, vcpu_id: u32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn corevm_request_interrupt_window(handle: u64, vcpu_id: u32, enable: u8) -> i32 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => if vm.request_interrupt_window(vcpu_id, enable != 0).is_ok() { 0 } else { -1 },
         None => -1,
     }
@@ -1318,7 +1374,8 @@ pub extern "C" fn corevm_request_interrupt_window(handle: u64, vcpu_id: u32, ena
 
 #[no_mangle]
 pub extern "C" fn corevm_set_cpuid(handle: u64, entries: *const CpuidEntry, count: u32) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if entries.is_null() && count > 0 { return -1; }
     let slice = if count > 0 {
         unsafe { core::slice::from_raw_parts(entries, count as usize) }
@@ -1334,7 +1391,7 @@ pub extern "C" fn corevm_set_cpuid(handle: u64, entries: *const CpuidEntry, coun
 pub extern "C" fn corevm_set_memory_region(
     handle: u64, slot: u32, guest_phys: u64, size: u64, host_ptr: *mut u8,
 ) -> i32 {
-    match get_vm(handle) {
+    match setup_vm(handle).as_deref_mut() {
         Some(vm) => if vm.set_memory_region(slot, guest_phys, size, host_ptr).is_ok() { 0 } else { -1 },
         None => -1,
     }
@@ -1342,7 +1399,8 @@ pub extern "C" fn corevm_set_memory_region(
 
 #[no_mangle]
 pub extern "C" fn corevm_read_phys(handle: u64, addr: u64, buf: *mut u8, len: u32) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if buf.is_null() { return -1; }
     let slice = unsafe { core::slice::from_raw_parts_mut(buf, len as usize) };
     if vm.read_phys(addr, slice).is_ok() { 0 } else { -1 }
@@ -1350,7 +1408,8 @@ pub extern "C" fn corevm_read_phys(handle: u64, addr: u64, buf: *mut u8, len: u3
 
 #[no_mangle]
 pub extern "C" fn corevm_write_phys(handle: u64, addr: u64, buf: *const u8, len: u32) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if buf.is_null() { return -1; }
     let slice = unsafe { core::slice::from_raw_parts(buf, len as usize) };
     if vm.write_phys(addr, slice).is_ok() { 0 } else { -1 }
@@ -1358,7 +1417,8 @@ pub extern "C" fn corevm_write_phys(handle: u64, addr: u64, buf: *const u8, len:
 
 #[no_mangle]
 pub extern "C" fn corevm_load_binary(handle: u64, guest_phys: u64, data: *const u8, len: u32) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if data.is_null() && len > 0 { return -1; }
     let slice = if len > 0 {
         unsafe { core::slice::from_raw_parts(data, len as usize) }
@@ -1409,7 +1469,8 @@ pub extern "C" fn corevm_handle_string_io_exit(
 ) -> i32 {
     io_lock();
     CURRENT_IO_VCPU.store(vcpu_id, Ordering::Relaxed);
-    let vm = match get_vm(handle) { Some(v) => v, None => { io_unlock(); return -1 } };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => { io_unlock(); return -1 } };
     vm.handle_string_io(vcpu_id, port, is_write != 0, count, gpa, step, instr_len, addr_size, access_size);
     io_unlock();
     0
@@ -1423,7 +1484,8 @@ pub extern "C" fn corevm_handle_io_exit(
 ) -> i32 {
     io_lock();
     CURRENT_IO_VCPU.store(vcpu_id, Ordering::Relaxed);
-    let vm = match get_vm(handle) { Some(v) => v, None => { io_unlock(); return -1 } };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => { io_unlock(); return -1 } };
     if data.is_null() { io_unlock(); return -1; }
 
     // ── VMware Backdoor intercept ──
@@ -1490,7 +1552,8 @@ pub extern "C" fn corevm_complete_string_io(
 ) -> i32 {
     io_lock();
     CURRENT_IO_VCPU.store(vcpu_id, Ordering::Relaxed);
-    let vm = match get_vm(handle) { Some(v) => v, None => { io_unlock(); return -1 } };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => { io_unlock(); return -1 } };
     #[cfg(feature = "linux")]
     {
         if is_write != 0 {
@@ -1537,7 +1600,8 @@ pub extern "C" fn corevm_handle_mmio_exit(
 ) -> i32 {
     // SMP MMIO locking: MMIO_LOCK serialises non-AHCI device access.
     // AHCI uses its own AHCI_LOCK with deferred I/O inside PciMmioRouter.
-    let vm = match get_vm(handle) { Some(v) => v, None => { return -1 } };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => { return -1 } };
     if data.is_null() { return -1; }
 
     let is_ahci = is_ahci_mmio(vm, addr);
@@ -1596,7 +1660,8 @@ pub extern "C" fn corevm_handle_mmio_exit(
 pub extern "C" fn corevm_fw_cfg_add_file(
     handle: u64, name: *const u8, name_len: u32, data: *const u8, data_len: u32,
 ) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if name.is_null() || data.is_null() || vm.fw_cfg_ptr.is_null() { return -1; }
     let name_slice = unsafe { core::slice::from_raw_parts(name, name_len as usize) };
     let name_str = match core::str::from_utf8(name_slice) {
@@ -1618,7 +1683,8 @@ pub extern "C" fn corevm_fw_cfg_set_kernel(
     initrd: *const u8, initrd_len: u32,
     cmdline: *const u8, cmdline_len: u32,
 ) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if vm.fw_cfg_ptr.is_null() { return -1; }
     let kernel_slice = if kernel.is_null() || kernel_len == 0 { &[] }
         else { unsafe { core::slice::from_raw_parts(kernel, kernel_len as usize) } };
@@ -1637,7 +1703,7 @@ pub extern "C" fn corevm_fw_cfg_set_kernel(
 /// wait for SIPI from the BSP instead of running immediately.
 #[unsafe(no_mangle)]
 pub extern "C" fn corevm_set_mp_state(handle: u64, vcpu_id: u32, state: u32) -> i32 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => {
             #[cfg(feature = "linux")]
             match vm.backend.set_mp_state(vcpu_id, state) {
@@ -1666,7 +1732,7 @@ pub extern "C" fn corevm_set_mp_state(handle: u64, vcpu_id: u32, state: u32) -> 
 /// starts running.
 #[unsafe(no_mangle)]
 pub extern "C" fn corevm_sync_tsc(handle: u64) -> i32 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => {
             #[cfg(feature = "linux")]
             {
@@ -1689,7 +1755,7 @@ pub extern "C" fn corevm_set_acpi_devices(_handle: u64, _has_e1000: i32, _has_ac
 /// Re-loads host CPUID with topology adjusted for the new core count.
 #[unsafe(no_mangle)]
 pub extern "C" fn corevm_set_cpu_count(handle: u64, count: u32) -> i32 {
-    match get_vm(handle) {
+    match setup_vm(handle).as_deref_mut() {
         Some(vm) => {
             let c = count.max(1).min(32);
             vm.cpu_count = c;
@@ -1710,7 +1776,7 @@ pub extern "C" fn corevm_set_cpu_count(handle: u64, count: u32) -> i32 {
 /// Valid range: 8-256 MiB. Pass 0 for default (16 MiB).
 #[unsafe(no_mangle)]
 pub extern "C" fn corevm_set_vram_mb(handle: u64, vram_mb: u32) -> i32 {
-    match get_vm(handle) {
+    match setup_vm(handle).as_deref_mut() {
         Some(vm) => { vm.vram_mb = vram_mb; 0 }
         None => -1,
     }
@@ -1722,7 +1788,7 @@ pub extern "C" fn corevm_set_vram_mb(handle: u64, vram_mb: u32) -> i32 {
 /// MMIO traps, not RAM.
 #[unsafe(no_mangle)]
 pub extern "C" fn corevm_set_uefi_boot(handle: u64) -> i32 {
-    match get_vm(handle) {
+    match setup_vm(handle).as_deref_mut() {
         Some(vm) => { vm.uefi_boot = true; 0 }
         None => -1,
     }
@@ -1735,7 +1801,8 @@ pub extern "C" fn corevm_set_uefi_boot(handle: u64) -> i32 {
 /// Must be called AFTER corevm_setup_ahci() and disk attachment.
 #[unsafe(no_mangle)]
 pub extern "C" fn corevm_ahci_set_cache(handle: u64, port: u32, cache_mb: u32, mode: u32) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if vm.ahci_ptr.is_null() { return -1; }
     let ahci = unsafe { &mut *vm.ahci_ptr };
     let cache_mode = match mode {
@@ -1751,7 +1818,8 @@ pub extern "C" fn corevm_ahci_set_cache(handle: u64, port: u32, cache_mb: u32, m
 /// Should be called periodically from the VM loop.
 #[unsafe(no_mangle)]
 pub extern "C" fn corevm_ahci_flush_caches(handle: u64) {
-    let vm = match get_vm(handle) { Some(v) => v, None => return };
+    let mut access = finalize_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return };
     if vm.ahci_ptr.is_null() { return; }
     ahci_lock();
     let ahci = unsafe { &mut *vm.ahci_ptr };
@@ -1762,7 +1830,8 @@ pub extern "C" fn corevm_ahci_flush_caches(handle: u64) {
 /// Check if any AHCI port has dirty cache blocks that need flushing.
 #[unsafe(no_mangle)]
 pub extern "C" fn corevm_ahci_needs_flush(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = finalize_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     if vm.ahci_ptr.is_null() { return 0; }
     // Non-blocking: if AHCI_LOCK is held (AP doing disk I/O), skip the check.
     if !ahci_try_lock() { return 0; }
@@ -1773,8 +1842,10 @@ pub extern "C" fn corevm_ahci_needs_flush(handle: u64) -> i32 {
 }
 
 pub extern "C" fn corevm_setup_standard_devices(handle: u64) -> i32 {
-    match get_vm(handle) {
+    match setup_vm(handle).as_deref_mut() {
         Some(vm) => {
+            #[cfg(feature = "linux")]
+            if !vm.pci_bus_ptr.is_null() { return -1; }
             vm.setup_standard_devices();
             // Map VGA LFB as a hypervisor memory region for fast access.
             #[cfg(feature = "linux")]
@@ -1793,7 +1864,7 @@ pub extern "C" fn corevm_setup_standard_devices(handle: u64) -> i32 {
 /// Required for Windows guests; optional for Linux.
 #[no_mangle]
 pub extern "C" fn corevm_setup_hpet(handle: u64) -> i32 {
-    match get_vm(handle) {
+    match setup_vm(handle).as_deref_mut() {
         Some(vm) => { vm.setup_hpet(); 0 }
         None => -1,
     }
@@ -1804,7 +1875,7 @@ pub extern "C" fn corevm_setup_hpet(handle: u64) -> i32 {
 /// `fd` is a file descriptor, `size` is the image size in bytes.
 #[no_mangle]
 pub extern "C" fn corevm_ide_attach_cdrom(handle: u64, fd: i32, size: u64) -> i32 {
-    match get_vm(handle) {
+    match get_vm(handle).as_deref_mut() {
         Some(vm) => {
             if vm.ide_ptr.is_null() {
                 set_last_error("IDE controller not initialized".into());
@@ -1825,7 +1896,8 @@ pub extern "C" fn corevm_setup_acpi_tables(handle: u64) -> i32 {
     fn dbg(_msg: &str) {
     }
     dbg("corevm_setup_acpi_tables called");
-    let vm = match get_vm(handle) {
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() {
         Some(v) => v,
         None => { dbg("get_vm returned None"); return -1; }
     };
@@ -1882,7 +1954,8 @@ pub extern "C" fn corevm_setup_acpi_tables(handle: u64) -> i32 {
 /// (HPET Legacy Replacement mode conflicts with PIT-based timer test).
 #[no_mangle]
 pub extern "C" fn corevm_setup_acpi_tables_with_hpet(handle: u64) -> i32 {
-    let vm = match get_vm(handle) {
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() {
         Some(v) => v,
         None => return -1,
     };
@@ -1942,7 +2015,8 @@ pub extern "C" fn corevm_setup_e1000(handle: u64, mac: *const u8) -> i32 {
     const E1000_MMIO_SIZE: u64 = 0x2_0000; // 128 KB
     const E1000_IO_BASE: u16 = 0xC000; // I/O BAR for indirect register access
 
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     let e1000_mmio_base = vm.chipset.mmio.e1000_bar0;
     if mac.is_null() { return -1; }
     let m: [u8; 6] = unsafe { [*mac, *mac.add(1), *mac.add(2), *mac.add(3), *mac.add(4), *mac.add(5)] };
@@ -2482,7 +2556,10 @@ fn svga_dispi_mmio_write(svga: &mut crate::devices::svga::Svga, offset: u64, siz
 /// Set up the AHCI SATA controller with the given number of ports.
 #[no_mangle]
 pub extern "C" fn corevm_setup_ahci(handle: u64, num_ports: u8) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
+    #[cfg(feature = "linux")]
+    if !vm.pci_mmio_router_ptr.is_null() { return -1; }
     let ahci = Box::new(crate::devices::ahci::Ahci::new(num_ports));
     vm.ahci_ptr = &*ahci as *const crate::devices::ahci::Ahci as *mut crate::devices::ahci::Ahci;
 
@@ -2528,7 +2605,8 @@ pub extern "C" fn corevm_setup_ahci(handle: u64, num_ports: u8) -> i32 {
 /// Attach a disk image to an AHCI port.
 #[no_mangle]
 pub extern "C" fn corevm_ahci_attach_disk(handle: u64, port: u32, fd: i32, size: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     match vm.ahci() {
         Some(ahci) => {
             ahci.attach_disk_fd(port as usize, fd, size, crate::devices::ahci::AhciDriveKind::AtaDisk);
@@ -2541,7 +2619,8 @@ pub extern "C" fn corevm_ahci_attach_disk(handle: u64, port: u32, fd: i32, size:
 /// Attach a CD-ROM image to an AHCI port.
 #[no_mangle]
 pub extern "C" fn corevm_ahci_attach_cdrom(handle: u64, port: u32, fd: i32, size: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     match vm.ahci() {
         Some(ahci) => {
             ahci.attach_disk_fd(port as usize, fd, size, crate::devices::ahci::AhciDriveKind::AtapiCdrom);
@@ -2558,7 +2637,8 @@ pub fn ahci_attach_san_backend(
     handle: u64, port: usize, size: u64,
     backend: alloc::boxed::Box<dyn crate::devices::ahci::DiskIoBackend>,
 ) -> Result<(), String> {
-    let vm = get_vm(handle).ok_or("Invalid VM handle")?;
+    let mut access = setup_vm(handle);
+    let vm = access.as_deref_mut().ok_or("Invalid VM handle")?;
     let ahci = vm.ahci().ok_or("AHCI not initialized")?;
     ahci.attach_san_backend(port, size, backend);
     Ok(())
@@ -2570,7 +2650,8 @@ pub fn ahci_attach_san_cdrom(
     handle: u64, port: usize, size: u64,
     backend: alloc::boxed::Box<dyn crate::devices::ahci::DiskIoBackend>,
 ) -> Result<(), String> {
-    let vm = get_vm(handle).ok_or("Invalid VM handle")?;
+    let mut access = setup_vm(handle);
+    let vm = access.as_deref_mut().ok_or("Invalid VM handle")?;
     let ahci = vm.ahci().ok_or("AHCI not initialized")?;
     ahci.attach_san_cdrom(port, size, backend);
     Ok(())
@@ -2580,7 +2661,8 @@ pub fn ahci_attach_san_cdrom(
 #[no_mangle]
 pub extern "C" fn corevm_serial_send_input(handle: u64, data: *const u8, len: u32) -> i32 {
     io_lock();
-    let vm = match get_vm(handle) { Some(v) => v, None => { io_unlock(); return -1 } };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => { io_unlock(); return -1 } };
     if data.is_null() && len > 0 { io_unlock(); return -1; }
     let result = match vm.serial() {
         Some(serial) => {
@@ -2603,7 +2685,8 @@ pub extern "C" fn corevm_serial_send_input(handle: u64, data: *const u8, len: u3
 #[no_mangle]
 pub extern "C" fn corevm_serial_take_output(handle: u64, buf: *mut u8, max_len: u32) -> i32 {
     io_lock();
-    let vm = match get_vm(handle) { Some(v) => v, None => { io_unlock(); return -1 } };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => { io_unlock(); return -1 } };
     if buf.is_null() { io_unlock(); return -1; }
     let result = match vm.serial() {
         Some(serial) => {
@@ -2630,7 +2713,8 @@ pub extern "C" fn corevm_debug_port_take_output(handle: u64, buf: *mut u8, max_l
     // take_output() swaps the Vec, so we must hold the lock to avoid racing
     // with concurrent push() calls from AP I/O exits.
     io_lock();
-    let vm = match get_vm(handle) { Some(v) => v, None => { io_unlock(); return -1 } };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => { io_unlock(); return -1 } };
     if buf.is_null() || vm.debug_port_ptr.is_null() { io_unlock(); return -1; }
     let dbg = unsafe { &mut *vm.debug_port_ptr };
     let output = dbg.take_output();
@@ -2646,7 +2730,8 @@ pub extern "C" fn corevm_debug_port_take_output(handle: u64, buf: *mut u8, max_l
 #[no_mangle]
 pub extern "C" fn corevm_ps2_key_press(handle: u64, scancode: u8) -> i32 {
     io_lock();
-    let vm = match get_vm(handle) { Some(v) => v, None => { io_unlock(); return -1 } };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => { io_unlock(); return -1 } };
     let result = match vm.ps2() {
         Some(ps2) => { ps2.key_press(scancode); 0 }
         None => -1,
@@ -2659,7 +2744,8 @@ pub extern "C" fn corevm_ps2_key_press(handle: u64, scancode: u8) -> i32 {
 #[no_mangle]
 pub extern "C" fn corevm_ps2_key_release(handle: u64, scancode: u8) -> i32 {
     io_lock();
-    let vm = match get_vm(handle) { Some(v) => v, None => { io_unlock(); return -1 } };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => { io_unlock(); return -1 } };
     let result = match vm.ps2() {
         Some(ps2) => { ps2.key_release(scancode); 0 }
         None => -1,
@@ -2681,7 +2767,8 @@ pub extern "C" fn corevm_ps2_mouse_move(handle: u64, dx: i16, dy: i16, buttons: 
 /// `wheel`: positive = scroll up, negative = scroll down (clamped to -8..7).
 #[no_mangle]
 pub extern "C" fn corevm_ps2_mouse_move_wheel(handle: u64, dx: i16, dy: i16, buttons: u8, wheel: i8) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     #[cfg(feature = "std")]
     {
         if let Ok(mut queue) = vm.pending_mouse.lock() {
@@ -2704,7 +2791,8 @@ pub extern "C" fn corevm_ps2_mouse_move_wheel(handle: u64, dx: i16, dy: i16, but
 /// Returns 0xFFFFFFFF if no PS/2 controller.
 #[no_mangle]
 pub extern "C" fn corevm_ps2_mouse_state(handle: u64) -> u32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0xFFFFFFFF };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0xFFFFFFFF };
     match vm.ps2() {
         Some(ps2) => {
             let enabled = if ps2.mouse_enabled { 1u32 } else { 0 };
@@ -2722,7 +2810,8 @@ pub extern "C" fn corevm_ps2_mouse_state(handle: u64) -> u32 {
 pub extern "C" fn corevm_ioapic_pin_state(handle: u64, pin: u32) -> u64 {
     #[cfg(feature = "linux")]
     {
-        let vm = match get_vm(handle) { Some(v) => v, None => return u64::MAX };
+        let mut access = get_vm(handle);
+        let vm = match access.as_deref_mut() { Some(v) => v, None => return u64::MAX };
         // KVM IOAPIC chip_id = 2
         match vm.backend.get_irqchip(2) {
             Ok(data) => {
@@ -2760,7 +2849,8 @@ pub extern "C" fn corevm_ioapic_pin_state(handle: u64, pin: u32) -> u64 {
 pub extern "C" fn corevm_vga_get_framebuffer(
     handle: u64, out_ptr: *mut *const u8, out_len: *mut u32,
 ) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if out_ptr.is_null() || out_len.is_null() { return -1; }
     match vm.svga() {
         Some(svga) => {
@@ -2787,7 +2877,8 @@ pub extern "C" fn corevm_vga_get_framebuffer(
 pub extern "C" fn corevm_vga_get_mode(
     handle: u64, out_width: *mut u32, out_height: *mut u32, out_bpp: *mut u8,
 ) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if out_width.is_null() || out_height.is_null() || out_bpp.is_null() { return -1; }
     match vm.svga() {
         Some(svga) => {
@@ -2819,7 +2910,8 @@ pub extern "C" fn corevm_vga_get_mode(
 /// from the initial 0xFD000000.  Returns the BAR0 address, or 0 on error.
 #[no_mangle]
 pub extern "C" fn corevm_vga_get_lfb_addr(handle: u64) -> u64 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     if vm.pci_bus_ptr.is_null() { return 0; }
     let pci_bus = unsafe { &*vm.pci_bus_ptr };
     // VGA device is at bus 0, device 2, function 0
@@ -2847,7 +2939,8 @@ pub extern "C" fn corevm_vga_get_lfb_addr(handle: u64) -> u64 {
 /// Returns the byte offset, or 0 if the offset registers are zero or on error.
 #[no_mangle]
 pub extern "C" fn corevm_vga_get_fb_offset(handle: u64) -> u64 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     match vm.svga() {
         Some(svga) => {
             let x_off = svga.vbe_regs[8] as u64;   // VBE_DISPI_INDEX_X_OFFSET
@@ -2868,7 +2961,8 @@ pub extern "C" fn corevm_vga_get_fb_offset(handle: u64) -> u64 {
 pub extern "C" fn corevm_vga_get_text_buffer(
     handle: u64, out_ptr: *mut *const u16, out_len: *mut u32,
 ) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if out_ptr.is_null() || out_len.is_null() { return -1; }
 
     // In hardware-virt mode (KVM), sync text buffer from guest RAM
@@ -2901,7 +2995,8 @@ pub extern "C" fn corevm_vga_get_text_buffer(
 /// Format: [len_lo, len_hi, data...] repeated.
 #[no_mangle]
 pub extern "C" fn corevm_e1000_take_tx(handle: u64, buf: *mut u8, buf_len: u32) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     let e1000_arc = match vm.e1000.as_ref() { Some(a) => a, None => return 0 };
     let mut e1000 = e1000_arc.lock().unwrap();
     let packets = e1000.take_tx_packets();
@@ -2926,7 +3021,8 @@ pub extern "C" fn corevm_e1000_take_tx(handle: u64, buf: *mut u8, buf_len: u32) 
 /// The packet should be a raw Ethernet frame (no length prefix).
 #[no_mangle]
 pub extern "C" fn corevm_e1000_receive(handle: u64, data: *const u8, len: u32) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if data.is_null() || len == 0 { return -1; }
     let pkt = unsafe { core::slice::from_raw_parts(data, len as usize) };
     let e1000_arc = match vm.e1000.as_ref() { Some(a) => a, None => return -1 };
@@ -2941,7 +3037,8 @@ pub extern "C" fn corevm_e1000_receive(handle: u64, data: *const u8, len: u32) -
 /// Returns 0 if no pending interrupt, or the ICR bits if interrupt pending.
 #[no_mangle]
 pub extern "C" fn corevm_e1000_has_rx_irq(handle: u64) -> u32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     let e1000_arc = match vm.e1000.as_ref() { Some(a) => a, None => return 0 };
     let e1000 = e1000_arc.lock().unwrap();
     let icr = e1000.regs[0x00C0 / 4];
@@ -2959,7 +3056,8 @@ pub extern "C" fn corevm_e1000_has_rx_irq(handle: u64) -> u32 {
 pub extern "C" fn corevm_setup_net(handle: u64, mode: i32) -> i32 {
     #[cfg(feature = "std")]
     {
-        let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+        let mut access = setup_vm(handle);
+        let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
         match mode {
             0 => {
                 vm.net_backend = Some(alloc::boxed::Box::new(crate::devices::net::NullNet));
@@ -2999,7 +3097,8 @@ pub extern "C" fn corevm_setup_net_tap(
     bridge_name_ptr: *const u8,
     bridge_name_len: u32,
 ) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
 
     let tap_name = if tap_name_ptr.is_null() || tap_name_len == 0 {
         ""
@@ -3045,7 +3144,8 @@ pub extern "C" fn corevm_setup_net_tap(
 #[cfg(feature = "linux")]
 #[no_mangle]
 pub extern "C" fn corevm_setup_net_sdn(handle: u64, config_ptr: *const crate::devices::slirp::SlirpConfig) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if config_ptr.is_null() { return -1; }
     let config = unsafe { &*config_ptr };
     let sdn_config = crate::devices::slirp::SlirpConfig {
@@ -3080,7 +3180,8 @@ pub extern "C" fn corevm_setup_net_sdn(handle: u64, config_ptr: *const core::ffi
 pub extern "C" fn corevm_net_poll(handle: u64) -> i32 {
     #[cfg(feature = "std")]
     {
-        let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+        let mut access = get_vm(handle);
+        let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
         let use_e1000 = vm.e1000.is_some();
         let use_virtio_net = !vm.virtio_net_ptr.is_null();
 
@@ -3177,7 +3278,8 @@ pub extern "C" fn corevm_setup_ac97(handle: u64) -> i32 {
     const AC97_NAM_BASE: u16 = 0x1C00;
     const AC97_NABM_BASE: u16 = 0x1D00;
 
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
 
     let mut ac97 = Box::new(crate::devices::ac97::Ac97::new());
     // Give AC97 access to guest RAM for DMA reads
@@ -3222,7 +3324,8 @@ pub extern "C" fn corevm_setup_ac97(handle: u64) -> i32 {
 /// Call periodically (every 10-20ms). Returns 1 if interrupt pending, 0 otherwise.
 #[no_mangle]
 pub extern "C" fn corevm_ac97_process(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     let ac97 = match vm.ac97() { Some(a) => a, None => return 0 };
     if ac97.process_po() { 1 } else { 0 }
 }
@@ -3232,7 +3335,8 @@ pub extern "C" fn corevm_ac97_process(handle: u64) -> i32 {
 /// Returns number of samples written (not bytes — multiply by 2 for byte count).
 #[no_mangle]
 pub extern "C" fn corevm_ac97_take_audio(handle: u64, buf: *mut i16, max_samples: u32) -> u32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     let ac97 = match vm.ac97() { Some(a) => a, None => return 0 };
     let samples = ac97.take_audio();
     if samples.is_empty() || buf.is_null() { return 0; }
@@ -3246,7 +3350,8 @@ pub extern "C" fn corevm_ac97_take_audio(handle: u64, buf: *mut i16, max_samples
 /// Get the AC97 configured sample rate.
 #[no_mangle]
 pub extern "C" fn corevm_ac97_sample_rate(handle: u64) -> u32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 48000 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 48000 };
     let ac97 = match vm.ac97() { Some(a) => a, None => return 48000 };
     ac97.sample_rate()
 }
@@ -3431,7 +3536,8 @@ impl crate::io::IoHandler for PciIoRouter {
 pub extern "C" fn corevm_setup_uhci(handle: u64) -> i32 {
     const UHCI_IO_BASE: u16 = 0xC100; // initial BAR value (SeaBIOS will remap)
 
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
 
     let mut uhci = Box::new(crate::devices::uhci::Uhci::new());
     let (ram_ptr, ram_size) = vm.memory.ram_mut_ptr();
@@ -3495,7 +3601,8 @@ pub extern "C" fn corevm_usb_tablet_move(handle: u64, x: u16, y: u16, buttons: u
 
 #[no_mangle]
 pub extern "C" fn corevm_usb_tablet_move_wheel(handle: u64, x: u16, y: u16, buttons: u8, wheel: i8) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     let uhci = match vm.uhci() { Some(u) => u, None => return -1 };
     uhci.tablet_move(x, y, buttons, wheel);
     0
@@ -3505,7 +3612,8 @@ pub extern "C" fn corevm_usb_tablet_move_wheel(handle: u64, x: u16, y: u16, butt
 /// Returns 1 if IRQ pending, 0 otherwise.
 #[no_mangle]
 pub extern "C" fn corevm_uhci_process(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     let uhci = match vm.uhci() { Some(u) => u, None => return 0 };
     if uhci.process_frame() { 1 } else { 0 }
 }
@@ -3518,7 +3626,8 @@ pub extern "C" fn corevm_uhci_process(handle: u64) -> i32 {
 /// This is thread-safe (uses atomics internally).
 #[no_mangle]
 pub extern "C" fn corevm_vmware_mouse_move(handle: u64, x: u16, y: u16, buttons: u8) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     vm.vmware_backdoor.set_position(x, y, buttons);
     0
 }
@@ -3526,7 +3635,8 @@ pub extern "C" fn corevm_vmware_mouse_move(handle: u64, x: u16, y: u16, buttons:
 /// Send absolute mouse coordinates + wheel via the VMware backdoor.
 #[no_mangle]
 pub extern "C" fn corevm_vmware_mouse_move_wheel(handle: u64, x: u16, y: u16, buttons: u8, wheel: i8) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     vm.vmware_backdoor.set_position_wheel(x, y, buttons, wheel);
     0
 }
@@ -3535,7 +3645,8 @@ pub extern "C" fn corevm_vmware_mouse_move_wheel(handle: u64, x: u16, y: u16, bu
 /// Returns 1 if enabled, 0 if not.
 #[no_mangle]
 pub extern "C" fn corevm_vmware_pointer_enabled(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     if vm.vmware_backdoor.is_enabled() { 1 } else { 0 }
 }
 
@@ -3548,7 +3659,10 @@ pub extern "C" fn corevm_vmware_pointer_enabled(handle: u64) -> i32 {
 /// Returns 0 on success, -1 on error.
 #[no_mangle]
 pub extern "C" fn corevm_setup_virtio_gpu(handle: u64, vram_mb: u32) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
+    #[cfg(feature = "linux")]
+    if !vm.virtio_gpu_ptr.is_null() { return -1; }
 
     // Remove VGA PCI device from the bus so the guest only sees VirtIO GPU.
     // The VGA I/O ports and SVGA device remain active for BIOS text-mode boot.
@@ -3592,7 +3706,8 @@ pub extern "C" fn corevm_setup_virtio_gpu(handle: u64, vram_mb: u32) -> i32 {
 /// Returns 1 if IRQ pending (needs delivery), 0 otherwise.
 #[no_mangle]
 pub extern "C" fn corevm_virtio_gpu_process(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     let gpu = match vm.virtio_gpu() { Some(g) => g, None => return 0 };
     gpu.process();
     // Don't clear irq_pending here — poll_irqs handles IRQ delivery
@@ -3609,7 +3724,8 @@ pub extern "C" fn corevm_virtio_gpu_get_framebuffer(
     out_len: *mut u32,
 ) -> i32 {
     if out_ptr.is_null() || out_len.is_null() { return -1; }
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     let gpu = match vm.virtio_gpu() { Some(g) => g, None => return -1 };
     unsafe {
         *out_ptr = gpu.framebuffer.as_ptr();
@@ -3629,7 +3745,8 @@ pub extern "C" fn corevm_virtio_gpu_get_mode(
     out_bpp: *mut u8,
 ) -> i32 {
     if out_width.is_null() || out_height.is_null() || out_bpp.is_null() { return -1; }
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     let gpu = match vm.virtio_gpu_ref() { Some(g) => g, None => return -1 };
     unsafe {
         *out_width = gpu.fb_width;
@@ -3643,7 +3760,8 @@ pub extern "C" fn corevm_virtio_gpu_get_mode(
 /// Returns 1 if active, 0 otherwise.
 #[no_mangle]
 pub extern "C" fn corevm_has_virtio_gpu(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     if vm.virtio_gpu_ptr.is_null() { 0 } else { 1 }
 }
 
@@ -3652,7 +3770,8 @@ pub extern "C" fn corevm_has_virtio_gpu(handle: u64) -> i32 {
 /// Use this to decide whether to show the VirtIO GPU framebuffer or fall back to VGA.
 #[no_mangle]
 pub extern "C" fn corevm_virtio_gpu_scanout_active(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     let gpu = match vm.virtio_gpu_ref() { Some(g) => g, None => return 0 };
     if gpu.scanout_active { 1 } else { 0 }
 }
@@ -3664,7 +3783,8 @@ pub extern "C" fn corevm_virtio_gpu_scanout_active(handle: u64) -> i32 {
 /// Must be called AFTER corevm_setup_standard_devices().
 #[no_mangle]
 pub extern "C" fn corevm_setup_intel_gpu(handle: u64, vram_mb: u32) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
 
     // Remove standard VGA PCI device
     if !vm.pci_bus_ptr.is_null() {
@@ -3690,7 +3810,8 @@ pub extern "C" fn corevm_intel_gpu_get_framebuffer(
     handle: u64, out_ptr: *mut *const u8, out_len: *mut u32,
 ) -> i32 {
     if out_ptr.is_null() || out_len.is_null() { return -1; }
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     let gpu = match vm.intel_gpu_ref() { Some(g) => g, None => return -1 };
     let (ptr, len) = gpu.framebuffer_ptr();
     unsafe { *out_ptr = ptr; *out_len = len as u32; }
@@ -3703,7 +3824,8 @@ pub extern "C" fn corevm_intel_gpu_get_mode(
     handle: u64, out_width: *mut u32, out_height: *mut u32, out_bpp: *mut u8,
 ) -> i32 {
     if out_width.is_null() || out_height.is_null() || out_bpp.is_null() { return -1; }
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     let gpu = match vm.intel_gpu_ref() { Some(g) => g, None => return -1 };
     let (w, h, bpp) = gpu.display_mode();
     unsafe { *out_width = w; *out_height = h; *out_bpp = bpp as u8; }
@@ -3714,7 +3836,8 @@ pub extern "C" fn corevm_intel_gpu_get_mode(
 /// Call periodically (~60 Hz) to update the host display.
 #[no_mangle]
 pub extern "C" fn corevm_intel_gpu_refresh(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     let gpu = match vm.intel_gpu() { Some(g) => g, None => return -1 };
     gpu.refresh_framebuffer();
     0
@@ -3723,7 +3846,8 @@ pub extern "C" fn corevm_intel_gpu_refresh(handle: u64) -> i32 {
 /// Check if the Intel GPU device is set up.
 #[no_mangle]
 pub extern "C" fn corevm_has_intel_gpu(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     if vm.intel_gpu_ptr.is_null() { 0 } else { 1 }
 }
 
@@ -3735,7 +3859,8 @@ pub extern "C" fn corevm_has_intel_gpu(handle: u64) -> i32 {
 /// Returns 0 on success, -1 on error.
 #[no_mangle]
 pub extern "C" fn corevm_setup_virtio_net(handle: u64, mac: *const u8) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     if mac.is_null() { return -1; }
     let m: [u8; 6] = unsafe { [*mac, *mac.add(1), *mac.add(2), *mac.add(3), *mac.add(4), *mac.add(5)] };
 
@@ -3755,7 +3880,8 @@ pub extern "C" fn corevm_setup_virtio_net(handle: u64, mac: *const u8) -> i32 {
 /// Returns 1 if IRQ pending, 0 otherwise.
 #[no_mangle]
 pub extern "C" fn corevm_virtio_net_process_rx(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     let net = match vm.virtio_net() { Some(n) => n, None => return 0 };
     net.process_rx();
     if net.irq_pending {
@@ -3770,7 +3896,8 @@ pub extern "C" fn corevm_virtio_net_process_rx(handle: u64) -> i32 {
 /// Returns 1 if active, 0 otherwise.
 #[no_mangle]
 pub extern "C" fn corevm_has_virtio_net(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     if vm.virtio_net_ptr.is_null() { 0 } else { 1 }
 }
 
@@ -3780,7 +3907,8 @@ pub extern "C" fn corevm_has_virtio_net(handle: u64) -> i32 {
 /// Creates two PCI devices at slots 00:09.0 and 00:0A.0.
 #[no_mangle]
 pub extern "C" fn corevm_setup_virtio_input(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = setup_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     vm.setup_virtio_input();
 
     // Update PCI MMIO router with both input devices.
@@ -3818,7 +3946,8 @@ pub extern "C" fn corevm_setup_virtio_input(handle: u64) -> i32 {
 /// `key`: Linux KEY_* code. `pressed`: 1=press, 0=release.
 #[no_mangle]
 pub extern "C" fn corevm_virtio_kbd_key(handle: u64, key: u16, pressed: i32) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     let kbd = match vm.virtio_kbd() { Some(k) => k, None => return -1 };
     kbd.inject_key(key, pressed != 0);
     kbd.process_eventq();
@@ -3829,7 +3958,8 @@ pub extern "C" fn corevm_virtio_kbd_key(handle: u64, key: u16, pressed: i32) -> 
 /// `scancode`: PS/2 Set 1 scancode (bit 7 = break).
 #[no_mangle]
 pub extern "C" fn corevm_virtio_kbd_ps2(handle: u64, scancode: u8) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     let kbd = match vm.virtio_kbd() { Some(k) => k, None => return -1 };
     let pressed = scancode & 0x80 == 0;
     let raw_sc = scancode & 0x7F;
@@ -3863,7 +3993,8 @@ pub extern "C" fn corevm_virtio_kbd_ps2(handle: u64, scancode: u8) -> i32 {
 /// `x`, `y`: position in range 0..32767. `buttons`: bitmask (bit0=left, bit1=right, bit2=middle).
 #[no_mangle]
 pub extern "C" fn corevm_virtio_tablet_move(handle: u64, x: u32, y: u32, buttons: u8) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return -1 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
     let tablet = match vm.virtio_tablet() { Some(t) => t, None => return -1 };
     tablet.inject_abs_tablet(x, y, buttons);
     tablet.process_eventq();
@@ -3875,7 +4006,8 @@ pub extern "C" fn corevm_virtio_tablet_move(handle: u64, x: u32, y: u32, buttons
 /// Call periodically from the VM loop. Returns 1 if any IRQ pending.
 #[no_mangle]
 pub extern "C" fn corevm_virtio_input_process(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     let mut irq = false;
     if let Some(kbd) = vm.virtio_kbd() {
         kbd.process_eventq();
@@ -3891,7 +4023,8 @@ pub extern "C" fn corevm_virtio_input_process(handle: u64) -> i32 {
 /// Check if VirtIO Input devices are set up.
 #[no_mangle]
 pub extern "C" fn corevm_has_virtio_input(handle: u64) -> i32 {
-    let vm = match get_vm(handle) { Some(v) => v, None => return 0 };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
     if vm.virtio_kbd_ptr.is_null() { 0 } else { 1 }
 }
 
@@ -3906,7 +4039,8 @@ pub fn corevm_set_io_activity_callbacks(
     net_cb: Option<fn(*mut ())>,
     net_ctx: *mut (),
 ) {
-    let vm = match get_vm(handle) { Some(v) => v, None => return };
+    let mut access = get_vm(handle);
+    let vm = match access.as_deref_mut() { Some(v) => v, None => return };
 
     if !vm.ahci_ptr.is_null() {
         let ahci = unsafe { &mut *vm.ahci_ptr };

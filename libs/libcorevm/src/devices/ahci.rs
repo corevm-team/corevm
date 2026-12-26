@@ -23,10 +23,13 @@ use crate::memory::mmio::MmioHandler;
 //   3. Caller executes pread/pwrite (no lock held)
 //   4. Caller re-acquires AHCI_LOCK, calls complete_io (brief state update)
 
+#[cfg(feature = "linux")]
+pub(crate) mod binding;
+
 /// Trait for custom disk I/O backends (e.g., SAN disk via UDS).
 /// When set on an AhciDrive, DeferredIo uses this instead of the raw fd.
 #[cfg(feature = "std")]
-pub trait DiskIoBackend: Send + Sync {
+pub trait DiskIoBackend: Send + Sync + core::any::Any {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize>;
     fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()>;
     fn flush(&self) -> std::io::Result<()>;

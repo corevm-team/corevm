@@ -82,7 +82,7 @@ impl Default for VmRuntimeConfig {
 ///
 /// Thread-safe: events are queued and drained by the BSP thread each
 /// iteration. Applications call [`VmRuntime::inject_input`] from any thread.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
     /// PS/2 keyboard scancode press.
     Ps2KeyPress(u8),
@@ -104,4 +104,41 @@ pub enum InputEvent {
 
     /// Serial port (COM1) input bytes.
     SerialInput(Vec<u8>),
+}
+
+#[cfg(feature = "linux")]
+impl VmRuntimeConfig {
+    /// Attach the VM's dedicated worker after VirtIO GPU setup and enable
+    /// control queue polling. A failed attach leaves the poll setting intact.
+    ///
+    /// # Safety
+    /// The caller must exclusively own the live handle and serialize access
+    /// to the FFI registry throughout setup, before starting runtime workers.
+    pub unsafe fn attach_cvg1_stream(
+        &mut self,
+        stream: std::os::unix::net::UnixStream,
+    ) -> Result<(), crate::devices::virtio_gpu::cvg1::Error> {
+        use crate::devices::virtio_gpu::cvg1::Error;
+        let unavailable = |err| match err {
+            crate::ffi::PrestartError::Busy => Error::Busy,
+            _ => Error::Unavailable,
+        };
+        let generation = crate::ffi::prestart_generation(self.handle).map_err(unavailable)?;
+        crate::ffi::with_prestart_vm(self.handle, generation, |vm| {
+            vm.virtio_gpu().ok_or(Error::Unavailable)?.attach_cvg1_stream(stream)
+        }).map_err(unavailable)??;
+        self.virtio_gpu = true;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "linux"))]
+#[test]
+fn unavailable_gpu_does_not_enable_polling() {
+    let mut config = VmRuntimeConfig { handle: 0, virtio_gpu: false, ..Default::default() };
+    let (client, _worker) = std::os::unix::net::UnixStream::pair().unwrap();
+    // Handle zero is rejected before the global registry is accessed.
+    assert_eq!(unsafe { config.attach_cvg1_stream(client) },
+        Err(crate::devices::virtio_gpu::cvg1::Error::Unavailable));
+    assert!(!config.virtio_gpu);
 }

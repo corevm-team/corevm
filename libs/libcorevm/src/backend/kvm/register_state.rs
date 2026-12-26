@@ -288,6 +288,14 @@ fn restore(
     frame: &[u8],
     blocked: &AtomicBool,
 ) -> Result<()> {
+    let banks = prepare(io, count, g, frame)?;
+    latch(blocked)?;
+    install(io, banks)
+}
+
+pub(crate) struct Prepared(Vec<Bank>);
+
+fn prepare(io: &impl RegisterIo, count: u32, g: Generation, frame: &[u8]) -> Result<Prepared> {
     let h = header(io, count, g)?;
     if frame.get(..12) != Some(&h[..12]) {
         return Err(RegisterError::Version);
@@ -314,11 +322,19 @@ fn restore(
         bank.validate()?;
         banks.push(bank);
     }
+    Ok(Prepared(banks))
+}
+
+pub(crate) fn latch(blocked: &AtomicBool) -> Result<()> {
     // KVM does not provide an atomic group SET. Latch before the first
     // mutation, including failures, and never retry on a partially set VM.
     if blocked.swap(true, Ordering::AcqRel) {
         return Err(RegisterError::DestinationUsed);
     }
+    Ok(())
+}
+
+fn install(io: &impl RegisterIo, Prepared(banks): Prepared) -> Result<()> {
     for (id, bank) in banks.iter().enumerate() {
         io.write(id as u32, bank)?;
     }
@@ -340,11 +356,11 @@ fn check_banks(
     }
     for (id, slot) in slots.enumerate() {
         let boundary = slot.ok_or(RegisterError::Topology)?;
-        if destination && boundary != RunBoundary::Fresh {
-            return Err(RegisterError::DestinationUsed);
-        }
         if boundary == RunBoundary::Incomplete {
             return Err(RegisterError::IncompleteExit(id as u32));
+        }
+        if destination && boundary != RunBoundary::Fresh {
+            return Err(RegisterError::DestinationUsed);
         }
     }
     Ok(())
@@ -365,13 +381,27 @@ impl KvmBackend {
         )
     }
 
+    // These helpers are only for a compound operation inside with_parked.
+    pub(crate) fn capture_parked(&self, g: Generation) -> Result<Vec<u8>> {
+        self.check_banks(false)?;
+        capture(self, self.cpu_count, g)
+    }
+
+    pub(crate) fn prepare_parked(&self, g: Generation, frame: &[u8]) -> Result<Prepared> {
+        self.check_banks(true)?;
+        prepare(self, self.cpu_count, g, frame)
+    }
+
+    pub(crate) fn install_parked(&self, banks: Prepared) -> Result<()> {
+        install(self, banks)
+    }
+
     /// Capture REGS, SREGS and DEBUGREGS for every parked vCPU. No implicit re-entry
     /// is attempted to complete pending IO/MMIO exits.
     pub fn capture_registers(&self, pause: &VcpuPause, generation: Generation) -> Result<Vec<u8>> {
         pause
             .with_parked(&self.register_import, self.cpu_count, || {
-                self.check_banks(false)?;
-                capture(self, self.cpu_count, generation)
+                self.capture_parked(generation)
             })
             .ok_or(RegisterError::NotPaused)?
     }
@@ -518,6 +548,60 @@ mod tests {
         );
         assert_eq!(check(Some(Complete), false), Ok(()));
         assert_eq!(check(Some(Fresh), true), Ok(()));
+    }
+
+    #[test]
+    fn cancelled_reentry_cannot_complete_pending_device_exits() {
+        use crate::backend::kvm::{slots, KVM_EXIT_HLT, KVM_EXIT_IO, KVM_EXIT_MMIO};
+        use std::sync::atomic::AtomicU8;
+        use RunBoundary::*;
+        let frame = capture(&Mock::new(), 2, GEN).unwrap();
+        for exit in [KVM_EXIT_IO, KVM_EXIT_MMIO] {
+            let io = Mock::new();
+            let blocked = AtomicBool::new(false);
+            let mut last = Fresh.after_run(Ok(exit));
+            let kick = AtomicU8::new(0);
+            let runner = slots::Runner::default();
+            for _ in 0..2 {
+                let rc = std::thread::scope(|scope| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let flag = &kick;
+                    scope.spawn(move || {
+                        rx.recv().unwrap();
+                        // Model the immediate_exit store without a host signal.
+                        flag.store(1, Ordering::Release);
+                    });
+                    runner.run(0, &kick, || {
+                        tx.send(()).unwrap();
+                        while kick.load(Ordering::Acquire) == 0 {
+                            std::thread::yield_now();
+                        }
+                        -4
+                    })
+                });
+                last = last.after_run(Err(rc));
+                for destination in [false, true] {
+                    let result = check_banks(2, [Some(Fresh), Some(last)].into_iter(), destination)
+                        .and_then(|_| restore(&io, 2, GEN, &frame, &blocked));
+                    assert_eq!(result, Err(RegisterError::IncompleteExit(1)));
+                }
+                assert_eq!(io.writes.get(), 0);
+                assert!(!blocked.load(Ordering::Acquire));
+            }
+            // A second device exit supersedes the first, but still needs
+            // completion. Only a positive known-complete exit clears it.
+            last = last.after_run(Ok(KVM_EXIT_MMIO));
+            assert!(last == Incomplete);
+            last = last.after_run(Ok(KVM_EXIT_HLT));
+            assert_eq!(
+                check_banks(2, [Some(Fresh), Some(last)].into_iter(), false),
+                Ok(())
+            );
+            assert_eq!(
+                check_banks(2, [Some(Fresh), Some(last)].into_iter(), true),
+                Err(RegisterError::DestinationUsed)
+            );
+        }
     }
 
     #[test]
@@ -725,12 +809,108 @@ mod tests {
         }
     }
 
-    /// Explicit local test only. One disposable VM, no disks, networking,
-    /// firmware or guest execution. Absence of KVM is a failure when selected.
+    static EXCLUSIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// One vCPU in reset real mode. OUT stops each round in userspace.
+    /// No BIOS, disk, host port forwarding or runtime thread.
     #[test]
     #[ignore = "requires exclusive local test access to /dev/kvm"]
-    fn kvm_paused_register_roundtrip() {
-        use crate::backend::VmBackend;
+    fn kvm_guest_dirty_pages() {
+        use crate::backend::{VmBackend, VmExitReason};
+        let _guard = EXCLUSIVE.lock().unwrap();
+        let mut vm = crate::vm::Vm::new(16).unwrap();
+        vm.create_vcpu(0).unwrap();
+        let mut s = vm.backend.get_vcpu_sregs(0).unwrap();
+        s.cs.base = 0;
+        s.cs.selector = 0;
+        assert_eq!(s.cs.db, 0);
+        assert_eq!(s.ds.base, 0);
+        assert_eq!(s.cr0 & 1, 0);
+        vm.backend.set_vcpu_sregs(0, &s).unwrap();
+        let mut regs = vm.backend.get_vcpu_regs(0).unwrap();
+        regs.rip = 0x1000;
+        regs.rflags = 2;
+        vm.backend.set_vcpu_regs(0, &regs).unwrap();
+        let code = [
+            0xb0, 0x19, 0xe6, 0xe9, // MOV AL,19h / OUT E9h,AL (no store)
+            0xb0, 0x51, 0xa2, 0x01, 0x30, 0xe6,
+            0xe9, // MOV AL,51h / MOV [3001h],AL / OUT E9h,AL
+            0xb0, 0x72, 0xa2, 0x01, 0x50, 0xe6, 0xe9, // repeat on a different page
+        ];
+        vm.memory.ram_mut().as_mut_slice()[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+        vm.backend.set_dirty_logging(0, true).unwrap();
+        let clean = vec![0u64; 64];
+        assert_eq!(vm.backend.take_dirty_log(0).unwrap(), clean);
+        // Isolate the first instruction fetch on the very same code page.
+        // No store, stack, interrupt or emulated device touches guest RAM.
+        let mut reference = vm.memory.ram().as_slice().to_vec();
+        let exit = vm.backend.run_vcpu(0).unwrap();
+        assert!(
+            matches!(
+                exit,
+                VmExitReason::IoOut {
+                    port: 0xe9,
+                    size: 1,
+                    count: 1,
+                    data: 0x19
+                }
+            ),
+            "{exit:?}"
+        );
+        assert_eq!(
+            vm.backend.check_banks(false),
+            Err(RegisterError::IncompleteExit(0))
+        );
+        assert!(
+            vm.memory.ram().as_slice() == reference,
+            "warm-up changed guest RAM"
+        );
+        let warmup = vm.backend.take_dirty_log(0).unwrap();
+        eprintln!("KVM fetch-only dirty mask {:#x}", warmup[0]);
+        let mut fetch_only = clean.clone();
+        fetch_only[0] = 1 << 1;
+        assert!(
+            warmup == clean || warmup == fetch_only,
+            "unexpected warm-up bitmap {warmup:?}"
+        );
+        assert_eq!(vm.backend.take_dirty_log(0).unwrap(), clean);
+        // A userspace write must not be mistaken for a guest write.
+        vm.memory.ram_mut().as_mut_slice()[0x7001] = 0x99;
+        assert_eq!(vm.backend.take_dirty_log(0).unwrap(), clean);
+        reference[0x7001] = 0x99;
+        for (page, byte) in [(3usize, 0x51u8), (5, 0x72)] {
+            let addr = page * 4096 + 1;
+            assert_eq!(vm.memory.ram().as_slice()[addr], 0);
+            let exit = vm.backend.run_vcpu(0).unwrap();
+            assert!(
+                matches!(exit,VmExitReason::IoOut{port:0xe9,size:1,count:1,data} if data==u32::from(byte)),
+                "{exit:?}"
+            );
+            assert_eq!(vm.memory.ram().as_slice()[addr], byte);
+            reference[addr] = byte;
+            assert!(
+                vm.memory.ram().as_slice() == reference,
+                "unexpected guest changes in round {page}"
+            );
+            let mut expected = clean.clone();
+            expected[0] = 1 << page;
+            let observed = vm.backend.take_dirty_log(0).unwrap();
+            eprintln!("KVM store page {page} dirty mask {:#x}", observed[0]);
+            assert_eq!(observed[0] & (1 << 7), 0, "host-only page");
+            assert_eq!(observed, expected);
+            assert_eq!(vm.backend.take_dirty_log(0).unwrap(), clean);
+            // An OUT still needs re-entry. Never turn this exit into a
+            // checkpoint boundary merely because dirty logging succeeded.
+            assert_eq!(
+                vm.backend.check_banks(false),
+                Err(RegisterError::IncompleteExit(0))
+            );
+        }
+        vm.backend.set_dirty_logging(0, false).unwrap();
+    }
+
+    fn with_test_vm(devices: bool, test: impl FnOnce(u64, &VcpuPause)) {
+        let _guard = EXCLUSIVE.lock().unwrap();
         use crate::ffi;
         use crate::runtime::{NullEventHandler, VmRuntime, VmRuntimeConfig};
         use std::time::Duration;
@@ -753,6 +933,9 @@ mod tests {
         );
         let mut fixture = Fixture(handle, None);
         assert_eq!(ffi::corevm_set_cpu_count(handle, 2), 0);
+        if devices {
+            ffi::get_vm(handle).unwrap().setup_standard_devices();
+        }
         for id in 0..2 {
             assert_eq!(ffi::corevm_create_vcpu(handle, id), 0);
         }
@@ -766,47 +949,187 @@ mod tests {
         ));
         let control = rt.control_handle();
         control.request_pause();
-        rt.start();
+        let token = ffi::prestart_generation(handle).unwrap();
+        assert_eq!(
+            rt.start_for_generation(token.wrapping_add(1)),
+            Err(ffi::PrestartError::StaleGeneration)
+        );
+        rt.start_for_generation(token).unwrap();
         let pause = control.pause_vcpus(Duration::from_secs(5)).unwrap();
-        let backend = &mut ffi::get_vm(handle).unwrap().backend;
-        let original = backend.capture_registers(&pause, GEN).unwrap();
-        for id in 0..2 {
-            let mut bank = backend.read(id).unwrap();
-            bank.regs[offset_of!(KvmRegs, rax)] = 0x41 + id as u8;
-            bank.regs[offset_of!(KvmRegs, rbp)] = 0x52;
-            bank.regs[offset_of!(KvmRegs, rsp)] = 0x63;
-            bank.sregs[offset_of!(KvmSregs, cr2)] = 0x74;
-            bank.sregs[offset_of!(KvmSregs, cr8)] = 5 + id as u8;
-            // Keep hardware breakpoints disabled while changing their addresses.
-            bank.debug.db = [0x1000 + u64::from(id), 0x2000, 0x3000, 0x4000];
-            backend.write(id, &bank).unwrap();
-            assert!(backend.read(id).unwrap() == bank);
-        }
-        let changed = backend.capture_registers(&pause, GEN).unwrap();
-        assert_ne!(original, changed);
-        let mut incompatible = original.clone();
-        incompatible[8] ^= 1;
         assert_eq!(
-            backend.restore_registers_only(&pause, GEN, &incompatible),
-            Err(RegisterError::Version)
+            ffi::prestart_generation(handle),
+            Err(ffi::PrestartError::Busy)
         );
-        assert_eq!(backend.capture_registers(&pause, GEN).unwrap(), changed);
-        backend
-            .restore_registers_only(&pause, GEN, &original)
-            .unwrap();
-        assert_eq!(capture(backend, 2, GEN).unwrap(), original);
-        assert_eq!(
-            backend.capture_registers(&pause, GEN),
-            Err(RegisterError::DestinationUsed)
-        );
-        assert!(backend.register_import.load(Ordering::Acquire));
-        assert!(matches!(
-            backend.run_vcpu(0),
-            Err(crate::backend::VmError::BackendErrorCtx(
-                -1,
-                "incomplete register-only restore"
-            ))
-        ));
-        assert!(crate::checkpoint::require_native_checkpoint().is_err());
+        assert_eq!(ffi::corevm_destroy_vcpu(handle, 1), -1);
+        assert_eq!(ffi::corevm_setup_virtio_gpu(handle, 16), -1);
+        test(handle, &pause);
+    }
+
+    /// One disposable VM. Never call KVM_RUN to execute instructions.
+    #[test]
+    #[ignore = "requires exclusive local test access to /dev/kvm"]
+    fn kvm_paused_components_roundtrip() {
+        use crate::checkpoint::{ComponentError, RamMirror, SerialError};
+        with_test_vm(true, |handle, pause| {
+            use crate::ffi::{get_vm, PrestartError};
+            let mut mirror = RamMirror::new_registered(pause, GEN.stream).unwrap();
+            let mut vm = get_vm(handle).unwrap();
+            assert!(matches!(
+                mirror.capture_registered(pause),
+                Err(ComponentError::Registry(PrestartError::Busy))
+            ));
+            vm.backend.set_dirty_logging(0, true).unwrap();
+            let base = mirror.capture_ram(&vm).unwrap();
+            mirror.apply_ram(&base).unwrap();
+            vm.memory.ram_mut().as_mut_slice()[4097] = 0xa5;
+            vm.serial().unwrap().send_input(b"COM1");
+            let rtc = vm.cmos_mut().unwrap();
+            rtc.data[11] |= 0x40;
+            assert!(rtc.advance(63));
+            vm.ps2().unwrap().key_press(0x1e);
+            vm.pending_mouse.get_mut().unwrap().push((-3, 2, 1, -1));
+            let input = crate::runtime::InputEvent::Ps2KeyRelease(0x1e);
+            pause.inputs().unwrap().push(input.clone());
+            // Userspace writes must survive even without a KVM dirty bit.
+            assert_eq!(vm.backend.take_dirty_log(0).unwrap().len(), 64);
+            vm.backend.set_dirty_logging(0, false).unwrap();
+            drop(vm);
+            let mut frame = mirror.capture_registered(pause).unwrap();
+            let mut vm = get_vm(handle).unwrap();
+            assert!(frame.ram.len() < 8192);
+            vm.memory.ram_mut().as_mut_slice()[4097] = 0;
+            *vm.serial().unwrap() = crate::devices::serial::Serial::new();
+            *vm.cmos_mut().unwrap() = crate::devices::cmos::Cmos::new(16 << 20);
+            *vm.ps2().unwrap() = crate::devices::ps2::Ps2Controller::new();
+            drop(vm);
+            for _ in 0..2 {
+                assert_eq!(
+                    mirror.restore_registered_only(pause, &frame),
+                    Err(ComponentError::DestinationInputPending)
+                );
+                assert_eq!(mirror.sequence(), 1);
+                get_vm(handle)
+                    .unwrap()
+                    .pending_mouse
+                    .get_mut()
+                    .unwrap()
+                    .clear();
+            }
+            pause.inputs().unwrap().clear();
+            frame.ps2[8] ^= 1;
+            assert_eq!(
+                mirror.restore_registered_only(pause, &frame),
+                Err(ComponentError::Ps2(
+                    crate::checkpoint::ComponentDataError::Version
+                ))
+            );
+            frame.ps2[8] ^= 1;
+            frame.com1[8] ^= 1;
+            assert_eq!(
+                mirror.restore_registered_only(pause, &frame),
+                Err(ComponentError::Serial(SerialError::Version))
+            );
+            assert_eq!(mirror.sequence(), 1);
+            let mut vm = get_vm(handle).unwrap();
+            assert_eq!(vm.memory.ram().as_slice()[4097], 0);
+            assert!(vm.serial().unwrap().input.is_empty());
+            frame.com1[8] ^= 1;
+            let mut bank = vm.backend.read(1).unwrap();
+            bank.regs[offset_of!(KvmRegs, rax)] ^= 0x40;
+            vm.backend.write(1, &bank).unwrap();
+            drop(vm);
+            frame.ahci_binding[8] ^= 1;
+            assert_eq!(
+                mirror.restore_registered_only(pause, &frame),
+                Err(ComponentError::Binding(
+                    crate::checkpoint::BindingError::Version
+                ))
+            );
+            assert_eq!(mirror.sequence(), 1);
+            frame.ahci_binding[8] ^= 1;
+            mirror.restore_registered_only(pause, &frame).unwrap();
+            let mut vm = get_vm(handle).unwrap();
+            assert_eq!(mirror.sequence(), 2);
+            assert_eq!(vm.memory.ram().as_slice()[4097], 0xa5);
+            assert_eq!(vm.serial().unwrap().input, b"COM1".as_slice());
+            assert_eq!(
+                crate::io::IoHandler::read(vm.ps2().unwrap(), 0x60, 1).unwrap(),
+                0x1e
+            );
+            assert_eq!(
+                vm.pending_mouse.get_mut().unwrap().as_slice(),
+                [(-3, 2, 1, -1)]
+            );
+            assert_eq!(pause.inputs().unwrap().as_slice(), [input]);
+            let rtc = vm.cmos_mut().unwrap();
+            rtc.index = 12;
+            assert_eq!(crate::io::IoHandler::read(rtc, 0x71, 1).unwrap(), 0xc0);
+            assert!(rtc.advance(1));
+            assert_eq!(
+                capture(
+                    &vm.backend,
+                    2,
+                    Generation {
+                        stream: GEN.stream,
+                        sequence: 2
+                    }
+                )
+                .unwrap(),
+                frame.registers
+            );
+            assert!(vm.backend.register_import.load(Ordering::Acquire));
+            assert!(crate::checkpoint::require_native_checkpoint().is_err());
+        });
+    }
+
+    /// Explicit local test only. One disposable VM, no disks, networking,
+    /// firmware or guest execution. Absence of KVM is a failure when selected.
+    #[test]
+    #[ignore = "requires exclusive local test access to /dev/kvm"]
+    fn kvm_paused_register_roundtrip() {
+        use crate::backend::VmBackend;
+        with_test_vm(false, |handle, pause| {
+            let mut vm = crate::ffi::get_vm(handle).unwrap();
+            let backend = &mut vm.backend;
+            let original = backend.capture_registers(pause, GEN).unwrap();
+            for id in 0..2 {
+                let mut bank = backend.read(id).unwrap();
+                bank.regs[offset_of!(KvmRegs, rax)] = 0x41 + id as u8;
+                bank.regs[offset_of!(KvmRegs, rbp)] = 0x52;
+                bank.regs[offset_of!(KvmRegs, rsp)] = 0x63;
+                bank.sregs[offset_of!(KvmSregs, cr2)] = 0x74;
+                bank.sregs[offset_of!(KvmSregs, cr8)] = 5 + id as u8;
+                // Keep hardware breakpoints disabled while changing their addresses.
+                bank.debug.db = [0x1000 + u64::from(id), 0x2000, 0x3000, 0x4000];
+                backend.write(id, &bank).unwrap();
+                assert!(backend.read(id).unwrap() == bank);
+            }
+            let changed = backend.capture_registers(pause, GEN).unwrap();
+            assert_ne!(original, changed);
+            let mut incompatible = original.clone();
+            incompatible[8] ^= 1;
+            assert_eq!(
+                backend.restore_registers_only(pause, GEN, &incompatible),
+                Err(RegisterError::Version)
+            );
+            assert_eq!(backend.capture_registers(pause, GEN).unwrap(), changed);
+            backend
+                .restore_registers_only(pause, GEN, &original)
+                .unwrap();
+            assert_eq!(capture(backend, 2, GEN).unwrap(), original);
+            assert_eq!(
+                backend.capture_registers(pause, GEN),
+                Err(RegisterError::DestinationUsed)
+            );
+            assert!(backend.register_import.load(Ordering::Acquire));
+            assert!(matches!(
+                backend.run_vcpu(0),
+                Err(crate::backend::VmError::BackendErrorCtx(
+                    -1,
+                    "incomplete register-only restore"
+                ))
+            ));
+            assert!(crate::checkpoint::require_native_checkpoint().is_err());
+        });
     }
 }
