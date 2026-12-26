@@ -1,5 +1,6 @@
 [Unit]
 Description=CoreSAN Software-Defined Storage
+RequiresMountsFor=/var/lib/vmm-san
 Wants=systemd-networkd.service systemd-resolved.service
 After=network.target systemd-networkd.service systemd-resolved.service nftables.service
 Before=vmm-server.service
@@ -10,9 +11,10 @@ RuntimeDirectory=vmm-san
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 Environment=VMM_SAN_SOCK_DIR=/run/vmm-san
-ExecStartPre=/opt/vmm/vmm-appliance --mode check-san
+ExecStartPre=/opt/vmm/vmm-appliance --mode prepare-san
 ExecStart=/opt/vmm/vmm-san --config /etc/vmm/vmm-san.toml
-ExecStartPost=/bin/sh -ec 'for n in $(seq 1 60); do ss -xlH | grep -Fq "/run/vmm-san/mgmt.sock " && exit 0; sleep 1; done; echo "CoreSAN management UDS /run/vmm-san/mgmt.sock not listening. Inspect journal and data directory." >&2; exit 1'
+ExecStartPost=/bin/sh -ec 'for n in $(seq 1 25); do ss -xlH | grep -Fq "/run/vmm-san/mgmt.sock " && curl -q --noproxy "*" -fsS --max-time 2 -o /dev/null http://127.0.0.1:7443/api/status && exit 0; sleep 1; done; echo "CoreSAN management UDS or status API on 7443 unavailable. Inspect journal and data directory." >&2; exit 1'
+ExecStartPost=/opt/vmm/vmm-appliance --mode confirm-san
 KillSignal=SIGINT
 Restart=on-failure
 RestartSec=5

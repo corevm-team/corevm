@@ -92,6 +92,10 @@ When both holds appear, resolve each separately. If a host is unreachable, keep 
 
 ### Isolated appliance registration and restart
 
+The [appliance builder](../tools/build-iso.sh) prepares a Debian root filesystem and a separate live installer. Run it in an isolated source copy. A first build resolves dependencies if the workspace lockfile is absent. Archive the resulting lockfile with the ISO, checksum and source revision. To reproduce the dependency selection, supply that lockfile and pass `--no-bump`. The [appliance guide](../apps/vmm-appliance/README.md) describes the limited BIOS staging retry and the separate guest firmware checks.
+
+The installer marks the empty CoreSAN directory on a fresh target before enabling services. On first boot the unit waits for the data mount, checks the local management socket and status API, and runs `confirm-san` to validate the stored node identity. A failed service can leave local administration available. Check the service journal and the configured data mount before recovery. Never fabricate a marker or replace a stored identity to make registration pass.
+
 Use one exclusive lab window. The [QEMU runner](../tests/qemu/lab.py) installs two servers and one controller sequentially on temporary disks. It then boots the three installed kernels together on a private LAN. Choose a new metrics path for each run. These commands exercise serial boot with no host network.
 
 ```sh

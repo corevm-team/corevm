@@ -29,7 +29,7 @@ incomplete=$(mktemp -d)
 python3 -IB -c 'import sqlite3,sys; sqlite3.connect(sys.argv[1]).execute("CREATE TABLE node_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")' "$incomplete/vmm-san.db"
 sed "s@/var/lib/vmm-san@$incomplete@" vmm-san.toml >/etc/vmm/vmm-san.toml
 sha256sum "$incomplete/vmm-san.db" >partial.sha
-expect_blocked 'Cannot verify CoreSAN node ID'
+expect_blocked 'CoreSAN node ID missing'
 sha256sum -c partial.sha
 [[ "$(ls -A "$incomplete")" == vmm-san.db ]]
 [[ ! -e /etc/vmm/vmm-server.toml && ! -e /mnt/legacy ]]
@@ -40,7 +40,48 @@ grep -F 'No fallback' diagnosis
 cmp legacy.toml /etc/vmm/vmm-server.toml
 [[ ! -e /mnt/legacy ]]
 install -m600 vmm-san.toml /etc/vmm/vmm-san.toml
-mkdir -p /vmm/san /var/lib/vmm-san /var/log/vmm
+# Only the default location can carry an installer marker. Create it
+# exclusively in this fresh guest before any daemon has been started.
+nil_case=$(mktemp -d /var/lib/.corevm-nil.XXXXXXXX)
+(
+    set -euo pipefail
+    mkdir /var/lib/vmm-san
+    cd /var/lib/vmm-san
+    touch .corevm-first-boot
+    python3 -IB - <<'PYTHON'
+import sqlite3
+import uuid
+db = sqlite3.connect("vmm-san.db")
+db.execute("CREATE TABLE node_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+db.execute("INSERT INTO node_settings VALUES('node_id', ?)", (str(uuid.UUID(int=0)),))
+db.commit()
+db.close()
+PYTHON
+    sha256sum vmm-san.db .corevm-first-boot >"$nil_case/before.sha"
+    for mode in check-san prepare-san confirm-san; do
+        if /opt/vmm/vmm-appliance --mode "$mode" >"$nil_case/result" 2>&1; then
+            echo "Unexpected acceptance of nil identity in $mode" >&2
+            exit 1
+        fi
+        grep -Fq 'Invalid CoreSAN node ID (nil)' "$nil_case/result"
+        sha256sum --status -c "$nil_case/before.sha"
+        [[ "$(LC_ALL=C ls -A)" == $'.corevm-first-boot\nvmm-san.db' ]]
+    done
+)
+# Keep the entire negative fixture apart from the real service startup.
+mv -T /var/lib/vmm-san "$nil_case/rejected"
+echo 'CoreSAN: nil identity rejected, database and marker preserved'
+mkdir /var/lib/vmm-san
+mkdir -p /vmm/san /var/log/vmm
+expect_blocked 'Empty CoreSAN directory'
+touch /var/lib/vmm-san/.corevm-first-boot
+# Simulate the daemon exiting before its first DB write.
+/opt/vmm/vmm-appliance --mode prepare-san
+if /opt/vmm/vmm-appliance --mode confirm-san 2>diagnosis; then exit 1; fi
+grep -F 'First boot incomplete' diagnosis
+[[ ! -e /var/lib/vmm-san/vmm-san.db ]]
+/opt/vmm/vmm-appliance --mode check-san
+test -f /var/lib/vmm-san/.corevm-first-boot
 lib=/usr/lib/x86_64-linux-gnu/libfuse3.so.3
 if [[ ! -e "$lib" ]]; then install -m644 libfuse3.so.3 "$lib"; fi
 systemctl daemon-reload
@@ -50,6 +91,7 @@ if ! systemctl enable --now vmm-san.service; then
     exit 1
 fi
 systemctl is-active --quiet vmm-san.service
+test ! -e /var/lib/vmm-san/.corevm-first-boot
 test -S /run/vmm-san/mgmt.sock
 test "$(stat -c %a /run/vmm-san)" = 750
 test "$(stat -c %a /etc/vmm/vmm-san.toml)" = 600
@@ -63,9 +105,11 @@ curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:7443/api/peers >peers
 ss -ltnH | grep -F ':7443 '
 if ss -ltnH | grep -q ':7444 '; then echo 'Separate peer port listening'; else echo 'No separate 7444 listener'; fi
 expect_blocked 'Management UDS already in use'
+/opt/vmm/vmm-appliance --mode diagnose-san
 id_before=$(grep -o '"node_id":"[^"]*"' status)
 systemctl restart vmm-san.service
-curl --noproxy '*' --retry 5 --retry-connrefused -fsS --max-time 5 http://127.0.0.1:7443/api/status | grep -Fo "$id_before"
+curl --noproxy '*' --retry 5 --retry-connrefused -fsS --max-time 5 http://127.0.0.1:7443/api/status | grep -Fq "$id_before"
+/opt/vmm/vmm-appliance --mode diagnose-san
 echo 'CoreSAN: installed unit, management UDS, status and peer API verified'
 systemctl stop vmm-san.service
 trap - EXIT

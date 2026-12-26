@@ -325,6 +325,11 @@ impl Wizard {
             self.navigate(ScreenResult::Quit);
             return;
         }
+        if key.code == KeyCode::F(5) && self.screen == Screen::Summary && self.config.disk.is_none() {
+            self.saved.remove(&Screen::Disk);
+            self.go(Screen::Disk);
+            return;
+        }
         if key.code == KeyCode::F(2) && matches!(&self.state, ScreenState::Summary(s) if s.reviewing()) {
             self.go(Screen::Ports);
             return;
@@ -471,7 +476,10 @@ mod terminal_tests {
         assert_eq!(w.screen, Screen::Summary);
         key(&mut w, Enter);
         type_text(&mut w, "ERASE");
-        key(&mut w, Enter);
+        let selected = w.config.disk.clone().unwrap();
+        let ScreenState::Summary(review) = &mut w.state else { panic!("expected review") };
+        let result = review.handle_with_scan(Enter.into(), &mut w.config, || Ok(vec![selected]));
+        w.navigate(result);
         // Never render Progress in a test. It starts the real installer.
         assert_eq!(w.screen, Screen::Progress);
     }

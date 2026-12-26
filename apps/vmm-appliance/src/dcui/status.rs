@@ -367,7 +367,7 @@ fn uptime_parts(secs: u64) -> (u64, u64, u64) {
     (days, hours, mins)
 }
 
-fn get_service_status(service: &str) -> String {
+pub(super) fn get_service_status(service: &str) -> String {
     Command::new("systemctl")
         .args(["is-active", service])
         .output()
@@ -471,7 +471,7 @@ fn fetch_san_status() -> Option<SanStatus> {
 }
 
 /// Minimal HTTP GET that returns parsed JSON. Uses raw TCP — no external deps.
-fn http_get_json(host_port: &str, path: &str) -> Option<serde_json::Value> {
+pub(super) fn http_get_json(host_port: &str, path: &str) -> Option<serde_json::Value> {
     use std::io::{Read as IoRead, Write as IoWrite};
     use std::net::TcpStream;
 
@@ -501,6 +501,9 @@ fn http_get_json(host_port: &str, path: &str) -> Option<serde_json::Value> {
 
     let response = String::from_utf8_lossy(&buf);
 
+    if response.lines().next()?.split_whitespace().nth(1)? != "200" {
+        return None;
+    }
     // Find body after header separator
     let body_start = response.find("\r\n\r\n").map(|p| p + 4)
         .or_else(|| response.find("\n\n").map(|p| p + 2))?;

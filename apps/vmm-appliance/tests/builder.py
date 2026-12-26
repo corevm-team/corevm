@@ -1,6 +1,8 @@
 """Offline cross-checks for the Bookworm appliance payload. No system services."""
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 import tomllib
 import unittest
@@ -20,7 +22,7 @@ class Builder(unittest.TestCase):
         self.assertIn('systemd-resolved tzdata chrony', BUILDER)
         self.assertIn('FallbackDNS=\\n', BUILDER)
         self.assertIn('ln -s /run/systemd/resolve/stub-resolv.conf', BUILDER)
-        self.assertIn('systemctl --root="$ROOTFS_DIR" --force enable systemd-resolved.service chrony.service', BUILDER)
+        self.assertIn('systemctl --root="$ROOTFS_DIR" --force reenable systemd-resolved.service chrony.service', BUILDER)
 
     def test_reused_cache_refreshes_units_and_runtime_packages(self):
         def section(start, end):
@@ -57,24 +59,133 @@ class Builder(unittest.TestCase):
                 self.assertFalse((etc / 'resolv.conf.bak').exists())
                 self.assertEqual(str((etc / 'resolv.conf').readlink()), '/run/systemd/resolve/stub-resolv.conf')
 
-    def test_cache_must_not_ship_node_state(self):
-        start = BUILDER.index('san_data="')
-        guard = BUILDER[start:BUILDER.index('# Pack rootfs tarball', start)]
+    @unittest.skipUnless(shutil.which('systemctl'), 'systemctl --root required')
+    def test_cached_install_links_follow_current_units(self):
+        # Offline only. No service is started and every link is in the fixture.
+        begin = BUILDER.index('systemctl --root="$ROOTFS_DIR" disable vmm-server')
+        refresh = BUILDER[begin:BUILDER.index('mkdir -p "$ROOTFS_DIR/etc/systemd/resolved', begin)]
+        roles = ('vmm-server.service', 'vmm-san.service', 'vmm-cluster.service', 'vmm-s3gw.service')
         with tempfile.TemporaryDirectory() as root:
-            def check():
-                return subprocess.run(['bash', '-ec', 'ROOTFS_DIR="$1"\n' + guard,
+            system = Path(root) / 'etc/systemd/system'
+            vendor = Path(root) / 'usr/lib/systemd/system'
+            obsolete = system / 'obsolete.target.wants'
+            wants = system / 'multi-user.target.wants'
+            vendor.mkdir(parents=True)
+            obsolete.mkdir(parents=True)
+            wants.mkdir()
+            (vendor / 'multi-user.target').write_text('[Unit]\nDescription=Test target\n')
+            simple = '[Unit]\nDescription=Fixture\n[Install]\nWantedBy=multi-user.target\n'
+            (vendor / 'sysinit.target').write_text('[Unit]\nDescription=Early boot\n')
+            (vendor / 'chrony.service').write_text(simple)
+            alias = 'dbus-org.freedesktop.resolve1.service'
+            dns = 'systemd-resolved.service'
+            (vendor / dns).write_text(simple.replace('multi-user.target', 'sysinit.target') + 'Alias=' + alias + '\n')
+            (system / alias).symlink_to('/usr/lib/systemd/system/old-resolver.service')
+            (obsolete / dns).symlink_to('/usr/lib/systemd/system/' + dns)
+            for service in roles:
+                if (ISO / service).exists():
+                    shutil.copyfile(ISO / service, system / service)
+                else:
+                    (system / service).write_text(simple)
+                (obsolete / service).symlink_to('/etc/systemd/system/' + service)
+            (wants / 'unrelated.service').symlink_to('/etc/systemd/system/unrelated.service')
+            for _ in range(2):
+                subprocess.run(['bash', '-ec', 'ROOTFS_DIR="$1"\n' + refresh, 'refresh', root],
+                               check=True, capture_output=True)
+                for service in (*roles, dns):
+                    self.assertFalse((obsolete / service).is_symlink())
+                for service in roles:
+                    self.assertFalse((wants / service).is_symlink())
+                self.assertTrue((wants / 'unrelated.service').is_symlink())
+                for link in (system / alias, system / "sysinit.target.wants" / dns):
+                    self.assertEqual(link.readlink().name, dns)
+                self.assertTrue((wants / 'chrony.service').is_symlink())
+                subprocess.run(['systemctl', '--root', root, 'enable', *roles],
+                               check=True, capture_output=True)
+                for service in roles:
+                    self.assertEqual((wants / service).readlink().name, service)
+
+    def test_cache_must_not_ship_node_state(self):
+        start = BUILDER.index('check_cached_san()')
+        end = BUILDER.index('check_cached_san "$BUILD_DIR/rootfs-coresan"')
+        self.assertLess(end, BUILDER.index('if [[ " $* " == *" --reset "'))
+        preflight = BUILDER[start:end] + 'check_cached_san "$ROOTFS_DIR"'
+        guard = BUILDER[start:end] + BUILDER[BUILDER.index('check_cached_san "$ROOTFS_DIR"'):BUILDER.index('# Pack rootfs tarball')]
+        with tempfile.TemporaryDirectory() as root:
+            def check(script=guard):
+                return subprocess.run(['bash', '-ec', 'ROOTFS_DIR="$1"\n' + script,
                                        'guard', root], capture_output=True)
             data = Path(root) / 'var/lib/vmm-san'
+            self.assertEqual(check(preflight).returncode, 0)
             self.assertNotEqual(check().returncode, 0)
             data.mkdir(parents=True)
             self.assertEqual(check().returncode, 0)
             previous = data / '.previous'
             previous.write_bytes(b'preserve')
+            self.assertNotEqual(check(preflight).returncode, 0)
             self.assertNotEqual(check().returncode, 0)
             self.assertEqual(previous.read_bytes(), b'preserve')
             data.rename(data.with_name('old'))
             data.symlink_to('old')
             self.assertNotEqual(check().returncode, 0)
+
+    def test_failed_publication_preserves_previous_image_and_checksum(self):
+        # Use the builder's actual naming and publication code with tiny byte fixtures.
+        names = BUILDER[BUILDER.index('# ISO output filename'):BUILDER.index('echo "Building CoreVM Appliance')]
+        final = BUILDER[BUILDER.index('# Publish only complete output'):]
+        script = """
+            ROOT="$1"
+            BUILD_DIR="$ROOT/dist/iso-build"
+            ISO_STAGING="$BUILD_DIR/staging"
+            COREVM_VERSION=fixture
+            COREVM_ISO_TIMESTAMP="$2"
+            BUILD_TIMESTAMP=20261226T215959Z
+            fault="$3"
+            mkdir -p "$ISO_STAGING"
+            xorriso() {
+                [[ "$3" == -o ]] || return 2
+                if [[ "$fault" == empty ]]; then : > "$4"; return 0; fi
+                printf 'fixture' > "$4"
+                [[ "$fault" != partial ]]
+            }
+            sha256sum() {
+                [[ "$fault" != hash ]] || return 1
+                command sha256sum "$@"
+            }
+            mv() {
+                if [[ "$fault" == rename && "$3" == "$ISO_OUTPUT" ]]; then return 1; fi
+                command mv "$@"
+            }
+        """ + names + final
+        with tempfile.TemporaryDirectory() as root:
+            dist = Path(root) / 'dist'
+            def run(fault, timestamp=0):
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script,
+                                         'publish', root, str(timestamp), fault],
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, not fault, result.stderr)
+                self.assertEqual('[9/9] Done!' in result.stdout, not fault)
+                self.assertFalse(list((dist / 'iso-build').glob('.publish.*')))
+            image = dist / 'corevm-appliance-fixture.iso'
+            checksum = image.with_suffix('.iso.sha256')
+            run('rename')
+            self.assertFalse(image.exists() or checksum.exists())
+            image.write_bytes(b'previous image')
+            checksum.write_bytes(b'previous checksum')
+            for fault in ('empty', 'partial', 'hash', 'rename'):
+                run(fault)
+                self.assertEqual(image.read_bytes(), b'previous image')
+                self.assertEqual(checksum.read_bytes(), b'previous checksum')
+            for stamp in (0, 1):
+                run('', stamp)
+                name = 'corevm-appliance-fixture' + ('-20261226T215959Z' if stamp else '') + '.iso'
+                sidecar = dist / (name + '.sha256')
+                self.assertIn('# BUILD_TIMESTAMP=20261226T215959Z', sidecar.read_text())
+                self.assertEqual((dist / name).read_bytes(), b'fixture')
+                expected = datetime(2026, 12, 26, 21, 59, 59, tzinfo=timezone.utc).timestamp()
+                self.assertEqual((dist / name).stat().st_mtime, expected)
+                self.assertEqual(sidecar.stat().st_mtime, expected)
+                subprocess.run(['sha256sum', '-c', sidecar.name], cwd=dist, check=True, capture_output=True)
 
     def test_coresan_contract(self):
         config = tomllib.loads((ISO / 'vmm-san.toml').read_text())
@@ -84,7 +195,8 @@ class Builder(unittest.TestCase):
         self.assertFalse(config['peer']['secret'], 'Do not ship shared credentials')
         unit = (ISO / 'vmm-san.service').read_text()
         self.assertIn('mkdir -p "$ROOTFS_DIR/var/lib/vmm-san"', BUILDER)
-        self.assertIn('ExecStartPre=/opt/vmm/vmm-appliance --mode check-san', unit)
+        self.assertIn('ExecStartPre=/opt/vmm/vmm-appliance --mode prepare-san', unit)
+        self.assertLess(unit.index('ss -xlH'), unit.index('ExecStartPost=/opt/vmm/vmm-appliance --mode confirm-san'))
         self.assertIn('RuntimeDirectory=vmm-san', unit)
         self.assertIn('RuntimeDirectoryMode=0750', unit)
         self.assertIn('Environment=VMM_SAN_SOCK_DIR=/run/vmm-san', unit)

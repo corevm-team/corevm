@@ -73,6 +73,7 @@ pub fn write_vmm_server_config_full(
          default_pool = \"{data_dir}/images\"\n\
          iso_pool = \"{data_dir}/isos\"\n\n\
          [vms]\n\
+         bios_search_paths = [\"/opt/vmm/bios\"]\n\
          config_dir = \"{data_dir}/vms\"\n\n\
          [logging]\n\
          log_file = \"{log_file}\"\n\

@@ -112,13 +112,21 @@ fn part_path(disk: &Path, num: u32) -> String {
     }
 }
 
+/// A path can be reused after hotplug. Match the entire snapshot, including
+/// diskseq, serial, size, model and blank state, and reject ambiguous paths.
+pub fn verify_selection(selected: &DiskInfo, disks: &[DiskInfo]) -> Result<()> {
+    let mut candidates = disks.iter().filter(|disk| disk.path == selected.path);
+    if candidates.next() != Some(selected) || candidates.next().is_some() {
+        bail!("Selected disk changed, is ambiguous or is in use. Rescan and select again.");
+    }
+    Ok(())
+}
+
 pub fn partition_disk(selected: &DiskInfo, efi: bool, before_write: impl FnOnce()) -> Result<()> {
     let disk_str = selected.path.to_str().context("Invalid disk path")?;
     let ram_gib = get_ram_bytes() / (1024 * 1024 * 1024);
     let swap_gib = swap_gib(selected.size_bytes, efi, ram_gib).context("Disk too small")?;
-    if !detect_disks()?.contains(selected) {
-        bail!("Selected disk changed or is in use");
-    }
+    verify_selection(selected, &detect_disks()?)?;
 
     before_write();
     write_gpt(disk_str, efi, swap_gib)?;

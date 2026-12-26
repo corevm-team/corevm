@@ -74,6 +74,7 @@ fn three_lab_addresses_and_rules() -> Result<()> {
             let server_path = target.join("etc/vmm/vmm-server.toml");
             let parsed: toml::Value = toml::from_str(&fs::read_to_string(&server_path)?)?;
             assert_eq!(service_port(server_path.to_str().unwrap()), Some(server));
+            assert_eq!(parsed["vms"]["bios_search_paths"][0].as_str(), Some("/opt/vmm/bios"));
             assert_eq!(parsed["server"]["bind"].as_str(), Some("0.0.0.0"));
             assert!(parsed["server"].get("tls_cert").is_none());
             assert_eq!(parsed["api"]["cli_access_enabled"].as_bool(), Some(true));

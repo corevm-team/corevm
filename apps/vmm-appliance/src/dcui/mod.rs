@@ -11,6 +11,7 @@ mod update;
 mod shell;
 mod reboot;
 mod diagnostics;
+pub(crate) use diagnostics::check_local;
 mod reset;
 
 use std::time::Duration;

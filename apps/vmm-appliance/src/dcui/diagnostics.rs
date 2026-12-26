@@ -1,3 +1,5 @@
+mod registration;
+pub(crate) use registration::check_local;
 use std::process::Command;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
@@ -103,10 +105,38 @@ fn cmd_output(program: &str, args: &[&str]) -> String {
         .unwrap_or_else(|e| format!("error: {}", e))
 }
 
+fn guest_uefi(root: &std::path::Path) -> Vec<String> {
+    let home = root.join("opt/vmm");
+    let checker = home.join("check-guest-ovmf");
+    let status = if checker.is_symlink() || !checker.is_file() {
+        // Older appliances may have neither the checker nor guest firmware.
+        ["OVMF_CODE_4M.fd", "OVMF_VARS_4M.fd"].iter()
+            .any(|file| matches!(home.join("bios").join(file).try_exists(), Ok(false)))
+            .then_some(10)
+    } else {
+        Command::new("/usr/bin/python3")
+            .arg("-IB").arg(checker).arg("--root").arg(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status().ok().and_then(|s| s.code())
+    };
+    let reason = match status {
+        Some(0) => return vec!["Guest UEFI: Debian CODE/VARS templates verified.".into()],
+        Some(10) => "Guest UEFI: missing CODE/VARS pair in /opt/vmm/bios.",
+        Some(11) => "Guest UEFI: firmware size or checksum mismatch.",
+        _ => "Guest UEFI: verification unavailable. Check /opt/vmm/check-guest-ovmf.",
+    };
+    vec![
+        reason.into(),
+        "Rebuild the appliance from Debian ovmf. Never overwrite guest VARS.".into(),
+    ]
+}
+
 fn collect_diagnostics() -> Vec<String> {
     let mut lines = Vec::new();
 
-    lines.extend(crate::common::san::diagnostics(std::path::Path::new("/")));
+    lines.extend(registration::collect());
+    lines.extend(guest_uefi(std::path::Path::new("/")));
     lines.push(String::new());
 
     // System info header
@@ -210,6 +240,34 @@ mod tests {
     use crate::common::{fixtures::TestDir, san, terminal_text};
 
     #[test]
+    fn guest_firmware_help_distinguishes_absent_and_modified_templates() {
+        let root = TestDir::new();
+        let bios = root.join("opt/vmm/bios");
+        std::fs::create_dir_all(&bios).unwrap();
+        let checker = root.join("opt/vmm/check-guest-ovmf");
+        assert!(guest_uefi(&root)[0].contains("missing CODE/VARS pair"));
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/iso/guest-ovmf.py"),
+            &checker,
+        ).unwrap();
+        std::fs::write(bios.join("OVMF_CODE_4M.fd"), b"invalid").unwrap();
+        let vars = bios.join("OVMF_VARS_4M.fd");
+        for msg in ["missing CODE/VARS pair", "checksum mismatch"] {
+            let dialog = Dialog { lines: guest_uefi(&root), scroll: 0 };
+            let text = terminal_text(|frame| dialog.render(frame));
+            for expected in [msg, "Rebuild the appliance", "Never overwrite guest VARS"] {
+                assert!(text.contains(expected), "{text}");
+            }
+            if !vars.exists() {
+                std::fs::write(&vars, b"preserve").unwrap();
+            }
+        }
+        std::fs::remove_file(checker).unwrap();
+        assert!(guest_uefi(&root)[0].contains("verification unavailable"));
+        assert_eq!(std::fs::read(vars).unwrap(), b"preserve");
+    }
+
+    #[test]
     fn first_screen_shows_storage_recovery_before_system_details() {
         let root = TestDir::new();
         std::fs::create_dir_all(root.join("etc/vmm")).unwrap();
@@ -220,6 +278,17 @@ mod tests {
         for message in ["Diagnostics (F12)", "iso_pool", "online CoreSAN volume", "Missing CoreSAN data directory", "No management UDS", "journalctl"] {
             assert!(text.contains(message), "{text}");
         }
-        assert!(!root.join("var/lib/vmm-san").exists());
+        let dir = root.join("var/lib/vmm-san");
+        assert!(!dir.exists());
+        std::fs::create_dir_all(&dir).unwrap();
+        san::mark_fresh_target(&root).unwrap();
+        san::prepare_start(&root).unwrap();
+        let pending = Dialog { lines: san::diagnostics(&root), scroll: 0 };
+        let text = terminal_text(|frame| pending.render(frame));
+        assert!(text.contains("First boot pending") && text.contains("retry F5"), "{text}");
+        std::fs::write(dir.join("vmm-san.db"), b"short").unwrap();
+        let blocked = Dialog { lines: san::diagnostics(&root), scroll: 0 };
+        let text = terminal_text(|frame| blocked.render(frame));
+        assert!(text.contains("Never recreate") && text.contains("DB and WAL"), "{text}");
     }
 }

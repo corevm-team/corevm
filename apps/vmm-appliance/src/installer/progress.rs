@@ -352,6 +352,11 @@ impl ProgressState {
                 return;
             }
 
+            if let Err(e) = crate::common::san::mark_fresh_target(target) {
+                send(ProgressMsg::Error(format!("Fresh CoreSAN target check failed: {e:#}")));
+                return;
+            }
+
             // 10b. Enable services
             // vmm-server and vmm-san always run (every node is a hypervisor + storage node)
             for svc in &["vmm-server.service", "vmm-san.service", "vmm-s3gw.service"] {
