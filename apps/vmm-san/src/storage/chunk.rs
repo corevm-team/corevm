@@ -190,6 +190,11 @@ fn ensure_chunks(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CHUNK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Read bytes from a file by assembling data from multiple chunk backends.
 pub fn read_chunk_data(
     db: &Connection,
@@ -200,6 +205,8 @@ pub fn read_chunk_data(
     node_id: &str,
     chunk_size: u64,
 ) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    CHUNK_READS.with(|count| count.set(count.get() + 1));
     let mut result = Vec::with_capacity(size as usize);
     let mut stmt = db.prepare_cached(
         "SELECT b.path, fc.sha256, fc.dedup_sha256, cr.chunk_id IS NOT NULL, fc.size_bytes FROM file_chunks fc

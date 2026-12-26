@@ -153,6 +153,43 @@ fn mixed_read_and_unreadable_replica() {
 }
 
 #[test]
+fn clean_flushes_refresh_proof_without_reloading_or_replicating_data() {
+    let (_dir, state, mut rx) = fixture();
+    let mut disk = open(&state);
+    disk.write(&state, 0, b"baseline").unwrap();
+    disk.flush(&state).unwrap();
+    assert!(rx.try_recv().is_ok());
+    disk.cache.clear();
+    let file = disk.file_id;
+    let point = || state.disk_writers.get(&file).unwrap().value().unwrap();
+    let first = point();
+    let mut seen = std::collections::HashSet::from([first.token]);
+    let changes = state.db.write().total_changes();
+    let reads = chunk::CHUNK_READS.get();
+    for _ in 0..128 {
+        disk.flush(&state).unwrap();
+        let current = point();
+        assert!(seen.insert(current.token));
+        assert_eq!(
+            current,
+            FlushPoint {
+                token: current.token,
+                ..first
+            }
+        );
+    }
+    assert_eq!(state.db.write().total_changes(), changes);
+    assert_eq!(chunk::CHUNK_READS.get(), reads);
+    assert!(rx.is_empty());
+    assert!(disk.cache.is_empty());
+    assert_eq!(disk.read(&state, 0, 8).unwrap(), b"baseline");
+    assert!(chunk::CHUNK_READS.get() > reads);
+    *state.quorum_status.write().unwrap() = QuorumStatus::Fenced;
+    assert!(disk.flush(&state).is_err());
+    assert!(state.disk_writers.get(&disk.file_id).unwrap().is_none());
+}
+
+#[test]
 fn fenced_and_superseded_writer_cannot_flush() {
     let (_dir, state, mut rx) = fixture();
     let mut s = open(&state);
