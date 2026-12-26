@@ -64,6 +64,19 @@ When an operator edits a stopped VM, the controller preserves the previous HA ch
 
 A RAM-only restore or a successful QEMU transfer does not meet these criteria. Never silently replace a requested memory takeover with a reboot.
 
+## Diagnosing a blocked move
+
+The portal shows two independent reasons to keep a VM on hold. Follow the VM link to review the current HA policy and migration journal. A completed task, an acknowledged alarm or a changed host inventory cannot establish the state of a writer.
+
+| Observation | Operator check |
+|---|---|
+| CoreSAN handover unresolved | Match each source slot to its last successful FLUSH and CLOSE. Check source revocation and the destination generation independently. |
+| Activation uncertain | Inspect both hosts and the authoritative writer record. Ownership can change before a start request is sent. Keep both start paths closed until reconciled. |
+| Destination definition missing | Compare the last installation acknowledgement with the current destination inventory. Preserve the journal and the source. |
+| Destination start unconfirmed | Check the target runtime, boot identity and agent response. An absent process cannot tell you whether the controller sent a request. |
+
+When both holds appear, resolve each separately. If a host is unreachable, keep the evidence unknown. A local controller restart cannot settle a cross-host ownership question.
+
 ## Release evidence
 
 | Check | What to verify |
@@ -104,6 +117,8 @@ python3 -B tests/qemu/vgpu.py --adapter 'NVIDIA GeForce RTX 5090'
 The example registers a weight of 20 and a logical buffer budget of 4 GiB. The [scheduler](../libs/libcorevm/src/gpu/scheduler.rs) accounts for measured GPU time and explicit buffer bytes. A runnable client can use spare cycles. The single-request lab cannot demonstrate contention or enforce a hardware partition. Driver allocations, compilation and transfers fall outside these counters. The worker requires Vulkan timestamps. The persistent worker supports independent per-session GPU time and memory settings. In weighted mode a session can use idle time. In cap mode a cooldown follows each measured dispatch. A single in-flight dispatch can exceed the requested share during a short interval. Neither mode controls other processes on the physical GPU. A general guest graphics driver, native VM display acceleration and transparent CUDA compatibility are still open.
 
 For a host-only test of two clients, run `python3 apps/vmm-vgpu/measure.py --worker target/debug/vmm-vgpu --adapter 'NVIDIA GeForce RTX 5090'` after the build above. The clients use distinct private Unix sockets. This measures a fixed operation on synthetic input. Validate real guest isolation, memory pressure and scheduling under sustained load separately. The [native VirtIO GPU transport](../libs/libcorevm/src/devices/virtio_gpu/cvg1.rs) needs an attached backend and a compatible guest client. Its device tests and the Debian serial test cover different paths.
+
+The [budget planner](../apps/vmm-ui/src/components/VgpuPlanner.tsx) keeps the requested time percentage and VRAM bytes for each VM when switching cards. Review the selected host and PCI address even for cards with the same model name. The balance compares the draft with 100% scheduled time and the selected card's reported capacity. Resolve time and memory conflicts separately. Reporting live capacity would also require a verified mapping to the physical device, the worker generation and all outstanding reservations, including those from previous workers whose shutdown is still unconfirmed.
 
 Administrators can plan a complete CVG1 pool on one card with `POST /api/system/gpus/check` or `POST /api/hosts/{id}/gpus/check`. For example, two sessions can split GPU time and memory in different proportions.
 
