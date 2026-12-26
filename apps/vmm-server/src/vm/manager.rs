@@ -4,7 +4,6 @@
 
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 
 use tokio::sync::broadcast;
 
@@ -297,13 +296,7 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
     );
     runtime.set_handler(handler);
 
-    // Spawn VM execution thread
-    let vm_thread = thread::spawn(move || {
-        runtime.start();
-        runtime.wait();
-        corevm_ahci_flush_caches(handle);
-        drop(owner);
-    });
+    let vm_thread = launch_runtime(runtime, owner)?;
 
     Ok(RunningVm {
         handle,
@@ -312,6 +305,41 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
         serial_tx,
         thread: vm_thread,
     })
+}
+
+// Keep the caller's VM reservation until the native runtime has accepted
+// the launch. A rejected generation must never appear as a running VM.
+fn launch_runtime(mut runtime: VmRuntime, owner: VmOwner) -> Result<JoinHandle<()>, String> {
+    let (ready, result) = std::sync::mpsc::sync_channel(0);
+    let worker = thread::Builder::new()
+        .spawn(move || {
+            #[cfg(feature = "linux")]
+            if let Err(error) = runtime.try_start() {
+                let _ = ready.send(Err(format!("VM start rejected: {error:?}")));
+                return;
+            }
+            #[cfg(not(feature = "linux"))]
+            runtime.start();
+            if !runtime.is_running() {
+                let reason = runtime.exit_reason();
+                let _ = ready.send(Err(format!("VM failed to start: {reason}")));
+            } else if ready.send(Ok(())).is_err() {
+                runtime.request_stop();
+            }
+            runtime.wait();
+            corevm_ahci_flush_caches(owner.0);
+            drop(owner);
+        })
+        .map_err(|e| format!("Failed to spawn VM thread: {e}"))?;
+
+    let started = result.recv()
+        .unwrap_or_else(|_| Err("VM thread exited before confirming startup".into()));
+    if let Err(reason) = started {
+        // Finish releasing any open CoreSAN sessions before a retry.
+        let _ = worker.join();
+        return Err(reason);
+    }
+    Ok(worker)
 }
 
 /// Resolve a SAN volume name to its UUID by querying the local vmm-san daemon.
@@ -350,6 +378,18 @@ fn unique_volume(volumes: &serde_json::Value, name: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "linux")]
+    #[test]
+    fn rejected_runtime_is_never_published() {
+        // Zero cannot be a registry handle. No KVM guest or disk is opened.
+        let runtime = VmRuntime::new(
+            VmRuntimeConfig { handle: 0, ..Default::default() },
+            libcorevm::runtime::NullEventHandler,
+        );
+        let error = launch_runtime(runtime, VmOwner(0)).unwrap_err();
+        assert!(error.contains("VM start rejected"), "{error}");
+    }
 
     #[test]
     fn managed_storage_rejects_mixed_paths_before_allocating_a_vm() {

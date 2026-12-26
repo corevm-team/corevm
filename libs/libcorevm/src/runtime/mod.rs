@@ -200,12 +200,19 @@ impl VmRuntime {
         assert!(self.bsp_thread.is_none(), "VmRuntime::start() called twice");
 
         #[cfg(feature = "linux")]
-        if let Err(error) = self.generation.and_then(|g| self.start_for_generation(g)) {
+        if let Err(error) = self.try_start() {
             *self.control.exit_reason.lock().unwrap() = format!("VM start rejected: {error:?}");
             self.control.exited.store(true, Ordering::Release);
         }
         #[cfg(not(feature = "linux"))]
         self.spawn_workers();
+    }
+
+    /// Start using the generation captured when this runtime was created.
+    /// Callers that publish a running VM must first observe successful startup.
+    #[cfg(feature = "linux")]
+    pub fn try_start(&mut self) -> Result<(), crate::ffi::PrestartError> {
+        self.start_for_generation(self.generation?)
     }
 
     /// Use the original token from creation, not one looked up after a
