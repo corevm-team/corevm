@@ -64,7 +64,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--vm-confirm', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--vm-confirm', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -334,6 +334,90 @@ async function exercise(page, mode) {
     assert.deepEqual(storagePosts, [])
     assert.deepEqual(errors, [])
     console.log(width, 'CoreSAN picker, temporary inventory failure, removed host and no allocation')
+    return
+  }
+  if (cluster && process.argv.includes('--task-return')) {
+    const main = page.locator('main')
+    const vm = 'vm0'
+    const list = '/operations/tasks?vm=' + vm
+    const detail = '/operations/tasks?id=job-7'
+    const entry = { ...datasets.tasks[0], task_type: 'vm.update', id: 'job-7', status: 'completed' }
+    const other = { ...entry, id: 'job-8', target_id: 'vm01' }
+    const heading = main.getByRole('heading', { name: 'Tasks', exact: true })
+    const row = main.getByTitle(entry.id, { exact: true })
+    const back = main.getByRole('link', { name: 'Back to tasks for VM · vm0', exact: true })
+    const focused = async item => {
+      await item.and(main.locator(':focus')).waitFor()
+      assert(await item.evaluate(el => el === document.activeElement))
+    }
+    const rows = [[other, entry]]
+    overrides.set('tasks', rows)
+    await visit(list)
+    async function open(reply, text) {
+      overrides.set('tasks/job-7', reply)
+      await main.getByText(/Tasks for VM vm0 among/).waitFor()
+      assert.equal(await row.getAttribute('href'), detail)
+      assert.equal(await main.getByTitle(other.id).count(), 0)
+      await row.press('Enter')
+      await page.waitForURL(origin + detail)
+      await main.getByText(text).waitFor()
+      await focused(heading)
+      assert.equal(await back.getAttribute('href'), list)
+      await page.keyboard.press('Tab')
+      await focused(back)
+      await checkWidth(page)
+    }
+    async function returnToList(reply) {
+      overrides.set('tasks', reply)
+      await page.keyboard.press('Enter')
+      await page.waitForURL(origin + list)
+    }
+    await open([entry], 'Task ID job-7')
+    await returnToList(rows)
+    await focused(row)
+    for (const bad of [other, { ...other, id: entry.id }, { ...entry, target_type: 'host' }]) {
+      await open([bad], /does not match the requested task/)
+      assert.equal(await main.getByRole('link', { name: /VM · vm01/ }).count(), 0)
+      assert.equal(await button('Copy task link').count(), 0)
+      await returnToList(rows)
+      await focused(row)
+    }
+    await open([entry], 'Task ID job-7')
+    let release
+    await returnToList(new Promise(resolve => { release = resolve }))
+    await main.getByText('Loading tasks…').waitFor()
+    await focused(heading)
+    await page.keyboard.press('Tab')
+    const ha = main.getByRole('link', { name: 'VM HA · vm0', exact: true })
+    await focused(ha)
+    release(rows)
+    await row.waitFor()
+    await focused(ha)
+    await open([{}, 404], /Task not found/)
+    await returnToList([[other]])
+    await main.getByText(/No matching VM task/).waitFor()
+    await focused(heading)
+    await checkWidth(page)
+    overrides.set('tasks', rows)
+    await visit(list)
+    await open([{}, 403], /permission to view this task/)
+    await returnToList([{}, 403])
+    await main.getByText(/permission to view tasks/).waitFor()
+    await focused(heading)
+    await page.keyboard.press('Tab')
+    await focused(ha)
+    await checkWidth(page)
+    overrides.set('tasks', rows)
+    overrides.set('tasks/job-7', [entry])
+    for (const path of [detail, detail + '&vm=vm01']) {
+      await visit(path)
+      await main.getByText('Task ID job-7').waitFor()
+      assert.equal(await main.getByRole('link', { name: /Back to tasks for VM/ }).count(), 0)
+      await button('Show all recent tasks').waitFor()
+    }
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'VM tasks, keyboard return, empty and denied lists, foreign responses and independent deep links')
     return
   }
   if (cluster && process.argv.includes('--quorum-tasks')) {
@@ -3430,7 +3514,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = process.argv.includes('--cpu-timeout') ? [390] : focused || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]

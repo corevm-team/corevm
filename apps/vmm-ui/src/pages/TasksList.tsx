@@ -10,7 +10,7 @@ import axios from 'axios'
 import api from '../api/client'
 import { inventory } from '../api/inventory'
 import type { Task } from '../api/types'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { ListChecks } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import InventoryTable, { StateLabel } from '../components/InventoryTable'
@@ -35,15 +35,22 @@ export default function TasksList() {
   const [params] = useSearchParams()
   const id = params.get('id') || ''
   const vm = id ? '' : params.get('vm') || ''
-  return <TaskResults key={JSON.stringify([id, vm])} id={id} vm={vm} />
+  // Keep the list origin out of copied links. A task URL alone has no VM filter.
+  const context: { vm?: unknown, task?: unknown } | undefined = useLocation().state?.vmTasks
+  const origin = id && context?.task === id && typeof context.vm === 'string' ? context.vm : ''
+  const restore = vm && context?.vm === vm && typeof context.task === 'string' ? context.task : ''
+  return <TaskResults key={JSON.stringify([id, vm, origin, restore])} id={id} vm={vm} origin={origin} restore={restore} />
 }
 
-function TaskResults({ id, vm }: { id: string, vm: string }) {
+function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, origin: string, restore: string }) {
   const [, setParams] = useSearchParams()
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
     if (id || vm) heading.current?.focus()
   }, [id, vm])
+  const previousRow = useRef<HTMLAnchorElement>(null)
+  const restored = useRef(false)
+  const [mismatch, setMismatch] = useState(false)
   const [denied, setDenied] = useState(false)
   const [task, setTask] = useState<Task | null>(null)
   const { operator, admin } = useAccess()
@@ -57,21 +64,42 @@ function TaskResults({ id, vm }: { id: string, vm: string }) {
         return
       }
       const { data } = await api.get<Task>(`/api/tasks/${encodeURIComponent(id)}`)
-      if (data.id !== id) throw new Error('Unexpected task response')
+      if (data?.id !== id || (origin && (data.target_type !== 'vm' || data.target_id !== origin))) {
+        setTask(null)
+        setDenied(false)
+        setMismatch(true)
+        return
+      }
+      setMismatch(false)
       setTask(inventory([data], 'status', 'task_type')[0])
       setDenied(false)
     } catch (error) {
       setTask(null)
+      setMismatch(false)
       const code = axios.isAxiosError(error) ? error.response?.status : null
       setDenied(code === 403)
       if (!id || code !== 404) throw error
     }
-  }, [id, fetchTasks])
+  }, [id, origin, fetchTasks])
   const state = useInventoryRefresh(load, 5000)
+  useEffect(() => {
+    if (!restore || restored.current || state === 'loading') return
+    restored.current = true
+    // A late list response must not steal focus after the user has moved on.
+    if (state === 'ready' && document.activeElement === heading.current) previousRow.current?.focus()
+  }, [restore, state])
   const recent = vm ? tasks.filter(t => t.target_type === 'vm' && t.target_id === vm) : tasks
   const vmLink = vm && operator && !['.', '..'].includes(vm) && !vm.includes('/') &&
     <Link className="text-sm text-vmm-accent wrap-anywhere" to={'/vms/' + encodeURIComponent(vm) + '?tab=ha'}>VM HA · {vm}</Link>
+  const title = <h1 ref={heading} tabIndex={-1} className="text-2xl" aria-describedby={vm ? 'vm-task-scope' : undefined}>Tasks</h1>
+  const returnLink = origin && <Link className="block text-sm text-vmm-accent wrap-anywhere"
+    to={'/operations/tasks?vm=' + encodeURIComponent(origin)} state={{ vmTasks: { vm: origin, task: id } }}>
+    Back to tasks for VM · {origin}
+  </Link>
   if (denied) return <div className="space-y-3">
+    {title}
+    {returnLink}
+    {vm && <p id="vm-task-scope" className="text-sm wrap-anywhere">Tasks for VM {vm}</p>}
     {vmLink}
     <p role="alert">You do not have permission to view {id ? 'this task' : 'tasks'}.</p>
     <Link className="text-vmm-accent" to={id ? '/operations/tasks' : '/'}>{id ? 'Return to recent tasks' : 'Return to overview'}</Link>
@@ -81,9 +109,10 @@ function TaskResults({ id, vm }: { id: string, vm: string }) {
 
   return (
     <div className="space-y-5">
-      <h1 ref={heading} tabIndex={-1} className="text-2xl">Tasks</h1>
+      {title}
+      {returnLink}
       {vm && <div className="space-y-2 text-sm wrap-anywhere">
-        <p>Tasks for VM {vm} among the latest 50 cluster tasks. Task history cannot confirm current quorum or authorize recovery.</p>
+        <p id="vm-task-scope">Tasks for VM {vm} among the latest 50 cluster tasks. Task history cannot confirm current quorum or authorize recovery.</p>
         {vmLink}
       </div>}
       {!id && !vm && <p className="text-sm text-vmm-text-dim">Latest 50 tasks. Open a task to follow its progress or copy its link.</p>}
@@ -106,12 +135,15 @@ function TaskResults({ id, vm }: { id: string, vm: string }) {
       </section>}
       {isRecovery && task.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Activation is uncertain. Check both hosts and exclusive disk ownership. Do not start either copy or retry recovery.</p>}
       {!isRecovery && task?.task_type !== 'vm.migrate' && task?.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Check the source and destination hosts before retrying this operation.</p>}
-      {state === 'ready' ? <InventoryTable key={id} label="tasks" items={id ? (task ? [task] : []) : recent}
+      {mismatch ? <p role="alert">The response does not match the requested task or its original VM. Check the task list.</p>
+        : state === 'ready' ? <InventoryTable key={id} label="tasks" items={id ? (task ? [task] : []) : recent}
         empty={id ? 'Task not found. Check the link or return to recent tasks.' : vm ? 'No matching VM task among the latest 50 cluster tasks.' : 'No recent tasks.'}
         status={t => t.status}
         search={t => [t.id, t.task_type, taskLabel(t.task_type), t.target_type, t.target_id, t.error].join(' ')}
         columns={[
-          ['Task', t => <div><span className="flex items-center gap-2 capitalize"><ListChecks size={16} /><Link title={t.id} to={`/operations/tasks?id=${encodeURIComponent(t.id)}`}>{taskLabel(t.task_type)}</Link></span>
+          ['Task', t => <div><span className="flex items-center gap-2 capitalize"><ListChecks size={16} /><Link
+            ref={t.id === restore ? previousRow : undefined} title={t.id} to={`/operations/tasks?id=${encodeURIComponent(t.id)}`}
+            state={vm || origin ? { vmTasks: { vm: vm || origin, task: t.id } } : undefined}>{taskLabel(t.task_type)}</Link></span>
             {t.error && <div className="text-vmm-danger text-xs font-normal mt-1">{t.error}</div>}</div>],
           ['Status', t => <StateLabel value={t.status} />],
           ['Target', t => t.target_type === 'vm' && t.target_id
