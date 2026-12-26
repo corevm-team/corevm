@@ -322,10 +322,11 @@ pub async fn update(
     let _operation = crate::operations::VmOperation::acquire(&state, &id)
         .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
 
-    let db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock error".into()))?;
+    let mut db = state.db.lock().map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock error".into()))?;
 
-    // Verify VM exists
-    let vm = VmService::get(&db, &id).map_err(|e| AppError(StatusCode::NOT_FOUND, e))?;
+    let tx = db.transaction()
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let vm = VmService::get(&tx, &id).map_err(|e| AppError(StatusCode::NOT_FOUND, e))?;
 
     // VM must be stopped to update config
     if vm.state != "stopped" {
@@ -335,16 +336,22 @@ pub async fn update(
     // Store updated config
     let config_json = serde_json::to_string(&body)
         .map_err(|e| AppError(StatusCode::BAD_REQUEST, format!("Invalid config: {}", e)))?;
-    VmService::update_config(&db, &id, &config_json)
+    // A settings edit can omit the old HA field or supply a different one.
+    // Freeze the previous policy before replacing the only copy of that field.
+    crate::engine::ha::policy::preserve_legacy(&tx, &id)
+        .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
+    VmService::update_config(&tx, &id, &config_json)
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     // Update name if present in config
     if let Some(name) = body.get("name").and_then(|v| v.as_str()) {
-        db.execute(
+        tx.execute(
             "UPDATE vms SET name = ?1, updated_at = datetime('now') WHERE id = ?2",
             rusqlite::params![name, &id],
-        ).ok();
+        ).map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
+
+    tx.commit().map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     AuditService::log(&db, user.id, "vm.update", "vm", &id, None);
     EventService::log(&db, "info", "vm", &format!("VM '{}' config updated", id), Some("vm"), Some(&id), vm.host_id.as_deref());
@@ -469,3 +476,7 @@ fn parse_cidr(cidr: &str) -> Result<(std::net::Ipv4Addr, u8), String> {
     }
     Ok((ip, prefix))
 }
+
+#[cfg(test)]
+#[path = "vm_config_tests.rs"]
+mod vm_config_tests;
