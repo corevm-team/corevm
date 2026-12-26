@@ -103,6 +103,8 @@ Check the metrics even on failure. Separate the installer exit, serial login, lo
 
 Keep a record of the exact source revision and local changes in the tested ISO. A passing result from an earlier build cannot qualify a later one.
 
+If the run stops after the CoreSAN checks, inspect `registration_progress` in the final metrics record. A successful `host_reboot` and an `unobserved` registration mean the controller has yet to confirm the restarted host. A failed `registered_after` identifies an attempted check on that host. In both cases the restart test remains incomplete. Confirm cleanup before scheduling a new run. Keep each run's metrics separate.
+
 ## Consumer GPUs and CoreVM vGPU
 
 CoreVM vGPU targets hardware with a host Vulkan driver, including consumer cards. The guest sends work to a host renderer. The host keeps its display driver. The experimental [worker](../apps/vmm-vgpu/src/main.rs) accepts one fixed-length operation over standard input. The [Debian lab](../tests/qemu/vgpu.py) bridges a private VirtIO serial port to the worker. A request contains the four ASCII bytes `CVG1` followed by a 64 × 64 RGBA8 tile in row order. The worker inverts RGB on the selected GPU, preserves alpha and returns the raw tile. The guest cannot supply executable shader code. The lab checks every channel on the host and compares the SHA-256 digest computed inside Debian.

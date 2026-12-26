@@ -117,9 +117,10 @@ class Run:
         if self.meta['schema'] == 'corevm.iso.v2':
             if fields['event'] == 'phase':
                 self.registration_steps.append(fields)
-            elif fields['event'] == 'result' and self.failure and self.failure['phase'] == 'register':
-                fields['registration_progress'] = registration_progress(self.registration_steps, self.failure,
-                                                                        self.meta['boot'])
+            elif fields['event'] == 'result' and self.failure:
+                progress = registration_progress(self.registration_steps, self.failure, self.meta)
+                if progress:
+                    fields['registration_progress'] = progress
         line = json.dumps({**self.meta, **fields}, separators=(',', ':'))
         if self.stream is None:
             print('SAN_METRIC' if 'replication' in self.meta else 'ISO_METRIC', line, flush=True)
@@ -667,8 +668,7 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
     reboot = result.get('reboot_host', False)
     if type(reboot) is not bool or any(r.get('reboot_host', False) is not reboot for r in rows):
         raise ValueError('Inconsistent host reboot settings')
-    stages = [('registered_before', 'node1'), ('host_reboot', 'node1'), ('coresan_reboot', 'node1'),
-              ('coresan_recheck', 'node2'), ('coresan_recheck', 'controller'), ('registered_after', 'node1')]
+    stages = REBOOT_STAGES
     names = [name for name, _ in stages]
     if [(p, n, peer) for p, n, peer in phases if p in names] != (
             [(p, n, None) for p, n in stages] if reboot else []):
@@ -738,24 +738,54 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
     return result
 
 
-def registration_progress(phases, failure, boot):
-    """Registration happens before any host reboot. A requested reboot is not an observation."""
+REBOOT_STAGES = (('registered_before', 'node1'), ('host_reboot', 'node1'), ('coresan_reboot', 'node1'),
+              ('coresan_recheck', 'node2'), ('coresan_recheck', 'controller'), ('registered_after', 'node1'))
+
+
+def registration_progress(phases, failure, meta):
+    """Distinguish initial registration from confirmation after a completed reboot."""
+    stage = failure.get('phase')
     node = failure.get('node')
-    if node not in ('node1', 'node2') or boot not in ('disk', 'serial_kernel'):
+    boot = meta.get('boot')
+    # measurements() uses setup for an interrupt outside any active phase.
+    # Only the ordered records can establish how far the run actually got.
+    gap = failure == dict(phase='setup', node=None, error='interrupted')
+    after = gap or stage == 'registered_after'
+    if after and (boot != 'serial_kernel' or meta.get('reboot_host') is not True):
+        return None
+    if stage == 'registered_after' and node != REBOOT_STAGES[-1][1]:
+        return None
+    if not gap and (stage not in ('register', 'registered_after') or node not in ('node1', 'node2')):
+        return None
+    if boot not in ('disk', 'serial_kernel'):
         return None
     expected = []
     if boot == 'serial_kernel':
         expected.extend(('coresan_boot', guest, 'passed') for guest in ('node1', 'node2', 'controller'))
-    if node == 'node2':
+    if after:
+        expected.extend([('register', 'node1', 'passed'), ('register', 'node2', 'passed'),
+                         ('heartbeats', None, 'passed')])
+        expected.extend((name, guest, 'passed') for name, guest in REBOOT_STAGES[:-1])
+    elif node == 'node2':
         expected.append(('register', 'node1', 'passed'))
-    expected.append(('register', node, 'failed'))
+    if not gap:
+        expected.append((stage, node, 'failed'))
     stages = ('coresan_boot', 'register', 'heartbeats', 'registered_before', 'host_reboot',
               'coresan_reboot', 'coresan_recheck', 'registered_after', 'cleanup')
     actual = [(r.get('phase'), r.get('node'), r.get('status')) for r in phases if r.get('phase') in stages]
     if (actual[:-1] != expected or actual[-1] not in [('cleanup', None, 'passed'), ('cleanup', None, 'failed')]
-            or phases[-1].get('phase') != 'cleanup' or phases[-2].get('phase') != 'register'
-            or any(phases[-2].get(k) != failure.get(k) for k in ('error', 'http'))):
+            or phases[-1].get('phase') != 'cleanup'):
         return None
+    if gap:
+        if phases[-2].get('phase') != 'coresan_recheck' or any(r.get('status') != 'passed' for r in phases[:-1]):
+            return None
+        return dict(registered_after='unobserved', host_reboot='passed', cleanup=actual[-1][2],
+                    last_successful_coresan=dict(phase='coresan_recheck', node='controller'))
+    if phases[-2].get('phase') != stage or any(phases[-2].get(k) != failure.get(k) for k in ('error', 'http')):
+        return None
+    if after:
+        return dict(failed_node=node, failed_phase='registered_after', host_reboot='passed',
+                    last_successful_coresan=dict(phase='coresan_recheck', node='controller'), cleanup=actual[-1][2])
     last = dict(phase='coresan_boot', node='controller') if boot == 'serial_kernel' else None
     return dict(failed_node=node, last_successful_coresan=last, host_reboot='not_started', cleanup=actual[-1][2])
 
@@ -767,13 +797,13 @@ def controller_failure_summary(rows):
     failure = result.get('failure')
     if (result.get('schema') != 'corevm.iso.v2' or result.get('event') != 'result'
             or result.get('status') != 'failed' or not isinstance(failure, dict)
-            or failure.get('phase') != 'register' or rows[0].get('event') != 'start'
+            or rows[0].get('event') != 'start'
             or not result.get('run') or any(r.get('event') != 'phase' for r in rows[1:-1])
             or any(r['iso_sha256'] != result.get('iso_sha256') for r in rows if 'iso_sha256' in r)
             or any(r.get(k) != result.get(k) for r in rows
                    for k in ('schema', 'run', 'started_unix_ms', 'boot', 'reboot_host', 'slirp'))):
         return None
-    summary = registration_progress(rows[1:-1], failure, result.get('boot'))
+    summary = registration_progress(rows[1:-1], failure, result)
     return summary if result.get('registration_progress', summary) == summary else None
 
 
@@ -850,9 +880,10 @@ if __name__ == '__main__':
         events = [line.split(' ', 1)[1] for line in lines if line.startswith(('ISO_METRIC ', 'SAN_METRIC '))]
         rows = [json.loads(line, object_pairs_hook=unique_fields) for line in events or lines]
         progress = controller_failure_summary(rows)
-        if progress:
-            parser.error('Controller registration failed ' + json.dumps(progress, separators=(',', ':')))
         diagnostic = registration_diagnostic(rows)
+        if progress:
+            label = diagnostic or 'Controller registration unconfirmed'
+            parser.error(label + ' ' + json.dumps(progress, separators=(',', ':')))
         if diagnostic:
             summary = boot_failure_summary(rows)
             if summary:

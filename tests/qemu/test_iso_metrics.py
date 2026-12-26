@@ -389,6 +389,63 @@ class IsoMetrics(unittest.TestCase):
             self.serial_run(reboot=True, reboot_ticks=[12, 11] + [12] * 44)
         self.assert_diagnostic('san_heartbeat_stale', 'node1', 'registered_after')
 
+    def test_interrupt_between_recheck_and_registration(self):
+        check = lab.check_appliance_san
+
+        def stop_after_recheck(*args, **kwargs):
+            identities = check(*args, **kwargs)
+            if kwargs.get('previous') is not None:
+                raise KeyboardInterrupt
+            return identities
+
+        with patch.object(lab, 'check_appliance_san', side_effect=stop_after_recheck), self.assertRaises(KeyboardInterrupt):
+            self.serial_run(reboot=True)
+        rows = self.records()
+        result = rows[-1]
+        self.assertEqual(result['failure']['error'], 'interrupted')
+        self.assertFalse(any(row.get('phase') == 'registered_after' for row in rows))
+        expected = dict(host_reboot='passed', registered_after='unobserved', cleanup='passed',
+                        last_successful_coresan=dict(phase='coresan_recheck', node='controller'))
+        self.assertEqual(iso_metrics.controller_failure_summary(rows), expected)
+        self.assertEqual(result.pop('registration_progress'), expected)
+        self.assertEqual(iso_metrics.controller_failure_summary(rows), expected)
+        with self.assertRaises(ValueError):
+            iso_metrics.verify(rows, require_scenario='iso_reboot')
+        for change in (dict(status='failed'), dict(run='foreign'), dict(node='node2')):
+            with patch.dict(rows[-3], change):
+                self.assertIsNone(iso_metrics.controller_failure_summary(rows))
+        with patch.dict(result['failure'], error='timeout'):
+            self.assertIsNone(iso_metrics.controller_failure_summary(rows))
+        self.assertIsNone(iso_metrics.controller_failure_summary(rows[:-3] + rows[-2:]))
+
+    def test_interrupted_registration_after_successful_recheck(self):
+        real = lab.registered_heartbeat
+        def interrupt(*args, **kwargs):
+            if kwargs.get('before') and kwargs.get('fresh', True):
+                raise KeyboardInterrupt
+            return real(*args, **kwargs)
+        with patch.object(lab, 'registered_heartbeat', side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.serial_run(reboot=True)
+        rows = self.records()
+        result = rows[-1]
+        self.assertEqual(result['failure']['error'], 'interrupted')
+        expected = dict(failed_node='node1', failed_phase='registered_after', host_reboot='passed',
+                        last_successful_coresan=dict(phase='coresan_recheck', node='controller'), cleanup='passed')
+        self.assertEqual(result['registration_progress'], expected)
+        self.assertEqual(iso_metrics.controller_failure_summary(rows), expected)
+        with self.assertRaises(ValueError):
+            iso_metrics.verify(rows)
+        result.pop('registration_progress')
+        self.assertEqual(iso_metrics.controller_failure_summary(rows), expected)
+        # A consistent failure label cannot move the actual reboot to a different host.
+        with patch.dict(result['failure'], node='node2'), patch.dict(rows[-3], node='node2'):
+            self.assertIsNone(iso_metrics.controller_failure_summary(rows))
+        for check in [r for r in rows if r.get('phase') == 'coresan_recheck']:
+            for change in (dict(status='failed'), dict(run='foreign')):
+                with patch.dict(check, change):
+                    self.assertIsNone(iso_metrics.controller_failure_summary(rows))
+        self.assertIsNone(iso_metrics.controller_failure_summary(rows[:-3] + rows[-2:]))
+
     def test_cached_samples_then_real_update(self):
         self.serial_run(reboot=True, reboot_ticks=[12, 11, 12, 13])
         rows = self.records()
