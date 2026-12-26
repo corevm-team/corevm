@@ -211,6 +211,12 @@ impl Receipt {
 
 // Only this module can turn a paused restore into a reverified restore.
 pub(super) struct Verified(PausedRestore);
+
+impl Verified {
+    pub(super) fn paused(&self) -> &PausedRestore {
+        &self.0
+    }
+}
 pub(super) async fn verify_all(
     permit: &Permit<'_>,
     restore: PausedRestore,

@@ -294,6 +294,23 @@ impl TryFrom<String> for ColdAction {
     }
 }
 
+/// cold_v1 transports disk mounts only. A host-local OVMF image, even
+/// one named after the same configuration UUID, may be an older copy.
+pub fn check_cold_firmware(bios: &crate::config::BiosType, uuid: &str) -> Result<(), &'static str> {
+    if *bios != crate::config::BiosType::Uefi {
+        return Ok(());
+    }
+    if uuid.trim().is_empty()
+        || uuid.trim() != uuid
+        || uuid.contains(['/', '\\'])
+        || uuid.chars().any(char::is_control)
+        || matches!(uuid, "." | "..")
+    {
+        return Err("UEFI NVRAM: missing or invalid configuration UUID for the OVMF variable store");
+    }
+    Err("UEFI NVRAM: latest persistent OVMF variables are not verified on the target. A host-local copy may be stale")
+}
+
 /// One entry per occupied disk slot, then the optional ISO. Order on the
 /// wire is [mount point, mount source, datastore type].
 pub type ColdMount = (String, String, String);

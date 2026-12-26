@@ -194,24 +194,33 @@ fn install_vm(
     if state.vms.contains_key(id) {
         return Err(conflict("VM already exists"));
     }
-    insert_definition(&db,id,&config)?;
-    publish_stopped(state,id,config);
+    insert_definition(&db, id, &config)?;
+    publish_stopped(state, id, config);
     Ok(())
 }
 
-fn insert_definition(db:&rusqlite::Connection,id:&str,config:&vmm_core::config::VmConfig)->Result<(),AppError>{
+fn insert_definition(
+    db: &rusqlite::Connection,
+    id: &str,
+    config: &vmm_core::config::VmConfig,
+) -> Result<(), AppError> {
     let config_json = serde_json::to_string(&config)
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    if db.execute(
-        "INSERT INTO vms (id, name, config_json, owner_id) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![id, &config.name, &config_json, 1],
-    )
-    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? != 1 {return Err(conflict("VM definition not inserted"));}
+    if db
+        .execute(
+            "INSERT INTO vms (id, name, config_json, owner_id) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![id, &config.name, &config_json, 1],
+        )
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        != 1
+    {
+        return Err(conflict("VM definition not inserted"));
+    }
     Ok(())
 }
 
-fn publish_stopped(state:&AppState,id:&str,config:vmm_core::config::VmConfig){
+fn publish_stopped(state: &AppState, id: &str, config: vmm_core::config::VmConfig) {
     // Add to in-memory state
     state.vms.insert(
         id.to_owned(),
@@ -227,7 +236,6 @@ fn publish_stopped(state:&AppState,id:&str,config:vmm_core::config::VmConfig){
             started_at: None,
         },
     );
-
 }
 
 /// POST /agent/vms/{id}/start — Start a VM.
@@ -556,57 +564,107 @@ fn check_unfenced(db: &rusqlite::Connection, id: &str) -> Result<(), AppError> {
         "CREATE TABLE IF NOT EXISTS migration_fences(vm_id TEXT PRIMARY KEY, task TEXT NOT NULL)",
     )
     .map_err(db_error)?;
-    if local_fence(db,id)? != ColdFence::Clear {
+    if local_fence(db, id)? != ColdFence::Clear {
         return Err(conflict("Source fenced or migration state inconsistent"));
     }
     Ok(())
 }
 
 // A missing lock row must not silently undo an acknowledged fence.
-fn local_fence(db:&rusqlite::Connection,id:&str)->Result<ColdFence,AppError>{
+fn local_fence(db: &rusqlite::Connection, id: &str) -> Result<ColdFence, AppError> {
     use rusqlite::OptionalExtension;
-    let exists=|name:&str|db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1)",
-        [name],|r|r.get::<_,bool>(0)).map_err(db_error);
-    if !exists("migration_fences")? {return Ok(ColdFence::Unknown)}
-    let fence=db.query_row("SELECT task FROM main.migration_fences WHERE vm_id=?1",
-        [id],|r|r.get::<_,String>(0)).optional().map_err(db_error)?;
+    let exists = |name: &str| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(db_error)
+    };
+    if !exists("migration_fences")? {
+        return Ok(ColdFence::Unknown);
+    }
+    let fence = db
+        .query_row(
+            "SELECT task FROM main.migration_fences WHERE vm_id=?1",
+            [id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db_error)?;
     if exists("migration_receipts")? {
-        let receipt=db.query_row("SELECT task FROM main.migration_receipts WHERE vm_id=?1 AND phase='fenced'",
-            [id],|r|r.get::<_,String>(0)).optional().map_err(db_error)?;
-        if receipt.is_some() && receipt!=fence {return Ok(ColdFence::Unknown)}
+        let receipt = db
+            .query_row(
+                "SELECT task FROM main.migration_receipts WHERE vm_id=?1 AND phase='fenced'",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if receipt.is_some() && receipt != fence {
+            return Ok(ColdFence::Unknown);
+        }
     }
     Ok(match fence {
-        Some(task) if !task.trim().is_empty()=>ColdFence::Held{task},
-        Some(_)=>ColdFence::Unknown,
-        None=>ColdFence::Clear,
+        Some(task) if !task.trim().is_empty() => ColdFence::Held { task },
+        Some(_) => ColdFence::Unknown,
+        None => ColdFence::Clear,
     })
 }
 
 #[derive(serde::Deserialize)]
 pub struct MigrationStatusQuery {
     receipt: Option<String>,
+    task: Option<String>,
 }
 
-fn local_receipt(db:&rusqlite::Connection,cluster:&str,node:&str,id:&str)->Result<Option<ColdAck>,AppError>{
+fn local_receipt(
+    db: &rusqlite::Connection,
+    cluster: &str,
+    node: &str,
+    id: &str,
+) -> Result<Option<ColdAck>, AppError> {
     use rusqlite::OptionalExtension;
     let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='migration_receipts')",[],|r|r.get(0)).map_err(db_error)?;
-    if !exists {return Ok(None)}
+    if !exists {
+        return Ok(None);
+    }
     let mut stmt=db.prepare("SELECT task,phase,binding FROM main.migration_receipts WHERE vm_id=?1 AND phase!='obsolete'").map_err(db_error)?;
-    let row=stmt.query_row([id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional().map_err(db_error)?;
-    let Some((task,phase,binding))=row else {return Ok(None)};
-    let identity:serde_json::Value=serde_json::from_str(&binding).map_err(|_|conflict("Invalid migration receipt"))?;
-    if identity[0]!=cluster || identity[1]!=node || identity[2]!=id || cluster.trim().is_empty(){
+    let row = stmt
+        .query_row([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .optional()
+        .map_err(db_error)?;
+    let Some((task, phase, binding)) = row else {
+        return Ok(None);
+    };
+    let identity: serde_json::Value =
+        serde_json::from_str(&binding).map_err(|_| conflict("Invalid migration receipt"))?;
+    if identity[0] != cluster
+        || identity[1] != node
+        || identity[2] != id
+        || cluster.trim().is_empty()
+    {
         return Err(conflict("Migration receipt registration mismatch"));
     }
-    let cold_v1=match phase.as_str(){
-        "source_checked"|"target_checked"=>return Ok(None),
-        "installed"=>ColdAction::Install,
-        "retired"=>ColdAction::Retire,
-        "fenced"=>ColdAction::Fence,
-        _=>return Err(conflict("Invalid migration phase")),
+    let cold_v1 = match phase.as_str() {
+        "source_checked" | "target_checked" => return Ok(None),
+        "installed" => ColdAction::Install,
+        "retired" => ColdAction::Retire,
+        "fenced" => ColdAction::Fence,
+        _ => return Err(conflict("Invalid migration phase")),
     };
-    Ok(Some(ColdAck{task,cold_v1,vm:id.to_owned(),node:node.to_owned()}))
+    Ok(Some(ColdAck {
+        task,
+        cold_v1,
+        vm: id.to_owned(),
+        node: node.to_owned(),
+    }))
 }
 
 /// GET /agent/vms/{id}/migration/status. Do not call check_unfenced here:
@@ -615,17 +673,17 @@ pub async fn migration_status(
     State(state): State<Arc<AppState>>,
     _agent: AgentAuth,
     Path(id): Path<String>,
-    axum::extract::Query(query):axum::extract::Query<MigrationStatusQuery>,
+    axum::extract::Query(query): axum::extract::Query<MigrationStatusQuery>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     use crate::state::VmState;
 
-    let (node,cluster) = state
+    let (node, cluster) = state
         .managed_config
         .lock()
         .map_err(|_| conflict("Managed config lock"))?
         .as_ref()
         .filter(|m| m.managed && !m.node_id.trim().is_empty())
-        .map(|m| (m.node_id.clone(),m.cluster_id.clone()))
+        .map(|m| (m.node_id.clone(), m.cluster_id.clone()))
         .ok_or_else(|| conflict("Missing managed node"))?;
     let db = state.db.lock().map_err(|_| conflict("DB lock"))?;
     let defined: bool = db
@@ -633,7 +691,7 @@ pub async fn migration_status(
             r.get(0)
         })
         .map_err(db_error)?;
-    let fence=local_fence(&db,&id)?;
+    let fence = local_fence(&db, &id)?;
     let runtime = match state.vms.get(&id) {
         None => ColdRuntime::Absent,
         Some(vm) if vm.id != id => ColdRuntime::Unknown,
@@ -645,10 +703,22 @@ pub async fn migration_status(
             _ => ColdRuntime::Unknown,
         },
     };
+    let receipt = if query.receipt.as_deref() == Some("v1") {
+        local_receipt(&db, &cluster, &node, &id)?
+    } else {
+        None
+    };
+    // During handoff an invalidated definition cannot be mistaken for an
+    // older agent which has no receipt extension. Diagnosis omits task.
+    if let Some(task) = query.task {
+        if task.is_empty() || receipt.as_ref().is_none_or(|r| r.task != task) {
+            return Err(conflict("No current receipt for this migration task"));
+        }
+    }
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(ColdStatus {
-            receipt:if query.receipt.as_deref()==Some("v1"){local_receipt(&db,&cluster,&node,&id)?}else{None},
+            receipt,
             node,
             vm: id,
             defined,
@@ -723,7 +793,7 @@ fn check_images(cmd: &ColdCommand) -> Result<(), AppError> {
 
 // Keep a tombstone for every consumed task. Changing the definition outside
 // migration must invalidate even an identical-looking later incarnation.
-fn receipt_schema(db:&rusqlite::Connection)->Result<(),AppError>{
+fn receipt_schema(db: &rusqlite::Connection) -> Result<(), AppError> {
     db.execute_batch("
         CREATE TABLE IF NOT EXISTS migration_fences(vm_id TEXT PRIMARY KEY, task TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS migration_receipts(
@@ -746,130 +816,227 @@ fn receipt_schema(db:&rusqlite::Connection)->Result<(),AppError>{
     ").map_err(db_error)
 }
 
-fn verify_local_definition(state:&AppState,db:&rusqlite::Connection,cmd:&ColdCommand,stopped:bool)->Result<(),AppError>{
-    let vm=state.vms.get(&cmd.vm).ok_or_else(||conflict("Missing local VM"))?;
-    if stopped {ensure_stopped(&vm)?;}
-    let stored:String=db.query_row("SELECT config_json FROM vms WHERE id=?1",[&cmd.vm],|r|r.get(0))
-        .map_err(|_|conflict("Missing persistent VM definition"))?;
-    let config:vmm_core::config::VmConfig=serde_json::from_str(&stored).map_err(|_|conflict("Invalid stored config"))?;
-    let encode=|c:&vmm_core::config::VmConfig|serde_json::to_value(c).map_err(|_|conflict("Invalid VM configuration"));
-    let expected=encode(&cmd.config)?;
-    if vm.id!=cmd.vm || encode(&config)?!=expected || encode(&vm.config)?!=expected {
+fn verify_local_definition(
+    state: &AppState,
+    db: &rusqlite::Connection,
+    cmd: &ColdCommand,
+    stopped: bool,
+) -> Result<(), AppError> {
+    let vm = state
+        .vms
+        .get(&cmd.vm)
+        .ok_or_else(|| conflict("Missing local VM"))?;
+    if stopped {
+        ensure_stopped(&vm)?;
+    }
+    let stored: String = db
+        .query_row("SELECT config_json FROM vms WHERE id=?1", [&cmd.vm], |r| {
+            r.get(0)
+        })
+        .map_err(|_| conflict("Missing persistent VM definition"))?;
+    let config: vmm_core::config::VmConfig =
+        serde_json::from_str(&stored).map_err(|_| conflict("Invalid stored config"))?;
+    let encode = |c: &vmm_core::config::VmConfig| {
+        serde_json::to_value(c).map_err(|_| conflict("Invalid VM configuration"))
+    };
+    let expected = encode(&cmd.config)?;
+    if vm.id != cmd.vm || encode(&config)? != expected || encode(&vm.config)? != expected {
         return Err(conflict("Local VM configuration mismatch"));
     }
     Ok(())
 }
 
-fn verify_absent(state:&AppState,db:&rusqlite::Connection,id:&str)->Result<(),AppError>{
-    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM vms WHERE id=?1)",[id],|r|r.get(0)).map_err(db_error)?;
-    if exists || state.vms.contains_key(id){return Err(conflict("VM definition already exists"))}
+fn verify_absent(state: &AppState, db: &rusqlite::Connection, id: &str) -> Result<(), AppError> {
+    let exists: bool = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM vms WHERE id=?1)", [id], |r| {
+            r.get(0)
+        })
+        .map_err(db_error)?;
+    if exists || state.vms.contains_key(id) {
+        return Err(conflict("VM definition already exists"));
+    }
     Ok(())
 }
 
 // The caller owns the database mutex until the committed state is published.
 // Nothing is added to or removed from the runtime map before COMMIT.
-fn commit_migration(state:&AppState,db:&mut rusqlite::Connection,cmd:&ColdCommand,cluster:&str)->Result<(),AppError>{
-    use rusqlite::{OptionalExtension,params,TransactionBehavior};
+fn commit_migration(
+    state: &AppState,
+    db: &mut rusqlite::Connection,
+    cmd: &ColdCommand,
+    cluster: &str,
+) -> Result<(), AppError> {
+    use rusqlite::{params, OptionalExtension, TransactionBehavior};
     use ColdAction::*;
-    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error)?;
     receipt_schema(&tx)?;
-    let binding=serde_json::to_string(&(cluster,&cmd.node,&cmd.vm,&cmd.config,&cmd.roots))
-        .map_err(|_|conflict("Invalid migration identity"))?;
-    let previous=tx.query_row("SELECT phase,vm_id=?2 AND binding=?3 FROM migration_receipts WHERE task=?1",
-        params![cmd.task,cmd.vm,binding],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?)))
-        .optional().map_err(db_error)?;
-    let phase=match &previous {
-        Some((_,false))=>return Err(conflict("Stale or mismatched migration task")),
-        Some((p,true))=>Some(p.as_str()),
-        None=>None,
+    let binding = serde_json::to_string(&(cluster, &cmd.node, &cmd.vm, &cmd.config, &cmd.roots))
+        .map_err(|_| conflict("Invalid migration identity"))?;
+    let previous = tx
+        .query_row(
+            "SELECT phase,vm_id=?2 AND binding=?3 FROM migration_receipts WHERE task=?1",
+            params![cmd.task, cmd.vm, binding],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let phase = match &previous {
+        Some((_, false)) => return Err(conflict("Stale or mismatched migration task")),
+        Some((p, true)) => Some(p.as_str()),
+        None => None,
     };
-    let own_fence=match local_fence(&tx,&cmd.vm)? {
-        ColdFence::Clear=>false,
-        ColdFence::Held{task} if task==cmd.task && matches!(cmd.action,Fence|Retire)=>true,
-        _=>return Err(conflict("VM fenced or migration state inconsistent")),
+    let own_fence = match local_fence(&tx, &cmd.vm)? {
+        ColdFence::Clear => false,
+        ColdFence::Held { task } if task == cmd.task && matches!(cmd.action, Fence | Retire) => {
+            true
+        }
+        _ => return Err(conflict("VM fenced or migration state inconsistent")),
     };
-    let mut publish=false;
-    let mut remove=false;
-    let next=match (cmd.action,phase) {
-        (CheckTarget,None|Some("target_checked"))=>{
-            verify_absent(state,&tx,&cmd.vm)?;
+    let mut publish = false;
+    let mut remove = false;
+    let next = match (cmd.action, phase) {
+        (CheckTarget, None | Some("target_checked")) => {
+            verify_absent(state, &tx, &cmd.vm)?;
             "target_checked"
         }
-        (CheckSource,None|Some("source_checked"))=>{
-            verify_local_definition(state,&tx,cmd,false)?;
+        (CheckSource, None | Some("source_checked")) => {
+            verify_local_definition(state, &tx, cmd, false)?;
             "source_checked"
         }
-        (Fence,Some("source_checked")) if !own_fence=>{
-            verify_local_definition(state,&tx,cmd,true)?;
-            if tx.execute("INSERT INTO migration_fences(vm_id,task) VALUES(?1,?2)",[&cmd.vm,&cmd.task]).map_err(db_error)?!=1{return Err(conflict("Missing fence"));}
+        (Fence, Some("source_checked")) if !own_fence => {
+            verify_local_definition(state, &tx, cmd, true)?;
+            if tx
+                .execute(
+                    "INSERT INTO migration_fences(vm_id,task) VALUES(?1,?2)",
+                    [&cmd.vm, &cmd.task],
+                )
+                .map_err(db_error)?
+                != 1
+            {
+                return Err(conflict("Missing fence"));
+            }
             "fenced"
         }
-        (Fence,Some("fenced")) if own_fence=>{
-            verify_local_definition(state,&tx,cmd,true)?;
+        (Fence, Some("fenced")) if own_fence => {
+            verify_local_definition(state, &tx, cmd, true)?;
             "fenced"
         }
-        (Install,Some("target_checked"))=>{
-            verify_absent(state,&tx,&cmd.vm)?;
-            insert_definition(&tx,&cmd.vm,&cmd.config)?;
-            publish=true;
+        (Install, Some("target_checked")) => {
+            verify_absent(state, &tx, &cmd.vm)?;
+            insert_definition(&tx, &cmd.vm, &cmd.config)?;
+            publish = true;
             "installed"
         }
-        (Install,Some("installed"))=>{
-            verify_local_definition(state,&tx,cmd,true)?;
+        (Install, Some("installed")) => {
+            verify_local_definition(state, &tx, cmd, true)?;
             "installed"
         }
-        (Retire,Some("fenced")) if own_fence=>{
-            verify_local_definition(state,&tx,cmd,true)?;
-            if tx.execute("DELETE FROM migration_fences WHERE vm_id=?1 AND task=?2",[&cmd.vm,&cmd.task]).map_err(db_error)?!=1 ||
-                tx.execute("DELETE FROM vms WHERE id=?1",[&cmd.vm]).map_err(db_error)?!=1 {
+        (Retire, Some("fenced")) if own_fence => {
+            verify_local_definition(state, &tx, cmd, true)?;
+            if tx
+                .execute(
+                    "DELETE FROM migration_fences WHERE vm_id=?1 AND task=?2",
+                    [&cmd.vm, &cmd.task],
+                )
+                .map_err(db_error)?
+                != 1
+                || tx
+                    .execute("DELETE FROM vms WHERE id=?1", [&cmd.vm])
+                    .map_err(db_error)?
+                    != 1
+            {
                 return Err(conflict("Source reservation mismatch"));
             }
-            remove=true;
+            remove = true;
             "retired"
         }
-        (Retire,Some("retired")) if !own_fence=>{
-            verify_absent(state,&tx,&cmd.vm)?;
+        (Retire, Some("retired")) if !own_fence => {
+            verify_absent(state, &tx, &cmd.vm)?;
             "retired"
         }
-        _=>return Err(conflict("Missing preflight or out-of-order migration command")),
+        _ => {
+            return Err(conflict(
+                "Missing preflight or out-of-order migration command",
+            ))
+        }
     };
-    if phase.is_none(){
+    if phase.is_none() {
         // Only a successful preflight establishes a new local task. Never
         // supersede a fenced task even if its fence row is missing.
-        tx.execute("UPDATE migration_receipts SET phase='obsolete',binding=''
-                    WHERE vm_id=?1 AND phase NOT IN ('fenced','obsolete')",[&cmd.vm]).map_err(db_error)?;
-        if tx.execute("INSERT INTO migration_receipts(task,vm_id,binding,phase) VALUES(?1,?2,?3,?4)",
-            params![cmd.task,cmd.vm,binding,next]).map_err(db_error)?!=1{return Err(conflict("Missing receipt"));}
-    }else if phase!=Some(next){
+        tx.execute(
+            "UPDATE migration_receipts SET phase='obsolete',binding=''
+                    WHERE vm_id=?1 AND phase NOT IN ('fenced','obsolete')",
+            [&cmd.vm],
+        )
+        .map_err(db_error)?;
+        if tx
+            .execute(
+                "INSERT INTO migration_receipts(task,vm_id,binding,phase) VALUES(?1,?2,?3,?4)",
+                params![cmd.task, cmd.vm, binding, next],
+            )
+            .map_err(db_error)?
+            != 1
+        {
+            return Err(conflict("Missing receipt"));
+        }
+    } else if phase != Some(next) {
         // An INSERT/DELETE trigger invalidates the old phase. Rebind this
         // task only inside the same transaction that verified it above.
-        if tx.execute("UPDATE migration_receipts SET binding=?1,phase=?2 WHERE task=?3 AND vm_id=?4",
-            params![binding,next,cmd.task,cmd.vm]).map_err(db_error)?!=1 {
+        if tx
+            .execute(
+                "UPDATE migration_receipts SET binding=?1,phase=?2 WHERE task=?3 AND vm_id=?4",
+                params![binding, next, cmd.task, cmd.vm],
+            )
+            .map_err(db_error)?
+            != 1
+        {
             return Err(conflict("Lost migration receipt"));
         }
     }
     tx.commit().map_err(db_error)?;
-    if publish {publish_stopped(state,&cmd.vm,cmd.config.clone());}
-    if remove {state.vms.remove(&cmd.vm);}
+    if publish {
+        publish_stopped(state, &cmd.vm, cmd.config.clone());
+    }
+    if remove {
+        state.vms.remove(&cmd.vm);
+    }
     Ok(())
 }
 
-fn apply_checked(state:&AppState,cmd:&ColdCommand)->Result<ColdAck,AppError>{
+fn apply_checked(state: &AppState, cmd: &ColdCommand) -> Result<ColdAck, AppError> {
     cmd.validate_identity().map_err(conflict)?;
-    let managed=state.managed_config.lock().map_err(|_|conflict("Managed config lock"))?;
-    let registration=managed.as_ref().filter(|m|m.managed && m.node_id==cmd.node && !m.cluster_id.trim().is_empty())
-        .ok_or_else(||conflict("Wrong migration node"))?;
-    let mut db=state.db.lock().map_err(|_|conflict("DB lock"))?;
+    check_cold_firmware(&cmd.config.bios_type, &cmd.config.uuid).map_err(conflict)?;
+    let managed = state
+        .managed_config
+        .lock()
+        .map_err(|_| conflict("Managed config lock"))?;
+    let registration = managed
+        .as_ref()
+        .filter(|m| m.managed && m.node_id == cmd.node && !m.cluster_id.trim().is_empty())
+        .ok_or_else(|| conflict("Wrong migration node"))?;
+    let mut db = state.db.lock().map_err(|_| conflict("DB lock"))?;
     // The server normally uses NORMAL. Only raise durability for the
     // migration transaction and restore it before releasing this connection.
-    let mode:String=db.query_row("PRAGMA main.journal_mode",[],|r|r.get(0)).map_err(db_error)?;
-    if mode=="off" || (mode=="memory" && db.path().is_some_and(|p|!p.is_empty())){
+    let mode: String = db
+        .query_row("PRAGMA main.journal_mode", [], |r| r.get(0))
+        .map_err(db_error)?;
+    if mode == "off" || (mode == "memory" && db.path().is_some_and(|p| !p.is_empty())) {
         return Err(conflict("Agent database lacks durable journaling"));
     }
-    let old:i64=db.query_row("PRAGMA main.synchronous",[],|r|r.get(0)).map_err(db_error)?;
-    if old<2 {db.execute_batch("PRAGMA main.synchronous=FULL").map_err(db_error)?;}
-    let result=commit_migration(state,&mut db,cmd,&registration.cluster_id);
-    if old<2 {db.pragma_update(None,"synchronous",old).map_err(db_error)?;}
+    let old: i64 = db
+        .query_row("PRAGMA main.synchronous", [], |r| r.get(0))
+        .map_err(db_error)?;
+    if old < 2 {
+        db.execute_batch("PRAGMA main.synchronous=FULL")
+            .map_err(db_error)?;
+    }
+    let result = commit_migration(state, &mut db, cmd, &registration.cluster_id);
+    if old < 2 {
+        db.pragma_update(None, "synchronous", old)
+            .map_err(db_error)?;
+    }
     result?;
     Ok(cmd.acknowledgement())
 }
@@ -879,15 +1046,26 @@ pub async fn migration_receive(
     _agent: AgentAuth,
     Json(req): Json<ColdRequest>,
 ) -> Result<Json<ColdAck>, AppError> {
-    let cmd=req.cold_v1;
+    let cmd = req.cold_v1;
     cmd.validate_identity().map_err(conflict)?;
-    let managed=state.managed_config.lock().map_err(|_|conflict("Managed config lock"))?
-        .as_ref().map(|m|m.node_id.clone());
-    if managed.as_ref()!=Some(&cmd.node){return Err(conflict("Wrong migration node"));}
+    check_cold_firmware(&cmd.config.bios_type, &cmd.config.uuid).map_err(conflict)?;
+    let managed = state
+        .managed_config
+        .lock()
+        .map_err(|_| conflict("Managed config lock"))?
+        .as_ref()
+        .map(|m| m.node_id.clone());
+    if managed.as_ref() != Some(&cmd.node) {
+        return Err(conflict("Wrong migration node"));
+    }
     tokio::task::spawn_blocking(move || {
-        if cmd.action!=ColdAction::Retire {check_images(&cmd)?;}
-        apply_checked(&state,&cmd).map(Json)
-    }).await.map_err(|e|AppError(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?
+        if cmd.action != ColdAction::Retire {
+            check_images(&cmd)?;
+        }
+        apply_checked(&state, &cmd).map(Json)
+    })
+    .await
+    .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
 // ── Package Management ──────────────────────────────────────────────────
@@ -1315,10 +1493,10 @@ mod migration_tests {
         }
     }
 
-    fn prepare_source(state:&AppState,cmd:&ColdCommand){
-        let mut check=cmd.clone();
-        check.action=ColdAction::CheckSource;
-        assert!(apply_checked(state,&check).is_ok());
+    fn prepare_source(state: &AppState, cmd: &ColdCommand) {
+        let mut check = cmd.clone();
+        check.action = ColdAction::CheckSource;
+        assert!(apply_checked(state, &check).is_ok());
     }
 
     fn test_source() -> Arc<AppState> {
@@ -1328,7 +1506,7 @@ mod migration_tests {
         state_with_db(db)
     }
 
-    fn state_with_db(db:rusqlite::Connection)->Arc<AppState>{
+    fn state_with_db(db: rusqlite::Connection) -> Arc<AppState> {
         Arc::new(AppState {
             vms: Default::default(),
             db: std::sync::Mutex::new(db),
@@ -1350,159 +1528,261 @@ mod migration_tests {
     struct AgentDb(std::path::PathBuf);
 
     impl AgentDb {
-        fn new()->Self{
-            let path=std::env::temp_dir().join(format!("corevm-cold-{}",uuid::Uuid::new_v4()));
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("corevm-cold-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
 
-        fn reopen(&self)->Arc<AppState>{
-            let db=rusqlite::Connection::open(self.0.join("agent.db")).unwrap();
-            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;").unwrap();
+        fn reopen(&self) -> Arc<AppState> {
+            let db = rusqlite::Connection::open(self.0.join("agent.db")).unwrap();
+            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+                .unwrap();
             crate::db::init(&db).unwrap();
-            let records=crate::services::vm::VmService::list(&db).unwrap();
-            let state=state_with_db(db);
-            for vm in records {publish_stopped(&state,&vm.id,vm.config);}
+            let records = crate::services::vm::VmService::list(&db).unwrap();
+            let state = state_with_db(db);
+            for vm in records {
+                publish_stopped(&state, &vm.id, vm.config);
+            }
             state
         }
     }
 
     impl Drop for AgentDb {
-        fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
-    fn accepted(state:&AppState,cmd:&ColdCommand){
-        let ack=apply_checked(state,cmd).unwrap_or_else(|e|panic!("{}",e.1));
+    fn accepted(state: &AppState, cmd: &ColdCommand) {
+        let ack = apply_checked(state, cmd).unwrap_or_else(|e| panic!("{}", e.1));
         cmd.verify_ack(&ack).unwrap();
     }
 
-    fn unchanged_replay(state:&AppState,cmd:&ColdCommand){
-        let before=state.db.lock().unwrap().total_changes();
-        accepted(state,cmd);
-        let db=state.db.lock().unwrap();
-        assert_eq!(db.total_changes(),before);
-        assert!(matches!(local_receipt(&db,"c",&cmd.node,&cmd.vm),Ok(Some(ack)) if ack==cmd.acknowledgement()));
-        assert!(local_receipt(&db,"different",&cmd.node,&cmd.vm).is_err());
-        assert_eq!(db.query_row("PRAGMA synchronous",[],|row|row.get::<_,i64>(0)).unwrap(),1);
+    fn unchanged_replay(state: &AppState, cmd: &ColdCommand) {
+        let before = state.db.lock().unwrap().total_changes();
+        accepted(state, cmd);
+        let db = state.db.lock().unwrap();
+        assert_eq!(db.total_changes(), before);
+        assert!(
+            matches!(local_receipt(&db,"c",&cmd.node,&cmd.vm),Ok(Some(ack)) if ack==cmd.acknowledgement())
+        );
+        assert!(local_receipt(&db, "different", &cmd.node, &cmd.vm).is_err());
+        assert_eq!(
+            db.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_uefi_never_accepts_an_unidentified_or_stale_local_copy() {
+        use vmm_core::config::{BiosType, GuestOs};
+        let disk = AgentDb::new();
+        let state = disk.reopen();
+        let mut cmd = command();
+        cmd.config.guest_os = GuestOs::Windows11;
+        cmd.config.bios_type = BiosType::Uefi;
+        cmd.config.uuid.clear();
+        cmd.action = ColdAction::CheckTarget;
+        assert!(matches!(apply_checked(&state,&cmd),Err(AppError(StatusCode::CONFLICT,reason)) if reason.contains("configuration UUID")));
+        cmd.config.uuid = uuid::Uuid::new_v4().to_string();
+        let path = std::env::temp_dir().join(format!("{}_ovmf.fd",cmd.config.uuid));
+        struct CopyGuard(std::path::PathBuf);
+        impl Drop for CopyGuard {
+            fn drop(&mut self) { let _=std::fs::remove_file(&self.0); }
+        }
+        let mut file=std::fs::File::create_new(&path).unwrap();
+        let stale=CopyGuard(path);
+        use std::io::Write;
+        file.write_all(b"old variables").unwrap();
+        drop(file);
+        for action in [ColdAction::CheckTarget,ColdAction::CheckSource,ColdAction::Fence,ColdAction::Install,ColdAction::Retire] {
+            cmd.action=action;
+            let response=migration_receive(State(state.clone()),AgentAuth,Json(ColdRequest{cold_v1:cmd.clone()})).await;
+            assert!(matches!(response,Err(AppError(StatusCode::CONFLICT,reason)) if reason.contains("copy may be stale")));
+            assert!(apply_checked(&state,&cmd).is_err());
+        }
+        assert_eq!(std::fs::read(&stale.0).unwrap(),b"old variables");
+        assert!(state.vms.is_empty());
+        assert!(verify_absent(&state,&state.db.lock().unwrap(),"vm").is_ok());
     }
 
     #[test]
-    fn lost_install_ack_survives_restart_without_overwriting_or_recreating_vm(){
-        let disk=AgentDb::new();
-        let mut cmd=command();
-        let state=disk.reopen();
-        cmd.action=ColdAction::Install;
-        assert!(apply_checked(&state,&cmd).is_err());
-        cmd.action=ColdAction::CheckTarget;
-        accepted(&state,&cmd);
-        cmd.action=ColdAction::Install;
-        drop(apply_checked(&state,&cmd).ok().unwrap()); // lose the reply
+    fn bios_profiles_keep_disk_slots_after_restart() {
+        use vmm_core::config::{BiosType, GuestOs};
+        for (os, bios) in [
+            (GuestOs::Debian, BiosType::SeaBios),
+            (GuestOs::Debian, BiosType::CoreVm),
+        ] {
+            let disk = AgentDb::new();
+            let state = disk.reopen();
+            let mut cmd = command();
+            cmd.config.guest_os = os;
+            cmd.config.bios_type = bios;
+            cmd.config.disk_images = vec![
+                "/shared/system.raw".into(),
+                String::new(),
+                "/shared/data.raw".into(),
+            ];
+            cmd.config.iso_image = "/media/setup.iso".into();
+            cmd.roots = vec![("/shared".into(), "host:/disk".into(), "nfs".into()); 2];
+            cmd.roots
+                .push(("/media".into(), "host:/iso".into(), "nfs".into()));
+            cmd.action = ColdAction::CheckTarget;
+            accepted(&state, &cmd);
+            cmd.action = ColdAction::Install;
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| accepted(&state, &cmd));
+                }
+            });
+            drop(state);
+            let state = disk.reopen();
+            unchanged_replay(&state, &cmd);
+            let vm = state.vms.get("vm").unwrap();
+            assert_eq!(
+                serde_json::to_value(&vm.config).unwrap(),
+                serde_json::to_value(&cmd.config).unwrap()
+            );
+            drop(vm);
+            cmd.config.disk_images.swap(0, 2);
+            assert!(apply_checked(&state, &cmd).is_err());
+        }
+    }
+
+    #[test]
+    fn lost_install_ack_survives_restart_without_overwriting_or_recreating_vm() {
+        let disk = AgentDb::new();
+        let mut cmd = command();
+        let state = disk.reopen();
+        cmd.action = ColdAction::Install;
+        assert!(apply_checked(&state, &cmd).is_err());
+        cmd.action = ColdAction::CheckTarget;
+        accepted(&state, &cmd);
+        cmd.action = ColdAction::Install;
+        drop(apply_checked(&state, &cmd).ok().unwrap()); // lose the reply
         drop(state);
-        let state=disk.reopen();
-        unchanged_replay(&state,&cmd);
-        assert_eq!(state.vms.len(),1);
+        let state = disk.reopen();
+        unchanged_replay(&state, &cmd);
+        assert_eq!(state.vms.len(), 1);
         assert!(ensure_stopped(&state.vms.get("vm").unwrap()).is_ok());
-        let mut other=cmd.clone();
-        other.config.ram_mb+=1;
-        assert!(apply_checked(&state,&other).is_err());
-        other=cmd.clone();
-        other.roots.push(("/other".into(),"host:/share".into(),"nfs".into()));
-        assert!(apply_checked(&state,&other).is_err());
-        other=cmd.clone();
-        other.task="unrelated".into();
-        assert!(apply_checked(&state,&other).is_err());
-        state.vms.get_mut("vm").unwrap().state=crate::state::VmState::Stopping;
-        assert!(apply_checked(&state,&cmd).is_err());
-        state.vms.get_mut("vm").unwrap().state=crate::state::VmState::Stopped;
+        let mut other = cmd.clone();
+        other.config.ram_mb += 1;
+        assert!(apply_checked(&state, &other).is_err());
+        other = cmd.clone();
+        other
+            .roots
+            .push(("/other".into(), "host:/share".into(), "nfs".into()));
+        assert!(apply_checked(&state, &other).is_err());
+        other = cmd.clone();
+        other.task = "unrelated".into();
+        assert!(apply_checked(&state, &other).is_err());
+        state.vms.get_mut("vm").unwrap().state = crate::state::VmState::Stopping;
+        assert!(apply_checked(&state, &cmd).is_err());
+        state.vms.get_mut("vm").unwrap().state = crate::state::VmState::Stopped;
         // A later move away must consume the old target receipt for good.
-        prepare_source(&state,&other);
-        other.action=ColdAction::Fence;
-        accepted(&state,&other);
-        other.action=ColdAction::Retire;
-        accepted(&state,&other);
+        prepare_source(&state, &other);
+        other.action = ColdAction::Fence;
+        accepted(&state, &other);
+        other.action = ColdAction::Retire;
+        accepted(&state, &other);
         drop(state);
-        let state=disk.reopen();
-        assert!(apply_checked(&state,&cmd).is_err());
-        cmd.action=ColdAction::CheckTarget;
-        assert!(apply_checked(&state,&cmd).is_err());
+        let state = disk.reopen();
+        assert!(apply_checked(&state, &cmd).is_err());
+        cmd.action = ColdAction::CheckTarget;
+        assert!(apply_checked(&state, &cmd).is_err());
         assert!(!state.vms.contains_key("vm"));
     }
 
     #[tokio::test]
-    async fn lost_retire_ack_survives_restart_but_never_unlocks_another_task(){
-        let disk=AgentDb::new();
-        let state=disk.reopen();
-        let mut cmd=command();
-        assert!(install_vm(&state,&cmd.vm,cmd.config.clone()).is_ok());
-        prepare_source(&state,&cmd);
-        accepted(&state,&cmd);
+    async fn lost_retire_ack_survives_restart_but_never_unlocks_another_task() {
+        let disk = AgentDb::new();
+        let state = disk.reopen();
+        let mut cmd = command();
+        assert!(install_vm(&state, &cmd.vm, cmd.config.clone()).is_ok());
+        prepare_source(&state, &cmd);
+        accepted(&state, &cmd);
         drop(state);
-        let state=disk.reopen();
-        unchanged_replay(&state,&cmd);
-        cmd.action=ColdAction::Retire;
-        let lost=migration_receive(State(state.clone()),AgentAuth,Json(ColdRequest{cold_v1:cmd.clone()})).await;
+        let state = disk.reopen();
+        unchanged_replay(&state, &cmd);
+        cmd.action = ColdAction::Retire;
+        let lost = migration_receive(
+            State(state.clone()),
+            AgentAuth,
+            Json(ColdRequest {
+                cold_v1: cmd.clone(),
+            }),
+        )
+        .await;
         assert!(lost.is_ok());
         drop(lost);
         drop(state);
-        let state=disk.reopen();
-        unchanged_replay(&state,&cmd);
+        let state = disk.reopen();
+        unchanged_replay(&state, &cmd);
         assert!(!state.vms.contains_key("vm"));
-        let mut other=cmd.clone();
-        other.task="later".into();
-        assert!(apply_checked(&state,&other).is_err());
-        assert!(install_vm(&state,&cmd.vm,cmd.config.clone()).is_ok());
-        assert!(apply_checked(&state,&cmd).is_err());
-        prepare_source(&state,&other);
-        other.action=ColdAction::Fence;
-        accepted(&state,&other);
+        let mut other = cmd.clone();
+        other.task = "later".into();
+        assert!(apply_checked(&state, &other).is_err());
+        assert!(install_vm(&state, &cmd.vm, cmd.config.clone()).is_ok());
+        assert!(apply_checked(&state, &cmd).is_err());
+        prepare_source(&state, &other);
+        other.action = ColdAction::Fence;
+        accepted(&state, &other);
         drop(state);
-        let state=disk.reopen();
-        for action in [ColdAction::CheckSource,ColdAction::Fence,ColdAction::Retire] {
-            cmd.action=action;
-            assert!(apply_checked(&state,&cmd).is_err());
+        let state = disk.reopen();
+        for action in [
+            ColdAction::CheckSource,
+            ColdAction::Fence,
+            ColdAction::Retire,
+        ] {
+            cmd.action = action;
+            assert!(apply_checked(&state, &cmd).is_err());
         }
-        let db=state.db.lock().unwrap();
+        let db = state.db.lock().unwrap();
         assert!(matches!(local_fence(&db,"vm"),Ok(ColdFence::Held{task}) if task=="later"));
-        assert!(check_unfenced(&db,"vm").is_err());
+        assert!(check_unfenced(&db, "vm").is_err());
         assert!(state.vms.contains_key("vm"));
     }
 
     #[test]
-    fn receipt_failure_rolls_back_install_and_retire_and_keeps_source_fenced(){
-        let disk=AgentDb::new();
-        let mut cmd=command();
-        let state=disk.reopen();
-        cmd.action=ColdAction::CheckTarget;
-        accepted(&state,&cmd);
-        let fail_receipt=|state:&AppState|state.db.lock().unwrap().execute_batch(
+    fn receipt_failure_rolls_back_install_and_retire_and_keeps_source_fenced() {
+        let disk = AgentDb::new();
+        let mut cmd = command();
+        let state = disk.reopen();
+        cmd.action = ColdAction::CheckTarget;
+        accepted(&state, &cmd);
+        let fail_receipt = |state: &AppState| {
+            state.db.lock().unwrap().execute_batch(
             "CREATE TEMP TRIGGER interrupt_receipt BEFORE UPDATE ON migration_receipts
-             WHEN NEW.phase IN ('installed','retired') BEGIN SELECT RAISE(ABORT,'lost commit'); END;").unwrap();
+             WHEN NEW.phase IN ('installed','retired') BEGIN SELECT RAISE(ABORT,'lost commit'); END;").unwrap()
+        };
         fail_receipt(&state);
-        cmd.action=ColdAction::Install;
-        assert!(apply_checked(&state,&cmd).is_err());
+        cmd.action = ColdAction::Install;
+        assert!(apply_checked(&state, &cmd).is_err());
         assert!(!state.vms.contains_key("vm"));
         drop(state);
-        let state=disk.reopen();
+        let state = disk.reopen();
         assert!(!state.vms.contains_key("vm"));
-        accepted(&state,&cmd);
-        cmd.task="return".into();
-        prepare_source(&state,&cmd);
-        cmd.action=ColdAction::Fence;
-        accepted(&state,&cmd);
+        accepted(&state, &cmd);
+        cmd.task = "return".into();
+        prepare_source(&state, &cmd);
+        cmd.action = ColdAction::Fence;
+        accepted(&state, &cmd);
         fail_receipt(&state);
-        cmd.action=ColdAction::Retire;
-        assert!(apply_checked(&state,&cmd).is_err());
+        cmd.action = ColdAction::Retire;
+        assert!(apply_checked(&state, &cmd).is_err());
         assert!(state.vms.contains_key("vm"));
         drop(state);
-        let state=disk.reopen();
+        let state = disk.reopen();
         assert!(state.vms.contains_key("vm"));
         {
-            let db=state.db.lock().unwrap();
+            let db = state.db.lock().unwrap();
             assert!(matches!(local_fence(&db,"vm"),Ok(ColdFence::Held{task}) if task=="return"));
-            db.execute("DELETE FROM migration_fences",[]).unwrap();
-            assert!(check_unfenced(&db,"vm").is_err());
+            db.execute("DELETE FROM migration_fences", []).unwrap();
+            assert!(check_unfenced(&db, "vm").is_err());
         }
-        assert!(apply_checked(&state,&cmd).is_err());
+        assert!(apply_checked(&state, &cmd).is_err());
         assert!(state.vms.contains_key("vm"));
     }
 
@@ -1547,7 +1827,10 @@ mod migration_tests {
         ] {
             match stage {
                 1 => assert!(install_vm(&state, &cmd.vm, cmd.config.clone()).is_ok()),
-                2 => {prepare_source(&state,&cmd);assert!(apply_checked(&state,&cmd).is_ok());},
+                2 => {
+                    prepare_source(&state, &cmd);
+                    assert!(apply_checked(&state, &cmd).is_ok());
+                }
                 _ => {}
             }
             state
@@ -1577,11 +1860,28 @@ mod migration_tests {
                 }
             );
             assert_eq!(result.fence, expected);
-            assert_eq!(result.receipt,(stage==2).then(||cmd.acknowledgement()));
-            let request=Request::get(path).header("X-Agent-Token","private-token").body(Body::empty()).unwrap();
-            let legacy=app.clone().oneshot(request).await.unwrap();
-            let raw:serde_json::Value=serde_json::from_slice(&to_bytes(legacy.into_body(),8192).await.unwrap()).unwrap();
-            assert_eq!(raw["node"],"source");
+            assert_eq!(result.receipt, (stage == 2).then(|| cmd.acknowledgement()));
+            for task in ["task", "stale"] {
+                let request = Request::get(format!("{path}?receipt=v1&task={task}"))
+                    .header("X-Agent-Token", "private-token")
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                let expected = if stage == 2 && task == "task" {
+                    StatusCode::OK
+                } else {
+                    StatusCode::CONFLICT
+                };
+                assert_eq!(response.status(), expected);
+            }
+            let request = Request::get(path)
+                .header("X-Agent-Token", "private-token")
+                .body(Body::empty())
+                .unwrap();
+            let legacy = app.clone().oneshot(request).await.unwrap();
+            let raw: serde_json::Value =
+                serde_json::from_slice(&to_bytes(legacy.into_body(), 8192).await.unwrap()).unwrap();
+            assert_eq!(raw["node"], "source");
             assert!(raw.get("receipt").is_none());
             state
                 .db
@@ -1608,7 +1908,7 @@ mod migration_tests {
         let state = test_source();
         let mut cmd = command();
         assert!(install_vm(&state, &cmd.vm, cmd.config.clone()).is_ok());
-        prepare_source(&state,&cmd);
+        prepare_source(&state, &cmd);
         assert!(apply_checked(&state, &cmd).is_ok());
         cmd.action = ColdAction::Retire;
         cmd.node = "other".into();
@@ -1641,7 +1941,7 @@ mod migration_tests {
         let mut cmd = command();
         assert!(install_vm(&state, &cmd.vm, cmd.config.clone()).is_ok());
         assert!(install_vm(&state, &cmd.vm, cmd.config.clone()).is_err());
-        prepare_source(&state,&cmd);
+        prepare_source(&state, &cmd);
         state.vms.get_mut(&cmd.vm).unwrap().state = crate::state::VmState::Stopping;
         assert!(apply_checked(&state, &cmd).is_err());
         state.vms.get_mut(&cmd.vm).unwrap().state = crate::state::VmState::Stopped;

@@ -91,7 +91,9 @@ fn status(id: &str, p: &Policy) -> Json<Value> {
         "source":if p.updated_at.is_some() {"policy"}else{"legacy"},
         "ha_protected":p.protected,"cluster_ha_enabled":p.cluster_enabled,"host_monitoring":p.monitoring,
         "recovery_needs_review":p.recovery_needs_review,
-        "blockers":blockers,"ram_mirror":{"available":mirror.is_empty(),"blockers":mirror},
+        "blockers":blockers,"missing_evidence":p.evidence_gaps(p.mode),
+        "ram_mirror":{"available":mirror.is_empty(),"blockers":mirror,
+            "missing_evidence":p.evidence_gaps(Some(Mode::RamMirror))},
     }))
 }
 
@@ -102,7 +104,11 @@ pub async fn get(
 ) -> Result<Json<Value>, AppError> {
     require_admin(&user)?;
     let db = state.db.lock().map_err(database_error)?;
-    Ok(status(&id, &read(&db, &id)?))
+    let mut policy = read(&db, &id)?;
+    if policy.recovery_running && !state.active_vms.contains(&id) {
+        policy.recovery_needs_review = true;
+    }
+    Ok(status(&id, &policy))
 }
 
 pub async fn update(
@@ -170,7 +176,8 @@ pub async fn update(
             StatusCode::CONFLICT,
             Json(
                 json!({"error":"HA policy change blocked; existing mode unchanged",
-            "vm_id":id,"mode":current.mode,"requested_mode":body.mode,"blockers":blockers}),
+            "vm_id":id,"mode":current.mode,"requested_mode":body.mode,"blockers":blockers,
+            "missing_evidence":current.evidence_gaps(Some(body.mode))}),
             ),
         )
     };
@@ -248,6 +255,31 @@ mod tests {
             let data = to_bytes(response.into_body(), 65536).await.unwrap();
             let json: Value = serde_json::from_slice(&data).unwrap();
             assert_eq!(json["mode"], "off");
+            let evidence = if expected == StatusCode::CONFLICT {
+                assert_eq!(json["requested_mode"], "ram_mirror");
+                &json["missing_evidence"]
+            } else {
+                assert_eq!(json["missing_evidence"], json!([]));
+                assert_eq!(json["ram_mirror"]["available"], false);
+                &json["ram_mirror"]["missing_evidence"]
+            };
+            assert_eq!(
+                *evidence,
+                json!([
+                    {"code":"quorum","role":"cluster"},
+                    {"code":"host_fence","role":"source","host_id":"a"},
+                    {"code":"atomic_activation","role":"target","host_id":null},
+                    {"code":"consistent_checkpoint","role":"source","host_id":"a"},
+                    {"code":"exclusive_writer","role":"target","host_id":null,"slot":0},
+                    {"code":"coresan_identity","role":"source","host_id":"a","slot":0},
+                    {"code":"remote_generation","role":"target","host_id":null,"slot":0},
+                    {"code":"receipt_verify","role":"target","host_id":null,"slot":0},
+                    {"code":"exclusive_writer","role":"target","host_id":null,"slot":1},
+                    {"code":"coresan_identity","role":"source","host_id":"a","slot":1},
+                    {"code":"remote_generation","role":"target","host_id":null,"slot":1},
+                    {"code":"receipt_verify","role":"target","host_id":null,"slot":1}
+                ])
+            );
         }
     }
 
@@ -446,5 +478,131 @@ mod tests {
         assert_eq!(current["source"], "legacy");
         assert_eq!(current["ha_protected"], true);
         assert!(state.active_vms.is_empty());
+    }
+
+    #[tokio::test]
+    async fn evidence_gaps_identify_sparse_disks_and_orphaned_target_without_paths() {
+        let (state, _) = fixture();
+        let state = Arc::new(state);
+        state.db.lock().unwrap().execute_batch(r#"
+            UPDATE vms SET config_json='{"ram_mb":1024,"disk_images":["/private/a","","/private/b"]}';
+        "#).unwrap();
+        let (_, Json(rejected)) = put(&state, Mode::RamMirror)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.1));
+        let before = read_status(&state).await;
+        assert_eq!(
+            before["ram_mirror"]["missing_evidence"],
+            rejected["missing_evidence"]
+        );
+        assert!(rejected["missing_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["role"] == "target" && g["host_id"].is_null()));
+        state.db.lock().unwrap().execute_batch(r#"
+            INSERT INTO tasks(id,task_type,target_type,target_id,status,details_json)
+            VALUES('old','vm.ha_restart','vm','vm','running','{"source_host":"a","target_host":"c","secret":"private"}');
+        "#).unwrap();
+        let status = read_status(&state).await;
+        assert_eq!(status["recovery_needs_review"], true);
+        assert!(!status.to_string().contains("private"));
+        let gaps = status["ram_mirror"]["missing_evidence"].as_array().unwrap();
+        assert!(gaps
+            .iter()
+            .any(|g| g["code"] == "host_fence" && g["host_id"] == "a"));
+        assert!(!gaps.iter().any(|g| g["slot"] == 1));
+        for slot in [0, 2] {
+            assert!(gaps.iter().any(|g| g["slot"] == slot
+                && g["code"] == "receipt_verify"
+                && g["host_id"] == "c"));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_slots_do_not_hide_other_disks_or_permit_a_policy_change() {
+        let state = Arc::new(fixture().0);
+        state.db.lock().unwrap().execute_batch(r#"
+            INSERT INTO vm_ha_policy(vm_id,mode) VALUES('vm','ram_mirror');
+            UPDATE vms SET config_json='{"ram_mb":1024,"disk_images":["/secret/a","/secret/a",null,"","/secret/b","/secret/c"]}';
+        "#).unwrap();
+        let status = read_status(&state).await;
+        assert_eq!(status["ram_mirror"]["available"], false);
+        assert!(!status.to_string().contains("secret"));
+        let gaps = status["missing_evidence"].as_array().unwrap();
+        let slots: Vec<_> = gaps
+            .iter()
+            .filter(|g| g["code"] == "disk_inventory")
+            .map(|g| g["slot"].as_u64().unwrap())
+            .collect();
+        assert_eq!(slots, [0, 1, 2, 5]);
+        assert!(!gaps.iter().any(|g| g["slot"] == 3));
+        assert!(gaps
+            .iter()
+            .any(|g| g["code"] == "receipt_verify" && g["slot"] == 4));
+        for mode in [Mode::Restart, Mode::RamMirror] {
+            let (code, Json(body)) = put(&state, mode)
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.1));
+            assert_eq!(code, StatusCode::CONFLICT);
+            assert_eq!(body["mode"], "ram_mirror");
+            assert!(body["missing_evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["code"] == "disk_inventory" && g["slot"] == 2));
+        }
+        assert_eq!(read_status(&state).await["mode"], "ram_mirror");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_unregistered_or_cross_cluster_tasks_never_name_a_target() {
+        let state = Arc::new(fixture().0);
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "
+            INSERT INTO tasks(id,task_type,target_type,target_id,status)
+            VALUES('old','vm.ha_restart','vm','vm','needs_review')",
+            )
+            .unwrap();
+        for raw in [
+            r#"{"source_host":"a","target_host":"d"}"#,
+            r#"{"source_host":"b","target_host":"c"}"#,
+            r#"{"source_host":"a","target_host":"a"}"#,
+            r#"{"source_host":"a","target_host":"unknown"}"#,
+            r#"{"source_host":"a","target_host":"c","target_host":"b"}"#,
+            r#"["a","c"]"#,
+            "malformed",
+        ] {
+            state
+                .db
+                .lock()
+                .unwrap()
+                .execute("UPDATE tasks SET details_json=?1", [raw])
+                .unwrap();
+            let status = read_status(&state).await;
+            assert_eq!(status["recovery_needs_review"], true);
+            let gaps = status["missing_evidence"].as_array().unwrap();
+            assert!(gaps.iter().any(|g| g["role"] == "target"));
+            assert!(
+                gaps.iter()
+                    .filter(|g| g["role"] == "target")
+                    .all(|g| g["host_id"].is_null()),
+                "{raw}"
+            );
+        }
+        state.db.lock().unwrap().execute_batch(r#"
+            INSERT INTO tasks(id,task_type,target_type,target_id,status) VALUES('other','vm.ha_restore','vm','vm','running');
+            UPDATE tasks SET details_json='{"source_host":"a","target_host":"b"}';
+        "#).unwrap();
+        let status = read_status(&state).await;
+        assert!(status["missing_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["host_id"] != "b"));
     }
 }

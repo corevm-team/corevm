@@ -1,12 +1,12 @@
 //! Durable lower bounds, never evidence of authority. Keep them independent of
 //! task retention, VM deletion and controller clocks. Only the issuer can
 //! detect a rollback of the entire controller database.
-use super::{Pending, Permit};
+use super::{Checkpoint, Pending, Permit};
 use rusqlite::{params, Connection, Transaction};
 
 impl Permit<'_> {
     pub(in crate::engine::ha) fn reserve(&self, tx: &Transaction<'_>) -> Result<(), String> {
-        let proof = &self.0;
+        let proof = &self.proof;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS ha_writer_history (
              domain TEXT PRIMARY KEY NOT NULL, epoch INTEGER NOT NULL CHECK(epoch>0),
@@ -51,6 +51,52 @@ impl Permit<'_> {
                 return Err("Stale or conflicting writer transition".into());
             }
         }
+        match (proof.attempt.mode, &self.checkpoint) {
+            (super::Mode::Restart, None) => Ok(()),
+            (super::Mode::RamMirror, Some(point)) => {
+                point.reserve(tx, proof.attempt.vm, proof.attempt.operation)
+            }
+            _ => Err("Invalid checkpoint for HA mode".into()),
+        }
+    }
+}
+
+impl Checkpoint {
+    // VM checkpoints and file generations have independent sequences. An
+    // unchanged file may recur, but never with different data at the same index.
+    fn entries<'a>(
+        &'a self,
+        vm: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a str, u64, &'a str)> {
+        std::iter::once(("", vm, self.generation, self.manifest.as_str())).chain(
+            self.disks
+                .iter()
+                .map(|((vol, file), (generation, digest))| {
+                    (vol.as_str(), file.as_str(), *generation, digest.as_str())
+                }),
+        )
+    }
+
+    fn reserve(&self, tx: &Transaction<'_>, vm: &str, operation: &str) -> Result<(), String> {
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS ha_generation_history (
+            volume TEXT NOT NULL, object_id TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>0),
+            digest TEXT NOT NULL, operation TEXT NOT NULL, PRIMARY KEY(volume,object_id)) STRICT")
+            .map_err(|e|e.to_string())?;
+        for (volume, id, generation, digest) in self.entries(vm) {
+            let changed = tx
+                .execute(
+                    "INSERT INTO ha_generation_history AS h VALUES (?1,?2,?3,?4,?5)
+                ON CONFLICT(volume,object_id) DO UPDATE SET generation=excluded.generation,
+                digest=excluded.digest,operation=excluded.operation
+                WHERE h.generation<excluded.generation OR
+                (h.volume<>'' AND h.generation=excluded.generation AND h.digest=excluded.digest)",
+                    params![volume, id, generation, digest, operation],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed != 1 {
+                return Err("Replayed checkpoint or stale disk generation".into());
+            }
+        }
         Ok(())
     }
 }
@@ -64,6 +110,17 @@ impl Pending {
                 |_| Ok(()),
             )
             .map_err(|_| "Writer reservation unavailable or superseded")?;
+        }
+        if let Some(point) = &self.expected.checkpoint {
+            for (volume, id, generation, digest) in point.entries(&self.expected.vm) {
+                db.query_row(
+                    "SELECT 1 FROM ha_generation_history WHERE volume=?1 AND object_id=?2
+                    AND generation=?3 AND digest=?4 AND operation=?5",
+                    params![volume, id, generation, digest, self.expected.operation],
+                    |_| Ok(()),
+                )
+                .map_err(|_| "Checkpoint reservation unavailable or superseded")?;
+            }
         }
         self.validity.check(std::time::Instant::now())
     }
@@ -160,5 +217,72 @@ mod tests {
         }
         save(&authorize(&new, transition(), now).unwrap()).unwrap();
         assert!(pending.check_current(&db).is_err());
+    }
+
+    #[test]
+    fn replayed_vm_or_file_generation_cannot_advance_history() {
+        let db = Connection::open_in_memory().unwrap();
+        let mut point = Checkpoint {
+            manifest: "one".into(),
+            generation: 5,
+            disks: [(("vol".into(), "file".into()), (9, "hash".into()))].into(),
+        };
+        let save = |point: &Checkpoint| -> Result<(), String> {
+            let tx = db.unchecked_transaction().unwrap();
+            point.reserve(&tx, "vm", "task")?;
+            tx.commit().unwrap();
+            Ok(())
+        };
+        save(&point).unwrap();
+        assert!(save(&point).is_err());
+        point.generation = 6;
+        point.manifest = "two".into();
+        for (generation, digest) in [(8, "hash"), (9, "conflict")] {
+            *point.disks.values_mut().next().unwrap() = (generation, digest.into());
+            assert!(save(&point).is_err());
+        }
+        *point.disks.values_mut().next().unwrap() = (9, "hash".into());
+        save(&point).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Two separate test processes in a disposable guest working directory"]
+    fn guest_writer_replay_after_process_exit() {
+        let phase = std::env::var("HA_GUEST_PHASE").unwrap();
+        let path = std::path::Path::new("ha-guest.sqlite");
+        assert_eq!(path.exists(), phase == "retry");
+        let db = Connection::open(path).unwrap();
+        let config = serde_json::json!({"disk_images":["one"]});
+        let request = Attempt {
+            operation: &phase,
+            ..super::super::tests::attempt(&config)
+        };
+        let now = Instant::now();
+        let permit = authorize(&request, fixture(&request, now), now).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        match phase.as_str() {
+            "first" => {
+                permit.reserve(&tx).unwrap();
+                tx.commit().unwrap();
+                permit.pending().check_current(&db).unwrap();
+            }
+            "retry" => {
+                assert_eq!(
+                    permit.reserve(&tx).unwrap_err(),
+                    "Stale or conflicting writer transition"
+                );
+                tx.rollback().unwrap();
+                assert_eq!(
+                    db.query_row(
+                        "SELECT operation,epoch FROM ha_writer_history WHERE domain='vol'",
+                        [],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    )
+                    .unwrap(),
+                    ("first".into(), 5)
+                );
+            }
+            _ => panic!("Unknown phase"),
+        }
     }
 }

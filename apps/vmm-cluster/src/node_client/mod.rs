@@ -125,7 +125,12 @@ impl NodeClient {
     }
 
     /// Read-only cold_v1 probe. Never forward a raw agent response or URL to the API.
-    pub async fn cold_status(&self, node: &str, vm: &str) -> Result<ColdStatus, &'static str> {
+    pub async fn cold_status(
+        &self,
+        node: &str,
+        vm: &str,
+        task: Option<&str>,
+    ) -> Result<ColdStatus, &'static str> {
         if vm.is_empty() || matches!(vm, "." | "..") || node.trim().is_empty() {
             return Err("invalid_identity");
         }
@@ -135,6 +140,9 @@ impl NodeClient {
             .pop_if_empty()
             .extend(["agent", "vms", vm, "migration", "status"]);
         url.query_pairs_mut().append_pair("receipt", "v1");
+        if let Some(id) = task {
+            url.query_pairs_mut().append_pair("task", id);
+        }
         let resp = self
             .http
             .get(url)

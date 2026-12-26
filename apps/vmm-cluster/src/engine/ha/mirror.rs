@@ -37,6 +37,25 @@ struct PausedRestore {
     disks: Vec<(usize, DiskPoint)>, // slot and exact image at barrier
 }
 
+impl PausedRestore {
+    fn checkpoint(&self) -> fencing::Checkpoint {
+        fencing::Checkpoint {
+            manifest: self.manifest.clone(),
+            generation: self.generation,
+            disks: self
+                .disks
+                .iter()
+                .map(|(_, disk)| {
+                    (
+                        (disk.volume.clone(), disk.file.clone()),
+                        (disk.generation, disk.chunk_manifest.clone()),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 // Independent latest committed point. A v1 receipt alone does not establish
 // that the pinned checkpoint remains the most recent committed generation.
 struct CommittedDisk {
@@ -141,11 +160,7 @@ fn validate<'a>(
             return Err("Remote durable generation does not match checkpoint".into());
         }
     }
-    permit.bind_checkpoint(fencing::Checkpoint {
-        manifest: restore.manifest.clone(),
-        generation: restore.generation,
-        disks: restore.disks.iter().map(|(_, disk)| ((disk.volume.clone(),disk.file.clone()),(disk.generation,disk.chunk_manifest.clone()))).collect(),
-    });
+    permit.bind_checkpoint(restore.checkpoint());
     Ok((permit, proof.paused))
 }
 
@@ -188,6 +203,7 @@ pub(super) async fn takeover(
     images(request.config)?;
     let (proof, target) = prepare(request).await?;
     let (permit, restore) = verify_takeover(request, proof, &target, reserve).await?;
+    permit.require_checkpoint(&restore.paused().checkpoint())?;
     let pending = permit.pending();
     recheck(&pending)?;
     permit.check_live(Instant::now())?;
@@ -359,6 +375,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confirmation_requires_reserved_checkpoint_and_all_file_generations() {
+        let config = serde_json::json!({"disk_images":["one","","two"]});
+        let request = request(&config);
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let proof = fixture(&request, Instant::now());
+        let target = TargetMock::new(&proof, "");
+        let (permit, verified) = verify_takeover(&request, proof, &target, |permit| {
+            let tx = db.unchecked_transaction().unwrap();
+            permit.reserve(&tx)?;
+            tx.commit().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        permit.pending().check_current(&db).unwrap();
+        // Both replicas agree with an old paused image. That ACK must still
+        // fail against this operation's independently reserved checkpoint.
+        let mut stale = fixture(&request, Instant::now());
+        stale.paused.disks[1].1.generation -= 1;
+        stale.committed[1].generation -= 1;
+        let (other, _) = validate(&request, stale, Instant::now()).unwrap();
+        assert!(other
+            .require_checkpoint(&verified.paused().checkpoint())
+            .is_err());
+        assert!(permit
+            .pending()
+            .confirm(other.pending().simulated_reply(), Instant::now())
+            .is_err());
+        let pending = permit
+            .pending()
+            .confirm(permit.pending().simulated_reply(), Instant::now())
+            .unwrap();
+        db.execute("UPDATE ha_generation_history SET generation=generation+1 WHERE volume='vol' AND object_id=?1",[fencing::test_file_id(2).to_string()]).unwrap();
+        assert!(pending.check_current(&db).is_err());
+    }
+
+    #[tokio::test]
     async fn only_exact_fresh_verify_for_every_pinned_disk_passes() {
         let config = serde_json::json!({"disk_images":["one","","two"]});
         let request = request(&config);
@@ -502,6 +555,7 @@ mod tests {
             json!({"disk_images":[""]}),
             json!({"disk_images":["a",null]}),
             json!({"disk_images":["a","a"]}),
+            json!({"disk_images":["a","","","","","unsupported"]}),
             json!({"disk_images":["a"],"iso_image":"local"}),
         ] {
             assert!(images(&config).is_err());

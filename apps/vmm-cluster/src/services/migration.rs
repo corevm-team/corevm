@@ -12,7 +12,9 @@ use crate::{
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
-use vmm_core::cluster::{ColdAction, ColdCommand, ColdMount, ColdRequest};
+use vmm_core::cluster::{
+    ColdAction, ColdCommand, ColdFence, ColdMount, ColdRequest, ColdRuntime, ColdStatus,
+};
 
 pub struct MigrationService;
 
@@ -220,6 +222,7 @@ impl MigrationService {
             return Err("Source connection stale".into());
         }
         let config = VmService::get_config(&tx, vm_id)?;
+        super::placement::check_firmware(&config)?;
         let mut hosts = HostService::list(&tx)?;
         hosts.sort_by_key(|h| std::cmp::Reverse(h.free_ram_mb));
         let mut error = "No eligible online target with sufficient RAM and CPU".to_string();
@@ -302,6 +305,7 @@ impl MigrationService {
             drs,
             review: false,
         };
+        job.validate(&tx, false, true)?;
         job.append(&tx, "reserved")?;
         tx.commit().map_err(sql)?;
         Ok(job)
@@ -370,17 +374,20 @@ impl Migration {
         let mut db = state.db.lock().map_err(|_| "DB lock")?;
         let tx = db.transaction().map_err(sql)?;
         match step {
+            "start_intent" => self.validate(&tx, true, true)?,
+            "retire_intent" => self.validate(&tx, true, false)?,
+            "install_intent" | "fence_intent" | "stop_intent" => self.validate(&tx, false, true)?,
             "preflight_running" | "preflight_stopped" => {
-                self.validate(&tx)?;
+                self.validate(&tx, false, true)?;
                 TaskService::update_progress(&tx, &self.task, 20)?;
             }
             "source_stopped" => {
-                self.validate(&tx)?;
+                self.validate(&tx, false, true)?;
                 VmService::update_state(&tx, &self.vm, "stopped")?;
                 TaskService::update_progress(&tx, &self.task, 45)?;
             }
             "target_assigned" => {
-                self.validate(&tx)?;
+                self.validate(&tx, false, true)?;
                 VmService::assign_host(&tx, &self.vm, &self.target.node_id)?;
                 TaskService::update_progress(&tx, &self.task, 75)?;
             }
@@ -520,20 +527,33 @@ impl Migration {
         Ok(())
     }
 
-    fn validate(&self, db: &Connection) -> Result<(), String> {
+    fn validate(
+        &self,
+        db: &Connection,
+        assigned: bool,
+        check_capacity: bool,
+    ) -> Result<(), String> {
         let vm = VmService::get(db, &self.vm)?;
         let target = HostService::get(db, &self.target.node_id)?;
         let source = HostService::get(db, &self.source.node_id)?;
+        for node in [&self.source, &self.target] {
+            if node.agent_token.is_empty()
+                || HostService::get_agent_token(db, &node.node_id)? != node.agent_token
+            {
+                return Err("Agent registration changed".into());
+            }
+        }
         if source.address != self.source.address
             || source.cluster_id != self.cluster
             || !matches!(source.status.as_str(), "online" | "maintenance")
             || target.address != self.target.address
-            || target.free_ram_mb < i64::from(vm.ram_mb)
+            || (check_capacity && target.free_ram_mb < i64::from(vm.ram_mb))
             || i64::from(target.cpu_cores) < i64::from(vm.cpu_cores)
         {
             return Err("Host or capacity changed".into());
         }
-        if vm.host_id.as_deref() != Some(&self.source.node_id)
+        let owner = if assigned { &self.target } else { &self.source };
+        if vm.host_id.as_deref() != Some(&owner.node_id)
             || vm.cluster_id != self.cluster
             || target.cluster_id != self.cluster
             || target.status != "online"
@@ -548,6 +568,56 @@ impl Migration {
             )? != self.roots
         {
             return Err("Placement or configuration changed".into());
+        }
+        Ok(())
+    }
+
+    // A previous command ACK alone cannot establish that the source is
+    // still fenced or that the installed target has the expected state.
+    async fn verify_pair(
+        &self,
+        src: &impl Agent,
+        dst: &impl Agent,
+        running: bool,
+    ) -> Result<(), String> {
+        let source = src.inspect(self, true).await?;
+        let target = dst.inspect(self, false).await?;
+        for (status, node, action, runtime, fence) in [
+            (
+                source,
+                &self.source,
+                ColdAction::Fence,
+                ColdRuntime::Stopped,
+                ColdFence::Held {
+                    task: self.task.clone(),
+                },
+            ),
+            (
+                target,
+                &self.target,
+                ColdAction::Install,
+                if running {
+                    ColdRuntime::Running
+                } else {
+                    ColdRuntime::Stopped
+                },
+                ColdFence::Clear,
+            ),
+        ] {
+            if status.node != node.node_id
+                || status.vm != self.vm
+                || !status.defined
+                || status.runtime != runtime
+                || status.fence != fence
+                || status.receipt.as_ref().is_some_and(|r| {
+                    r.task != self.task
+                        || r.cold_v1 != action
+                        || r.node != node.node_id
+                        || r.vm != self.vm
+                })
+            {
+                return Err(format!("Conflicting migration state on {}", node.node_id));
+            }
         }
         Ok(())
     }
@@ -620,9 +690,7 @@ impl Migration {
         self.record(state, "install_intent")?;
         dst.command(self, ColdAction::Install).await?;
         self.record(state, "target_installed")?;
-        if dst.observed(self).await?.as_deref() != Some("stopped") {
-            return Err("Target installation not confirmed".into());
-        }
+        self.verify_pair(src, dst, false).await?;
         self.record(state, "target_assigned")?;
         if running {
             self.record(state, "start_intent")?;
@@ -635,10 +703,7 @@ impl Migration {
             }
             self.record(state, "start_accepted")?;
         }
-        let expected = if running { "running" } else { "stopped" };
-        if dst.observed(self).await?.as_deref() != Some(expected) {
-            return Err(format!("Target did not confirm {expected}"));
-        }
+        self.verify_pair(src, dst, running).await?;
         self.record(
             state,
             if running {
@@ -654,6 +719,7 @@ impl Migration {
 }
 
 trait Agent {
+    async fn inspect(&self, job: &Migration, source: bool) -> Result<ColdStatus, String>;
     async fn observed(&self, job: &Migration) -> Result<Option<String>, String>;
     async fn command(&self, job: &Migration, action: ColdAction) -> Result<(), String>;
     async fn power(
@@ -678,6 +744,12 @@ impl Remote {
 }
 
 impl Agent for Remote {
+    async fn inspect(&self, job: &Migration, _source: bool) -> Result<ColdStatus, String> {
+        self.client
+            .cold_status(&self.node_id, &job.vm, Some(&job.task))
+            .await
+            .map_err(|e| format!("Migration status {}: {e}", self.node_id))
+    }
     async fn power(
         &self,
         vm: &str,
@@ -776,6 +848,44 @@ mod tests {
         }
     }
     impl Agent for Script {
+        async fn inspect(&self, job: &Migration, source: bool) -> Result<ColdStatus, String> {
+            let next = self.next();
+            let node = if source { &job.source } else { &job.target };
+            let mut receipt = vmm_core::cluster::ColdAck {
+                node: node.node_id.clone(),
+                vm: job.vm.clone(),
+                task: job.task.clone(),
+                cold_v1: if source {
+                    ColdAction::Fence
+                } else {
+                    ColdAction::Install
+                },
+            };
+            if next == "stale" {
+                receipt.task = "previous".into();
+            }
+            let runtime = match next {
+                "running" => ColdRuntime::Running,
+                "fenced" | "stopped" | "stale" => ColdRuntime::Stopped,
+                "unknown" => return Err("Lost status".into()),
+                other => panic!("Unexpected inspection: {other}"),
+            };
+            Ok(ColdStatus {
+                node: node.node_id.clone(),
+                vm: job.vm.clone(),
+                defined: true,
+                runtime,
+                fence: if next == "fenced" {
+                    ColdFence::Held {
+                        task: job.task.clone(),
+                    }
+                } else {
+                    ColdFence::Clear
+                },
+                receipt: Some(receipt),
+            })
+        }
+
         async fn observed(&self, _: &Migration) -> Result<Option<String>, String> {
             match self.next() {
                 "absent" => Ok(None),
@@ -814,20 +924,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn firmware_is_checked_before_reservation_for_all_cold_paths() {
+        for (bios, uuid, reason) in [
+            ("seabios", "", None),
+            ("corevm", "", None),
+            ("uefi", "", Some("configuration UUID")),
+            ("uefi", "../wrong", Some("configuration UUID")),
+            ("uefi", "guest-1", Some("copy may be stale")),
+        ] {
+            for mode in ["manual", "drs", "maintenance"] {
+                let state = fixture();
+                {
+                    let db = state.db.lock().unwrap();
+                    db.execute("UPDATE vms SET config_json=json_set(config_json,'$.bios_type',?1,'$.uuid',?2,'$.nvram_verified',1) WHERE id='v'",[bios,uuid]).unwrap();
+                    if mode == "maintenance" {
+                        db.execute_batch("UPDATE hosts SET maintenance_mode=1 WHERE id='a'")
+                            .unwrap();
+                    }
+                }
+                let result = MigrationService::reserve(
+                    &state,
+                    "v",
+                    (mode != "maintenance").then_some("b"),
+                    (mode == "maintenance").then_some("a"),
+                    None,
+                    (mode == "drs").then_some(1),
+                );
+                if let Some(reason) = reason {
+                    let error = result.err().unwrap();
+                    assert!(error.contains(reason), "{mode} {error}");
+                    assert!(state.active_vms.is_empty());
+                    let db = state.db.lock().unwrap();
+                    assert_eq!(
+                        db.query_row(
+                            "SELECT (SELECT count(*) FROM tasks)+(SELECT count(*) FROM migrations)",
+                            [],
+                            |r| r.get::<_, i64>(0)
+                        )
+                        .unwrap(),
+                        0
+                    );
+                    assert_eq!(
+                        VmService::get(&db, "v").unwrap().host_id.as_deref(),
+                        Some("a")
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn cold_paths_preserve_power_and_require_confirmation() {
         let cases = [
-            ("absent check_target check_source stopped fence install stopped stopped retire","completed","b"),
-            ("absent check_target check_source running stop stopped fence install stopped start running retire","completed","b"),
+            ("absent check_target check_source stopped fence install fenced stopped fenced stopped retire","completed","b"),
+            ("absent check_target check_source running stop stopped fence install fenced stopped start fenced running retire","completed","b"),
+            ("absent check_target check_source stopped fence install stopped stopped","needs_review","a"),
+            ("absent check_target check_source stopped fence install fenced stale","needs_review","a"),
+            ("absent check_target check_source running stop stopped fence install fenced stopped start stopped running","needs_review","b"),
+            ("absent check_target check_source stopped fence install fenced stopped fenced running","needs_review","b"),
             ("running","needs_review","a"),
             ("absent !check_target","needs_review","a"),
             ("absent check_target check_source running !stop","needs_review","a"),
             ("absent check_target check_source running stop absent","needs_review","a"),
             ("absent check_target check_source stopped !fence","needs_review","a"),
             ("absent check_target check_source stopped fence !install","needs_review","a"),
-            ("absent check_target check_source running stop stopped fence install stopped !start","needs_review","b"),
-            ("absent check_target check_source running stop stopped fence install stopped start unknown","needs_review","b"),
-            ("absent check_target check_source stopped fence install stopped stopped !retire","needs_review","b"),
+            ("absent check_target check_source running stop stopped fence install fenced stopped !start","needs_review","b"),
+            ("absent check_target check_source running stop stopped fence install fenced stopped start fenced unknown","needs_review","b"),
+            ("absent check_target check_source stopped fence install fenced stopped fenced stopped !retire","needs_review","b"),
         ];
         for (steps, expected, owner) in cases {
             let state = fixture();
@@ -867,6 +1033,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_registration_or_storage_change_prevents_start_or_retirement() {
+        for (boundary,change,steps) in [
+            ("source_fenced","UPDATE datastore_hosts SET mount_status='error' WHERE host_id='a'","absent check_target check_source stopped fence"),
+            ("target_assigned","UPDATE hosts SET agent_token='replacement' WHERE id='b'","absent check_target check_source running stop stopped fence install fenced stopped"),
+            ("target_stopped","UPDATE datastores SET status='offline'","absent check_target check_source stopped fence install fenced stopped fenced stopped"),
+            ("target_running","UPDATE vms SET config_json='{}' WHERE id='v'","absent check_target check_source running stop stopped fence install fenced stopped start fenced running")
+        ] {
+            let state=fixture();
+            let mut job=MigrationService::reserve(&state,"v",Some("b"),None,None,None).unwrap();
+            state.db.lock().unwrap().execute_batch(&format!(
+                "CREATE TEMP TRIGGER changed AFTER INSERT ON migration_ack_journal WHEN NEW.step='{boundary}' BEGIN {change}; END;"
+            )).unwrap();
+            let script=Script(RefCell::new(steps.split_whitespace().collect()));
+            let outcome=job.handoff(&state,&script,&script).await;
+            assert!(outcome.is_err(),"{boundary}");
+            assert!(script.0.borrow().is_empty());
+            assert!(job.finalize(&state,outcome).is_err());
+            assert_eq!(job.history(&state.db.lock().unwrap()).unwrap().last().unwrap().step,boundary);
+            drop(job);
+            assert!(VmOperation::acquire(&state,"v").is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn interrupted_journal_reopens_at_every_committed_boundary() {
         let mut state = fixture();
         let base = state.db.get_mut().unwrap();
@@ -875,8 +1065,8 @@ mod tests {
         base.execute("VACUUM INTO ?1", [template.to_str().unwrap()])
             .unwrap();
         let routes=[
-            (RUNNING,"absent check_target check_source running stop stopped fence install stopped start running retire"),
-            (STOPPED,"absent check_target check_source stopped fence install stopped stopped retire")
+            (RUNNING,"absent check_target check_source running stop stopped fence install fenced stopped start fenced running retire"),
+            (STOPPED,"absent check_target check_source stopped fence install fenced stopped fenced stopped retire")
         ];
         for (path, steps) in routes {
             for cut in 1..=path.len() {
@@ -912,6 +1102,7 @@ mod tests {
                 *state.db.get_mut().unwrap() = Connection::open_in_memory().unwrap();
                 *state.db.get_mut().unwrap() = Connection::open(&file).unwrap();
                 assert!(state.active_vms.is_empty());
+                crate::api::migration::diagnosis_tests::assert_reopened(&state, "v", &path[..cut]);
                 assert!(VmOperation::acquire(&state, "v").is_err());
                 assert!(
                     MigrationService::reserve(&state, "v", Some("b"), None, None, None).is_err()
@@ -964,9 +1155,9 @@ mod tests {
             ("absent check_target check_source running ~stop","stop"),
             ("absent check_target check_source stopped !fence","fence"),
             ("absent check_target check_source stopped fence !install","install"),
-            ("absent check_target check_source running stop stopped fence install stopped ?start","start"),
-            ("absent check_target check_source running stop stopped fence install stopped ~start","start"),
-            ("absent check_target check_source stopped fence install stopped stopped !retire","retire"),
+            ("absent check_target check_source running stop stopped fence install fenced stopped ?start","start"),
+            ("absent check_target check_source running stop stopped fence install fenced stopped ~start","start"),
+            ("absent check_target check_source stopped fence install fenced stopped fenced stopped !retire","retire"),
         ];
         for (steps, pending) in replies {
             let state = fixture();
@@ -1086,7 +1277,7 @@ mod tests {
         let state = fixture();
         let mut job = MigrationService::reserve(&state, "v", Some("b"), None, None, None).unwrap();
         let script = Script(RefCell::new(
-            "absent check_target check_source stopped fence install stopped stopped retire"
+            "absent check_target check_source stopped fence install fenced stopped fenced stopped retire"
                 .split_whitespace()
                 .collect(),
         ));

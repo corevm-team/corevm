@@ -163,6 +163,19 @@ async fn flags_and_coresan_mount_never_authorize_or_downgrade_mirror() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].task_type, "vm.ha_restore");
     assert_eq!(tasks[0].status, "failed");
+    let details: Value = serde_json::from_str(tasks[0].details_json.as_deref().unwrap()).unwrap();
+    let snapshot = details["missing_evidence_at_selection"].as_array().unwrap();
+    assert!(
+        snapshot.contains(&json!({"code":"receipt_verify","role":"target","host_id":"c","slot":1}))
+    );
+    assert!(snapshot
+        .contains(&json!({"code":"coresan_identity","role":"source","host_id":"a","slot":0})));
+    assert!(!details.to_string().contains("/shared/"));
+    assert!(Policy::load(&db, "vm")
+        .unwrap()
+        .unwrap()
+        .target_host
+        .is_none());
     assert_eq!(
         VmService::get(&db, "vm").unwrap().host_id.as_deref(),
         Some("a")
@@ -280,6 +293,7 @@ impl RestartAgent for &MockAgent<'_> {
             std::future::pending::<()>().await;
         }
         let sql = match self.fault {
+            "weak_commit" => "PRAGMA synchronous=NORMAL",
             "superseded" => "UPDATE ha_writer_history SET epoch=6,operation='other'",
             "future" => "UPDATE hosts SET last_heartbeat=datetime('now','+1 hour') WHERE id='c'",
             "rollback" => {
@@ -298,7 +312,11 @@ impl RestartAgent for &MockAgent<'_> {
         }
         let mut permit = permit;
         if self.fault == "wrong_receipt" {
-            permit.bind_checkpoint(fencing::Checkpoint {manifest:"unrelated".into(),generation:1,disks:Default::default()});
+            permit.bind_checkpoint(fencing::Checkpoint {
+                manifest: "unrelated".into(),
+                generation: 1,
+                disks: Default::default(),
+            });
         }
         Ok(permit.pending().simulated_reply())
     }
@@ -311,6 +329,7 @@ async fn restart_requires_running_confirmation_and_reserves_uncertain_start() {
         ("unconfirmed", 2, "needs_review"),
         ("timeout", 2, "needs_review"),
         ("superseded", 2, "needs_review"),
+        ("weak_commit", 2, "needs_review"),
         ("future", 2, "needs_review"),
         ("rollback", 2, "needs_review"),
         ("partition", 2, "needs_review"),
@@ -646,4 +665,24 @@ async fn lost_controller_during_start_blocks_rejoining_source_and_retry() {
     let tasks = TaskService::list(&db, 10).unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].status, "running");
+}
+
+#[tokio::test]
+async fn unsafe_journaling_blocks_before_requesting_a_writer() {
+    for sql in ["PRAGMA synchronous=NORMAL", "PRAGMA journal_mode=OFF"] {
+        let (state, vm) = fixture();
+        state.db.lock().unwrap().execute_batch(sql).unwrap();
+        let err = recover_with::<NodeClient>(&state, &vm, "a", |_| panic!("contacted target"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, policy::DURABILITY_REQUIRED);
+        let db = state.db.lock().unwrap();
+        assert!(TaskService::list(&db, 10).unwrap().is_empty());
+        assert!(Policy::load(&db, "vm")
+            .unwrap()
+            .unwrap()
+            .blockers(Mode::Restart)
+            .iter()
+            .any(|e| e == policy::DURABILITY_REQUIRED));
+    }
 }

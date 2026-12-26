@@ -36,7 +36,24 @@ impl Mode {
     }
 }
 
+pub(super) const DURABILITY_REQUIRED: &str =
+    "HA requires durable SQLite journaling and synchronous=FULL or EXTRA";
+
+// A controller crash must not erase a task or reservation already acted on
+// by an agent. Inspect the shared connection without changing its settings.
+fn durable(db: &Connection) -> rusqlite::Result<bool> {
+    let sync: i64 = db.query_row("PRAGMA main.synchronous", [], |row| row.get(0))?;
+    let journal: String = db.query_row("PRAGMA main.journal_mode", [], |row| row.get(0))?;
+    let file_backed = db.path().is_some_and(|p| !p.is_empty());
+    let persistent =
+        file_backed && matches!(journal.as_str(), "delete" | "truncate" | "persist" | "wal");
+    #[cfg(test)]
+    let persistent = persistent || (journal == "memory" && db.path() == Some(""));
+    Ok(matches!(sync, 2 | 3) && persistent)
+}
+
 pub(crate) struct Policy {
+    pub(super) durable: bool,
     pub mode: Option<Mode>,
     pub updated_at: Option<String>,
     pub protected: bool,
@@ -45,10 +62,14 @@ pub(crate) struct Policy {
     pub busy: bool,
     pub recovery_needs_review: bool,
     pub config: Value,
+    pub source_host: Option<String>,
+    pub target_host: Option<String>,
+    pub recovery_running: bool,
 }
 
 impl Policy {
     pub(crate) fn load(db: &Connection, id: &str) -> rusqlite::Result<Option<Self>> {
+        let durable = durable(db)?;
         db.query_row(
             "SELECT p.mode,p.updated_at,v.ha_protected,v.config_json,
                 c.ha_enabled IS 1,c.ha_host_monitoring IS 1,
@@ -57,7 +78,14 @@ impl Policy {
                 OR EXISTS(SELECT 1 FROM migrations WHERE vm_id=v.id
                     AND status IN ('pending','in_progress','needs_review')),
                 EXISTS(SELECT 1 FROM tasks WHERE target_type='vm' AND target_id=v.id
-                    AND task_type IN ('vm.ha_restart','vm.ha_restore') AND status='needs_review')
+                    AND task_type IN ('vm.ha_restart','vm.ha_restore') AND status='needs_review'),
+                (SELECT h.id FROM hosts h WHERE h.id=v.host_id AND h.cluster_id=v.cluster_id
+                    AND trim(h.id)<>''),
+                (SELECT CASE WHEN count(*)=1 THEN max(details_json) END FROM tasks
+                   WHERE target_type='vm' AND target_id=v.id AND task_type IN ('vm.ha_restart','vm.ha_restore')
+                   AND status IN ('running','needs_review')),
+                EXISTS(SELECT 1 FROM tasks WHERE target_type='vm' AND target_id=v.id
+                    AND task_type IN ('vm.ha_restart','vm.ha_restore') AND status='running')
              FROM vms v LEFT JOIN vm_ha_policy p ON p.vm_id=v.id
              LEFT JOIN clusters c ON c.id=v.cluster_id WHERE v.id=?1",
             [id],
@@ -75,7 +103,15 @@ impl Policy {
                     },
                     None => None,
                 };
+                let source_host: Option<String> = row.get(8)?;
+                let target_host = super::diagnostics::task_target(
+                    db,id,source_host.as_deref(),row.get::<_,Option<String>>(9)?.as_deref()
+                )?;
                 Ok(Self {
+                    durable,
+                    source_host,
+                    target_host,
+                    recovery_running: row.get(10)?,
                     mode,
                     updated_at: row.get(1)?,
                     protected: protected == 1,
@@ -90,11 +126,27 @@ impl Policy {
         .optional()
     }
 
+    /// Missing provider evidence only. No path, token or raw task data is exposed.
+    pub(crate) fn evidence_gaps(&self, mode: Option<Mode>) -> Vec<super::diagnostics::Gap<'_>> {
+        mode.map(|m| {
+            super::diagnostics::gaps(
+                m,
+                &self.config,
+                self.source_host.as_deref(),
+                self.target_host.as_deref(),
+            )
+        })
+        .unwrap_or_default()
+    }
+
     pub(crate) fn blockers(&self, mode: Mode) -> Vec<String> {
-        if mode == Mode::Off {
-            return Vec::new();
-        }
         let mut errors = Vec::new();
+        if !self.durable {
+            errors.push(DURABILITY_REQUIRED.into());
+        }
+        if mode == Mode::Off {
+            return errors;
+        }
         if !self.cluster_enabled {
             errors.push("Cluster HA disabled or unavailable".into())
         }
@@ -110,14 +162,8 @@ impl Policy {
         if mode == Mode::RamMirror {
             errors.extend(mirror::blockers(&self.config));
         } else {
-            let disks = self.config["disk_images"].as_array();
-            if disks.is_none_or(|list| {
-                list.iter().any(|d| !d.is_string())
-                    || !list
-                        .iter()
-                        .any(|d| d.as_str().is_some_and(|s| !s.trim().is_empty()))
-            }) {
-                errors.push("Missing or invalid VM disk inventory".into())
+            if let Err(reason) = super::fencing::disks(&self.config) {
+                errors.push(reason);
             }
             if self
                 .config

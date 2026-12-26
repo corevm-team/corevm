@@ -74,14 +74,18 @@ pub(super) struct Proof<'a> {
 
 // Move-only. The target must atomically consume the operation exactly once,
 // enforcing the same epochs and leases on every write, including after reboot.
-pub(super) struct Permit<'a>(Proof<'a>, std::sync::Arc<Validity>, Option<Checkpoint>);
+pub(super) struct Permit<'a> {
+    proof: Proof<'a>,
+    validity: std::sync::Arc<Validity>,
+    checkpoint: Option<Checkpoint>,
+}
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Checkpoint {
     pub manifest: String,
     pub generation: u64,
     // Independent durable generations by stable (volume, file) identity.
-    pub disks: BTreeMap<(String,String), (u64, String)>,
+    pub disks: BTreeMap<(String, String), (u64, String)>,
 }
 
 // Share the last observed monotonic time through the activation and its ACK.
@@ -137,11 +141,18 @@ impl Pending {
 
 impl Permit<'_> {
     pub(super) fn bind_checkpoint(&mut self, checkpoint: Checkpoint) {
-        self.2 = Some(checkpoint);
+        self.checkpoint = Some(checkpoint);
+    }
+
+    pub(super) fn require_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), String> {
+        if self.checkpoint.as_ref() != Some(checkpoint) {
+            return Err("Verified restore differs from reserved checkpoint".into());
+        }
+        Ok(())
     }
 
     pub(super) fn pending(&self) -> Pending {
-        let proof = &self.0;
+        let proof = &self.proof;
         // authorize checked a non-empty inventory and exactly one session
         // per domain, identical across all disks.
 
@@ -158,26 +169,26 @@ impl Permit<'_> {
                 target: proof.attempt.target.into(),
                 session,
                 epochs,
-                checkpoint: self.2.clone(),
+                checkpoint: self.checkpoint.clone(),
             },
-            validity: self.1.clone(),
+            validity: self.validity.clone(),
         }
     }
 
     pub(super) fn check_live(&self, now: Instant) -> Result<(), String> {
-        self.1.check(now)
+        self.validity.check(now)
     }
 
     pub(super) fn source_storage_node(&self) -> &str {
-        &self.0.source_node
+        &self.proof.source_node
     }
 
     pub(super) fn storage_node(&self) -> &str {
-        &self.0.target_node
+        &self.proof.target_node
     }
 
     pub(super) fn coresan_rel_path(&self, slot: usize) -> Option<&str> {
-        self.0
+        self.proof
             .bindings
             .iter()
             .find(|b| b.slot == slot)?
@@ -186,35 +197,56 @@ impl Permit<'_> {
     }
 
     pub(super) fn covers(&self, slot: usize, volume: &str, file: &str) -> bool {
-        self.0
+        self.proof
             .bindings
             .iter()
             .any(|b| b.slot == slot && b.domain == volume && b.file == file)
     }
 }
 
+// Diagnostics must retain the other slots even if one entry is corrupt.
+// Only disks() may supply an inventory to admission or activation.
+#[derive(Default)]
+pub(super) struct Inventory<'a> {
+    pub disks: Vec<(usize, &'a str)>,
+    pub invalid: BTreeSet<usize>,
+}
+
+pub(super) fn inspect(config: &Value) -> Inventory<'_> {
+    let mut inventory = Inventory::default();
+    let mut seen = BTreeMap::new();
+    let Some(images) = config["disk_images"].as_array() else {
+        return inventory;
+    };
+    for (slot, raw) in images.iter().enumerate() {
+        match raw.as_str() {
+            Some("") => continue,
+            Some(path) if slot < 5 && !path.trim().is_empty() && !path.contains('\0') => {
+                if let Some(previous) = seen.insert(path, slot) {
+                    inventory.invalid.extend([previous, slot]);
+                }
+                inventory.disks.push((slot, path));
+            }
+            _ => {
+                inventory.invalid.insert(slot);
+            }
+        }
+    }
+    inventory
+        .disks
+        .retain(|(slot, _)| !inventory.invalid.contains(slot));
+    inventory
+}
+
 pub(super) fn disks(config: &Value) -> Result<Vec<(usize, &str)>, String> {
-    let mut disks = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (slot, raw) in config["disk_images"]
-        .as_array()
-        .ok_or("Missing disk inventory")?
-        .iter()
-        .enumerate()
-    {
-        let path = raw.as_str().ok_or("Invalid disk")?;
-        if path.is_empty() {
-            continue;
-        }
-        if path.trim().is_empty() || !seen.insert(path) {
-            return Err("Ambiguous disk".into());
-        }
-        disks.push((slot, path));
+    let inventory = inspect(config);
+    if let Some(slot) = inventory.invalid.first() {
+        return Err(format!("Invalid or ambiguous disk slot {slot}"));
     }
-    if disks.is_empty() {
-        return Err("No writable disks".into());
+    if inventory.disks.is_empty() {
+        return Err("Missing disk inventory or no writable disks".into());
     }
-    Ok(disks)
+    Ok(inventory.disks)
 }
 
 pub(super) fn authorize<'a>(
@@ -301,14 +333,14 @@ pub(super) fn authorize<'a>(
         .grants
         .values()
         .fold(proof.fence_expires, |d, g| d.min(g.expires));
-    let permit = Permit(
+    let permit = Permit {
         proof,
-        std::sync::Arc::new(Validity {
+        validity: std::sync::Arc::new(Validity {
             last: std::sync::Mutex::new(Some(now)),
             deadline,
         }),
-        None,
-    );
+        checkpoint: None,
+    };
     permit.check_live(now)?;
     Ok(permit)
 }
@@ -443,7 +475,13 @@ mod tests {
             |r| {
                 r.epochs.insert("vol".into(), 4);
             },
-            |r| r.checkpoint = Some(Checkpoint {manifest:"old".into(),generation:1,disks:Default::default()}),
+            |r| {
+                r.checkpoint = Some(Checkpoint {
+                    manifest: "old".into(),
+                    generation: 1,
+                    disks: Default::default(),
+                })
+            },
         ];
         for fault in faults {
             let mut receipt = reply();

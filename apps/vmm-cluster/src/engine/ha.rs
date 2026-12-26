@@ -1,6 +1,7 @@
 //! Restart HA and checkpoint takeover have distinct admission and execution paths.
 //! Missing heartbeats indicate suspected failure. They are never a fencing receipt.
 
+mod diagnostics;
 pub(crate) mod fencing;
 mod mirror;
 pub(crate) mod policy;
@@ -133,6 +134,9 @@ fn plan(
     let policy = Policy::load(db, &vm.id)
         .map_err(|e| e.to_string())?
         .ok_or("Missing VM")?;
+    if !policy.durable {
+        return Err(policy::DURABILITY_REQUIRED.into());
+    }
     let mode = policy.mode.ok_or("Unknown HA policy")?;
     if expected.is_some_and(|(p, _)| p.mode != mode) {
         return Err("HA disabled or policy changed".into());
@@ -239,7 +243,10 @@ async fn recover_with<A: RestartAgent>(
             Mode::Restart => "vm.ha_restart",
             Mode::RamMirror => "vm.ha_restore",
         };
-        let details = json!({"vm_name":vm.name,"source_host":source,"target_host":p.node.node_id});
+        // Retain the selected hosts for diagnosis after the task has ended.
+        // This snapshot never selects a future destination or grants authority.
+        let details = json!({"vm_name":vm.name,"source_host":source,"target_host":p.node.node_id,
+            "missing_evidence_at_selection":diagnostics::gaps(p.mode,&p.config,Some(source),Some(&p.node.node_id))});
         let task = TaskService::create(&tx, kind, "vm", &vm.id, None, Some(&details.to_string()))?;
         TaskService::start(&tx, &task)?;
         tx.commit().map_err(|e| e.to_string())?;

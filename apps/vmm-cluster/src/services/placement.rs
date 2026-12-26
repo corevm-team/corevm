@@ -4,6 +4,16 @@ use rusqlite::Connection;
 use std::path::{Component, Path};
 use vmm_core::cluster::ColdMount;
 
+pub(crate) fn check_firmware(config: &serde_json::Value) -> Result<(), &'static str> {
+    // Older inventories can omit firmware. The typed agent also verifies
+    // the actual source configuration before the controller requests stop.
+    let Some(value) = config.get("bios_type") else {
+        return Ok(());
+    };
+    let bios = serde_json::from_value(value.clone()).map_err(|_| "Invalid VM firmware type")?;
+    vmm_core::cluster::check_cold_firmware(&bios, config["uuid"].as_str().unwrap_or_default())
+}
+
 pub fn shared_storage(
     db: &Connection,
     cluster: &str,
@@ -21,6 +31,7 @@ pub(super) fn image_mounts(
     target: &str,
     config: &serde_json::Value,
 ) -> Result<Vec<ColdMount>, String> {
+    check_firmware(config)?;
     let mut stmt = db.prepare(
         "SELECT d.mount_path, d.store_type, COALESCE(d.status='online' AND a.mounted=1 AND a.mount_status='mounted',0),
                 COALESCE(b.mounted=1 AND b.mount_status='mounted',0), d.mount_source
@@ -42,13 +53,17 @@ pub(super) fn image_mounts(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let mut roots = Vec::new();
-    for (slot,image) in config["disk_images"]
+    for (slot, image) in config["disk_images"]
         .as_array()
-        .ok_or("Missing disk list")?.iter().enumerate()
+        .ok_or("Missing disk list")?
+        .iter()
+        .enumerate()
     {
         let path = image.as_str().ok_or("Invalid disk path")?;
         if !path.is_empty() {
-            if slot>=5 {return Err(format!("Unsupported disk slot {slot}"));}
+            if slot >= 5 {
+                return Err(format!("Unsupported disk slot {slot}"));
+            }
             roots.push(check_image(path, &mounts)?);
         }
     }
@@ -68,6 +83,12 @@ fn check_image(
     image: &str,
     mounts: &[(String, String, bool, String)],
 ) -> Result<ColdMount, String> {
+    // manager::start_vm opens these disks and ISOs by volume name over
+    // CoreSAN UDS first. A mount (even an NFS mount at the same path)
+    // cannot identify the object that the guest would actually open.
+    if image.starts_with("/vmm/san/") {
+        return Err("CoreSAN direct I/O requires verified volume and file identity".into());
+    }
     let path = Path::new(image);
     let valid = |p: &Path| p.is_absolute() && !p.components().any(|c| c == Component::ParentDir);
     let mut matches: Vec<_> = mounts
@@ -126,11 +147,25 @@ fn placement_requires_every_image_on_both_hosts() {
         &serde_json::json!({"disk_images":["/shared/a"],"iso_image":"/local/boot.iso"})
     )
     .is_err());
-    assert!(check(vec!["/shared/a","","","","","/shared/z"]).is_err());
-    db.execute_batch("UPDATE datastore_hosts SET mount_status='error' WHERE host_id='b'").unwrap();
+    assert!(check(vec!["/shared/a", "", "", "", "", "/shared/z"]).is_err());
+    db.execute_batch("UPDATE datastore_hosts SET mount_status='error' WHERE host_id='b'")
+        .unwrap();
     assert!(check(vec!["/shared/a"]).is_err());
-    db.execute_batch("UPDATE datastore_hosts SET mount_status='mounted'; UPDATE datastores SET status='offline' WHERE id=2; UPDATE datastore_hosts SET mounted=1; INSERT INTO datastore_hosts(datastore_id,host_id,mounted) VALUES(2,'b',1)").unwrap();
+    db.execute_batch(
+        "UPDATE datastore_hosts SET mount_status='mounted';
+         UPDATE datastores SET status='offline' WHERE id=2;
+         INSERT INTO datastore_hosts(datastore_id,host_id,mounted) VALUES(2,'b',1);",
+    )
+    .unwrap();
     assert!(check(vec!["/shared/private/a"]).is_err());
     assert!(check(vec!["/shared/a"]).is_ok());
+}
 
+#[test]
+fn mount_identity_cannot_authorize_a_different_uds_backend() {
+    let mounts = vec![("/vmm".into(), "nfs".into(), true, "host:/export".into())];
+    for image in ["/vmm/san/volume/disk.raw", "/vmm/san/volume/setup.iso"] {
+        assert!(check_image(image, &mounts).unwrap_err().contains("CoreSAN"));
+    }
+    assert!(check_image("/vmm/sandbox/disk.raw", &mounts).is_ok());
 }
