@@ -1,11 +1,19 @@
 import { placementKey } from '../api/haPlacement'
 import { create } from 'zustand'
+import axios from 'axios'
 import api from '../api/client'
 import { inventory } from '../api/inventory'
 import type {
   BackendMode, SystemInfoExtended, Host, Cluster, Datastore,
   ClusterStats, Task, ClusterEvent, DrsRecommendation, Alarm,
 } from '../api/types'
+
+interface DrsDecision {
+  ids: number[]
+  target: string
+  phase: 'checking' | 'submitting' | 'requested' | 'dismissed' | 'unknown' | 'rejected'
+  task?: string
+}
 
 interface ClusterState {
   /** Backend mode detected from /api/system/info */
@@ -23,6 +31,8 @@ interface ClusterState {
   tasks: Task[]
   events: ClusterEvent[]
   drsRecommendations: DrsRecommendation[]
+  drsRefreshFailed: boolean
+  drsDecisions: ReadonlyMap<string, DrsDecision>
   alarms: Alarm[]
 
   /** Detect backend mode on app startup */
@@ -35,7 +45,7 @@ interface ClusterState {
   fetchClusterStats: () => Promise<void>
   fetchTasks: () => Promise<void>
   fetchEvents: () => Promise<void>
-  fetchDrsRecommendations: () => Promise<void>
+  fetchDrsRecommendations: (refresh?: boolean) => Promise<void>
   fetchAlarms: () => Promise<void>
 
   /** Cluster-mode actions */
@@ -45,8 +55,7 @@ interface ClusterState {
   createCluster: (name: string, description: string) => Promise<string>
   deleteCluster: (id: string) => Promise<void>
   migrateVm: (vmId: string, targetHostId: string) => Promise<string | undefined>
-  applyDrsRecommendation: (id: number) => Promise<void>
-  dismissDrsRecommendation: (id: number) => Promise<void>
+  decideDrs: (rec: DrsRecommendation, apply: boolean, check: () => Promise<boolean>) => Promise<void>
   acknowledgeAlarm: (id: number) => Promise<void>
 }
 
@@ -67,6 +76,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   tasks: [],
   events: [],
   drsRecommendations: [],
+  drsDecisions: new Map(),
+  drsRefreshFailed: false,
   alarms: [],
 
   detectBackend: async () => {
@@ -122,11 +133,18 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     set({ events: data })
   },
 
-  fetchDrsRecommendations: async () => {
+  fetchDrsRecommendations: async (refresh = false) => {
     const request = ++drsRequest
     const { data } = await api.get<DrsRecommendation[]>('/api/drs/recommendations', { timeout: 15000 })
     if (!Array.isArray(data)) throw Error('Invalid recommendations')
-    if (request === drsRequest) set({ drsRecommendations: data })
+    if (request !== drsRequest) return
+    const drsDecisions = new Map(get().drsDecisions)
+    for (const [vm, decision] of drsDecisions) {
+      if (decision.phase === 'checking' || decision.phase === 'submitting') continue
+      if (refresh && decision.phase === 'rejected') drsDecisions.delete(vm)
+      if (!data.some(r => r?.vm_id === vm && r.status === 'pending' && decision.ids.includes(r.id))) drsDecisions.delete(vm)
+    }
+    set({ drsRecommendations: data, drsDecisions, drsRefreshFailed: false })
   },
 
   fetchAlarms: async () => {
@@ -168,14 +186,42 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     return data.task_id
   },
 
-  applyDrsRecommendation: async (id) => {
-    await api.post(`/api/drs/${id}/apply`)
-    await get().fetchDrsRecommendations()
-  },
-
-  dismissDrsRecommendation: async (id) => {
-    await api.post(`/api/drs/${id}/dismiss`)
-    await get().fetchDrsRecommendations()
+  decideDrs: async (rec, apply, check) => {
+    const vm = rec.vm_id
+    const current = () => rec.status === 'pending' && get().drsRecommendations.includes(rec)
+    if (!current() || get().drsDecisions.has(vm)) return
+    const ids = get().drsRecommendations.filter(r => r.vm_id === vm && r.status === 'pending').map(r => r.id)
+    function mark(phase?: DrsDecision['phase'], task?: string) {
+      const drsDecisions = new Map(get().drsDecisions)
+      if (phase) drsDecisions.set(vm, { ids: phase === 'dismissed' ? [rec.id] : ids, target: rec.target_host_id, phase, task })
+      else drsDecisions.delete(vm)
+      set({ drsDecisions })
+    }
+    // Reserve all competing destinations synchronously, including during the HA read.
+    mark('checking')
+    try {
+      if (!(await check()) || !current()) return
+      mark('submitting')
+      try {
+        const { data } = await api.post('/api/drs/' + rec.id + (apply ? '/apply' : '/dismiss'), undefined, { timeout: 30000 })
+        if (!apply && data?.ok === true) {
+          mark('dismissed')
+        } else if (apply && data?.ok === true && data.action === 'migration_started' && data.migration_type === 'cold' &&
+          typeof data.task_id === 'string' && data.task_id.trim()) {
+          mark('requested', data.task_id)
+        } else mark('unknown')
+      } catch (error) {
+        mark(axios.isAxiosError(error) && error.response?.status === 409 ? 'rejected' : 'unknown')
+        throw error
+      } finally {
+        void get().fetchDrsRecommendations().catch(() => {
+          // Preserve the POST result and interlock if the subsequent read fails.
+          set({ drsRefreshFailed: true })
+        })
+      }
+    } finally {
+      if (get().drsDecisions.get(vm)?.phase === 'checking') mark()
+    }
   },
 
   acknowledgeAlarm: async (id) => {

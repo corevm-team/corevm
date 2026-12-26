@@ -419,7 +419,7 @@ export default function VmDetail() {
         </Card>
       )}
 
-      {showDeleteConfirm && <DeleteVmDialog name={vm.name} busy={deleting} error={deleteError}
+      {showDeleteConfirm && <DeleteVmDialog vmId={vm.id} name={vm.name} busy={deleting} error={deleteError}
         onCancel={() => { setShowDeleteConfirm(false); setDeleteError(null) }} onDelete={handleDelete} />}
 
       {showMigrateDialog && operator && isCluster && <ColdMigration

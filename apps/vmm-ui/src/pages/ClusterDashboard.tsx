@@ -83,6 +83,19 @@ export default function ClusterDashboard() {
           color={diskPct > 90 ? 'danger' : diskPct > 70 ? 'warning' : 'accent'} />
       </div>}
 
+      <details className="text-sm text-vmm-text-dim wrap-anywhere">
+        <summary className="cursor-pointer text-vmm-accent">Live migration · CPU profile guidance</summary>
+        <p className="mt-2">Live migration is not approved. Matching CPU model names do not prove compatibility.
+          This overview has no measured profile comparison. DRS proposes cold migration with downtime.</p>
+        <p className="mt-2">How to read a controller’s CPU profile report</p>
+        <ul className="list-disc pl-5">
+          <li><code>unavailable</code> · No verified source measurement.</li>
+          <li><code>source_only</code> · Source measured. No target measurement was returned, so comparison is pending.</li>
+          <li><code>incompatible</code> · The controller compared two measured profiles and found a mismatch.</li>
+        </ul>
+        <p>Without a profile report, compatibility is unknown.</p>
+      </details>
+
       {/* Warnings / Alerts */}
       {(triggeredAlarms.length > 0 || pendingDrs > 0) && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

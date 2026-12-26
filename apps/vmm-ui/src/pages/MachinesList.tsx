@@ -51,7 +51,7 @@ export default function MachinesList() {
   return (
     <div className="space-y-5">
       <h1 className="text-2xl">Virtual Machines</h1>
-      {state === 'ready' ? <VmTable items={filteredVms} hostState={cluster ? hostState : undefined} onDelete={vm => setDeleteTarget({ id: vm.id, name: vm.name })}
+      {state === 'ready' ? <VmTable items={filteredVms} inventory={vms} hostState={cluster ? hostState : undefined} onDelete={vm => setDeleteTarget({ id: vm.id, name: vm.name })}
         filters={(resourceGroups.length > 0 || filterRg !== null) && (
           <select aria-label="Resource group" value={filterRg ?? ''}
             onChange={e => setSearchParams(e.target.value ? { rg: e.target.value } : {})}>
@@ -60,7 +60,7 @@ export default function MachinesList() {
           </select>
         )} /> : <p role="status">{state === 'error' ? 'Cannot load virtual machines. Retrying…' : 'Loading virtual machines…'}</p>}
 
-      {deleteTarget && <DeleteVmDialog name={deleteTarget.name} busy={deleting} error={deleteError}
+      {deleteTarget && <DeleteVmDialog vmId={deleteTarget.id} name={deleteTarget.name} busy={deleting} error={deleteError}
         onCancel={() => { setDeleteTarget(null); setDeleteError(null) }} onDelete={handleDelete} />}
     </div>
   )

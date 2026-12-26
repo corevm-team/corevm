@@ -64,6 +64,10 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
+    if (process.argv.includes('--vm-confirm') && req.method() !== 'GET') {
+      writes.push([req.method(), key])
+      return route.abort()
+    }
     if (key.startsWith('san/volumes') && page.url().includes('/storage/coresan')) {
       const params = new URL(req.url()).searchParams
       if (!params.get('cluster_id') || params.has('volume_name')) errors.push('Invalid admin scope ' + key)
@@ -107,7 +111,7 @@ async function exercise(page, mode) {
       }
       writes.push(key)
       if (req.method() === 'POST' && key === 'drs/1/apply' && overrides.has(key + ':write')) {
-        return respond(...overrides.get(key + ':write'))
+        return respond(...await overrides.get(key + ':write'))
       }
       if (key === 'vms/vm0/migrate') {
         assert.deepEqual(req.postDataJSON(), { target_host_id: 'h1' })
@@ -161,6 +165,104 @@ async function exercise(page, mode) {
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
     assert.deepEqual(storagePosts, [])
+    return
+  }
+  if (process.argv.includes('--vm-confirm')) {
+    const name = 'billing-db'
+    const prefix = '12345678-9abc-4def-8123-00000000000'
+    const twins = [1, 2].map(n => ({ ...vms[0], id: prefix + n, name, resource_group_id: n }))
+    overrides.set('vms', [twins])
+    const main = page.locator('main')
+    const dialog = page.getByRole('dialog', { name: 'Delete Virtual Machine' })
+    async function cancelCheck(opener, vm, other) {
+      await opener.press('Enter')
+      await dialog.waitFor()
+      assert.equal(await dialog.locator('strong').innerText(), name)
+      assert.equal(await dialog.locator('bdi').innerText(), vm.id)
+      assert(!(await dialog.innerText()).includes(other.id))
+      assert((await dialog.getAttribute('aria-describedby')).split(/\s+/).includes('delete-identity'))
+      const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true })
+      assert(await cancel.evaluate(el => el === document.activeElement))
+      await checkWidth(page)
+      await cancel.press('Enter')
+      await dialog.waitFor({ state: 'hidden' })
+      assert(await opener.evaluate(el => el === document.activeElement))
+      assert.deepEqual(writes, [])
+    }
+    await visit('/machines/list')
+    const search = main.getByLabel('Search virtual machines')
+    await search.fill(name)
+    await main.getByText('2 of 2', { exact: true }).waitFor()
+    const [first, second] = twins
+    await search.fill(second.id)
+    await main.getByText('1 of 2', { exact: true }).waitFor()
+    await cancelCheck(button('Delete VM ' + name + ' · ' + second.id), second, first)
+    assert.equal(await search.inputValue(), second.id)
+    await search.fill('')
+    await main.getByLabel('Resource group').selectOption('1')
+    await main.getByText('1 of 1', { exact: true }).waitFor()
+    await cancelCheck(button('Delete VM ' + name + ' · ' + first.id), first, second)
+    overrides.set('vms/' + first.id, [cluster ? { vm: first, config: first } : { ...first, config: first }])
+    await main.getByRole('link', { name: name + ' · ' + first.id, exact: true }).press('Enter')
+    await page.waitForURL(origin + '/vms/' + first.id)
+    await cancelCheck(button('Delete'), first, second)
+    assert.deepEqual(errors, [])
+    console.log(mode, width, 'same VM name, ID search, group and detail, cancelled with zero writes')
+    return
+  }
+  if (cluster && process.argv.includes('--drs-targets')) {
+    const main = page.locator('main')
+    overrides.set('hosts', [hosts.map(host => ({ ...host, cpu_model: 'Same model' }))])
+    await visit('/')
+    const guidance = main.locator('details').filter({ hasText: 'CPU profile guidance' })
+    await guidance.locator('summary').press('Enter')
+    await guidance.getByText(/Matching CPU model names do not prove compatibility/).waitFor()
+    assert.deepEqual(await guidance.locator('code').allTextContents(), ['unavailable', 'source_only', 'incompatible'])
+    await checkWidth(page)
+    const list = 'drs/recommendations'
+    const plan = [1, 2].map(id => ({ id, cluster_id: 'c1', vm_id: 'vm0', vm_name: 'billing-db',
+      source_host_id: 'h0', source_host_name: 'source', target_host_id: 'h' + id, target_host_name: 'backup',
+      priority: 'high', reason: 'Load', status: 'pending', created_at: '2026-04-04' }))
+    const row = i => main.getByRole('article', { name: 'Recommendation ' + i, exact: true })
+    const apply = i => row(i).getByRole('button', { name: 'Apply' })
+    overrides.set('vms/vm0/ha', [{ ...policy, missing_evidence: [], ram_mirror: { ...policy.ram_mirror, missing_evidence: [] } }])
+    for (const [response, expected] of [
+      [{ ok: true, action: 'migration_started', migration_type: 'cold', task_id: 'move-1' }, /Cold migration requested for destination h1/],
+      [{ ok: true }, /Outcome unknown for destination h1/],
+    ]) {
+      overrides.set(list, [plan])
+      let release
+      overrides.set('drs/1/apply:write', new Promise(resolve => { release = resolve }))
+      await visit('/cluster/drs')
+      await main.getByText(/Multiple proposals for the same VM/).waitFor()
+      for (const id of [1, 2]) {
+        await row(id).getByText('Destination · backup (h' + id + ')').waitFor()
+        await row(id).getByText(/Checking VM recovery/).waitFor({ state: 'hidden' })
+        assert(await apply(id).isEnabled())
+        assert.equal(await apply(id).getAttribute('aria-describedby'), 'destination-' + id)
+      }
+      const sent = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/api/drs/1/apply'))
+      await apply(1).press('Enter')
+      await sent
+      assert(await apply(2).isDisabled())
+      assert(await row(2).getByRole('button', { name: 'Dismiss' }).isDisabled())
+      overrides.set(list, [[{ ...plan[1], reason: 'Updated proposal' }]])
+      release([response])
+      await row(2).getByText(/Updated proposal/).waitFor()
+      await row(2).getByText(expected).waitFor()
+      assert.equal(await row(1).count(), 0)
+      assert(await apply(2).isDisabled())
+      const task = row(2).getByRole('link', { name: 'Review migration task' })
+      if (response.task_id) assert.equal(await task.getAttribute('href'), '/operations/tasks?id=move-1')
+      else assert.equal(await task.count(), 0)
+      await button('Refresh recommendations').press('Enter')
+      await row(2).getByText(expected).waitFor()
+      assert(await apply(2).isDisabled())
+      await checkWidth(page)
+      assert.deepEqual(writes.splice(0), ['drs/1/apply'])
+    }
+    assert.deepEqual(errors, [])
+    console.log(width, 'CPU guidance, competing DRS targets and older replies, intercepted actions only')
     return
   }
   if (cluster && process.argv.includes('--vm-disconnected')) {
@@ -2794,10 +2896,10 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = focused || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = focused || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

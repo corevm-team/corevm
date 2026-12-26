@@ -50,7 +50,9 @@ function Recommendation({ rec, status, admin, operator }: {
   const href = '/vms/' + encodeURIComponent(vm)
   const holds = useVmStore(state => state.haHolds.get(vm))
   const writer = useVmStore(state => state.writerHolds.has(vm))
-  const [busy, setBusy] = useState(false)
+  const decision = useClusterStore(state => state.drsDecisions.get(vm))
+  const refreshFailed = useClusterStore(state => state.drsRefreshFailed)
+  const busy = !!decision || refreshFailed
   const [notice, setNotice] = useState('')
   const [historyBlocked, setHistoryBlocked] = useState(false)
   const warning = useRef<HTMLParagraphElement>(null)
@@ -67,41 +69,37 @@ function Recommendation({ rec, status, admin, operator }: {
     if (!admin || busy || pending.current || uncertain || (apply && disabled)) return
     const controller = new AbortController()
     pending.current = controller
-    setBusy(true)
     setNotice('')
-    let submitted = false
+    let submitted = !apply
     try {
-      if (apply) {
+      await useClusterStore.getState().decideDrs(rec, apply, async () => {
+        if (!apply) return true
         const fresh = await readStatus(vm, controller.signal)
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted) return false
         const state = useVmStore.getState()
         if (!fresh.complete || fresh.close || fresh.review || state.haHolds.has(vm) || state.writerHolds.has(vm)) {
           setNotice('The HA check changed or is incomplete. No migration was requested. Refresh recommendations.')
           setUncertain(true)
-          return
+          return false
         }
-      }
-      const store = useClusterStore.getState()
-      if (!store.drsRecommendations.includes(rec) || rec.status !== 'pending') return
-      submitted = true
-      if (apply) await store.applyDrsRecommendation(rec.id)
-      else await store.dismissDrsRecommendation(rec.id)
+        submitted = true
+        return true
+      })
     } catch (error) {
-      if (controller.signal.aborted) return
-      setUncertain(true)
+      if (!controller.signal.aborted) setUncertain(true)
       if (submitted && apply && axios.isAxiosError(error) && error.config?.method === 'post' &&
         drsCloseConflict(vm, error.response?.status, error.response?.data)) {
         useVmStore.getState().updateHaHolds(vm, { close: true })
-        setHistoryBlocked(true)
+        if (!controller.signal.aborted) setHistoryBlocked(true)
         return
       }
+      if (controller.signal.aborted) return
       setNotice(!submitted ? 'HA check failed. No migration was requested. Refresh recommendations.'
         : axios.isAxiosError(error) && error.response?.status === 409
           ? 'Controller rejected the request. Review the VM and refresh recommendations.'
           : 'Outcome unknown. Check tasks and VM status before doing anything else.')
     } finally {
       pending.current = null
-      if (!controller.signal.aborted) setBusy(false)
     }
   }
 
@@ -109,7 +107,7 @@ function Recommendation({ rec, status, admin, operator }: {
     <article tabIndex={-1} data-recommendation={identity(rec)} aria-label={'Recommendation ' + rec.id} className="space-y-2">
       <h3 className="font-semibold">Move {rec.vm_name} · {vm}</h3>
       <p className="text-vmm-text-dim">Source · {rec.source_host_name} ({rec.source_host_id})</p>
-      <p className="text-vmm-text-dim">Destination · {rec.target_host_name} ({rec.target_host_id})</p>
+      <p id={'destination-' + rec.id} className="text-vmm-text-dim">Destination · {rec.target_host_name} ({rec.target_host_id})</p>
       <p>{rec.priority} · {rec.reason}</p>
       {!admin ? <p>Ask an administrator to check HA and manage this recommendation.</p>
         : !status ? <p role="status">Checking VM recovery status…</p>
@@ -123,13 +121,22 @@ function Recommendation({ rec, status, admin, operator }: {
       {!historyBlocked && close && <p role="alert" className="text-vmm-warning">CoreSAN CLOSE unresolved. Verify the final FLUSH and CLOSE on every source disk and confirm fencing.</p>}
       {writer && <p role="alert" className="text-vmm-warning">CoreSAN writer handoff unverified. Review migration diagnosis.</p>}
       {notice && <p role="alert">{notice}</p>}
+      {decision && !notice && !historyBlocked && <p role="status" className="text-vmm-warning">
+        {decision.phase === 'requested' ? <>Cold migration requested for destination {decision.target}.{' '}
+          <Link className="text-vmm-accent" to={'/operations/tasks?id=' + encodeURIComponent(decision.task!)}>Review migration task</Link>.
+          {' '}Do not apply another proposal from this plan.</>
+          : decision.phase === 'unknown' ? 'Outcome unknown for destination ' + decision.target + '. Check tasks and VM status before doing anything else.'
+          : decision.phase === 'rejected' ? 'Controller rejected the request. Review the VM and refresh recommendations.'
+          : decision.phase === 'dismissed' ? 'Dismissal acknowledged. Waiting for the controller to remove this recommendation.'
+          : 'Checking the decision for destination ' + decision.target + '. Other actions for this VM are paused.'}
+      </p>}
       {operator && <div className="flex flex-wrap gap-x-4 gap-y-2 text-vmm-accent">
         <Link onClick={remember} to={href + '?tab=ha'}>{admin ? 'Review HA' : 'HA information'}</Link>
         {!historyBlocked && <Link onClick={remember} to={href + '?tab=migration'}>Migration diagnosis</Link>}
       </div>}
       {admin && <div className="flex flex-wrap gap-2">
-        <Button size="sm" disabled={busy || disabled} onClick={() => act(true)}>Apply</Button>
-        <Button size="sm" variant="outline" disabled={busy || uncertain} onClick={() => act(false)}>Dismiss</Button>
+        <Button size="sm" aria-describedby={'destination-' + rec.id} disabled={busy || disabled} onClick={() => act(true)}>Apply</Button>
+        <Button size="sm" aria-describedby={'destination-' + rec.id} variant="outline" disabled={busy || uncertain} onClick={() => act(false)}>Dismiss</Button>
       </div>}
     </article>
   </Card>
@@ -137,7 +144,7 @@ function Recommendation({ rec, status, admin, operator }: {
 
 export default function DrsRecommendations() {
   const { admin, operator } = useAccess()
-  const { drsRecommendations, fetchDrsRecommendations, placementRevision } = useClusterStore()
+  const { drsRecommendations, drsRefreshFailed, fetchDrsRecommendations, placementRevision } = useClusterStore()
   const { key } = useLocation()
   const navigation = useNavigationType()
   const section = useRef<HTMLElement>(null)
@@ -146,7 +153,7 @@ export default function DrsRecommendations() {
   const [failed, setFailed] = useState(false)
   useEffect(() => {
     let active = true
-    fetchDrsRecommendations().then(() => {
+    fetchDrsRecommendations(revision > 0).then(() => {
       if (active) setLoaded(revision)
     }).catch(() => { if (active) setFailed(true) })
     return () => { active = false }
@@ -168,6 +175,7 @@ export default function DrsRecommendations() {
       <Button variant="outline" size="sm" onClick={() => { setFailed(false); setRevision(n => n + 1) }}>Refresh recommendations</Button>
     </div>
     <p className="text-sm text-vmm-text-dim">Applying requests a cold migration with downtime. Pending means proposed. The controller checks placement and CoreSAN before migration.</p>
+    {drsRefreshFailed && <p role="alert">Plan refresh failed. Check tasks and refresh recommendations before acting.</p>}
     {failed ? <p role="alert">Cannot read recommendations. Check access and refresh.</p>
       : loaded !== revision ? <p role="status">Loading recommendations…</p>
         : <Pending key={JSON.stringify([admin, placementRevision, drsRecommendations])} rows={drsRecommendations} admin={admin} operator={operator} />}
@@ -200,6 +208,10 @@ function Pending({ rows, admin, operator }: { rows: DrsRecommendation[], admin: 
   }, [admin, ids])
   if (!valid) return <p role="alert">Cannot identify pending recommendations. Refresh the list.</p>
   if (!pending.length) return <p>No pending recommendations.</p>
-  return pending.map(rec => <Recommendation key={identity(rec)}
-    rec={rec} status={checks.get(rec.vm_id)} admin={admin} operator={operator} />)
+  const competing = new Set(pending.map(r => r.vm_id)).size < pending.length
+  return <>
+    {competing && <p className="text-sm text-vmm-warning">Multiple proposals for the same VM are alternatives. Compare destination IDs and choose only one.</p>}
+    {pending.map(rec => <Recommendation key={identity(rec)}
+      rec={rec} status={checks.get(rec.vm_id)} admin={admin} operator={operator} />)}
+  </>
 }

@@ -12,12 +12,13 @@ import InventoryTable, { StateLabel } from './InventoryTable'
 
 interface Props {
   items: ClusterVmSummary[]
+  inventory?: ClusterVmSummary[]
   hostState?: 'loading' | 'ready' | 'error'
   filters?: ReactNode
   onDelete?: (vm: ClusterVmSummary) => void
 }
 
-export default function VmTable({ items, filters, onDelete, hostState }: Props) {
+export default function VmTable({ items, inventory = items, filters, onDelete, hostState }: Props) {
   const { operator } = useAccess()
   const { startVm, stopVm, writerHolds, haHolds } = useVmStore()
   const { backendMode, hosts } = useClusterStore()
@@ -26,11 +27,11 @@ export default function VmTable({ items, filters, onDelete, hostState }: Props) 
   const [busy, setBusy] = useState('')
   const duplicates = new Set<string>()
   const seen = new Set<string>()
-  for (const vm of items) {
+  for (const vm of inventory) {
     if (seen.has(vm.name)) duplicates.add(vm.name)
     seen.add(vm.name)
   }
-  const label = (vm: ClusterVmSummary) => backendMode === 'cluster' && duplicates.has(vm.name) ? vm.name + ' · ' + vm.id : vm.name
+  const label = (vm: ClusterVmSummary) => duplicates.has(vm.name) ? vm.name + ' · ' + vm.id : vm.name
   const byId = new Map(hosts.map(host => [host.id, host]))
   function connection(vm: ClusterVmSummary) {
     if (!hostState || !vm.host_id || hostState === 'loading') return
