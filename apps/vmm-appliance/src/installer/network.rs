@@ -89,7 +89,7 @@ impl NetworkState {
             iface_list,
             mode_list,
             address: TextInput::new("IP Address (CIDR, e.g. 192.168.1.10/24):"),
-            gateway: TextInput::new("Default Gateway:"),
+            gateway: TextInput::new("Gateway (optional):"),
             dns: TextInput::new("DNS Server(s) (comma separated):"),
             hostname,
             focus: Field::Interface,
@@ -148,9 +148,6 @@ impl NetworkState {
                 return Err("IP address is required for static configuration.".to_string());
             }
             let gateway = self.gateway.value.trim().to_string();
-            if gateway.is_empty() {
-                return Err("Gateway is required for static configuration.".to_string());
-            }
             let dns_str = self.dns.value.trim().to_string();
             let dns: Vec<String> = if dns_str.is_empty() {
                 vec![]
@@ -161,7 +158,7 @@ impl NetworkState {
                 interface: iface.name.clone(),
                 dhcp: false,
                 address: Some(address),
-                gateway: Some(gateway),
+                gateway: (!gateway.is_empty()).then_some(gateway),
                 dns,
                 hostname,
             })
@@ -302,7 +299,7 @@ impl NetworkState {
 
         let gw_area = Rect { y: chunks[5].y, height: chunks[5].height, x: col.x, width: col.width };
         if dhcp {
-            render_greyed_field("Default Gateway:", gw_area, buf, grey);
+            render_greyed_field("Gateway (optional):", gw_area, buf, grey);
         } else {
             self.gateway.render(gw_area, buf);
         }

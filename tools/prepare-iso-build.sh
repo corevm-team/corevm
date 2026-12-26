@@ -28,6 +28,8 @@ case "$DISTRO" in
         echo "[2/4] Installing ISO build dependencies..."
         apt-get install -y --no-install-recommends \
             debootstrap \
+            debian-archive-keyring \
+            util-linux \
             xorriso \
             isolinux \
             syslinux-common \
@@ -40,7 +42,6 @@ case "$DISTRO" in
             dosfstools \
             e2fsprogs \
             parted \
-            live-boot \
             pkg-config \
             libfuse3-dev \
             fuse3 \
@@ -78,7 +79,7 @@ case "$DISTRO" in
         echo "  debootstrap xorriso isolinux syslinux-utils"
         echo "  grub-efi-amd64-bin grub-pc-bin grub-common"
         echo "  mtools squashfs-tools dosfstools e2fsprogs parted"
-        echo "  live-boot ca-certificates curl tar gzip"
+        echo "  debian-archive-keyring util-linux ca-certificates curl tar gzip"
         echo "Plus: Rust toolchain (rustup.rs) and Node.js 20+"
         exit 1
         ;;
@@ -94,4 +95,4 @@ echo "  mksquashfs -version"
 echo "  cargo --version"
 echo "  node --version"
 echo ""
-echo "Then run: sudo ./tools/build-iso.sh"
+echo "Then run: sudo unshare --mount --propagation private ./tools/build-iso.sh --no-bump"

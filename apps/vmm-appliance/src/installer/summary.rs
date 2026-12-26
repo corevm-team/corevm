@@ -76,7 +76,7 @@ fn build_summary_rows(config: &InstallConfig) -> Vec<(String, String)> {
     let disk = config
         .disk
         .as_ref()
-        .map(|p| p.display().to_string())
+        .map(|p| p.path.display().to_string())
         .unwrap_or_else(|| "(not set)".to_string());
     rows.push(("Disk:".to_string(), disk));
 

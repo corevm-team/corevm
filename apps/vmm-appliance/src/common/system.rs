@@ -6,11 +6,14 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use sysinfo::System;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiskInfo {
     pub path: PathBuf,
     pub size_bytes: u64,
     pub model: String,
+    pub serial: Option<String>,
+    pub sequence: u64,
+    pub blank: bool,
 }
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
@@ -51,41 +54,52 @@ struct LsblkDevice {
     model: Option<String>,
     #[serde(rename = "type")]
     dev_type: String,
+    serial: Option<String>,
+    ro: bool,
+    fstype: Option<String>,
+    pttype: Option<String>,
+    mountpoints: Vec<Option<String>>,
+    #[serde(default)]
+    children: Vec<LsblkDevice>,
 }
 
-/// Minimum disk size required for installation (8 GB).
-const MIN_DISK_BYTES: u64 = 8_000_000_000;
+impl LsblkDevice {
+    fn idle(&self) -> bool {
+        !self.ro && self.mountpoints.iter().all(Option::is_none)
+            && self.children.iter().all(|d| d.dev_type == "part" && d.idle())
+    }
+}
+
+// Reserve 1 MiB at both ends for alignment and GPT metadata.
+pub fn swap_gib(bytes: u64, efi: bool, ram_gib: u64) -> Option<u64> {
+    let fixed = 2 + if efi { 256 } else { 1 } + 512 + 8192 + 1024;
+    let available = (bytes / (1024 * 1024)).checked_sub(fixed)? / 1024;
+    (available > 0).then(|| ram_gib.clamp(1, 8).min(available))
+}
 
 pub fn detect_disks() -> Result<Vec<DiskInfo>> {
-    let output = run_cmd_output("lsblk", &["-Jb", "-o", "NAME,SIZE,MODEL,TYPE"])
-        .context("Failed to run lsblk")?;
-    let parsed: LsblkOutput =
-        serde_json::from_str(&output).context("Failed to parse lsblk JSON output")?;
-    let disks = parsed
-        .blockdevices
-        .into_iter()
-        .filter(|d| {
-            // Only real disks
-            if d.dev_type != "disk" {
-                return false;
-            }
-            // Exclude floppy drives (fd0, fd1, …)
-            if d.name.starts_with("fd") {
-                return false;
-            }
-            // Exclude disks that are too small for installation
-            if d.size < MIN_DISK_BYTES {
-                return false;
-            }
-            true
-        })
-        .map(|d| DiskInfo {
-            path: PathBuf::from(format!("/dev/{}", d.name)),
-            size_bytes: d.size,
-            model: d.model.unwrap_or_default().trim().to_string(),
-        })
-        .collect();
-    Ok(disks)
+    let output = run_cmd_output("lsblk", &["-Jb", "-o", "NAME,SIZE,MODEL,TYPE,SERIAL,RO,MOUNTPOINTS,FSTYPE,PTTYPE"])?;
+    let parsed: LsblkOutput = serde_json::from_str(&output).context("Invalid lsblk output")?;
+    let efi = is_efi_booted();
+    parsed.blockdevices.into_iter()
+        .filter(|d| d.dev_type == "disk" && !d.name.starts_with("fd") && d.idle()
+            && swap_gib(d.size, efi, 1).is_some())
+        .map(|d| {
+            // Linux diskseq changes when the kernel reuses a device name.
+            let sequence = fs::read_to_string(format!("/sys/class/block/{}/diskseq", d.name))?
+                .trim().parse()?;
+            Ok(DiskInfo {
+                path: PathBuf::from(format!("/dev/{}", d.name)),
+                size_bytes: d.size,
+                model: d.model.unwrap_or_default().trim().to_string(),
+                blank: d.children.is_empty() && d.fstype.is_none() && d.pttype.is_none(),
+                serial: d.serial.or_else(|| {
+                    fs::read_to_string(format!("/sys/class/block/{}/serial", d.name))
+                        .ok().map(|s| s.trim().to_owned())
+                }),
+                sequence,
+            })
+        }).collect()
 }
 
 fn part_path(disk: &Path, num: u32) -> String {
@@ -97,16 +111,21 @@ fn part_path(disk: &Path, num: u32) -> String {
     }
 }
 
-pub fn partition_disk(disk: &Path, efi: bool) -> Result<()> {
-    let disk_str = disk.to_str().context("Invalid disk path")?;
-    let disk_size_mib = get_disk_size_mib(disk)?;
+pub fn partition_disk(selected: &DiskInfo, efi: bool) -> Result<()> {
+    let disk_str = selected.path.to_str().context("Invalid disk path")?;
     let ram_gib = get_ram_bytes() / (1024 * 1024 * 1024);
+    let swap_gib = swap_gib(selected.size_bytes, efi, ram_gib).context("Disk too small")?;
+    if !detect_disks()?.contains(selected) {
+        bail!("Selected disk changed or is in use");
+    }
 
-    // Fixed partitions: EFI/BIOS (max 256 MiB) + boot (512 MiB) + root (8 GiB) + min data (1 GiB)
-    let fixed_mib: u64 = 1 + if efi { 256 } else { 1 } + 512 + 8 * 1024 + 1024;
-    let available_for_swap_mib = disk_size_mib.saturating_sub(fixed_mib);
-    let swap_gib = std::cmp::min(ram_gib, 8).max(1).min(available_for_swap_mib / 1024);
+    write_gpt(disk_str, efi, swap_gib)?;
+    run_cmd("partprobe", &[disk_str])?;
+    run_cmd("udevadm", &["settle"])?;
+    Ok(())
+}
 
+fn write_gpt(disk_str: &str, efi: bool, swap_gib: u64) -> Result<()> {
     run_cmd("parted", &["-s", disk_str, "mklabel", "gpt"])
         .context("Failed to create GPT label")?;
 
@@ -130,7 +149,7 @@ pub fn partition_disk(disk: &Path, efi: bool) -> Result<()> {
         let end = offset_mib + 1;
         run_cmd("parted", &[
             "-s", disk_str,
-            "mkpart", "bios_boot", "",
+            "mkpart", "bios_boot",
             &format!("{}MiB", offset_mib),
             &format!("{}MiB", end),
         ])
@@ -182,9 +201,6 @@ pub fn partition_disk(disk: &Path, efi: bool) -> Result<()> {
     ])
     .context("Failed to create data partition")?;
 
-    let _ = run_cmd("partprobe", &[disk_str]);
-    let _ = run_cmd("udevadm", &["settle"]);
-
     Ok(())
 }
 
@@ -205,50 +221,45 @@ pub fn format_partitions(disk: &Path, efi: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn mount_target(disk: &Path, target: &Path, efi: bool) -> Result<()> {
-    fs::create_dir_all(target).context("Failed to create target directory")?;
+#[derive(Default)]
+pub struct Mounts(Vec<PathBuf>);
 
-    // Layout: 1=EFI/bios_boot, 2=boot, 3=swap, 4=root, 5=data
-    let root_part = part_path(disk, 4);
-    let boot_part = part_path(disk, 2);
-    let efi_part = if efi { Some(part_path(disk, 1)) } else { None };
-    let data_part = part_path(disk, 5);
-
-    let target_str = target.to_str().context("Invalid target path")?;
-    run_cmd("mount", &[&root_part, target_str]).context("Failed to mount root partition")?;
-
-    let boot_dir = target.join("boot");
-    fs::create_dir_all(&boot_dir).context("Failed to create /boot")?;
-    run_cmd("mount", &[&boot_part, boot_dir.to_str().unwrap()])
-        .context("Failed to mount boot partition")?;
-
-    if let Some(efi_p) = efi_part {
-        let efi_dir = target.join("boot/efi");
-        fs::create_dir_all(&efi_dir).context("Failed to create /boot/efi")?;
-        run_cmd("mount", &[&efi_p, efi_dir.to_str().unwrap()])
-            .context("Failed to mount EFI partition")?;
+impl Mounts {
+    fn mount(&mut self, args: &[&str], path: PathBuf) -> Result<()> {
+        fs::create_dir_all(&path)?;
+        let mut args = args.to_vec();
+        args.push(path.to_str().context("Invalid mount path")?);
+        run_cmd("mount", &args)?;
+        self.0.push(path);
+        Ok(())
     }
 
-    let vmm_dir = target.join("var/lib/vmm");
-    fs::create_dir_all(&vmm_dir).context("Failed to create /var/lib/vmm")?;
-    run_cmd("mount", &[&data_part, vmm_dir.to_str().unwrap()])
-        .context("Failed to mount data partition")?;
-
-    Ok(())
+    pub fn unmount(&mut self) -> Result<()> {
+        while let Some(path) = self.0.last() {
+            run_cmd("umount", &[path.to_str().context("Invalid mount path")?])?;
+            self.0.pop();
+        }
+        Ok(())
+    }
 }
 
-pub fn unmount_target(target: &Path) -> Result<()> {
-    let vmm_dir = target.join("var/lib/vmm");
-    let _ = run_cmd("umount", &[vmm_dir.to_str().unwrap_or("")]);
-    let efi_dir = target.join("boot/efi");
-    if efi_dir.exists() {
-        let _ = run_cmd("umount", &[efi_dir.to_str().unwrap_or("")]);
+impl Drop for Mounts {
+    fn drop(&mut self) {
+        if let Err(err) = self.unmount() {
+            eprintln!("Installer cleanup failed: {err:#}");
+        }
     }
-    let boot_dir = target.join("boot");
-    let _ = run_cmd("umount", &[boot_dir.to_str().unwrap_or("")]);
-    run_cmd("umount", &[target.to_str().context("Invalid target path")?])
-        .context("Failed to unmount root")?;
-    Ok(())
+}
+
+pub fn mount_target(disk: &Path, target: &Path, efi: bool) -> Result<Mounts> {
+    let mut mounts = Mounts::default();
+    mounts.mount(&[&part_path(disk, 4)], target.to_owned())?;
+    mounts.mount(&[&part_path(disk, 2)], target.join("boot"))?;
+    if efi {
+        mounts.mount(&[&part_path(disk, 1)], target.join("boot/efi"))?;
+    }
+    mounts.mount(&[&part_path(disk, 5)], target.join("var/lib/vmm"))?;
+    Ok(mounts)
 }
 
 pub fn extract_rootfs(tarball: &Path, target: &Path) -> Result<()> {
@@ -268,25 +279,15 @@ pub fn install_grub(target: &Path, disk: &Path, efi: bool) -> Result<()> {
     let target_str = target.to_str().context("Invalid target path")?;
     let disk_str = disk.to_str().context("Invalid disk path")?;
 
-    // Bind-mount /dev, /proc, /sys
-    for src in &["/dev", "/proc", "/sys"] {
-        let dst = target.join(src.trim_start_matches('/'));
-        fs::create_dir_all(&dst).ok();
-        run_cmd("mount", &["--bind", src, dst.to_str().unwrap()])
-            .with_context(|| format!("Failed to bind-mount {}", src))?;
+    let mut mounts = Mounts::default();
+    for src in ["/dev", "/proc", "/sys"] {
+        mounts.mount(&["--bind", src], target.join(&src[1..]))?;
     }
-    if efi {
-        let efivarfs = target.join("sys/firmware/efi/efivars");
-        fs::create_dir_all(&efivarfs).ok();
-        let _ = run_cmd(
-            "mount",
-            &["-t", "efivarfs", "efivarfs", efivarfs.to_str().unwrap()],
-        );
-    }
+    run_cmd("chroot", &[target_str, "ssh-keygen", "-A"])?;
 
     // Ensure /boot/grub exists (grub-install needs it to find the device)
     let grub_dir = target.join("boot/grub");
-    fs::create_dir_all(&grub_dir).ok();
+    fs::create_dir_all(&grub_dir)?;
 
     let grub_result = if efi {
         run_cmd("chroot", &[
@@ -295,33 +296,19 @@ pub fn install_grub(target: &Path, disk: &Path, efi: bool) -> Result<()> {
             "--target=x86_64-efi",
             "--efi-directory=/boot/efi",
             "--bootloader-id=CoreVM",
+            "--removable", "--no-nvram",
             disk_str,
         ])
         .context("Failed to install GRUB (EFI)")
     } else {
-        run_cmd("chroot", &[target_str, "grub-install", disk_str])
+        run_cmd("chroot", &[target_str, "grub-install", "--target=i386-pc", disk_str])
             .context("Failed to install GRUB (BIOS)")
     };
 
-    let mkconfig_result = run_cmd(
-        "chroot",
-        &[target_str, "grub-mkconfig", "-o", "/boot/grub/grub.cfg"],
-    )
-    .context("Failed to generate GRUB config");
-
-    // Always unmount bind mounts
-    if efi {
-        let efivarfs = target.join("sys/firmware/efi/efivars");
-        let _ = run_cmd("umount", &[efivarfs.to_str().unwrap_or("")]);
-    }
-    for src in &["sys", "proc", "dev"] {
-        let dst = target.join(src);
-        let _ = run_cmd("umount", &[dst.to_str().unwrap_or("")]);
-    }
-
     grub_result?;
-    mkconfig_result?;
-    Ok(())
+    run_cmd("chroot", &[target_str, "grub-mkconfig", "-o", "/boot/grub/grub.cfg"])
+        .context("Failed to generate GRUB config")?;
+    mounts.unmount()
 }
 
 pub fn configure_fstab(target: &Path, disk: &Path, efi: bool) -> Result<()> {
@@ -380,7 +367,10 @@ pub fn configure_fstab(target: &Path, disk: &Path, efi: bool) -> Result<()> {
 
 fn chpasswd(target: &Path, user: &str, password: &str) -> Result<()> {
     let target_str = target.to_str().context("Invalid target path")?;
-    let input = format!("{}:{}", user, password);
+    if user.contains([':', '\n', '\r']) || password.contains(['\n', '\r']) {
+        bail!("Invalid chpasswd record");
+    }
+    let input = format!("{}:{}\n", user, password);
     let mut child = Command::new("chroot")
         .args([target_str, "chpasswd"])
         .stdin(std::process::Stdio::piped())
@@ -417,7 +407,17 @@ pub fn set_root_password(target: &Path, password: &str) -> Result<()> {
 pub fn set_hostname(target: &Path, hostname: &str) -> Result<()> {
     let path = target.join("etc/hostname");
     fs::create_dir_all(path.parent().unwrap()).ok();
-    fs::write(&path, format!("{}\n", hostname)).context("Failed to write /etc/hostname")
+    fs::write(&path, format!("{}\n", hostname)).context("Failed to write /etc/hostname")?;
+    let hosts = target.join("etc/hosts");
+    let content = fs::read_to_string(&hosts)?;
+    let updated = content.lines().map(|line| {
+        if line.split_whitespace().next() == Some("127.0.1.1") {
+            format!("127.0.1.1\t{hostname}")
+        } else {
+            line.to_owned()
+        }
+    }).collect::<Vec<_>>().join("\n");
+    fs::write(hosts, format!("{updated}\n")).context("Failed to write /etc/hosts")
 }
 
 pub fn set_locale(target: &Path, locale: &str) -> Result<()> {
@@ -496,22 +496,100 @@ pub fn enable_service(target: &Path, service: &str) -> Result<()> {
 }
 
 pub fn reboot() -> Result<()> {
-    Command::new("reboot")
+    let status = Command::new("reboot")
         .status()
         .context("Failed to execute reboot")?;
+    if !status.success() { bail!("reboot exited with {status}"); }
     Ok(())
-}
-
-fn get_disk_size_mib(disk: &Path) -> Result<u64> {
-    let disk_str = disk.to_str().context("Invalid disk path")?;
-    let output = run_cmd_output("blockdev", &["--getsize64", disk_str])
-        .context("Failed to get disk size")?;
-    let bytes: u64 = output.trim().parse().context("Failed to parse disk size")?;
-    Ok(bytes / (1024 * 1024))
 }
 
 pub fn get_ram_bytes() -> u64 {
     let mut sys = System::new_all();
     sys.refresh_memory();
     sys.total_memory()
+}
+
+pub fn verify_media(archive: &Path, target: &Path) -> Result<()> {
+    if target.try_exists()? {
+        bail!("Target directory already exists: {}", target.display());
+    }
+    run_cmd("tar", &[
+        "tzf", archive.to_str().context("Invalid archive path")?,
+        "./opt/vmm/vmm-appliance", "./opt/vmm/vmm-server", "./opt/vmm/vmm-cluster",
+        "./opt/vmm/vmm-san", "./opt/vmm/vmm-s3gw", "./opt/vmm/ui/index.html",
+        "./usr/sbin/grub-install",
+    ])
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+
+    #[test]
+    fn layout_always_leaves_space_for_swap_and_data() {
+        for (efi, minimum) in [(true, 11010), (false, 10755)] {
+            let bytes = minimum * 1024 * 1024;
+            assert_eq!(swap_gib(bytes - 1, efi, 8), None);
+            assert_eq!(swap_gib(bytes, efi, 8), Some(1));
+            assert_eq!(swap_gib(32 << 30, efi, 0), Some(1));
+            assert_eq!(swap_gib(32 << 30, efi, 64), Some(8));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GNU parted and sparse file support"]
+    fn partition_sparse_files() -> Result<()> {
+        for efi in [false, true] {
+            let dir = crate::common::fixtures::TestDir::new();
+            let path = dir.join("disk.img");
+            let file = fs::File::create_new(&path)?;
+            file.set_len(16 << 30)?;
+            let name = path.to_str().unwrap();
+            let result = write_gpt(name, efi, 2)
+                .and_then(|_| run_cmd_output("parted", &["-ms", name, "unit", "MiB", "print"]));
+            fs::remove_file(&path)?;
+            let layout = result?;
+            assert!(layout.contains(if efi { "esp" } else { "bios_grub" }));
+            assert!(layout.lines().any(|l| l.starts_with("5:") && l.contains("data")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_checks_archive_before_partitioning() -> Result<()> {
+        let dir = crate::common::fixtures::TestDir::new();
+        let root = dir.join("root");
+        let archive = dir.join("rootfs.tar.gz");
+        let target = dir.join("target");
+        fs::create_dir_all(root.join("opt/vmm/ui"))?;
+        fs::create_dir_all(root.join("usr/sbin"))?;
+        for bin in ["vmm-appliance", "vmm-server", "vmm-cluster", "vmm-san", "vmm-s3gw", "ui/index.html"] {
+            fs::write(root.join("opt/vmm").join(bin), b"fixture")?;
+        }
+        let pack = || run_cmd("tar", &["czf", archive.to_str().unwrap(), "-C", root.to_str().unwrap(), "."]);
+        pack()?;
+        assert!(verify_media(&archive, &target).is_err());
+        fs::write(root.join("usr/sbin/grub-install"), b"fixture")?;
+        pack()?;
+        verify_media(&archive, &target)?;
+        fs::create_dir(&target)?;
+        assert!(verify_media(&archive, &target).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refuse_busy_disks_and_stacked_devices() {
+        let mut d: LsblkDevice = serde_json::from_str(r#"{"name":"vda","type":"disk",
+            "size":17179869184,"ro":false,"mountpoints":[null],"children":[
+            {"name":"vda1","type":"part","size":1000,"ro":false,"mountpoints":[null]}]}"#).unwrap();
+        assert!(d.idle());
+        d.children[0].mountpoints.push(Some("[SWAP]".into()));
+        assert!(!d.idle());
+        d.children[0].mountpoints.clear();
+        d.children[0].dev_type = "lvm".into();
+        assert!(!d.idle());
+        d.children.clear();
+        d.ro = true;
+        assert!(!d.idle());
+    }
 }

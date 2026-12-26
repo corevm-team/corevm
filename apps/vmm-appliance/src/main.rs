@@ -15,12 +15,14 @@ struct Cli {
 enum Mode {
     Installer,
     Dcui,
+    PrepareController,
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.mode {
         Mode::Installer => installer::run()?,
+        Mode::PrepareController => common::config::prepare_controller()?,
         Mode::Dcui => dcui::run()?,
     }
     Ok(())

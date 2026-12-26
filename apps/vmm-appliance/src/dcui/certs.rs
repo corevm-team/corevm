@@ -1,12 +1,12 @@
 use std::path::Path;
-use std::process::Command;
+
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::common::certs::{generate_self_signed, import_certificates};
+use crate::common::certs::{generate_management_cert, import_certificates};
 use crate::common::widgets::{SelectList, TextInput};
 
 pub enum DialogResult {
@@ -96,7 +96,10 @@ impl Dialog {
                 .unwrap_or_else(|_| "corevm-appliance".to_string());
             let cn = hostname.trim().to_string();
 
-            match generate_self_signed(tls_target, &cn) {
+            let address = crate::common::network::current_management().ok()
+                .and_then(|(_, address)| address)
+                .and_then(|cidr| crate::common::network::validate_cidr(&cidr).ok());
+            match generate_management_cert(tls_target, &cn, address) {
                 Ok(_) => {}
                 Err(e) => {
                     self.message = Some((format!("Generation failed: {}", e), true));
@@ -105,11 +108,7 @@ impl Dialog {
             }
         }
 
-        // Restart service
-        let service = detect_service();
-        let _ = Command::new("systemctl").args(["restart", &service]).status();
-
-        self.message = Some(("Certificates updated. Service restarted.".to_string(), false));
+        self.message = Some(("Saved. HTTPS unchanged. Reload TLS service via F5.".to_string(), false));
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {
@@ -224,14 +223,6 @@ impl Dialog {
                 .style(Style::default().fg(Color::DarkGray))
                 .render(chunks[2], buf);
         }
-    }
-}
-
-fn detect_service() -> String {
-    if std::path::Path::new("/etc/vmm/vmm-cluster.toml").exists() {
-        "vmm-cluster".to_string()
-    } else {
-        "vmm-server".to_string()
     }
 }
 

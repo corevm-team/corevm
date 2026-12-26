@@ -74,7 +74,7 @@ impl Dialog {
         let mut iface_list = SelectList::new("Interface:", iface_names);
         iface_list.focused = true;
 
-        let mode_list = SelectList::new(
+        let mut mode_list = SelectList::new(
             "Mode:",
             vec!["DHCP".to_string(), "Static".to_string()],
         );
@@ -87,8 +87,14 @@ impl Dialog {
         // Try to load current config
         let net_path = Path::new("/etc/systemd/network/10-management.network");
         if let Ok(content) = fs::read_to_string(net_path) {
+            if let Some(name) = crate::common::network::management_interface(&content, &interfaces) {
+                if let Some(index) = interfaces.iter().position(|nic| nic.name == name) {
+                    iface_list.selected = index;
+                }
+            }
             for line in content.lines() {
                 if let Some(v) = line.strip_prefix("Address=") {
+                    mode_list.selected = 1;
                     address.value = v.trim().to_string();
                     address.cursor = address.value.chars().count();
                 } else if let Some(v) = line.strip_prefix("Gateway=") {
@@ -153,7 +159,7 @@ impl Dialog {
             interface: iface,
             dhcp,
             address: if dhcp { None } else { Some(self.address.value.trim().to_string()) },
-            gateway: if dhcp { None } else { Some(self.gateway.value.trim().to_string()) },
+            gateway: (!dhcp && !self.gateway.value.trim().is_empty()).then(|| self.gateway.value.trim().to_string()),
             dns: if dhcp { Vec::new() } else { dns_list },
             hostname: hostname.clone(),
         };
@@ -173,7 +179,7 @@ impl Dialog {
 
         let _ = fs::write("/etc/hostname", format!("{}\n", hostname_clone));
 
-        self.message = Some("Network config saved and applied.".to_string());
+        self.message = Some("Saved. Check IP. Restart controller via F5 if IP changed.".to_string());
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {

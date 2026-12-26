@@ -78,9 +78,10 @@ impl CertsState {
             if self.cert_path.value.trim().is_empty() {
                 return Err("Certificate path must not be empty.".to_string());
             }
-            if self.key_path.value.trim().is_empty() {
-                return Err("Key path must not be empty.".to_string());
-            }
+            crate::common::certs::validate_pair(
+                std::path::Path::new(self.cert_path.value.trim()),
+                std::path::Path::new(self.key_path.value.trim()),
+            ).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -132,7 +133,7 @@ impl CertsState {
 
         let content = render_installer_frame(
             area, buf,
-            "TLS Certificates",
+            "Store TLS Certificates (HTTP remains active)",
             "[Tab] Switch field  [↑↓] Select mode  [Enter] Continue  [Esc] Back",
             Some((7, 8)),
         );

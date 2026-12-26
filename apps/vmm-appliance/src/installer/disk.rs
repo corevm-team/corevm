@@ -2,7 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 
-use crate::common::system::{detect_disks, is_efi_booted, get_ram_bytes, DiskInfo};
+use crate::common::system::{detect_disks, is_efi_booted, get_ram_bytes, swap_gib, DiskInfo};
 use crate::common::widgets::{SelectList, ConfirmDialog, render_installer_frame};
 use super::{InstallConfig, ScreenResult};
 
@@ -32,18 +32,17 @@ fn format_size(bytes: u64) -> String {
 
 fn build_partition_preview(disk_path: &str, disk_size_bytes: u64, efi: bool) -> String {
     let ram_gib = get_ram_bytes() / (1024 * 1024 * 1024);
-    let disk_size_mib = disk_size_bytes / (1024 * 1024);
-    let fixed_mib: u64 = 1 + if efi { 256 } else { 1 } + 512 + 8 * 1024 + 1024;
-    let available_for_swap_mib = disk_size_mib.saturating_sub(fixed_mib);
-    let swap_gb = ram_gib.min(8).max(1).min(available_for_swap_mib / 1024);
+    let swap_gb = swap_gib(disk_size_bytes, efi, ram_gib).expect("filtered disk");
 
     let mut lines = Vec::new();
     if efi {
-        lines.push("  /boot/efi  — 256 MB  (EFI System)".to_string());
+        lines.push("  /boot/efi  — 256 MiB  (EFI System)".to_string());
+    } else {
+        lines.push("  BIOS boot  — 1 MiB".to_string());
     }
-    lines.push("  /boot      — 512 MB".to_string());
-    lines.push(format!("  swap       — {} GB", swap_gb));
-    lines.push("  /          — 8 GB".to_string());
+    lines.push("  /boot      — 512 MiB".to_string());
+    lines.push(format!("  swap       — {} GiB", swap_gb));
+    lines.push("  /          — 8 GiB".to_string());
     lines.push("  /var/lib/vmm — remainder".to_string());
 
     format!(
@@ -55,7 +54,11 @@ fn build_partition_preview(disk_path: &str, disk_size_bytes: u64, efi: bool) -> 
 
 impl DiskState {
     pub fn new() -> Self {
-        let disks = detect_disks().unwrap_or_default();
+        let (disks, error) = match detect_disks() {
+            Ok(disks) if disks.is_empty() => (disks, Some("No idle writable disk with sufficient space (use 11 GiB or more).".into())),
+            Ok(disks) => (disks, None),
+            Err(err) => (vec![], Some(format!("Disk detection failed: {err}"))),
+        };
 
         let items: Vec<String> = disks
             .iter()
@@ -78,7 +81,7 @@ impl DiskState {
             list,
             confirm: None,
             focus: DiskFocus::List,
-            error: None,
+            error,
         }
     }
 
@@ -90,7 +93,7 @@ impl DiskState {
                     if let Some(confirmed) = dialog.confirmed {
                         if confirmed {
                             let disk = &self.disks[self.list.selected];
-                            config.disk = Some(disk.path.clone());
+                            config.disk = Some(disk.clone());
                             self.confirm = None;
                             self.focus = DiskFocus::List;
                             return ScreenResult::Next;
@@ -106,9 +109,7 @@ impl DiskState {
                 match key.code {
                     KeyCode::Esc => return ScreenResult::Prev,
                     KeyCode::Enter => {
-                        if self.disks.is_empty() {
-                            self.error = Some("No disks detected. Cannot proceed.".to_string());
-                        } else {
+                        if !self.disks.is_empty() {
                             let disk = &self.disks[self.list.selected];
                             let path_str = disk.path.display().to_string();
                             let efi = is_efi_booted();

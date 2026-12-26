@@ -6,6 +6,7 @@ use ratatui::Frame;
 
 use crate::common::config::ApplianceRole;
 
+mod unattended;
 mod welcome;
 mod disk;
 mod network;
@@ -25,7 +26,7 @@ mod progress;
 pub struct InstallConfig {
     pub role: Option<ApplianceRole>,
     pub language: String,
-    pub disk: Option<PathBuf>,
+    pub disk: Option<crate::common::system::DiskInfo>,
     pub network: Option<crate::common::network::NetworkConfig>,
     pub timezone: String,
     pub ntp_enabled: bool,
@@ -229,6 +230,9 @@ mod tests {
 }
 
 pub fn run() -> anyhow::Result<()> {
+    if unattended::run_if_requested()? {
+        return Ok(());
+    }
     // Suppress kernel messages on console so they don't corrupt the TUI
     let _ = std::process::Command::new("dmesg").arg("-n").arg("1").status();
     let mut terminal = ratatui::init();

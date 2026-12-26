@@ -28,7 +28,7 @@ impl Dialog {
             "CLI/API Access:",
             vec![
                 "Enabled — allow remote management via vmmctl".to_string(),
-                "Disabled — only web UI access".to_string(),
+                "Disabled — restrict CLI, agent remains active".to_string(),
             ],
         );
         select.selected = if current_enabled { 0 } else { 1 };
@@ -53,11 +53,7 @@ impl Dialog {
         }
 
         // Restart service to apply
-        let service = if Path::new("/etc/vmm/vmm-cluster.toml").exists() {
-            "vmm-cluster"
-        } else {
-            "vmm-server"
-        };
+        let service = "vmm-server";
 
         match Command::new("systemctl").args(["restart", service]).status() {
             Ok(s) if s.success() => {
@@ -141,17 +137,7 @@ impl Dialog {
 }
 
 fn detect_api_access() -> (String, bool) {
-    let server_path = "/etc/vmm/vmm-server.toml";
-    let cluster_path = "/etc/vmm/vmm-cluster.toml";
-
-    let path = if Path::new(server_path).exists() {
-        server_path
-    } else if Path::new(cluster_path).exists() {
-        cluster_path
-    } else {
-        server_path
-    };
-
+    let path = "/etc/vmm/vmm-server.toml";
     let enabled = read_cli_access_from_toml(path).unwrap_or(true);
     (path.to_string(), enabled)
 }

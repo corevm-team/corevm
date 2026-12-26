@@ -34,6 +34,7 @@ pub struct StatusBar {
     service_name: String,
     service_status: String,
     port: u16,
+    scheme: &'static str,
     version: String,
     uptime_secs: u64,
     cpu_pct: f32,
@@ -55,11 +56,11 @@ impl StatusBar {
 
         let (role_str, service_name, port) = match cfg.role {
             ApplianceRole::Server => {
-                let port = read_port_from_toml("/etc/vmm/vmm-server.toml", "server").unwrap_or(8080);
+                let port = read_port_from_toml("/etc/vmm/vmm-server.toml", "server").unwrap_or(8443);
                 ("Server".to_string(), "vmm-server".to_string(), port)
             }
             ApplianceRole::Cluster => {
-                let port = read_port_from_toml("/etc/vmm/vmm-cluster.toml", "cluster").unwrap_or(8081);
+                let port = read_port_from_toml("/etc/vmm/vmm-cluster.toml", "server").unwrap_or(9443);
                 ("Cluster".to_string(), "vmm-cluster".to_string(), port)
             }
         };
@@ -67,7 +68,13 @@ impl StatusBar {
         let mut sys = System::new_all();
         sys.refresh_all();
 
+        let tls = cfg.role == ApplianceRole::Server
+            && std::fs::read_to_string("/etc/vmm/vmm-server.toml").ok()
+                .and_then(|s| s.parse::<toml::Value>().ok())
+                .and_then(|cfg| cfg.get("server").cloned())
+                .is_some_and(|server| server.get("tls_cert").is_some() && server.get("tls_key").is_some());
         let mut bar = StatusBar {
+            scheme: if tls { "https" } else { "http" },
             sys,
             last_refresh: Instant::now() - Duration::from_secs(10), // force immediate refresh
             hostname: String::new(),
@@ -104,6 +111,9 @@ impl StatusBar {
         }
 
         // IP
+        if let Ok((name, _)) = crate::common::network::current_management() {
+            self.interface = name;
+        }
         self.ip = read_current_ip(&self.interface)
             .ok()
             .flatten()
@@ -228,7 +238,7 @@ impl StatusBar {
         let line5 = Line::from(vec![
             Span::styled(" URL: ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                format!("https://{}:{}", self.ip, self.port),
+                format!("{}://{}:{}", self.scheme, self.ip, self.port),
                 Style::default().fg(Color::Blue).add_modifier(Modifier::UNDERLINED),
             ),
         ]);

@@ -86,18 +86,13 @@ pub fn write_nftables_config(target: &Path, config: &FirewallConfig) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
+    use crate::common::fixtures::TestDir;
     use std::fs;
-
-    fn temp_dir(suffix: &str) -> std::path::PathBuf {
-        let dir = env::temp_dir().join(format!("vmm_firewall_test_{}", suffix));
-        fs::create_dir_all(dir.join("etc")).unwrap();
-        dir
-    }
 
     #[test]
     fn test_server_only_firewall() {
-        let dir = temp_dir("server");
+        let dir = TestDir::new();
+        fs::create_dir(dir.join("etc")).unwrap();
         let config = FirewallConfig {
             ssh_port: 22,
             vmm_server_port: Some(8443),
@@ -121,7 +116,8 @@ mod tests {
 
     #[test]
     fn test_cluster_firewall() {
-        let dir = temp_dir("cluster");
+        let dir = TestDir::new();
+        fs::create_dir(dir.join("etc")).unwrap();
         let config = FirewallConfig {
             ssh_port: 22,
             vmm_server_port: Some(8443),
@@ -145,7 +141,8 @@ mod tests {
 
     #[test]
     fn test_nftables_structure() {
-        let dir = temp_dir("structure");
+        let dir = TestDir::new();
+        fs::create_dir(dir.join("etc")).unwrap();
         let config = FirewallConfig {
             ssh_port: 2222,
             vmm_server_port: None,

@@ -71,7 +71,11 @@ impl PortsState {
             .parse::<u16>()
             .map_err(|_| format!("{} must be a number between 1 and 65535.", name))
             .and_then(|p| {
-                if p == 0 { Err(format!("{} must be > 0.", name)) } else { Ok(p) }
+                match p {
+                    0 => Err(format!("{} must be > 0.", name)),
+                    22 | 7443 | 7444 | 9000 => Err(format!("{} conflicts with an appliance service.", name)),
+                    _ => Ok(p),
+                }
             })
     }
 
@@ -170,4 +174,18 @@ fn centered_horizontal(area: Rect, percent: u16) -> Rect {
     let width = (area.width * percent / 100).max(30).min(area.width);
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     Rect { x, width, ..area }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_tcp_ports_are_rejected() {
+        for port in ["22", "7443", "7444", "9000"] {
+            assert!(PortsState::parse_port(port, "test").is_err());
+        }
+        assert_eq!(PortsState::parse_port("8443", "server").unwrap(), 8443);
+        assert_eq!(PortsState::parse_port("9443", "controller").unwrap(), 9443);
+    }
 }

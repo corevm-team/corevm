@@ -16,7 +16,7 @@ impl ApiAccessState {
             "Enable CLI/API access?",
             vec![
                 "Yes — allow remote management via vmmctl CLI".to_string(),
-                "No — only allow access via the web UI".to_string(),
+                "No — restrict CLI, agent remains active".to_string(),
             ],
         );
         select.focused = true;

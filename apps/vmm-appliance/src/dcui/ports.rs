@@ -50,6 +50,12 @@ impl Dialog {
             }
         };
 
+        if matches!(port, 22 | 7443 | 7444 | 9000) ||
+            (self.is_cluster && port == read_port_from_toml("/etc/vmm/vmm-server.toml").unwrap_or(8443)) {
+            self.message = Some(("Port conflicts with another appliance service.".into(), true));
+            return;
+        }
+
         // Read, modify, and write back the TOML file
         match update_port_in_toml(&self.config_path, port, self.is_cluster) {
             Err(e) => {
@@ -63,7 +69,11 @@ impl Dialog {
         use crate::common::firewall::{write_nftables_config, FirewallConfig, apply_nftables};
         let fw_config = FirewallConfig {
             ssh_port: 22,
-            vmm_server_port: if !self.is_cluster { Some(port) } else { Some(8443) },
+            vmm_server_port: Some(if self.is_cluster {
+                read_port_from_toml("/etc/vmm/vmm-server.toml").unwrap_or(8443)
+            } else {
+                port
+            }),
             vmm_cluster_port: if self.is_cluster { Some(port) } else { None },
             vmm_san_port: Some(7443),
             vmm_san_peer_port: Some(7444),
@@ -152,20 +162,22 @@ fn detect_config() -> (String, String, bool, u16) {
     let server_path = "/etc/vmm/vmm-server.toml";
     let cluster_path = "/etc/vmm/vmm-cluster.toml";
 
-    if Path::new(server_path).exists() {
-        let port = read_port_from_toml(server_path, false).unwrap_or(8080);
+    let cluster = crate::common::config::ApplianceConfig::load(Path::new("/etc/vmm/appliance.toml"))
+        .is_ok_and(|cfg| cfg.role == crate::common::config::ApplianceRole::Cluster);
+    if !cluster && Path::new(server_path).exists() {
+        let port = read_port_from_toml(server_path).unwrap_or(8443);
         (server_path.to_string(), "vmm-server".to_string(), false, port)
     } else if Path::new(cluster_path).exists() {
-        let port = read_port_from_toml(cluster_path, true).unwrap_or(8081);
+        let port = read_port_from_toml(cluster_path).unwrap_or(9443);
         (cluster_path.to_string(), "vmm-cluster".to_string(), true, port)
     } else {
-        (server_path.to_string(), "vmm-server".to_string(), false, 8080)
+        (server_path.to_string(), "vmm-server".to_string(), false, 8443)
     }
 }
 
-fn read_port_from_toml(path: &str, is_cluster: bool) -> Option<u16> {
+fn read_port_from_toml(path: &str) -> Option<u16> {
     let content = fs::read_to_string(path).ok()?;
-    let section = if is_cluster { "[cluster]" } else { "[server]" };
+    let section = "[server]";
     let mut in_section = false;
     for line in content.lines() {
         let trimmed = line.trim();
@@ -189,12 +201,12 @@ fn read_port_from_toml(path: &str, is_cluster: bool) -> Option<u16> {
 fn update_port_in_toml(path: &str, port: u16, is_cluster: bool) -> anyhow::Result<()> {
     let content = fs::read_to_string(path)
         .unwrap_or_else(|_| if is_cluster {
-            format!("[cluster]\nport = 8081\n")
+            format!("[server]\nport = 9443\n")
         } else {
-            format!("[server]\nport = 8080\n")
+            format!("[server]\nport = 8443\n")
         });
 
-    let section = if is_cluster { "[cluster]" } else { "[server]" };
+    let section = "[server]";
     let mut in_section = false;
     let mut replaced = false;
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();

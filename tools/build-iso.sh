@@ -1,34 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="$ROOT/dist/iso-build"
-
-# Auto-bump patch version (X.Y.Z → X.Y.Z+1) unless --no-bump is passed
-if [[ " $* " != *" --no-bump "* ]]; then
-    OLD_VERSION=$(cat "$ROOT/VERSION" | tr -d '[:space:]')
-    MAJOR=$(echo "$OLD_VERSION" | cut -d. -f1)
-    MINOR=$(echo "$OLD_VERSION" | cut -d. -f2)
-    PATCH=$(echo "$OLD_VERSION" | cut -d. -f3)
-    NEW_PATCH=$((PATCH + 1))
-    NEW_VERSION="${MAJOR}.${MINOR}.${NEW_PATCH}"
-    echo "Auto-bumping version: $OLD_VERSION → $NEW_VERSION (use --no-bump to skip)"
-    "$SCRIPT_DIR/bump-version.sh" "$NEW_VERSION"
-fi
-
-# Read version from VERSION file (single source of truth, now bumped)
-COREVM_VERSION=$(cat "$ROOT/VERSION" | tr -d '[:space:]')
-BUILD_TIMESTAMP=$(date -u +%Y%m%dT%H%M%SZ)
-
-# ISO output filename: include version, optionally append timestamp
-# Override with COREVM_ISO_TIMESTAMP=1 to append build timestamp
-if [ "${COREVM_ISO_TIMESTAMP:-0}" = "1" ]; then
-    ISO_OUTPUT="$ROOT/dist/corevm-appliance-${COREVM_VERSION}-${BUILD_TIMESTAMP}.iso"
-else
-    ISO_OUTPUT="$ROOT/dist/corevm-appliance-${COREVM_VERSION}.iso"
-fi
-echo "Building CoreVM Appliance v${COREVM_VERSION} (${BUILD_TIMESTAMP})"
 
 # ============================================================
 # SAFETY: Verify paths are absolute and point inside the repo
@@ -71,7 +46,7 @@ if [ -n "${SUDO_USER:-}" ]; then
 fi
 
 # Check prerequisites
-for cmd in debootstrap xorriso mksquashfs grub-mkimage mtools node npm; do
+for cmd in debootstrap xorriso mksquashfs grub-mkimage mkfs.vfat mmd mcopy node npm flock findmnt; do
     command -v "$cmd" >/dev/null 2>&1 || { echo "ERROR: Missing required command: $cmd"; exit 1; }
 done
 
@@ -79,62 +54,110 @@ echo "=== Building CoreVM Appliance ISO ==="
 echo "ROOT:      $ROOT"
 echo "BUILD_DIR: $BUILD_DIR"
 
-# ── Safety: cleanup function to unmount chroot mounts on ANY exit ────────
-# This prevents the catastrophic scenario where a failed build leaves
-# /proc, /sys, /dev bind-mounted inside the build directory, causing
-# a subsequent "rm -rf" to destroy the host filesystem.
-cleanup_mounts() {
-    echo "Cleaning up chroot mounts..."
-    local rootfs="$BUILD_DIR/rootfs"
-    umount "$rootfs/build" 2>/dev/null || true
-    umount "$rootfs/dev"   2>/dev/null || true
-    umount "$rootfs/sys"   2>/dev/null || true
-    umount "$rootfs/proc"  2>/dev/null || true
-    # Also lazy-unmount as fallback
-    umount -l "$rootfs/build" 2>/dev/null || true
-    umount -l "$rootfs/dev"   2>/dev/null || true
-    umount -l "$rootfs/sys"   2>/dev/null || true
-    umount -l "$rootfs/proc"  2>/dev/null || true
-}
-trap cleanup_mounts EXIT ERR
-
-# --reset: full rebuild (delete cached rootfs + live-root)
-# --clean: alias for --reset (backwards compat)
-RESET=false
-if [[ " $* " == *" --reset "* ]] || [[ " $* " == *" --clean "* ]]; then
-    RESET=true
-fi
-
-if $RESET && [ -d "$BUILD_DIR" ]; then
-    echo "Cleaning previous build directory (--reset requested)..."
-    cleanup_mounts
-    sleep 1
-    # Safety check: refuse to rm if any mounts are still active
-    if mount | grep -q "$BUILD_DIR/rootfs/proc"; then
-        echo "FATAL: /proc still mounted in $BUILD_DIR/rootfs — refusing to rm -rf"
-        echo "Manual fix: sudo umount $BUILD_DIR/rootfs/{proc,sys,dev,build}"
+# Refuse inherited mounts and symlinked work directories before touching caches.
+for path in "$ROOT/dist" "$BUILD_DIR" "$BUILD_DIR"/{rootfs,live-root,iso-staging}; do
+    [[ ! -L "$path" ]] || { echo "Refusing symlink: $path"; exit 1; }
+done
+mkdir -p "$ROOT/dist"
+exec 9<"$ROOT/dist"
+flock -n 9 || { echo "Another ISO build is running"; exit 1; }
+mounts=$(findmnt -ln -o TARGET --notruncate)
+while IFS= read -r path; do
+    if [[ "$path" == "$BUILD_DIR" || "$path" == "$BUILD_DIR/"* ]]; then
+        echo "Refusing existing mount: $path"
         exit 1
     fi
-    rm -rf "$BUILD_DIR"
-elif [ -d "$BUILD_DIR" ]; then
-    echo "Reusing existing build directory (use --reset for full rebuild)"
-    # Always ensure stale mounts from a previous crashed build are gone
-    cleanup_mounts
+done <<< "$mounts"
+
+owned_mounts=()
+bind_mount() {
+    mount --bind "$1" "$2"
+    owned_mounts+=("$2")
+}
+bind_system() {
+    local name
+    for name in proc sys dev; do
+        bind_mount "/$name" "$1/$name"
+    done
+}
+cleanup_mounts() {
+    local i
+    for ((i=${#owned_mounts[@]}-1; i>=0; i--)); do
+        umount "${owned_mounts[i]}" || return 1
+        unset 'owned_mounts[i]'
+    done
+}
+trap cleanup_mounts EXIT
+
+# Auto-bump patch version (X.Y.Z → X.Y.Z+1) unless --no-bump is passed
+if [[ " $* " != *" --no-bump "* ]]; then
+    OLD_VERSION=$(cat "$ROOT/VERSION" | tr -d '[:space:]')
+    MAJOR=$(echo "$OLD_VERSION" | cut -d. -f1)
+    MINOR=$(echo "$OLD_VERSION" | cut -d. -f2)
+    PATCH=$(echo "$OLD_VERSION" | cut -d. -f3)
+    NEW_PATCH=$((PATCH + 1))
+    NEW_VERSION="${MAJOR}.${MINOR}.${NEW_PATCH}"
+    echo "Auto-bumping version: $OLD_VERSION → $NEW_VERSION (use --no-bump to skip)"
+    "$SCRIPT_DIR/bump-version.sh" "$NEW_VERSION"
+fi
+
+# Read version from VERSION file (single source of truth, now bumped)
+COREVM_VERSION=$(cat "$ROOT/VERSION" | tr -d '[:space:]')
+BUILD_TIMESTAMP=$(date -u +%Y%m%dT%H%M%SZ)
+
+# ISO output filename: include version, optionally append timestamp
+# Override with COREVM_ISO_TIMESTAMP=1 to append build timestamp
+if [ "${COREVM_ISO_TIMESTAMP:-0}" = "1" ]; then
+    ISO_OUTPUT="$ROOT/dist/corevm-appliance-${COREVM_VERSION}-${BUILD_TIMESTAMP}.iso"
+else
+    ISO_OUTPUT="$ROOT/dist/corevm-appliance-${COREVM_VERSION}.iso"
+fi
+echo "Building CoreVM Appliance v${COREVM_VERSION} (${BUILD_TIMESTAMP})"
+
+if [[ " $* " == *" --reset "* || " $* " == *" --clean "* ]]; then
+    rm -rf --one-file-system "$BUILD_DIR"
 fi
 mkdir -p "$BUILD_DIR"
 
+# Only read kernel files inside the Debian tree, including on systems
+# without the optional /vmlinuz and /initrd.img compatibility symlinks.
+kernel_version() {
+    local kernel version
+    kernel=$(find "$1/boot" -maxdepth 1 -type f -name 'vmlinuz-*' -printf '%f\n' | sort -V | tail -n 1) || return 1
+    version=${kernel#vmlinuz-}
+    [[ -n "$version" && -s "$1/boot/$kernel" && -s "$1/boot/initrd.img-$version" &&
+       ! -L "$1/boot/initrd.img-$version" ]] || return 1
+    echo "$version"
+}
+
+# A failed debootstrap may already have populated /usr.
+cached_tree() {
+    [[ -d "$1" ]] || return 1
+    if [[ -d "$1/debootstrap" || ! -s "$1/var/lib/dpkg/status" ]] || ! kernel_version "$1" >/dev/null; then
+        echo "Incomplete Debian tree: $1. Finish bootstrap or rebuild with --reset."
+        exit 1
+    fi
+}
+bootstrap_args=(--variant=minbase)
+if [[ -n "${DEBOOTSTRAP_DIR:-}" ]]; then
+    keyring="$DEBOOTSTRAP_DIR/../keyrings/debian-archive-keyring.gpg"
+    if [[ -f "$keyring" ]]; then bootstrap_args+=("--keyring=$keyring"); fi
+fi
+
 # Step 1: Build UI
 echo "[1/9] Building UI..."
-cd "$ROOT/apps/vmm-ui" && npm install --silent && npx vite build
+cd "$ROOT/apps/vmm-ui"
+npm ci --no-audit --no-fund
+./node_modules/.bin/vite build
 cd "$ROOT"
 
 # Step 2: Build installable root-FS
 ROOTFS_DIR="$BUILD_DIR/rootfs"
-if [ -d "$ROOTFS_DIR/usr" ]; then
+if cached_tree "$ROOTFS_DIR"; then
     echo "[2/9] Reusing existing root filesystem (use --clean to rebuild)"
 else
     echo "[2/9] Building root filesystem..."
-    debootstrap --variant=minbase --include=\
+    debootstrap "${bootstrap_args[@]}" --include=\
 linux-image-amd64,grub-pc,grub-efi-amd64-bin,systemd,systemd-sysv,dbus,\
 openssh-server,openssl,chrony,parted,\
 plymouth,plymouth-themes,\
@@ -145,18 +168,16 @@ glusterfs-server,glusterfs-client,\
 ceph-common,ceph-fuse,\
 fuse3,\
 curl,gcc,libc6-dev,pkg-config,libssl-dev,make \
-    bookworm "$ROOTFS_DIR" http://deb.debian.org/debian
+    bookworm "$ROOTFS_DIR" https://deb.debian.org/debian
 fi
 
 # Step 3: Build Rust binaries inside chroot (ensures glibc compatibility)
 echo "[3/9] Building Rust binaries in Debian 12 chroot..."
-mount --bind /proc "$ROOTFS_DIR/proc"
-mount --bind /sys "$ROOTFS_DIR/sys"
-mount --bind /dev "$ROOTFS_DIR/dev"
+bind_system "$ROOTFS_DIR"
 
 # Bind-mount the source code into the chroot
 mkdir -p "$ROOTFS_DIR/build"
-mount --bind "$ROOT" "$ROOTFS_DIR/build"
+bind_mount "$ROOT" "$ROOTFS_DIR/build"
 
 # Install Rust in chroot and build
 # Use a separate target dir inside the chroot to avoid glibc mismatch with
@@ -164,14 +185,16 @@ mount --bind "$ROOT" "$ROOTFS_DIR/build"
 CHROOT_TARGET_DIR="$ROOTFS_DIR/tmp/cargo-target"
 mkdir -p "$CHROOT_TARGET_DIR"
 
-chroot "$ROOTFS_DIR" bash -c '
+chroot "$ROOTFS_DIR" bash -eo pipefail -c '
+    export DEBIAN_FRONTEND=noninteractive
     export HOME=/root
+    unset PKG_CONFIG_PATH CARGO_HOME RUSTUP_HOME
     export CARGO_TARGET_DIR=/tmp/cargo-target
 
     # Ensure build tools are present (may have been purged by a previous build)
     apt-get update -qq
     apt-get install -y --no-install-recommends \
-        gcc libc6-dev pkg-config libssl-dev make libfuse3-dev 2>/dev/null || true
+        gcc libc6-dev pkg-config libssl-dev make libfuse3-dev cmake g++
 
     # Install Rust if not already present
     if [ ! -f /root/.cargo/env ]; then
@@ -180,7 +203,7 @@ chroot "$ROOTFS_DIR" bash -c '
     source /root/.cargo/env
 
     cd /build
-    cargo build --release -p vmm-appliance -p vmm-server -p vmm-cluster -p vmm-san -p vmm-s3gw
+    cargo build --locked -j 3 --release -p vmm-appliance -p vmm-server -p vmm-cluster -p vmm-san -p vmm-s3gw
 '
 
 # Copy chroot-built binaries to where the rest of the script expects them
@@ -190,13 +213,10 @@ for bin in vmm-appliance vmm-server vmm-cluster vmm-san vmm-s3gw; do
 done
 
 # Unmount source and cleanup Rust toolchain + chroot build cache from rootfs
-umount "$ROOTFS_DIR/build" 2>/dev/null || umount -l "$ROOTFS_DIR/build" 2>/dev/null || true
-rmdir "$ROOTFS_DIR/build" 2>/dev/null || true
+cleanup_mounts
+rmdir "$ROOTFS_DIR/build"
 rm -rf "$CHROOT_TARGET_DIR"
-chroot "$ROOTFS_DIR" bash -c 'rm -rf /root/.cargo /root/.rustup' 2>/dev/null || true
-umount "$ROOTFS_DIR/dev"  2>/dev/null || umount -l "$ROOTFS_DIR/dev"  2>/dev/null || true
-umount "$ROOTFS_DIR/sys"  2>/dev/null || umount -l "$ROOTFS_DIR/sys"  2>/dev/null || true
-umount "$ROOTFS_DIR/proc" 2>/dev/null || umount -l "$ROOTFS_DIR/proc" 2>/dev/null || true
+chroot "$ROOTFS_DIR" bash -c 'rm -rf /root/.cargo /root/.rustup'
 
 # Copy CoreVM binaries (now built for Debian 12 glibc)
 mkdir -p "$ROOTFS_DIR/opt/vmm"
@@ -209,7 +229,8 @@ cp "$ROOT/target/release/vmm-s3gw" "$ROOTFS_DIR/opt/vmm/"
 rm -rf "$ROOTFS_DIR/opt/vmm/ui"
 cp -r "$ROOT/apps/vmm-ui/dist" "$ROOTFS_DIR/opt/vmm/ui"
 if [ -d "$ROOT/apps/vmm-server/assets/bios" ]; then
-    cp -r "$ROOT/apps/vmm-server/assets/bios" "$ROOTFS_DIR/opt/vmm/bios"
+    mkdir -p "$ROOTFS_DIR/opt/vmm/bios"
+    cp -r "$ROOT/apps/vmm-server/assets/bios/." "$ROOTFS_DIR/opt/vmm/bios/"
 fi
 
 # Install Plymouth theme
@@ -226,6 +247,7 @@ ShowDelay=0
 PLYMOUTHCONF
 
 # Branding: os-release, issue, motd, hostname
+rm -f "$ROOTFS_DIR/etc/os-release"
 cat > "$ROOTFS_DIR/etc/os-release" <<OSRELEASE
 PRETTY_NAME="CoreVM Appliance ${COREVM_VERSION}"
 NAME="CoreVM"
@@ -266,12 +288,12 @@ cat > "$ROOTFS_DIR/etc/hosts" <<'HOSTS'
 HOSTS
 
 # Copy systemd service files
-mkdir -p "$ROOTFS_DIR/etc/systemd/system"
+mkdir -p "$ROOTFS_DIR/etc/systemd/system"/{multi-user.target.wants,sockets.target.wants}
 
 tee "$ROOTFS_DIR/etc/systemd/system/vmm-dcui.service" > /dev/null <<'DCUI_SVC'
 [Unit]
 Description=CoreVM DCUI
-After=multi-user.target
+After=systemd-user-sessions.service
 
 [Service]
 Type=simple
@@ -291,7 +313,8 @@ DCUI_SVC
 tee "$ROOTFS_DIR/etc/systemd/system/vmm-server.service" > /dev/null <<'SERVER_SVC'
 [Unit]
 Description=CoreVM Server
-After=network.target
+Wants=systemd-networkd.service
+After=network.target systemd-networkd.service nftables.service
 
 [Service]
 Type=simple
@@ -306,11 +329,16 @@ SERVER_SVC
 tee "$ROOTFS_DIR/etc/systemd/system/vmm-cluster.service" > /dev/null <<'CLUSTER_SVC'
 [Unit]
 Description=CoreVM Cluster Controller
-After=network.target
+StartLimitIntervalSec=0
+Wants=systemd-networkd.service
+After=network.target systemd-networkd.service nftables.service
 
 [Service]
 Type=simple
-ExecStart=/opt/vmm/vmm-cluster
+RuntimeDirectory=vmm-cluster
+RuntimeDirectoryMode=0700
+ExecStartPre=/opt/vmm/vmm-appliance --mode prepare-controller
+ExecStart=/opt/vmm/vmm-cluster --config /run/vmm-cluster/controller.toml
 Restart=on-failure
 RestartSec=5
 
@@ -321,7 +349,8 @@ CLUSTER_SVC
 tee "$ROOTFS_DIR/etc/systemd/system/vmm-san.service" > /dev/null <<'SAN_SVC'
 [Unit]
 Description=CoreSAN Software-Defined Storage
-After=network.target
+Wants=systemd-networkd.service
+After=network.target systemd-networkd.service nftables.service
 Before=vmm-server.service
 
 [Service]
@@ -355,7 +384,7 @@ echo "user_allow_other" > "$ROOTFS_DIR/etc/fuse.conf"
 chmod 644 "$ROOTFS_DIR/etc/fuse.conf"
 
 # Ensure fuse kernel module loads at boot
-echo "fuse" >> "$ROOTFS_DIR/etc/modules-load.d/corevm.conf"
+echo "fuse" > "$ROOTFS_DIR/etc/modules-load.d/corevm.conf"
 
 # Create default CoreSAN config
 mkdir -p "$ROOTFS_DIR/etc/vmm"
@@ -470,24 +499,32 @@ ln -sf /usr/lib/systemd/system/systemd-networkd.socket \
 systemctl --root="$ROOTFS_DIR" mask getty@tty1.service
 
 # DNS: use static resolv.conf (systemd-resolved not available in Debian 12 minbase)
+rm -f "$ROOTFS_DIR/etc/resolv.conf"
 echo "nameserver 8.8.8.8" > "$ROOTFS_DIR/etc/resolv.conf"
 echo "nameserver 1.1.1.1" >> "$ROOTFS_DIR/etc/resolv.conf"
 
 # Build initramfs in chroot
-mount --bind /proc "$ROOTFS_DIR/proc"
-mount --bind /sys "$ROOTFS_DIR/sys"
-mount --bind /dev "$ROOTFS_DIR/dev"
+bind_system "$ROOTFS_DIR"
 chroot "$ROOTFS_DIR" update-initramfs -u
-umount "$ROOTFS_DIR/dev" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/proc"
+cleanup_mounts
 
 # Remove build tools from rootfs (not needed on the appliance)
-mount --bind /proc "$ROOTFS_DIR/proc"
-mount --bind /sys "$ROOTFS_DIR/sys"
-mount --bind /dev "$ROOTFS_DIR/dev"
-chroot "$ROOTFS_DIR" apt-get purge -y gcc libc6-dev pkg-config libssl-dev make cpp 2>/dev/null || true
-chroot "$ROOTFS_DIR" apt-get autoremove -y 2>/dev/null || true
+bind_system "$ROOTFS_DIR"
+chroot "$ROOTFS_DIR" apt-get purge -y gcc libc6-dev pkg-config libssl-dev libfuse3-dev make cpp cmake g++
+chroot "$ROOTFS_DIR" apt-get autoremove -y
 chroot "$ROOTFS_DIR" apt-get clean
-umount "$ROOTFS_DIR/dev" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/proc"
+for bin in vmm-appliance vmm-server vmm-cluster vmm-san vmm-s3gw; do
+    chroot "$ROOTFS_DIR" ldd "/opt/vmm/$bin" > "$BUILD_DIR/$bin.ldd"
+    if grep -F 'not found' "$BUILD_DIR/$bin.ldd"; then
+        echo "Missing runtime library for $bin"
+        exit 1
+    fi
+done
+cleanup_mounts
+
+# Per-install identities: ssh-keygen -A in the installer, systemd on first boot.
+rm -f "$ROOTFS_DIR"/etc/ssh/ssh_host_* "$ROOTFS_DIR/var/lib/dbus/machine-id"
+: > "$ROOTFS_DIR/etc/machine-id"
 
 # Pack rootfs tarball
 echo "[4/9] Packing rootfs tarball..."
@@ -495,22 +532,23 @@ tar czf "$BUILD_DIR/rootfs.tar.gz" -C "$ROOTFS_DIR" .
 
 # Step 4: Build live environment
 LIVE_DIR="$BUILD_DIR/live-root"
-if [ -d "$LIVE_DIR/usr" ]; then
+if cached_tree "$LIVE_DIR"; then
     echo "[5/9] Reusing existing live environment (use --reset to rebuild)"
 else
     echo "[5/9] Building live environment..."
-    debootstrap --variant=minbase --include=\
+    debootstrap "${bootstrap_args[@]}" --include=\
 linux-image-amd64,live-boot,live-boot-initramfs-tools,\
 initramfs-tools,systemd,systemd-sysv,udev,\
 parted,e2fsprogs,dosfstools,tar,openssl,ncurses-base,iproute2,\
-grub-pc,grub-efi-amd64-bin \
-    bookworm "$LIVE_DIR" http://deb.debian.org/debian
+grub-pc,grub-efi-amd64-bin,kmod,util-linux,ca-certificates \
+    bookworm "$LIVE_DIR" https://deb.debian.org/debian
 fi
 
 # Ensure squashfs module is loaded in initramfs
-echo "squashfs" >> "$LIVE_DIR/etc/initramfs-tools/modules"
+grep -qxF squashfs "$LIVE_DIR/etc/initramfs-tools/modules" || echo "squashfs" >> "$LIVE_DIR/etc/initramfs-tools/modules"
 
 # Branding for live environment
+rm -f "$LIVE_DIR/etc/os-release"
 cat > "$LIVE_DIR/etc/os-release" <<OSRELEASE
 PRETTY_NAME="CoreVM Appliance Installer ${COREVM_VERSION}"
 NAME="CoreVM"
@@ -535,23 +573,14 @@ ISSUE
 
 echo "corevm-installer" > "$LIVE_DIR/etc/hostname"
 
-# Set root password for debug access (auto-login on tty2+)
-chroot "$LIVE_DIR" bash -c 'echo "root:corevm" | chpasswd'
-
-# Enable auto-login on tty2 for debugging
-mkdir -p "$LIVE_DIR/etc/systemd/system/getty@tty2.service.d"
-cat > "$LIVE_DIR/etc/systemd/system/getty@tty2.service.d/autologin.conf" <<'AUTOLOGIN'
-[Service]
-ExecStart=
-ExecStart=-/sbin/agetty --autologin root --noclear %I $TERM
-AUTOLOGIN
+# Remove debug access left by earlier live caches.
+rm -f "$LIVE_DIR/etc/systemd/system/getty@tty2.service.d/autologin.conf"
+chroot "$LIVE_DIR" passwd -l root
 
 # Rebuild initramfs with live-boot and squashfs support
-mount --bind /proc "$LIVE_DIR/proc"
-mount --bind /sys "$LIVE_DIR/sys"
-mount --bind /dev "$LIVE_DIR/dev"
+bind_system "$LIVE_DIR"
 chroot "$LIVE_DIR" update-initramfs -u
-umount "$LIVE_DIR/dev" "$LIVE_DIR/sys" "$LIVE_DIR/proc"
+cleanup_mounts
 
 # Copy installer binary + rootfs tarball + boot splash into live env
 mkdir -p "$LIVE_DIR/opt/vmm"
@@ -561,17 +590,21 @@ cp "$BUILD_DIR/rootfs.tar.gz" "$LIVE_DIR/opt/vmm/"
 tee "$LIVE_DIR/etc/systemd/system/vmm-installer.service" > /dev/null <<'INSTALLER_SVC'
 [Unit]
 Description=CoreVM Installer
-After=multi-user.target
+After=systemd-udev-trigger.service systemd-user-sessions.service
 
 [Service]
 Type=simple
+PrivateMounts=yes
+ExecStartPre=-/sbin/modprobe qemu_fw_cfg
+ExecStartPre=/usr/bin/udevadm settle --timeout=30
 ExecStart=/opt/vmm/vmm-appliance --mode installer
 StandardInput=tty
 StandardOutput=tty
 TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
-TTYVTDisallocate=yes
+TTYVTDisallocate=no
+StandardError=tty
 
 [Install]
 WantedBy=multi-user.target
@@ -583,16 +616,16 @@ systemctl --root="$LIVE_DIR" mask getty@tty1.service
 # Step 5: Assemble ISO
 echo "[6/9] Creating squashfs..."
 ISO_STAGING="$BUILD_DIR/iso-staging"
+rm -rf "$ISO_STAGING"
 mkdir -p "$ISO_STAGING/live" "$ISO_STAGING/boot/grub" "$ISO_STAGING/isolinux"
 
 # Copy kernel + initramfs from live env
-cp "$LIVE_DIR/vmlinuz" "$ISO_STAGING/live/" 2>/dev/null || \
-    cp "$LIVE_DIR/boot/vmlinuz-"* "$ISO_STAGING/live/vmlinuz"
-cp "$LIVE_DIR/initrd.img" "$ISO_STAGING/live/" 2>/dev/null || \
-    cp "$LIVE_DIR/boot/initrd.img-"* "$ISO_STAGING/live/initrd.img"
+kernel=$(kernel_version "$LIVE_DIR")
+cp "$LIVE_DIR/boot/vmlinuz-$kernel" "$ISO_STAGING/live/vmlinuz"
+cp "$LIVE_DIR/boot/initrd.img-$kernel" "$ISO_STAGING/live/initrd.img"
 
 # Create squashfs
-mksquashfs "$LIVE_DIR" "$ISO_STAGING/live/filesystem.squashfs" -comp xz -noappend
+mksquashfs "$LIVE_DIR" "$ISO_STAGING/live/filesystem.squashfs" -comp xz -noappend -processors 3
 
 # Copy boot configs
 # Copy boot configs and patch version placeholder
@@ -604,9 +637,10 @@ find_and_copy() {
     local filename="$1"
     local dest="$2"
     local found=""
+    local deps="${COREVM_DEPS:-$ROOT/dist/deps}/usr/lib"
     # Prefer standard isolinux/syslinux package paths to avoid picking up
     # incompatible versions from other software (e.g. VMware)
-    for dir in /usr/lib/ISOLINUX /usr/lib/syslinux/modules/bios /usr/share/syslinux; do
+    for dir in "$deps/ISOLINUX" "$deps/syslinux/modules/bios" /usr/lib/ISOLINUX /usr/lib/syslinux/modules/bios /usr/share/syslinux; do
         if [ -f "$dir/$filename" ]; then
             found="$dir/$filename"
             break
@@ -639,9 +673,14 @@ mkdir -p "$ISO_STAGING/boot/grub/x86_64-efi"
 if [ -d /usr/lib/grub/x86_64-efi ]; then
     cp /usr/lib/grub/x86_64-efi/*.mod "$ISO_STAGING/boot/grub/x86_64-efi/"
 fi
-grub-mkimage -o "$ISO_STAGING/boot/grub/bootx64.efi" \
+# UEFI starts from the FAT image. Locate the ISO before loading grub.cfg.
+cat > "$BUILD_DIR/early.cfg" <<'GRUB'
+search --no-floppy --file --set=root /live/filesystem.squashfs
+set prefix=($root)/boot/grub
+GRUB
+grub-mkimage -c "$BUILD_DIR/early.cfg" -o "$ISO_STAGING/boot/grub/bootx64.efi" \
     -p /boot/grub -O x86_64-efi \
-    part_gpt part_msdos fat iso9660 normal boot linux search search_fs_uuid search_label configfile
+    part_gpt part_msdos fat iso9660 normal boot linux search search_fs_file search_fs_uuid search_label configfile
 
 # Create FAT image for EFI System Partition + copy into ISO tree
 dd if=/dev/zero of="$ISO_STAGING/boot/grub/efi.img" bs=1M count=4 2>/dev/null
@@ -655,7 +694,7 @@ cp "$ISO_STAGING/boot/grub/bootx64.efi" "$ISO_STAGING/EFI/BOOT/BOOTX64.EFI"
 
 echo "[8/9] Building ISO image..."
 xorriso -as mkisofs \
-    -o "$ISO_OUTPUT" \
+    -o "$BUILD_DIR/output.iso" \
     -isohybrid-mbr "$ISO_STAGING/isolinux/isohdpfx.bin" \
     -c isolinux/boot.cat \
     -b isolinux/isolinux.bin \
@@ -666,6 +705,7 @@ xorriso -as mkisofs \
     "$ISO_STAGING"
 
 echo ""
+mv -f "$BUILD_DIR/output.iso" "$ISO_OUTPUT"
 echo "[9/9] Done!"
 echo "ISO: $ISO_OUTPUT"
 ls -lh "$ISO_OUTPUT"
