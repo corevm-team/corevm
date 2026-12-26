@@ -1,0 +1,91 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import ts from 'typescript'
+
+const urls = new Map()
+for (const name of ['coreSan', 'firmwareEvidence', 'stopEvidence', 'haPlacement', 'haEvidence']) {
+  const source = readFileSync(new URL('../src/api/' + name + '.ts', import.meta.url), 'utf8')
+  const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
+  const code = outputText.replace(/from '\.\/(\w+)'/g, (_, dependency) => 'from ' + JSON.stringify(urls.get(dependency)))
+  urls.set(name, 'data:text/javascript,' + encodeURIComponent(code))
+}
+const { currentTarget, cvgSource, placementKey } = await import(urls.get('haPlacement'))
+const { evidence, taskSelection, mirrorSummary } = await import(urls.get('haEvidence'))
+const gap = { code: 'verify_cvg1_quiescence', role: 'source', host_id: 'a' }
+const target = { code: 'atomic_activation', role: 'target', host_id: 'c' }
+const host = { id: 'c', status: 'online', cluster_id: 'production' }
+test('CVG1 requires a matching source without a slot, never inferred from old data', () => {
+  assert(evidence([gap]))
+  assert.equal(cvgSource('a', [], [gap]), 'a')
+  assert.equal(cvgSource('a', [target]), undefined)
+  for (const diff of [{ slot: 0 }, { role: 'target' }, { host_id: null }, { host_id: 'b' }, { host_id: ' a' }]) {
+    assert.equal(cvgSource('a', [gap], [{ ...gap, ...diff }]), null)
+  }
+  assert(!evidence([{ ...gap, slot: 0 }]))
+  assert(!evidence([{ ...gap, role: 'target' }]))
+  assert.equal(cvgSource('b', [gap]), null)
+})
+test('unavailable or conflicting destinations override old firmware, rejection and slot references', () => {
+  const unavailable = { role: 'target', code: 'target_unavailable', host_id: null }
+  assert(evidence([unavailable]))
+  assert(!evidence([{ ...unavailable, host_id: 'c' }]))
+  assert.equal(currentTarget([host], [gap, target]), 'c')
+  for (const other of [unavailable, { ...target, host_id: 'b' }, { ...target, host_id: null },
+    { ...target, code: 'receipt_verify', slot: 1, host_id: null }]) {
+    assert.equal(currentTarget([host], [other], [target]), null)
+  }
+  assert.equal(currentTarget([host], [gap]), undefined)
+})
+test('maintenance changes placement identity without reacting to sort order or CPU readings', () => {
+  const source = { ...host, id: 'a' }
+  const key = placementKey([host, source])
+  assert.equal(key, placementKey([source, { ...host, cpu_usage_pct: 75 }]))
+  for (const diff of [{ status: 'maintenance' }, { maintenance_mode: true }, { status: 'offline' }]) {
+    const changed = { ...host, ...diff }
+    assert.notEqual(key, placementKey([changed, source]))
+    assert.equal(currentTarget([changed], [target]), null)
+  }
+})
+test('task destination is historical and never taken from an old name or confirmation', () => {
+  const task = { source_host: 'a', target_host: 'c', target_hostname: 'old-name', confirmed: true,
+    missing_evidence_at_selection: [gap, target] }
+  assert.deepEqual(taskSelection(JSON.stringify(task)), { target: 'c', gaps: [gap, target] })
+  for (const target_host of [undefined, null, 'a', 'b', ' c']) {
+    assert.equal(taskSelection(JSON.stringify({ ...task, target_host })), undefined)
+  }
+  assert.equal(taskSelection('{"target_host":"b",' + JSON.stringify(task).slice(1)), undefined)
+})
+
+test('a removed or replaced destination cannot be restored by a late policy response', () => {
+  const snapshot = [gap, target]
+  assert.equal(currentTarget([host], snapshot), 'c')
+  for (const inventory of [[], [{ ...host, id: 'other' }], [host, host], [{ ...host, status: 'maintenance' }],
+    [{ ...host, maintenance_mode: true }], [{ ...host, status: 'offline' }]]) {
+    assert.notEqual(placementKey(inventory), placementKey([host]))
+    assert.equal(currentTarget(inventory, snapshot), null)
+  }
+})
+
+test('old heartbeats, historical quorum and a visible target never attest current mirroring', () => {
+  const quorum = { code: 'quorum', role: 'cluster' }
+  const gaps = [quorum, target]
+  for (const last_heartbeat of [null, '2000-01-01', '2026-04-04']) {
+    assert.equal(currentTarget([{ ...host, last_heartbeat }], gaps), 'c')
+    const report = { mode: 'ram_mirror', quorum: true, confirmed: true, cluster_ha_enabled: true,
+      host_monitoring: true, recovery_needs_review: true, missing_evidence: gaps,
+      ram_mirror: { available: false, blockers: ['No current CoreSAN quorum certificate'], missing_evidence: gaps } }
+    assert.deepEqual(mirrorSummary(report), { policy: 'Configured', availability: 'Unavailable', quorumMissing: true })
+    assert.deepEqual(mirrorSummary({ ...report, mode: 'off', missing_evidence: [] }),
+      { policy: 'Disabled', availability: 'Unavailable', quorumMissing: true })
+    assert.equal(mirrorSummary({ ...report, ram_mirror: { ...report.ram_mirror, available: true } }).availability,
+      'Conflicting reports')
+  }
+})
+test('explicit availability describes prerequisites independently of policy and never a live generation', () => {
+  const report = { mode: 'off', missing_evidence: [], ram_mirror: { available: true, blockers: [], missing_evidence: [] } }
+  assert.deepEqual(mirrorSummary(report), { policy: 'Disabled', availability: 'Available according to controller', quorumMissing: false })
+  assert.equal(mirrorSummary({ mode: 'restart', missing_evidence: [] }).availability, 'Unknown')
+  assert.equal(mirrorSummary({ mode: 'ram_mirror', ram_mirror: { available: true } }).availability, 'Unknown')
+  assert.equal(mirrorSummary({ ...report, missing_evidence: [{ code: 'quorum', role: 'target', host_id: 'c' }] }).quorumMissing, false)
+})

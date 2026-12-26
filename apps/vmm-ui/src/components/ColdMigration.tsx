@@ -1,3 +1,4 @@
+import { cvgHelp } from '../api/haPlacement'
 import { coldBlocker } from '../api/coreSan'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
@@ -77,8 +78,9 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
       {!expert && <StepHeading steps={['Choose destination', 'Review migration']} index={review ? 1 : 0}>
         {review ? 'Verify both hosts and plan for downtime.' : 'Only online hosts in this cluster with enough reported CPU and free memory are listed.'}
       </StepHeading>}
-      <p className="text-sm text-vmm-warning">{vm.state === 'stopped' ? 'A stopped VM stays stopped on the destination.' : 'A running VM must stop. In-memory state is lost.'} Cold migration does not transfer live memory. Verify the CoreSAN volume identity of every disk slot, exclusive write access and target availability. A mount alone is insufficient.</p>
+      <p className="text-sm text-vmm-warning">{vm.state === 'stopped' ? 'A stopped VM stays stopped on the destination.' : 'A running VM must stop. In-memory state is lost.'} Cold migration does not transfer live memory. Selecting a destination confirms neither quorum nor active RAM mirroring. Verify the CoreSAN volume identity of every disk slot, exclusive write access and target availability. A mount alone is insufficient.</p>
       <p className="text-sm text-vmm-text-muted">External TPM state cannot be verified or transferred. If this guest relies on an external TPM, cancel and keep it on the source host.</p>
+      {expert && <p className="text-sm text-vmm-text-dim">CVG1 checkpoint · {cvgHelp} Cold migration discards live memory and does not establish this proof.</p>}
       {state === 'loading' ? <p role="status">Loading hosts…</p>
         : blocker ? <div className="space-y-2 wrap-anywhere">
           <p role="alert">{blocker}</p>

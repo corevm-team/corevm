@@ -1,3 +1,5 @@
+import MirrorStatus from './MirrorStatus'
+import { currentTarget, cvgCode, cvgHelp, cvgSource } from '../api/haPlacement'
 import { firmwareCode, firmwareTarget } from '../api/firmwareEvidence'
 import { closeCode, closeHold } from '../api/stopEvidence'
 import { useVmStore } from '../stores/vmStore'
@@ -9,10 +11,10 @@ import { Review } from './Guide'
 import Button from './Button'
 
 import type { VmDetail } from '../api/types'
-import { evidence, matchesVm, type Gap } from '../api/haEvidence'
+import { evidence, matchesVm, type Gap, type MirrorReport } from '../api/haEvidence'
 import Evidence from './HaEvidence'
 
-interface Policy {
+interface Policy extends MirrorReport {
   vm_id: string
   mode: 'off' | 'restart' | 'ram_mirror' | null
   ha_protected?: boolean
@@ -20,8 +22,6 @@ interface Policy {
   host_monitoring?: boolean
   recovery_needs_review?: boolean
   blockers?: string[]
-  missing_evidence?: Gap[]
-  ram_mirror?: { blockers?: string[], missing_evidence?: Gap[] }
 }
 
 function messages(list: unknown): list is string[] {
@@ -36,10 +36,6 @@ function policyHold(p: Policy) {
   return closeHold(p.missing_evidence, p.ram_mirror?.missing_evidence)
 }
 
-function remaining(gaps?: Gap[]) {
-  return Array.isArray(gaps) ? gaps.filter(g => g?.code !== closeCode && g?.code !== firmwareCode) : gaps
-}
-
 function editable(p: Policy, vm: Pick<VmDetail, 'host_id'>) {
   if (policyHold(p)) return false
   const gaps = [p.missing_evidence, p.ram_mirror?.missing_evidence].filter(list => list !== undefined)
@@ -50,7 +46,7 @@ function editable(p: Policy, vm: Pick<VmDetail, 'host_id'>) {
     messages(p.blockers) && !p.blockers.includes('VM operation pending, running or awaiting review')
 }
 
-export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, stale: boolean, onDiagnosis: (target?: string | null) => void }) {
+export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, stale: boolean, onDiagnosis: (target?: string | null, source?: string | null) => void }) {
   const id = vm.id
   const hostId = vm.host_id
   const setCloseHold = useVmStore(state => state.setCloseHold)
@@ -92,8 +88,21 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
   }, [path, id, hostId, stale, revision, setCloseHold])
 
   const hold = closeHold(policy?.missing_evidence, policy?.ram_mirror?.missing_evidence, rejected)
-  const firmware = firmwareTarget(hostId, policy?.missing_evidence, policy?.ram_mirror?.missing_evidence, rejected)
-  const specialized = !!hold || firmware !== undefined
+  const lists = [policy?.missing_evidence, policy?.ram_mirror?.missing_evidence, rejected]
+  const cvg = cvgSource(hostId, ...lists)
+  const cvgHosts = cvg ? hosts.filter(h => h.id === cvg && h.cluster_id === vm.cluster_id) : []
+  const reported = firmwareTarget(hostId, ...lists)
+  const target = currentTarget(hosts, ...lists)
+  const firmware = reported && target !== reported ? null : reported
+  function remaining(gaps?: Gap[], historical = false) {
+    return Array.isArray(gaps) ? gaps.filter(g => ![closeCode, firmwareCode, cvgCode].includes(g?.code) &&
+      (historical || g?.code !== 'quorum' || !evidence([g])))
+      .map(g => target === null && g?.role === 'target' ? { ...g, host_id: null } : g) : gaps
+  }
+  const specialized = !!hold || firmware !== undefined || cvg !== undefined
+  function showEvidence(gaps?: Gap[]) {
+    return !!remaining(gaps)?.length || (!specialized && !gaps?.length)
+  }
   const destinations = firmware ? hosts.filter(h => h.id === firmware && h.cluster_id === vm.cluster_id) : []
   const source = hold?.source
   const matching = source ? hosts.filter(h => h.id === source && h.cluster_id === vm.cluster_id) : []
@@ -114,7 +123,7 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
       if (response?.status === 409 && body?.vm_id === id && body.requested_mode === choice && body.mode === policy.mode) {
         setMessage(messages(body.blockers) && body.blockers.length ? body.blockers.join(' · ') : 'Policy change blocked.')
         if (closeHold(body.missing_evidence)) setCloseHold(id, true)
-        if (evidence(body.missing_evidence) || closeHold(body.missing_evidence)) setRejected(body.missing_evidence)
+        if (evidence(body.missing_evidence) || closeHold(body.missing_evidence) || cvgSource(hostId, body.missing_evidence) !== undefined) setRejected(body.missing_evidence)
       } else {
         setUncertain(true)
         setMessage('Change could not be confirmed. Refresh HA before making another change.')
@@ -135,11 +144,18 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
         ['Cluster HA', enabled(policy.cluster_ha_enabled)],
         ['Host monitoring', enabled(policy.host_monitoring)],
       ]} />
+      <MirrorStatus report={policy} />
       {hold && <section aria-label="CoreSAN handover" className="space-y-2 border-l-2 border-vmm-warning pl-3">
         <p role="alert" className="font-semibold text-vmm-warning">HA blocked · CoreSAN handover unresolved</p>
         <p>Migration source · {source ? (matching.length === 1 ? matching[0].hostname + ' (' + source + ')' : source) : 'Host unknown'}</p>
         <p>Verify the final FLUSH and CLOSE for every source disk, the destination acknowledgement and source fencing.
           A stopped VM or a local lock cannot confirm exclusive write access. Do not start either copy or clear locks.</p>
+      </section>}
+      {cvg !== undefined && <section aria-label="CVG1 checkpoint" className="space-y-2 border-l-2 border-vmm-warning pl-3">
+        <h3 className="font-semibold">RAM recovery · CVG1 activity unverified</h3>
+        <p>CVG1 source · {cvg ? (cvgHosts.length === 1 ? cvgHosts[0].hostname + ' (' + cvg + ')' : cvg) : 'Host unknown'}</p>
+        <p>{cvgHelp}</p>
+        <p>Use an authenticated checkpoint for the same VM instance, host, operation and device generation. Prevent new sessions until handover. Restart is a separate policy.</p>
       </section>}
       {firmware !== undefined && <section aria-label="Persistent firmware" className="space-y-2 border-l-2 border-vmm-warning pl-3">
         <h3 className="font-semibold">Persistent firmware state unverified</h3>
@@ -147,13 +163,13 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
         <p>Verify that the destination can load the latest firmware variables for this VM. A local UEFI variable store may be stale.
           For RAM recovery, the variables must match the memory and device checkpoint.</p>
       </section>}
-      {specialized && <Button size="sm" variant="outline" onClick={() => onDiagnosis(firmware)}>Open migration diagnosis</Button>}
+      {specialized && <Button size="sm" variant="outline" onClick={() => onDiagnosis(firmware, cvg)}>Open migration diagnosis</Button>}
       {policy.recovery_needs_review === true
         ? <p role="alert" className="text-vmm-warning">Activation is uncertain. Check both hosts and exclusive storage ownership. Do not retry recovery or start either copy.</p>
         : !hold && !editable(policy, vm) && <p role="alert">Incomplete policy or conflicting recovery status. Changes are disabled. Check current operations and refresh HA.</p>}
       {messages(policy.blockers) && !!policy.blockers.length &&
         <ul className="list-disc pl-5 text-vmm-warning">{policy.blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
-      {policy.mode !== 'off' && (!specialized || !!remaining(policy.missing_evidence)?.length) &&
+      {policy.mode !== 'off' && showEvidence(policy.missing_evidence) &&
         <Evidence vm={vm} gaps={remaining(policy.missing_evidence)} />}
       {!hold && <>
         <div className="flex flex-wrap gap-3 items-end">
@@ -170,11 +186,11 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
         {choice && choice !== policy.mode && <p>{choice === 'off' ? 'Saving disables automatic HA recovery for this VM.' : 'Saving requests restart protection. Missing isolation or disk evidence still blocks failover.'}</p>}
       </>}
       {message && <p role="status">{message}</p>}
-      {rejected && !hold && (!specialized || !!remaining(rejected)?.length) && <section aria-label="Rejected policy"><h3>Requested policy blocked</h3><Evidence vm={vm} gaps={remaining(rejected)} /></section>}
+      {rejected && !hold && (!specialized || !!remaining(rejected, true)?.length) && <section aria-label="Rejected policy"><h3>Requested policy blocked</h3><Evidence vm={vm} gaps={remaining(rejected, true)} /></section>}
       <details className="text-vmm-text-dim"><summary className="cursor-pointer">RAM mirroring prerequisites</summary>
         <p className="my-2">This portal does not enable RAM mirroring.</p>
         {messages(policy.ram_mirror?.blockers) && <ul className="list-disc pl-5">{policy.ram_mirror.blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
-        {(!specialized || !!remaining(policy.ram_mirror?.missing_evidence)?.length) &&
+        {showEvidence(policy.ram_mirror?.missing_evidence) &&
           <Evidence vm={vm} gaps={remaining(policy.ram_mirror?.missing_evidence)} />}
       </details>
     </>}

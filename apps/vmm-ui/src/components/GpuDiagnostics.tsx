@@ -1,6 +1,6 @@
 import VgpuPlanner from './VgpuPlanner'
 import axios from 'axios'
-import { useCallback, useId, useState } from 'react'
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 import api from '../api/client'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
 import Button from './Button'
@@ -72,6 +72,7 @@ function isCodes(value: unknown): value is string[] {
 }
 
 function GpuCard({ gpu, endpoint }: { gpu: Device, endpoint: string }) {
+  const knownMemory = Number.isSafeInteger(gpu.vram_bytes) && (gpu.vram_bytes ?? 0) > 0
   const [profile, setProfile] = useState(gpu.profiles?.[0]?.id ?? '')
   const id = useId()
   const [compute, setCompute] = useState('')
@@ -85,7 +86,7 @@ function GpuCard({ gpu, endpoint }: { gpu: Device, endpoint: string }) {
     ? '' : 'Enter a whole GPU percentage from 1 to 100.'
   const memoryError = !/^\d*([.,]\d+)?$/.test(memory) || !Number.isSafeInteger(bytes) || bytes < 1
     ? 'Enter a positive VRAM amount of at least one byte in the selected unit.'
-    : gpu.vram_bytes != null && bytes > gpu.vram_bytes
+    : knownMemory && bytes > (gpu.vram_bytes ?? 0)
       ? 'This exceeds the total VRAM reported by the host.' : ''
   const busy = result === 'loading'
   const invalid = !!computeError || !!memoryError
@@ -108,9 +109,9 @@ function GpuCard({ gpu, endpoint }: { gpu: Device, endpoint: string }) {
     <Card className="space-y-4">
       <div>
         <h3 className="text-base font-semibold">{gpu.model || 'GPU'} · {gpu.bdf}</h3>
-        <p className="text-vmm-text-muted">PCI ID {gpu.vendor}:{gpu.device} · Driver {gpu.driver || 'unknown'} · VRAM {gpu.vram_bytes == null ? 'unknown' : (gpu.vram_bytes / GiB).toLocaleString() + ' GiB'}</p>
+        <p className="text-vmm-text-muted">PCI ID {gpu.vendor}:{gpu.device} · Driver {gpu.driver || 'unknown'} · VRAM {knownMemory ? ((gpu.vram_bytes ?? 0) / GiB).toLocaleString() + ' GiB' : 'unknown'}</p>
       </div>
-      <VgpuPlanner endpoint={endpoint} bdf={gpu.bdf} />
+      <VgpuPlanner endpoint={endpoint} bdf={gpu.bdf} knownMemory={knownMemory} />
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 border-t border-vmm-border pt-4">
         <section className="space-y-2 min-w-0">
           <h4 className="font-semibold">Manufacturer profiles</h4>
@@ -165,20 +166,41 @@ function GpuCard({ gpu, endpoint }: { gpu: Device, endpoint: string }) {
   </article>
 }
 
-export default function GpuDiagnostics({ hostId }: { hostId?: string }) {
+export default function GpuDiagnostics({ hostId, disconnected, refreshHost }: {
+  hostId?: string, disconnected?: boolean, refreshHost?: () => Promise<void>
+}) {
   const endpoint = hostId ? `/api/hosts/${encodeURIComponent(hostId)}/gpus` : '/api/system/gpus'
   const [revision, setRevision] = useState(0)
-  return <section className="space-y-3 text-sm" aria-label="GPU diagnostics">
+  const [reconnecting, setReconnecting] = useState(false)
+  const [retryFailed, setRetryFailed] = useState(false)
+  const section = useRef<HTMLElement>(null)
+  const refreshId = useId()
+  useLayoutEffect(() => {
+    const panel = section.current
+    return () => {
+      if (panel?.querySelector('article :focus')) document.getElementById(refreshId)?.focus()
+    }
+  }, [disconnected, revision, refreshId])
+  async function refresh() {
+    if (reconnecting) return
+    if (!disconnected || !refreshHost) return setRevision(n => n + 1)
+    setReconnecting(true)
+    setRetryFailed(false)
+    try { await refreshHost() } catch { setRetryFailed(true) } finally { setReconnecting(false) }
+  }
+  return <section ref={section} className="space-y-3 text-sm" aria-label="GPU diagnostics">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="font-semibold text-lg">GPU diagnostics</h2>
-      <Button variant="outline" size="sm" onClick={() => setRevision(n => n + 1)}>Refresh GPUs</Button>
+      <Button id={refreshId} variant="outline" size="sm" aria-disabled={reconnecting} onClick={refresh}>Refresh GPUs</Button>
     </div>
     <p>Diagnostics only. Checks do not reserve resources, assign a GPU or change host drivers.</p>
     <div className="border-l-2 border-vmm-accent pl-3">
       <h3 className="font-semibold">CoreVM vGPU · Experimental</h3>
       <p className="text-vmm-text-dim">CoreVM’s own scheduler plans GPU time and video memory, including for consumer GPUs. It is independent of manufacturer profiles. CoreVM vGPU is not yet available inside guests.</p>
     </div>
-    <GpuList key={endpoint + revision} endpoint={endpoint} />
+    {disconnected ? <p role="alert">Host connection unavailable. Previous GPU results were cleared.
+      {' '}{reconnecting ? 'Checking host connectivity…' : retryFailed ? 'Cannot refresh hosts. Check access and connectivity.' : 'Check the host agent, then use Refresh GPUs.'}</p>
+      : <GpuList key={endpoint + revision} endpoint={endpoint} />}
   </section>
 }
 
@@ -186,7 +208,7 @@ function GpuList({ endpoint }: { endpoint: string }) {
   const [devices, setDevices] = useState<Device[]>([])
   const [failure, setFailure] = useState('')
   const load = useCallback(async () => {
-    const { data } = await api.get<{ devices: Device[] }>(endpoint).catch(error => {
+    const { data } = await api.get<{ devices: Device[] }>(endpoint, { timeout: 15000 }).catch(error => {
       setFailure(diagnosticError(error))
       throw error
     })
@@ -199,6 +221,6 @@ function GpuList({ endpoint }: { endpoint: string }) {
   const state = useInventoryRefresh(load)
   if (state === 'loading') return <p role="status">Loading GPUs…</p>
   if (state === 'error') return <p role="alert">Cannot read GPU inventory. {failure || 'Invalid host response.'}</p>
-  if (!devices.length) return <p role="status">No GPU devices reported by this host.</p>
+  if (!devices.length) return <p role="status">No GPU devices reported by this host. Check the host inventory, then use Refresh GPUs.</p>
   return devices.map(gpu => <GpuCard key={gpu.bdf} gpu={gpu} endpoint={endpoint} />)
 }

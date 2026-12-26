@@ -1,3 +1,4 @@
+import { cvgCode, cvgHelp, unavailableCode } from '../api/haPlacement'
 import { firmwareCode } from '../api/firmwareEvidence'
 import { closeCode } from '../api/stopEvidence'
 import { Link } from 'react-router-dom'
@@ -6,9 +7,11 @@ import type { VmDetail } from '../api/types'
 import { datastoreForSlot, evidence, matchesVm, type Gap } from '../api/haEvidence'
 
 const reasons: Record<string, string> = {
+  [cvgCode]: cvgHelp,
+  [unavailableCode]: 'The selected destination is unavailable. Recheck maintenance, heartbeat, capacity and CoreSAN identity.',
   [firmwareCode]: 'Verify persistent firmware variables on the destination. A local UEFI variable store may be stale.',
   [closeCode]: 'Verify final CoreSAN FLUSH, CLOSE and source fencing for the entire migration.',
-  quorum: 'Proof of cluster quorum',
+  quorum: 'CoreSAN quorum proof missing for this check. A host count cannot confirm a majority.',
   host_fence: 'Proof that the source host is isolated',
   atomic_activation: 'Proof that the destination can activate the VM only once',
   consistent_checkpoint: 'Consistent memory and disk checkpoint',

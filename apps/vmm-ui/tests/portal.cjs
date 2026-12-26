@@ -146,6 +146,31 @@ async function exercise(page, mode) {
     console.log(mode, width, 'navigation on VM creation')
     return
   }
+  if (cluster && (process.argv.includes('--quorum') || process.argv.includes('--ha-inventory'))) {
+    if (process.argv.includes('--quorum')) await quorumChecks(page, visit, button, overrides)
+    else await haInventoryChecks(page, visit, button, overrides)
+    assert(protectionRequests.every(([role, , method]) => role === 'admin' && method === 'GET'))
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    return
+  }
+  if (cluster && process.argv.includes('--writer')) {
+    await writerChecks(page, visit, button, overrides, storagePosts)
+    assert(diagnoses.every(([, , method]) => method === 'GET'))
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(storagePosts, [])
+    return
+  }
+  if (cluster && (process.argv.includes('--cvg1') || process.argv.includes('--ha-target'))) {
+    if (process.argv.includes('--cvg1')) await cvgChecks(page, visit, button, overrides)
+    else await haTargetChecks(page, visit, button, overrides)
+    assert(protectionRequests.every(([role, , method]) => role === 'admin' && method === 'GET'))
+    assert(diagnoses.every(([role, , method]) => role === 'admin' && method === 'GET'))
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    return
+  }
   if (cluster && process.argv.includes('--scope')) {
     await clusterIdentityChecks(page, visit, button, overrides)
     assert.deepEqual(errors, [])
@@ -759,6 +784,277 @@ async function vgpuChecks(page, visit, button, overrides, path, key) {
   console.log(page.viewportSize().width, key, 'profile-independent vGPU planning, keyboard and both limits')
 }
 
+async function writerChecks(page, visit, button, overrides, posts) {
+  const key = 'vms/vm0/migration/status'
+  const main = page.locator('main')
+  const target = main.getByRole('heading', { name: 'Destination · berlin-02 (h1)' }).locator('..')
+  const source = main.getByRole('heading', { name: 'Source · berlin-01 (h0)' }).locator('..')
+  const side = (node, pending, local_start) => ({ host_id: node, local_start, error: null, fence_matches_task: null,
+    observation: { node, vm: 'vm0', defined: true, runtime: 'stopped', fence: { state: 'clear' }, writer_handoff_pending: pending } })
+  function snapshot(pending, local, checks) {
+    overrides.set(key, [{ vm_id: 'vm0', migration_type: 'cold', migration_id: 7, status: 'needs_review',
+      owner_host_id: 'h0', migration_blocked: true, vm_operation_active: false, task: null,
+      source: side('h0', false, 'unknown'), target: side('h1', pending, local),
+      recovery: { cluster_start_blocked: true, ha_blocked: false, next_checks: checks } }])
+  }
+  const check = { code: 'verify_coresan_writer_handoff', host_id: 'h1' }
+  const blocked = 'Local start · Blocked by CoreSAN writer handoff'
+  overrides.set('managed-start', [{ error: JSON.stringify({
+    error: 'CoreSAN stop checkpoint requires verified writer handoff before a new operation' }) }, 502])
+  snapshot(true, 'blocked', [check])
+  for (const [path, name] of [['/machines/list', 'Power on billing-db'], ['/vms/vm0', 'Power On']]) {
+    await visit(path)
+    await button(name).press('Enter')
+    const alert = main.getByRole('alert').filter({ hasText: 'CoreSAN writer handoff unverified' })
+    await alert.waitFor()
+    assert(await alert.evaluate(el => el === document.activeElement))
+    assert.deepEqual(posts.splice(0), [['vms/vm0/start', 'POST']])
+    assert.equal(await button(name).count(), 0)
+    if (path === '/machines/list') await main.getByRole('link', { name: 'Review writer handoff' }).press('Enter')
+    else await button('Review migration · CoreSAN writer handoff').press('Enter')
+    await target.getByText(blocked).waitFor()
+    await target.getByText('Runtime · stopped').waitFor()
+    assert.equal(await source.getByText(/CoreSAN writer handoff/).count(), 0)
+    await main.locator('li').filter({ hasText: /berlin-02 .*CoreSAN writer handoff pending/ }).waitFor()
+    await checkWidth(page)
+  }
+  const refresh = button('Refresh diagnosis')
+  snapshot(undefined, 'possible', [{ code: 'missing_writer_handoff_status', host_id: 'h1' },
+    { code: 'missing_target_install_slots', host_id: 'h1' }])
+  await refresh.press('Enter')
+  await target.getByText(/Status missing/).waitFor()
+  await main.getByText(/Installation has no slot evidence/).waitFor()
+  assert.equal(await target.getByText(/Technically possible/).count(), 0)
+  snapshot(true, 'possible', [check])
+  await refresh.press('Enter')
+  await target.getByText(/Inconsistent evidence/).waitFor()
+  assert.equal(await target.getByText(/Technically possible/).count(), 0)
+  snapshot(false, 'possible', [])
+  await refresh.press('Enter')
+  await target.getByText(/Technically possible. No authorization implied/).waitFor()
+  assert(await refresh.evaluate(el => el === document.activeElement))
+  await button('General').press('Enter')
+  await button('Review migration · CoreSAN writer handoff').waitFor()
+  assert.equal(await button('Power On').count(), 0)
+  await checkWidth(page)
+  console.log(page.viewportSize().width, 'CoreSAN writer handoff, direct diagnosis, no repeated start')
+}
+
+async function cvgChecks(page, visit, button, overrides) {
+  const key = 'vms/vm0/ha'
+  const diagnosis = 'vms/vm0/migration/status'
+  const gap = { code: 'verify_cvg1_quiescence', role: 'source', host_id: 'h0' }
+  const main = page.locator('main')
+  const panel = main.getByRole('region', { name: 'CVG1 checkpoint' })
+  const side = host_id => ({ host_id, observation: null, error: 'not_connected' })
+  const snapshot = { vm_id: 'vm0', migration_type: 'cold', migration_id: 3, status: 'needs_review',
+    migration_blocked: true, vm_operation_active: false, owner_host_id: 'h0', task: null,
+    source: side('h0'), target: side('h1') }
+  const checks = next_checks => overrides.set(diagnosis, [{ ...snapshot, recovery: {
+    cluster_start_blocked: true, ha_blocked: true, next_checks } }])
+  await visit('/vms/vm0')
+  await button('Cold migrate').press('Enter')
+  await button('Expert mode').press('Enter')
+  await page.getByRole('dialog').getByText(/CVG1 checkpoint.*cannot authorize RAM recovery/).waitFor()
+  await checkWidth(page)
+  await page.keyboard.press('Escape')
+  await button('HA policy').press('Enter')
+  await main.getByLabel('Change policy').waitFor()
+  assert.equal(await panel.count(), 0)
+  for (const list of [[{ ...gap, host_id: null }], [gap, { ...gap, host_id: 'h1' }], [{ ...gap, slot: 1 }], [gap]]) {
+    overrides.set(key, [{ ...policy, ram_mirror: { missing_evidence: list } }])
+    await button('Refresh HA').press('Enter')
+    await panel.getByText('CVG1 source · ' + (list.length === 1 && list[0] === gap ? 'berlin-01 (h0)' : 'Host unknown')).waitFor()
+    assert.equal(await panel.getByText(/Disk slot/).count(), 0)
+  }
+  assert(await main.getByLabel('Change policy').isEnabled())
+  checks([gap])
+  await button('Open migration diagnosis').press('Enter')
+  await page.waitForFunction(() => document.activeElement?.id === 'migration-diagnosis')
+  await main.getByText(/HA CVG1 source · berlin-01 .*cannot authorize RAM recovery/).waitFor()
+  await main.locator('li').filter({ hasText: 'CVG1 source · berlin-01 (h0)' }).waitFor()
+  assert.equal(await button('Power On').count(), 0)
+  await checkWidth(page)
+  checks([{ ...gap, host_id: 'h1' }])
+  await button('Refresh diagnosis').press('Enter')
+  await main.getByText(/Controller checks unavailable or inconsistent/).waitFor()
+  console.log(page.viewportSize().width, 'CVG1 source, inconsistent evidence, expert and keyboard')
+}
+
+async function quorumChecks(page, visit, button, overrides) {
+  const key = 'vms/vm0/ha'
+  const main = page.locator('main')
+  const view = main.getByRole('region', { name: 'RAM mirroring status' })
+  const gap = { code: 'quorum', role: 'cluster' }
+  const candidate = { code: 'atomic_activation', role: 'target', host_id: 'h1' }
+  const gaps = [gap, candidate]
+  const ram = { available: false, blockers: ['No current CoreSAN quorum certificate'], missing_evidence: gaps }
+  const configured = { ...policy, mode: 'ram_mirror', recovery_needs_review: true, missing_evidence: gaps, ram_mirror: ram }
+  const old = { ...hosts[0], id: 'old', hostname: 'old-agent', last_heartbeat: '2000-01-01 00:00:00' }
+  overrides.set('hosts', [[...hosts, old]])
+  overrides.set('tasks/0', [{ ...datasets.tasks[0], task_type: 'vm.ha_restore', details_json: JSON.stringify({
+    source_host: 'h0', target_host: 'h1', quorum: true, confirmed: true, missing_evidence_at_selection: [] }) }])
+  overrides.set(key, [configured])
+  await visit('/operations/tasks?id=0')
+  await main.getByText('Current destination · berlin-02 (h1)').waitFor()
+  await view.getByText('RAM mirroring · Configured').waitFor()
+  await view.getByText('Controller prerequisites · Unavailable').waitFor()
+  await view.getByText(/Live replication is unconfirmed/).waitFor()
+  await view.getByText(/Current CoreSAN quorum proof missing/).waitFor()
+  await main.getByText(/Activation is uncertain/).waitFor()
+  await checkWidth(page)
+  await visit('/vms/vm0')
+  await button('Cold migrate').press('Enter')
+  await page.getByLabel('Destination host').selectOption('h1')
+  await button('Next').press('Enter')
+  await page.getByRole('dialog').getByText(/Selecting a destination confirms neither quorum nor active RAM mirroring/).waitFor()
+  await page.keyboard.press('Escape')
+  await button('HA policy').press('Enter')
+  await view.getByText('RAM mirroring · Configured').waitFor()
+  await main.getByText('RAM mirroring prerequisites').press('Enter')
+  assert.equal(await main.getByText(/Current CoreSAN quorum proof missing/).count(), 1)
+  assert(await main.getByLabel('Change policy').isDisabled())
+  const refresh = button('Refresh HA')
+  for (const [mode, missing_evidence, ram_mirror, label, availability, missing] of [
+    ['off', [], ram, 'Disabled', 'Unavailable', true],
+    ['restart', [], undefined, 'Restart only', 'Unknown', false],
+    ['ram_mirror', gaps, { ...ram, available: true }, 'Configured', 'Conflicting reports', true],
+    ['off', [], { available: true, blockers: [], missing_evidence: [] }, 'Disabled', 'Available according to controller', false],
+    ['ram_mirror', gaps, ram, 'Configured', 'Unavailable', true],
+  ]) {
+    overrides.set(key, [{ ...policy, mode, missing_evidence, ram_mirror }])
+    await refresh.press('Enter')
+    await view.getByText('RAM mirroring · ' + label).waitFor()
+    await view.getByText('Controller prerequisites · ' + availability).waitFor()
+    assert.equal(await view.getByText(/Current CoreSAN quorum proof missing/).count(), Number(missing))
+    await view.getByText(/Live replication is unconfirmed/).waitFor()
+    assert(await refresh.evaluate(el => el === document.activeElement))
+    assert.equal(await main.getByLabel('Change policy').locator('option[value="ram_mirror"]').count(), 0)
+    await checkWidth(page)
+  }
+  console.log(page.viewportSize().width, 'quorum evidence, historical acknowledgement, policy and current prerequisites')
+}
+
+async function refreshHostInventory(page, button) {
+  const mobile = page.viewportSize().width < 1024
+  if (mobile) await button('Open navigation').press('Enter')
+  await button('Manage').press('Enter')
+  const inventory = page.waitForRequest(req => req.method() === 'GET' && req.url().endsWith('/api/hosts'))
+  await button('Inventory').press('Enter')
+  if (mobile) await page.keyboard.press('Escape')
+  await inventory
+}
+
+async function haInventoryChecks(page, visit, button, overrides) {
+  const key = 'vms/vm0/ha'
+  const gap = { code: 'atomic_activation', host_id: 'h1', role: 'target' }
+  const history = { ...datasets.tasks[0], task_type: 'vm.ha_restore', status: 'needs_review',
+    details_json: JSON.stringify({ source_host: 'h0', target_host: 'h1', target_hostname: 'obsolete-host',
+      missing_evidence_at_selection: [gap] }) }
+  const selected = [{ ...policy, mode: 'restart', recovery_needs_review: true, missing_evidence: [gap] }]
+  const current = page.getByRole('region', { name: 'Current HA check' })
+  const known = current.getByText('Current destination · berlin-02 (h1)')
+  const unknown = current.getByText('Current destination · Host unknown')
+  overrides.set('tasks/0', [history])
+  overrides.set(key, selected)
+  await visit('/operations/tasks?id=0')
+  await known.waitFor()
+  // Keep the task object unchanged. Only changes to the host inventory can trigger a new HA read.
+  let resumePoll
+  overrides.set('tasks/0', new Promise(resolve => { resumePoll = resolve }))
+  async function change(inventory, response) {
+    overrides.set('hosts', [inventory])
+    overrides.set(key, response)
+    const request = page.waitForRequest(req => req.method() === 'GET' && req.url().endsWith('/api/' + key))
+    await refreshHostInventory(page, button)
+    await request
+  }
+  try {
+    for (const inventory of [[hosts[0]], [hosts[0], { ...hosts[1], maintenance_mode: true }],
+      [hosts[0], { ...hosts[1], status: 'offline' }]]) {
+      let release
+      await change(inventory, new Promise(resolve => { release = resolve }))
+      await current.getByText('Current destination · Checking…').waitFor()
+      assert.equal(await known.count(), 0)
+      release(selected)
+      await unknown.waitFor()
+      await change(hosts, selected)
+      await known.waitFor()
+    }
+    let late
+    await change([hosts[0], { ...hosts[1], status: 'maintenance' }], new Promise(resolve => { late = resolve }))
+    await current.getByText('Current destination · Checking…').waitFor()
+    await change([hosts[0]], selected)
+    await unknown.waitFor()
+    let fresh
+    await change(hosts, new Promise(resolve => { fresh = resolve }))
+    late(selected)
+    await current.getByText('Current destination · Checking…').waitFor()
+    assert.equal(await current.getByText(/berlin-02|obsolete-host/).count(), 0)
+    fresh([{ ...selected[0], missing_evidence: [{ ...gap, host_id: null }] }])
+    await unknown.waitFor()
+    await page.getByText('Recorded destination · h1').waitFor()
+    await checkWidth(page)
+  } finally { resumePoll([history]) }
+  console.log(page.viewportSize().width, 'task poll held, live HA destination invalidated on removal, maintenance and offline')
+}
+
+async function haTargetChecks(page, visit, button, overrides) {
+  const key = 'vms/vm0/ha'
+  const main = page.locator('main')
+  const firmware = { code: 'verify_persistent_firmware_state', role: 'target', host_id: 'h1' }
+  const selected = { ...policy, mode: 'restart', recovery_needs_review: true, missing_evidence: [firmware] }
+  const unavailable = { ...selected, missing_evidence: [
+    { ...firmware, host_id: null }, { role: 'target', host_id: null, code: 'target_unavailable' },
+    { role: 'target', host_id: null, code: 'receipt_verify', slot: 0 }] }
+  const history = { ...datasets.tasks[0], task_type: 'vm.ha_restore', status: 'needs_review',
+    details_json: JSON.stringify({ source_host: 'h0', target_host: 'h1', target_hostname: 'obsolete-host',
+      confirmed: true, missing_evidence_at_selection: [firmware] }) }
+  overrides.set('tasks/0', [history])
+  let release
+  overrides.set(key, new Promise(resolve => { release = resolve }))
+  await visit('/operations/tasks?id=0')
+  await main.getByText('Recorded destination · h1').waitFor()
+  await main.getByText('Current destination · Checking…').waitFor()
+  assert.equal(await main.getByText(/obsolete-host|berlin-02/).count(), 0)
+  overrides.set(key, [selected])
+  release([selected])
+  await main.getByText('Current destination · berlin-02 (h1)').waitFor()
+  overrides.set(key, [unavailable])
+  await main.getByText('Current destination · Host unknown').waitFor()
+  await main.getByText('Recorded destination · h1').waitFor()
+  assert.equal(await main.getByText(/obsolete-host|berlin-02/).count(), 0)
+  await checkWidth(page)
+  overrides.set(key, [selected])
+  await visit('/vms/vm0')
+  await button('HA policy').press('Enter')
+  await main.getByText('HA destination · berlin-02 (h1)').waitFor()
+  overrides.set(key, new Promise(resolve => { release = resolve }))
+  const requested = () => page.waitForRequest(req => req.method() === 'GET' && req.url().endsWith('/api/' + key))
+  const old = requested()
+  await button('Refresh HA').press('Enter')
+  await old
+  await main.getByText('Loading HA policy…').waitFor()
+  assert.equal(await main.getByText(/berlin-02/).count(), 0)
+  overrides.set('hosts', [[hosts[0], { ...hosts[1], maintenance_mode: true }]])
+  overrides.set(key, [unavailable])
+  const refreshed = requested()
+  const mobile = page.viewportSize().width < 1024
+  if (mobile) await button('Open navigation').press('Enter')
+  await button('Manage').press('Enter')
+  await button('Inventory').press('Enter')
+  if (mobile) await page.keyboard.press('Escape')
+  await refreshed
+  await main.getByText('HA destination · Host unknown').waitFor()
+  release([selected])
+  await main.getByText('Destination · Host unknown · Disk slot 0').waitFor()
+  await main.getByText(/Activation is uncertain/).waitFor()
+  assert(await main.getByLabel('Change policy').isDisabled())
+  assert.equal(await main.getByText(/berlin-02|obsolete-host/).count(), 0)
+  await checkWidth(page)
+  console.log(page.viewportSize().width, 'historical selection separated from current HA target during maintenance')
+}
+
 async function firmwareChecks(page, visit, button, overrides) {
   const key = 'vms/vm0/ha'
   const diagnosis = 'vms/vm0/migration/status'
@@ -1317,7 +1613,7 @@ async function migrationChecks(page, visit, button, overrides) {
   ] }
   const receipt = { node: 'h1', vm: 'vm0', task: 'older-task', cold_v1: 'install' }
   const observed = { ...target, local_start: 'possible', receipt_matches_task: true,
-    observation: { ...target.observation, runtime: 'stopped', fence: { state: 'clear' }, receipt } }
+    observation: { ...target.observation, runtime: 'stopped', writer_handoff_pending: false, fence: { state: 'clear' }, receipt } }
   await show({ ...data, recovery, target: observed }, /HA is blocking this VM/)
   await page.getByText(/berlin-02 .*Check the agent receipt for installation/).waitFor()
   await page.getByText(/Possible simultaneous disk writers/).waitFor()
@@ -1917,9 +2213,10 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const modes = process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum'].some(arg => process.argv.includes(arg))
+    const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = focused || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

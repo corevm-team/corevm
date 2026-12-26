@@ -1,3 +1,4 @@
+import { writerWarning } from './writerEvidence'
 import axios from 'axios'
 
 export class UnconfirmedStart extends Error {}
@@ -13,6 +14,7 @@ export function startFailure(error: unknown) {
       if (typeof details?.error === 'string') reason = details.error
     } catch { /* use the original controller message */ }
   }
+  if (/writer[ _-]handoff|missing CoreSAN handoff grant/i.test(reason)) return writerWarning
   const slot = reason.match(/Disk\((\d+)\)/i)?.[1]
   const location = slot ? 'Disk slot ' + slot : /\biso\b/i.test(reason) ? 'ISO' : 'Storage'
   if (/coresan|\buds\b/i.test(reason)) {

@@ -1,3 +1,4 @@
+import { placementKey } from '../api/haPlacement'
 import { create } from 'zustand'
 import api from '../api/client'
 import { inventory } from '../api/inventory'
@@ -14,6 +15,7 @@ interface ClusterState {
   /** Cluster name (when mode === 'cluster') */
   clusterName: string | null
 
+  placementRevision: number
   hosts: Host[]
   clusters: Cluster[]
   datastores: Datastore[]
@@ -48,12 +50,15 @@ interface ClusterState {
   acknowledgeAlarm: (id: number) => Promise<void>
 }
 
+let hostRequest = 0
+let publishedHosts = 0
 let datastoreRequest = 0
 
 export const useClusterStore = create<ClusterState>((set, get) => ({
   backendMode: 'standalone',
   clusterUrl: null,
   clusterName: null,
+  placementRevision: 0,
   hosts: [],
   clusters: [],
   datastores: [],
@@ -78,8 +83,15 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   },
 
   fetchHosts: async () => {
+    const request = ++hostRequest
     const { data } = await api.get<Host[]>('/api/hosts')
-    set({ hosts: inventory(data, 'hostname', 'status') })
+    const hosts = inventory(data, 'hostname', 'status')
+    if (request < publishedHosts) return
+    publishedHosts = request
+    set(state => ({
+      hosts,
+      placementRevision: state.placementRevision + Number(placementKey(hosts) !== placementKey(state.hosts)),
+    }))
   },
 
   fetchClusters: async () => {

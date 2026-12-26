@@ -1,5 +1,6 @@
+import CurrentHaTarget from '../components/CurrentHaTarget'
 import CopyLink from '../components/CopyLink'
-import { selectionEvidence } from '../api/haEvidence'
+import { taskSelection } from '../api/haEvidence'
 import HaEvidence from '../components/HaEvidence'
 import MigrationDiagnostics from '../components/MigrationDiagnostics'
 import useAccess from '../hooks/useAccess'
@@ -43,7 +44,7 @@ function TaskResults({ id }: { id: string }) {
   }, [id])
   const [denied, setDenied] = useState(false)
   const [task, setTask] = useState<Task | null>(null)
-  const { operator } = useAccess()
+  const { operator, admin } = useAccess()
   const { tasks, fetchTasks, backendMode } = useClusterStore()
   const load = useCallback(async () => {
     try {
@@ -68,6 +69,7 @@ function TaskResults({ id }: { id: string }) {
     <p role="alert">You do not have permission to view {id ? 'this task' : 'tasks'}.</p>
     <Link className="text-vmm-accent" to={id ? '/operations/tasks' : '/'}>{id ? 'Return to recent tasks' : 'Return to overview'}</Link>
   </div>
+  const history = taskSelection(task?.details_json)
   const isRecovery = task?.task_type === 'vm.ha_restart' || task?.task_type === 'vm.ha_restore'
 
   return (
@@ -84,8 +86,12 @@ function TaskResults({ id }: { id: string }) {
         : task?.task_type === 'vm.migrate' && ['failed', 'needs_review'].includes(task.status) && <p role="alert">Check the source and destination with an operator. Do not start either copy or retry migration.</p>}
       {state === 'ready' && isRecovery && operator && backendMode === 'cluster' && <section className="space-y-2 text-sm wrap-anywhere">
         <h2 className="font-semibold">HA checks at destination selection</h2>
-        <p>Historical task evidence only. Ask an administrator to verify the current policy and disk ownership.</p>
-        <HaEvidence gaps={selectionEvidence(task.details_json)} />
+        <p>Recorded destination · {history?.target || 'Host unknown'}</p>
+        <p>Historical task evidence only. Verify the current policy and disk ownership separately.</p>
+        <HaEvidence gaps={history?.gaps} />
+        {admin && task.target_type === 'vm' && task.target_id
+          ? <CurrentHaTarget task={task} />
+          : <p>Ask an administrator to verify the current destination.</p>}
       </section>}
       {isRecovery && task.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Activation is uncertain. Check both hosts and exclusive disk ownership. Do not start either copy or retry recovery.</p>}
       {!isRecovery && task?.task_type !== 'vm.migrate' && task?.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Check the source and destination hosts before retrying this operation.</p>}

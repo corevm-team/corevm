@@ -1,3 +1,6 @@
+import { missingWriter, pendingWriter, writerScope, writerState } from '../api/writerEvidence'
+import { useVmStore } from '../stores/vmStore'
+import { cvgCode, cvgHelp } from '../api/haPlacement'
 import { firmwareCode } from '../api/firmwareEvidence'
 import { readCheckpoint } from '../api/stopEvidence'
 import axios from 'axios'
@@ -18,6 +21,7 @@ interface Side {
     node: string
     vm: string
     defined: boolean
+    writer_handoff_pending?: boolean
     runtime: string
     fence: { state: string, task?: string }
     receipt?: { cold_v1: string, node: string, vm: string, task: string }
@@ -42,7 +46,7 @@ interface Snapshot {
     ha_blocked: boolean
     firmware_blocker?: string | null
     storage_blocker?: string | null
-    next_checks: { code: string, host_id: string | null, slot?: 'iso' | { disk: number } }[]
+    next_checks: { code: string, role?: string, host_id: string | null, slot?: 'iso' | { disk: number } }[]
   }
   source: Side
   target: Side
@@ -120,6 +124,15 @@ function validId(value: unknown): value is string {
 const checkLabels: Record<string, string> = {
   wait_for_vm_operation: 'Wait for the current VM operation to finish, then refresh.',
   inspect_ha_task: 'Check the HA task for a pending or disputed restart.',
+  [cvgCode]: cvgHelp,
+  [pendingWriter]: 'CoreSAN writer handoff pending. Verify exclusive ownership for this checkpoint. Installation alone cannot grant write access.',
+  [missingWriter]: 'Writer status missing. Ask the administrator to check agent support and obtain current evidence.',
+  compare_checkpoint_slot_order: 'Compare the disk and ISO order with the stop checkpoint.',
+  missing_source_fence_slots: 'The source lock has no slot evidence. A task acknowledgement alone is insufficient.',
+  missing_target_install_slots: 'Installation has no slot evidence. A task acknowledgement alone is insufficient.',
+  verify_source_fence_slots: 'Compare the source lock evidence with the checkpoint slot order.',
+  verify_target_install_slots: 'Compare installation evidence with the checkpoint slot order.',
+  verify_target_checkpoint_binding: 'Verify the destination checkpoint binding for every CoreSAN slot.',
   verify_coresan_flush_and_close: 'Verify final CoreSAN FLUSH and CLOSE for every source slot and confirm source fencing. Keep both copies stopped until exclusive ownership is verified.',
   verify_coresan_inventory: 'Confirm the registered volume UUID and name on the destination.',
   verify_coresan_uds_binding: 'Verify the CoreSAN socket binding for this slot on this host. A path alone is insufficient.',
@@ -155,6 +168,9 @@ function nextChecks(s: Snapshot) {
     r.cluster_start_blocked !== (s.migration_blocked || s.vm_operation_active || r.ha_blocked) ||
     [r.firmware_blocker, r.storage_blocker].some(value => value != null && !validId(value)) ||
     !Array.isArray(r.next_checks) || r.next_checks.some(check => !validId(check?.code) ||
+      !writerScope(check.code, check.host_id, check.slot, s.source.host_id, s.target.host_id) ||
+      (check.code === cvgCode && (check.slot !== undefined || (check.role !== undefined && check.role !== 'source') ||
+        (check.host_id !== null && check.host_id !== s.source.host_id))) ||
       (check.code === firmwareCode && (check.slot !== undefined || (check.host_id !== null && check.host_id !== s.target.host_id))) ||
       (check.code === 'verify_coresan_flush_and_close' && (check.slot !== undefined || (check.host_id !== null && check.host_id !== s.source.host_id))) ||
       (check.code === 'verify_coresan_uds_binding' && (!check.host_id || (check.slot !== 'iso' &&
@@ -174,7 +190,9 @@ function Checks({ recovery }: { recovery: ReturnType<typeof nextChecks> }) {
     {!!recovery.next_checks.length && <ul className="list-disc pl-5 text-vmm-text-dim space-y-1">
       {recovery.next_checks.map(({ code, host_id, slot }, index) => <li key={index}
         className={code === 'investigate_dual_writer_risk' ? 'text-vmm-danger font-semibold' : undefined}>
-        {code === firmwareCode
+        {code === cvgCode
+          ? <strong>CVG1 source · {host_id ? <HostName id={host_id} /> : 'Host unknown'} · </strong>
+          : code === firmwareCode
           ? <strong>Firmware destination · {host_id ? <HostName id={host_id} /> : 'Host unknown'} · </strong>
           : host_id && <strong><HostName id={host_id} /> · </strong>}
         {code === 'verify_coresan_uds_binding' && <strong>{slot === 'iso' ? 'ISO' : 'Disk slot ' + slot?.disk} · </strong>}
@@ -202,7 +220,7 @@ const startLabels: Record<string, string> = {
   unknown: 'Unknown',
 }
 
-function observation(side: Side, vm: string, task?: string) {
+function observation(side: Side, vm: string, task: string | undefined, recovery: ReturnType<typeof nextChecks>) {
   const o = side.observation
   if (!o || side.error !== null || o.vm !== vm || o.node !== side.host_id || typeof o.defined !== 'boolean' ||
     !['absent', 'stopped', 'running', 'paused', 'stopping', 'unknown'].includes(o.runtime)) return null
@@ -215,15 +233,25 @@ function observation(side: Side, vm: string, task?: string) {
   if (held) {
     lock = !task ? 'Held, task unverified' : side.fence_matches_task ? 'Held by this task' : 'Held by a different task'
   }
-  const start = side.local_start && Object.hasOwn(startLabels, side.local_start) ? startLabels[side.local_start] : 'Unknown'
+  const codes = recovery?.next_checks.filter(check => check.host_id === side.host_id).map(check => check.code) ?? []
+  const writer = writerState(o.writer_handoff_pending, side.local_start, codes)
+  const hold = writer === 'pending' || writer === 'inconsistent' || writer === 'unknown'
+  let start = side.local_start && Object.hasOwn(startLabels, side.local_start) ? startLabels[side.local_start] : 'Unknown'
+  if (hold && (side.local_start === 'blocked' || side.local_start === 'possible')) {
+    start = writer === 'pending' ? 'Blocked by CoreSAN writer handoff' : 'Unverified. Do not start.'
+  } else if (side.local_start === 'possible' && (writer !== 'clear' || !recovery || !o.defined ||
+    o.runtime !== 'stopped' || fence.state !== 'clear')) {
+    start = 'Unknown'
+  }
   const receipt = agentReceipt(side, task)
-  return { runtime: o.runtime, defined: o.defined, lock, start, receipt,
-    uncertain: receipt === 'Inconsistent' || side.receipt_matches_task === false || start === 'Unknown' || !task || fence.state === 'unknown' ||
+  return { runtime: o.runtime, defined: o.defined, lock, start, receipt, writer, hold,
+    uncertain: hold || receipt === 'Inconsistent' || side.receipt_matches_task === false || start === 'Unknown' || !task || fence.state === 'unknown' ||
     side.fence_matches_task === false || ['unknown', 'absent', 'stopping'].includes(o.runtime) }
 }
 
 function HostName({ id }: { id: string }) {
-  const name = useClusterStore(state => state.hosts.find(host => host.id === id)?.hostname)
+  const matches = useClusterStore(state => state.hosts).filter(host => host.id === id)
+  const name = matches.length === 1 && matches[0].hostname
   return name && name !== id ? <>{name} ({id})</> : <>{id}</>
 }
 
@@ -234,6 +262,8 @@ function HostObservation({ label, side, info }: { label: string, side: Side, inf
       <p>Runtime · {info.runtime === 'absent' ? 'Absent. This does not confirm a stop.' : info.runtime}</p>
       <p>VM definition · {info.defined ? 'Present' : 'Missing'}</p>
       <p>Local start lock · {info.lock}</p>
+      {info.hold && <p className="text-vmm-warning">CoreSAN writer handoff · {info.writer === 'pending' ? 'Pending'
+        : info.writer === 'unknown' ? 'Status missing' : 'Inconsistent evidence'}. A stopped VM definition does not grant write access.</p>}
       <p>Local start · {info.start}</p>
       <p>Agent receipt · {info.receipt}</p>
     </> : <p className="text-vmm-warning">{side.error === 'not_connected' ? 'Host disconnected.' : 'No reliable host observation.'}</p>}
@@ -243,6 +273,15 @@ function HostObservation({ label, side, info }: { label: string, side: Side, inf
 function Warning() {
   return <p role="alert" className="text-vmm-warning">Handover is unverified. Do not start either copy, retry migration or clear locks.
     Check the source and destination runtimes with an administrator. Verify storage fencing and exclusive write access before taking action.</p>
+}
+
+// A healthy HA policy cannot release a separate writer hold. Only a fresh,
+// coherent migration report can retire this UI warning.
+function WriterGuard({ vm, blocked, settled }: { vm: string, blocked: boolean, settled: boolean }) {
+  useEffect(() => {
+    if (blocked || settled) useVmStore.getState().setWriterHold(vm, blocked)
+  }, [vm, blocked, settled])
+  return null
 }
 
 function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: string }) {
@@ -258,17 +297,22 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
   </>
   const steps = readSteps(s)
   const checkpoint = readCheckpoint(s.stop_checkpoint, steps && !steps.legacy ? s.ack_journal.entries : undefined)
-  const source = observation(s.source, vm, s.task?.task_id)
-  const target = observation(s.target, vm, s.task?.task_id)
-  const bothActive = source && target && [source, target].every(info => ['running', 'paused', 'stopping'].includes(info.runtime))
   const recovery = nextChecks(s)
-  const uncertain = checkpoint === null || !recovery || recovery.cluster_start_blocked || recovery.next_checks.length > 0 ||
+  const source = observation(s.source, vm, s.task?.task_id, recovery)
+  const target = observation(s.target, vm, s.task?.task_id, recovery)
+  const bothActive = source && target && [source, target].every(info => ['running', 'paused', 'stopping'].includes(info.runtime))
+  const checks = s.recovery?.next_checks
+  const writerBlocked = !!source?.hold || !!target?.hold || [s.source, s.target].some(side => side.observation?.writer_handoff_pending === true ||
+    side.local_start === 'blocked') || (Array.isArray(checks) && checks.some(c => [pendingWriter, missingWriter].includes(c?.code)))
+  const uncertain = writerBlocked || checkpoint === null || !recovery || recovery.cluster_start_blocked || recovery.next_checks.length > 0 ||
     s.status !== 'completed' || !steps || s.task?.task_status !== 'completed' ||
     s.owner_host_id !== s.target.host_id || s.vm_operation_active || !source || !target ||
     source.receipt === 'Inconsistent' || s.source.receipt_matches_task === false || target.uncertain ||
     source.defined || source.runtime !== 'absent' || s.source.local_start !== 'undefined' || !target.defined
 
   return <div className="space-y-3">
+    <WriterGuard vm={vm} blocked={writerBlocked} settled={!uncertain && s.source.observation?.writer_handoff_pending === false &&
+      s.target.observation?.writer_handoff_pending === false} />
     <p>Migration #{s.migration_id} · {s.status === 'needs_review' ? 'Manual review required' : s.status.replaceAll('_', ' ')}
       {!task && s.task && <> · <Link className="text-vmm-accent" to={'/operations/tasks?id=' + encodeURIComponent(s.task.task_id)}>View migration task</Link></>}
     </p>
@@ -304,13 +348,15 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
   </div>
 }
 
-export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget }: { vm: string, task?: string, taskStatus?: string, haTarget?: string | null }) {
+export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, haSource }: { vm: string, task?: string, taskStatus?: string, haTarget?: string | null, haSource?: string | null }) {
   const [revision, setRevision] = useState(0)
   return <Card className="space-y-3 text-sm wrap-anywhere">
     <div className="flex flex-wrap gap-2 items-center justify-between">
       <h3 id="migration-diagnosis" tabIndex={-1} className="font-semibold text-base">Cold migration diagnosis</h3>
       <Button size="sm" variant="outline" onClick={() => setRevision(n => n + 1)}>Refresh diagnosis</Button>
     </div>
+    {haSource !== undefined && <p className="text-vmm-warning">HA CVG1 source · {haSource ? <HostName id={haSource} /> : 'Host unknown'}.
+      {' '}{cvgHelp} This HA check is separate from the last cold migration.</p>}
     {haTarget !== undefined && <p className="text-vmm-warning">HA firmware destination · {haTarget ? <HostName id={haTarget} /> : 'Host unknown'}.
       The latest migration may have a different destination. Verify the firmware state for the HA request separately.</p>}
     <p>Cold migration stops a running VM and leaves an already stopped VM stopped. Live memory is never transferred. Verify every disk and attached ISO through CoreSAN.</p>
@@ -323,7 +369,10 @@ function Diagnosis({ vm, task }: { vm: string, task?: string }) {
   useEffect(() => {
     const controller = new AbortController()
     api.get<Snapshot>('/api/vms/' + encodeURIComponent(vm) + '/migration/status', { signal: controller.signal, timeout: 15000 })
-      .then(({ data }) => setResult({ data, time: new Date().toLocaleString() }))
+      .then(({ data }) => {
+        if (controller.signal.aborted) return
+        setResult({ data, time: new Date().toLocaleString() })
+      })
       .catch(error => {
         if (controller.signal.aborted) return
         const status = axios.isAxiosError(error) ? error.response?.status : null

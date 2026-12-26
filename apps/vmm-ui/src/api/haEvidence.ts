@@ -1,3 +1,4 @@
+import { cvgCode, unavailableCode } from './haPlacement'
 import { firmwareCode } from './firmwareEvidence'
 import { closeCode } from './stopEvidence'
 import { volumeRoot, volumeUuid } from './coreSan'
@@ -11,6 +12,7 @@ export interface Gap {
 }
 
 const scopes: Record<string, Gap['role']> = {
+  [cvgCode]: 'source', [unavailableCode]: 'target',
   [firmwareCode]: 'target', [closeCode]: 'source', quorum: 'cluster', host_fence: 'source', atomic_activation: 'target', consistent_checkpoint: 'source',
   disk_inventory: 'source', exclusive_writer: 'target', coresan_identity: 'source',
   remote_generation: 'target', receipt_verify: 'target',
@@ -23,6 +25,7 @@ export function evidence(list: unknown): list is Gap[] {
     if (gap.host_id != null && (gap.role === 'cluster' || typeof gap.host_id !== 'string' || !gap.host_id.trim())) return false
     if (gap.slot !== undefined && (!Number.isSafeInteger(gap.slot) || gap.slot < 0)) return false
     if (!Object.hasOwn(scopes, gap.code)) return true
+    if (gap.code === unavailableCode && gap.host_id !== null) return false
     if (scopes[gap.code] !== gap.role) return false
     return gap.code === 'disk_inventory' || diskCodes.includes(gap.code) === (gap.slot !== undefined)
   })
@@ -46,16 +49,41 @@ export function datastoreForSlot(vm: VmDetail, slot: number, stores: Datastore[]
     volumeUuid(store.mount_source.slice('coresan://'.length))) return store
 }
 
-export function selectionEvidence(raw?: string | null): Gap[] | undefined {
+export function taskSelection(raw?: string | null): { target: string, gaps: Gap[] } | undefined {
   if (!raw) return
   try {
+    if (['source_host', 'target_host', 'missing_evidence_at_selection'].some(key =>
+      raw.split('"' + key + '"').length !== 2)) return
     const { source_host, target_host, missing_evidence_at_selection: gaps } = JSON.parse(raw)
-    if (![source_host, target_host].every(id => typeof id === 'string' && id.trim()) ||
+    if (![source_host, target_host].every(id => typeof id === 'string' && id && id.trim() === id) ||
       source_host === target_host || !evidence(gaps)) return
     if (gaps.some(gap => gap.role === 'cluster' ? gap.host_id != null :
       !(gap.code === firmwareCode && gap.host_id === null) && gap.host_id !== (gap.role === 'source' ? source_host : target_host))) return
-    return gaps
+    return { target: target_host, gaps }
   } catch {
     return
   }
+}
+
+export interface MirrorReport {
+  mode?: string | null
+  missing_evidence?: Gap[]
+  ram_mirror?: { available?: boolean, blockers?: string[], missing_evidence?: Gap[] }
+}
+
+// This describes controller prerequisites only. There is no live replication
+// or generation signal in GET /ha, including when available is true.
+export function mirrorSummary(report: MirrorReport) {
+  const ram = report.ram_mirror
+  const lists = [report.missing_evidence, ram?.missing_evidence]
+  const quorumMissing = lists.some(list => Array.isArray(list) && list.some(g =>
+    g?.code === 'quorum' && g.role === 'cluster' && g.host_id == null && g.slot === undefined))
+  const policy = report.mode === 'off' ? 'Disabled' : report.mode === 'restart' ? 'Restart only'
+    : report.mode === 'ram_mirror' ? 'Configured' : 'Unknown'
+  const availability = ram?.available === false ? 'Unavailable'
+    : ram?.available !== true || !evidence(ram.missing_evidence) || !Array.isArray(ram.blockers) ? 'Unknown'
+      : quorumMissing || ram.missing_evidence.length || ram.blockers.length ||
+        (report.mode === 'ram_mirror' && (!evidence(report.missing_evidence) || report.missing_evidence.length))
+        ? 'Conflicting reports' : 'Available according to controller'
+  return { policy, availability, quorumMissing }
 }

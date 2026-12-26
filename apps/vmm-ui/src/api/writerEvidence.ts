@@ -1,0 +1,26 @@
+export const pendingWriter = 'verify_coresan_writer_handoff'
+export const missingWriter = 'missing_writer_handoff_status'
+export const writerWarning = 'CoreSAN writer handoff unverified. Keep both copies stopped. Review migration diagnosis before any further operation.'
+
+const sourceChecks = ['missing_source_fence_slots', 'verify_source_fence_slots']
+const targetChecks = ['missing_target_install_slots', 'verify_target_install_slots', 'verify_target_checkpoint_binding']
+
+export function writerScope(code: string, host: string | null, slot: unknown, source: string, target: string) {
+  if (code === 'compare_checkpoint_slot_order') return host === null && slot === undefined
+  if (sourceChecks.includes(code)) return host === source && slot === undefined
+  if (targetChecks.includes(code)) return host === target && slot === undefined
+  if (code === pendingWriter || code === missingWriter) return (host === source || host === target) && slot === undefined
+  return true
+}
+
+export function writerState(pending: unknown, local: string | undefined, codes: string[]) {
+  const reported = codes.includes(pendingWriter)
+  const missing = codes.includes(missingWriter)
+  if ((pending != null && typeof pending !== 'boolean') || (reported && (pending === false || missing)) ||
+    (missing && pending != null) || (local === 'blocked' && pending === false) ||
+    (local === 'possible' && (pending === true || reported))) return 'inconsistent'
+  if (pending === true || reported) return 'pending'
+  if (missing || local === 'blocked') return 'unknown'
+  if (pending === false) return 'clear'
+  return 'unreported'
+}

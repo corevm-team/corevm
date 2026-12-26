@@ -49,11 +49,11 @@ export default function VmDetail() {
   const volumeCluster = params.get('cluster_id')
   const backToVolume = volumeCluster && volumeCluster === vm?.cluster_id && volume && volumeUuid(volume) && name && pathPart(name)
     ? '/storage/coresan?' + new URLSearchParams({ cluster_id: volumeCluster, volume, name }) : null
-  const [activeTab, setActiveTab] = useState(volumeCluster && volume && name ? 'storage' : operator && params.get('tab') === 'ha' ? 'ha' : 'general')
-  const [haContext, setHaContext] = useState<{ vm: string, cluster?: string, target: string | null }>()
+  const [activeTab, setActiveTab] = useState(volumeCluster && volume && name ? 'storage' : operator && params.get('tab') === 'ha' ? 'ha' : operator && params.get('tab') === 'migration' ? 'migration' : 'general')
+  const [haContext, setHaContext] = useState<{ key: string, target?: string | null, source?: string | null }>()
   const [activities, setActivities] = useState<AuditEntry[]>([])
-  const { startVm, stopVm, forceStopVm, deleteVm, closeHolds } = useVmStore()
-  const { backendMode } = useClusterStore()
+  const { startVm, stopVm, forceStopVm, deleteVm, writerHolds, closeHolds } = useVmStore()
+  const { backendMode, placementRevision } = useClusterStore()
   const isCluster = backendMode === 'cluster'
   const isMobileLandscape = useMobileLandscape()
   const [landscapeExitOverride, setLandscapeExitOverride] = useState(false)
@@ -63,7 +63,8 @@ export default function VmDetail() {
   const [showMigrateDialog, setShowMigrateDialog] = useState(false)
   const [powerError, setPowerError] = useState('')
   const [switching, setSwitching] = useState(false)
-  const held = !!id && isCluster && closeHolds.has(id)
+  const writerHeld = !!id && isCluster && writerHolds.has(id)
+  const held = writerHeld || (!!id && isCluster && closeHolds.has(id))
   const diagnosis = activeTab === 'migration' || activeTab === 'ha'
   const showLandscapeConsole = !held && !diagnosis && isMobileLandscape && !landscapeExitOverride && !showMigrateDialog && !showDeleteConfirm
   const load = useCallback(async () => {
@@ -82,6 +83,7 @@ export default function VmDetail() {
 
   const isRunning = vm.state === 'running'
   const isStopped = vm.state === 'stopped'
+  const policyKey = JSON.stringify([vm.id, vm.cluster_id, vm.host_id, vm.config.disk_images, state === 'error', placementRevision])
   const pending = switching || state === 'error' || vm.state === 'starting' || vm.state === 'stopping'
   const power = async (action: (id: string) => Promise<void>) => {
     if (!id || switching) return
@@ -196,7 +198,12 @@ export default function VmDetail() {
         </div>
 
         {/* Power controls */}
-        {operator && held && !diagnosis && <Button variant="outline" onClick={() => setActiveTab('ha')}>Review HA · CoreSAN handover unresolved</Button>}
+        {operator && writerHeld && !diagnosis && <Button variant="outline" onClick={() => {
+          setPowerError('')
+          setActiveTab('migration')
+          requestAnimationFrame(() => document.getElementById('migration-diagnosis')?.focus())
+        }}>Review migration · CoreSAN writer handoff</Button>}
+        {operator && held && !writerHeld && !diagnosis && <Button variant="outline" onClick={() => setActiveTab('ha')}>Review HA · CoreSAN handover unresolved</Button>}
         {operator && !diagnosis && !held && <div className="flex items-center gap-2 flex-wrap">
           {isStopped ? (
             <Button variant="primary" size="sm" icon={<Power size={14} />} disabled={pending} onClick={handleStart}>Power On</Button>
@@ -347,11 +354,12 @@ export default function VmDetail() {
       )}
 
       {operator && isCluster && activeTab === 'migration' && <MigrationDiagnostics vm={vm.id}
-        haTarget={haContext?.vm === vm.id && haContext.cluster === vm.cluster_id ? haContext.target : undefined} />}
+        haTarget={haContext?.key === policyKey ? haContext.target : haContext?.target === undefined ? undefined : null}
+        haSource={haContext?.key === policyKey ? haContext.source : haContext?.source === undefined ? undefined : null} />}
       {operator && isCluster && activeTab === 'ha' && (admin ? <VmHaPolicy
-        key={JSON.stringify([vm.id, vm.cluster_id, vm.host_id, vm.config.disk_images, state === 'error'])}
-        vm={vm} stale={state === 'error'} onDiagnosis={target => {
-          setHaContext(target === undefined ? undefined : { vm: vm.id, cluster: vm.cluster_id, target })
+        key={policyKey}
+        vm={vm} stale={state === 'error'} onDiagnosis={(target, source) => {
+          setHaContext({ key: policyKey, target, source })
           setActiveTab('migration')
           requestAnimationFrame(() => document.getElementById('migration-diagnosis')?.focus())
         }} /> :

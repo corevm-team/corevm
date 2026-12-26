@@ -116,7 +116,9 @@ export default function HostDetail() {
         onChange={setActiveTab}
       />
 
-      {admin && activeTab === 'gpu' && <GpuDiagnostics key={host.id} hostId={host.id} />}
+      {admin && activeTab === 'gpu' && <GpuDiagnostics key={host.id} hostId={host.id}
+        disconnected={host.connection_state === 'disconnected' || !['online', 'maintenance'].includes(host.status)}
+        refreshHost={load} />}
       {activeTab === 'logs' && <HostLogs hostId={host.id} />}
 
       {activeTab === 'overview' && <>

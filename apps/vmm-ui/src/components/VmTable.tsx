@@ -18,7 +18,7 @@ interface Props {
 
 export default function VmTable({ items, filters, onDelete }: Props) {
   const { operator } = useAccess()
-  const { startVm, stopVm, closeHolds } = useVmStore()
+  const { startVm, stopVm, writerHolds, closeHolds } = useVmStore()
   const { backendMode, hosts } = useClusterStore()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
@@ -53,11 +53,13 @@ export default function VmTable({ items, filters, onDelete }: Props) {
         ['Memory', vm => vm.ram_mb > 0 ? formatRam(vm.ram_mb) : '—'],
         ['Actions', vm => <div className="flex gap-1">
           <Link title="Open console" aria-label={`Console for ${vm.name}`} to={`/vms/${vm.id}/console`}><MonitorPlay size={16} /></Link>
-          {operator && backendMode === 'cluster' && vm.state === 'stopped' && closeHolds.has(vm.id)
+          {operator && backendMode === 'cluster' && vm.state === 'stopped' && writerHolds.has(vm.id)
+            ? <Link className="text-vmm-warning" to={`/vms/${vm.id}?tab=migration`}>Review writer handoff</Link>
+            : operator && backendMode === 'cluster' && vm.state === 'stopped' && closeHolds.has(vm.id)
             ? <Link className="text-vmm-warning" to={`/vms/${vm.id}?tab=ha`}>Review HA</Link>
             : operator && <button aria-label={`${vm.state === 'stopped' ? 'Power on' : 'Shut down'} ${vm.name}`} title={vm.state === 'stopped' ? 'Power on' : 'Shut down'} disabled={!!busy || !['stopped', 'paused', 'running'].includes(vm.state)}
             onClick={() => power(vm)}><Power size={16} /></button>}
-          {operator && onDelete && vm.state === 'stopped' && <button title="Delete VM" aria-label={`Delete VM ${vm.name}`} className="hover:text-vmm-danger" onClick={() => onDelete(vm)}><Trash2 size={15} /></button>}
+          {operator && onDelete && vm.state === 'stopped' && !(backendMode === 'cluster' && writerHolds.has(vm.id)) && <button title="Delete VM" aria-label={`Delete VM ${vm.name}`} className="hover:text-vmm-danger" onClick={() => onDelete(vm)}><Trash2 size={15} /></button>}
         </div>],
       ]} />
   </>

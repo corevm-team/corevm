@@ -1,4 +1,5 @@
-import { UnconfirmedStart } from '../api/startFailure'
+import { writerWarning } from '../api/writerEvidence'
+import { startFailure, UnconfirmedStart } from '../api/startFailure'
 import { create } from 'zustand'
 import api from '../api/client'
 import { inventory } from '../api/inventory'
@@ -7,6 +8,8 @@ import type { ClusterVmSummary } from '../api/types'
 interface VmState {
   vms: ClusterVmSummary[]
   loading: boolean
+  writerHolds: ReadonlySet<string>
+  setWriterHold: (id: string, held: boolean) => void
   closeHolds: ReadonlySet<string>
   setCloseHold: (id: string, held: boolean) => void
   fetchVms: () => Promise<void>
@@ -19,6 +22,14 @@ interface VmState {
 export const useVmStore = create<VmState>((set, get) => ({
   vms: [],
   loading: false,
+  writerHolds: new Set(),
+  setWriterHold: (id, held) => set(state => {
+    if (state.writerHolds.has(id) === held) return state
+    const writerHolds = new Set(state.writerHolds)
+    if (held) writerHolds.add(id)
+    else writerHolds.delete(id)
+    return { writerHolds }
+  }),
   closeHolds: new Set(),
   setCloseHold: (id, held) => set(state => {
     if (state.closeHolds.has(id) === held) return state
@@ -40,9 +51,15 @@ export const useVmStore = create<VmState>((set, get) => ({
 
   startVm: async (id, managed) => {
     if (managed && get().closeHolds.has(id)) throw new UnconfirmedStart('CoreSAN handover unresolved. Refresh HA and review migration diagnosis.')
-    const { data } = await api.post(`/api/vms/${id}/start`)
-    if (managed && (data?.ok !== true || data.state !== 'starting' || data.error)) {
-      throw new UnconfirmedStart(typeof data?.error === 'string' ? data.error : '')
+    if (managed && get().writerHolds.has(id)) throw new UnconfirmedStart(writerWarning)
+    try {
+      const { data } = await api.post(`/api/vms/${id}/start`)
+      if (managed && (data?.ok !== true || data.state !== 'starting' || data.error)) {
+        throw new UnconfirmedStart(typeof data?.error === 'string' ? data.error : '')
+      }
+    } catch (error) {
+      if (managed && startFailure(error) === writerWarning) get().setWriterHold(id, true)
+      throw error
     }
     await get().fetchVms()
   },

@@ -22,7 +22,7 @@ function memoryLabel(bytes: number) {
   return bytes % GiB ? bytes / (1024 ** 2) + ' MiB' : bytes / GiB + ' GiB'
 }
 
-export default function VgpuPlanner({ endpoint, bdf }: { endpoint: string, bdf: string }) {
+export default function VgpuPlanner({ endpoint, bdf, knownMemory }: { endpoint: string, bdf: string, knownMemory: boolean }) {
   const id = useId()
   const nextKey = useRef(1)
   const focusKey = useRef<number | null>(null)
@@ -72,6 +72,8 @@ export default function VgpuPlanner({ endpoint, bdf }: { endpoint: string, bdf: 
       <div><dt className="font-medium text-vmm-text">Video memory</dt>
         <dd>Set a separate VRAM limit per VM in GiB or MiB. The total must fit the reported device memory, regardless of time limits.</dd></div>
     </dl>
+    {!knownMemory && <p role="status" className="text-vmm-warning">VRAM capacity unknown. Refresh GPUs after checking the host inventory.
+      Time limits can still be checked.</p>}
     {rows.map((row, index) => {
       const number = index + 1
       const error = parsed[index].error
@@ -115,7 +117,7 @@ export default function VgpuPlanner({ endpoint, bdf }: { endpoint: string, bdf: 
         <p className="font-semibold">Plan total · {result.total_time_percent}% GPU time · {memoryLabel(result.total_vram_bytes)}</p>
         {result.blockers.length ? <ul className="list-disc pl-5 text-vmm-warning">
           {[...new Set(result.blockers)].map(code => <li key={code}>{Object.hasOwn(reasons, code) ? reasons[code] : 'Unrecognized planner blocker · ' + code}</li>)}
-        </ul> : <p>No budget conflict reported. Hardware availability remains unconfirmed.</p>}
+        </ul> : !knownMemory ? <p>Memory budget unconfirmed.</p> : <p>No budget conflict reported. Hardware availability remains unconfirmed.</p>}
       </>}
     </div>
   </form>
