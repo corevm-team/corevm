@@ -9,10 +9,10 @@
 //! - A background task processes the channel and pushes chunks + metadata to peers
 //! - On failure, the stale-replica poller (engine/replication.rs) catches up later
 
+use crate::peer::client::PeerClient;
+use crate::state::CoreSanState;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use crate::state::CoreSanState;
-use crate::peer::client::PeerClient;
 
 /// A write event that needs to be pushed to peers.
 #[derive(Clone, Debug)]
@@ -28,10 +28,7 @@ pub struct WriteEvent {
 pub type WriteSender = mpsc::UnboundedSender<WriteEvent>;
 
 /// Spawn the push replicator with an existing receiver (channel created in main).
-pub fn spawn_with_rx(
-    state: Arc<CoreSanState>,
-    rx: mpsc::UnboundedReceiver<WriteEvent>,
-) {
+pub fn spawn_with_rx(state: Arc<CoreSanState>, rx: mpsc::UnboundedReceiver<WriteEvent>) {
     tokio::spawn(async move {
         run_push_replicator(state, rx).await;
     });
@@ -47,13 +44,16 @@ async fn run_push_replicator(
         // Skip push if node is fenced
         let quorum = *state.quorum_status.read().unwrap();
         if quorum == crate::state::QuorumStatus::Fenced
-            || quorum == crate::state::QuorumStatus::Sanitizing {
+            || quorum == crate::state::QuorumStatus::Sanitizing
+        {
             tracing::trace!("Node fenced, dropping push event");
             continue;
         }
 
         // Find all online peers to replicate to
-        let targets: Vec<(String, String)> = state.peers.iter()
+        let targets: Vec<(String, String)> = state
+            .peers
+            .iter()
             .filter(|p| p.status == crate::state::PeerStatus::Online)
             .filter(|p| p.node_id != event.writer_node_id)
             .map(|p| (p.node_id.clone(), p.address.clone()))
@@ -63,115 +63,139 @@ async fn run_push_replicator(
             continue;
         }
 
-        // Gather file metadata and chunk info for this file
-        let (file_meta, chunks) = {
-            let db = state.db.read();
-            let meta = db.query_row(
-                "SELECT fm.size_bytes, fm.sha256, fm.version, fm.chunk_count,
-                        v.chunk_size_bytes, v.ftt, v.local_raid
-                 FROM file_map fm
-                 JOIN volumes v ON v.id = fm.volume_id
-                 WHERE fm.id = ?1",
-                rusqlite::params![event.file_id],
-                |row| Ok(serde_json::json!({
-                    "volume_id": event.volume_id,
-                    "rel_path": event.rel_path,
-                    "file_id": event.file_id,
-                    "size_bytes": row.get::<_, u64>(0)?,
-                    "sha256": row.get::<_, String>(1)?,
-                    "version": row.get::<_, i64>(2)?,
-                    "chunk_count": row.get::<_, u32>(3)?,
-                    "chunk_size_bytes": row.get::<_, u64>(4)?,
-                    "ftt": row.get::<_, u32>(5)?,
-                    "local_raid": row.get::<_, String>(6)?,
-                })),
-            );
-
-            let meta = match meta {
-                Ok(m) => m,
-                Err(_) => continue, // file was deleted before we could replicate
-            };
-
-            // Get all local synced chunk replicas for this file
-            let mut stmt = db.prepare(
-                "SELECT fc.chunk_index, fc.size_bytes, fc.sha256, b.path, fc.dedup_sha256
-                 FROM file_chunks fc
-                 JOIN chunk_replicas cr ON cr.chunk_id = fc.id
-                 JOIN backends b ON b.id = cr.backend_id
-                 WHERE fc.file_id = ?1 AND cr.node_id = ?2 AND cr.state = 'synced'
-                 GROUP BY fc.chunk_index"
-            ).unwrap();
-            let chunks: Vec<(u32, u64, String, String, Option<String>)> = stmt.query_map(
-                rusqlite::params![event.file_id, &state.node_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            ).unwrap().filter_map(|r| r.ok()).collect();
-
-            (meta, chunks)
-        };
-
-        // Push to all target peers concurrently
-        for (target_node_id, peer_addr) in &targets {
-            // 1. Push file metadata first (so peer knows about the file/chunks)
-            if let Err(e) = client.push_file_meta(&peer_addr, &file_meta).await {
-                tracing::warn!("Meta sync to {} failed: {}", target_node_id, e);
-                continue;
-            }
-
-            // 2. Push each chunk
-            let mut all_ok = true;
-            for (chunk_index, _size, _sha256, backend_path, dedup_sha) in &chunks {
-                let chunk_path = if let Some(ref dsha) = dedup_sha {
-                    crate::storage::chunk::dedup_chunk_path(backend_path, &event.volume_id, dsha)
-                } else {
-                    crate::storage::chunk::chunk_path(
-                        backend_path, &event.volume_id, event.file_id, *chunk_index,
-                    )
-                };
-                let data = match std::fs::read(&chunk_path) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tracing::warn!("Cannot read chunk {} for push: {}", chunk_path.display(), e);
-                        all_ok = false;
-                        continue;
-                    }
-                };
-
-                let client = PeerClient::new(&state.config.peer.secret);
-                match client.push_chunk_full(
-                    &peer_addr, &event.volume_id, event.file_id, *chunk_index, data,
-                    &event.rel_path, &state.node_id,
-                ).await {
-                    Ok(_) => {
-                        // Record in our local DB that this peer now has the chunk
-                        let db = state.db.write();
-                        if let Ok(chunk_id) = crate::services::chunk::ChunkService::get_chunk_id(
-                            &db, event.file_id, *chunk_index,
-                        ) {
-                            log_err!(crate::services::chunk::ChunkService::track_remote_replica(
-                                &db, chunk_id, target_node_id,
-                            ), "push_replicator: track remote replica");
-                        }
-                        drop(db);
-                        tracing::info!("Replicated chunk {}/{}/idx{} → {}",
-                            event.volume_id, event.file_id, chunk_index, target_node_id);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Chunk push failed {}/{}/idx{} → {}: {}",
-                            event.volume_id, event.file_id, chunk_index, target_node_id, e);
-                        all_ok = false;
-                    }
-                }
-            }
-
-            if all_ok && !chunks.is_empty() {
-                tracing::info!("Replicated {}/{} v{} ({} chunks) → {}",
-                    event.volume_id, event.rel_path, event.version,
-                    chunks.len(), target_node_id);
+        for (peer, address) in targets {
+            if let Err(e) =
+                push_pending(&state, &client, event.file_id, &peer, &address, None).await
+            {
+                tracing::warn!("Replication of {} to {peer}: {e}", event.rel_path);
             }
         }
     }
-
     tracing::warn!("Push replicator channel closed");
+}
+
+fn can_replicate(state: &CoreSanState) -> bool {
+    use crate::state::QuorumStatus::*;
+    matches!(
+        *state.quorum_status.read().unwrap(),
+        Active | Degraded | Solo
+    )
+}
+
+/// Share the same generation checks between immediate pushes, retries and repair.
+/// Release the SQLite snapshot before network I/O. A concurrent write invalidates
+/// the checksum or the conditional acknowledgement, leaving the next retry pending.
+pub(super) async fn push_pending(
+    state: &CoreSanState,
+    client: &PeerClient,
+    file_id: i64,
+    peer: &str,
+    address: &str,
+    only_chunk: Option<u32>,
+) -> Result<usize, String> {
+    use crate::storage::chunk;
+    use sha2::{Digest, Sha256};
+    if !can_replicate(state) {
+        return Err("node fenced".into());
+    }
+    let (mut meta, chunks) = {
+        let mut db = state.db.read();
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let meta = tx.query_row(
+            "SELECT fm.volume_id, fm.rel_path, fm.size_bytes, fm.sha256, fm.version, fm.chunk_count,
+                    v.chunk_size_bytes, v.ftt, v.local_raid
+             FROM file_map fm JOIN volumes v ON v.id=fm.volume_id WHERE fm.id=?1",
+            [file_id], |r| Ok(serde_json::json!({
+                "volume_id": r.get::<_,String>(0)?, "rel_path": r.get::<_,String>(1)?,
+                "file_id": file_id, "size_bytes": r.get::<_,u64>(2)?, "sha256": r.get::<_,String>(3)?,
+                "version": r.get::<_,i64>(4)?, "chunk_count": r.get::<_,u32>(5)?,
+                "chunk_size_bytes": r.get::<_,u64>(6)?, "ftt": r.get::<_,u32>(7)?,
+                "local_raid": r.get::<_,String>(8)?,
+            })),
+        ).map_err(|e|e.to_string())?;
+        let mut stmt = tx
+            .prepare(
+                "SELECT fc.chunk_index, fc.sha256, b.path, fc.dedup_sha256 FROM file_chunks fc
+             JOIN chunk_replicas cr ON cr.chunk_id=fc.id JOIN backends b ON b.id=cr.backend_id
+             WHERE fc.file_id=?1 AND cr.node_id=?2 AND cr.state='synced' AND b.status<>'offline'
+               AND (?4 IS NULL OR fc.chunk_index=?4)
+               AND NOT EXISTS (SELECT 1 FROM chunk_replicas remote WHERE remote.chunk_id=fc.id
+                               AND remote.node_id=?3 AND remote.state='synced')
+             ORDER BY fc.chunk_index",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![file_id, state.node_id, peer, only_chunk],
+                |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        (meta, rows)
+    };
+    // Describe the pending bytes before publishing the version. An interrupted
+    // transfer must not expose old bytes or make a written chunk look sparse.
+    let mut pending = Vec::new();
+    for (idx, sha, _, _) in &chunks {
+        if sha.is_empty() {
+            return Err(format!("missing checksum for chunk {idx}"));
+        }
+        if pending.last() != Some(&(*idx, sha)) {
+            pending.push((*idx, sha));
+        }
+    }
+    meta["pending_chunks"] = serde_json::json!(pending);
+    let volume = meta["volume_id"].as_str().unwrap();
+    let path = meta["rel_path"].as_str().unwrap();
+    let version = meta["version"].as_i64().unwrap();
+    client.push_file_meta(address, &meta).await?;
+    let mut completed = None;
+    let mut count = 0;
+    for (idx, sha, backend, dedup) in chunks {
+        if completed == Some(idx) {
+            continue;
+        }
+        if !can_replicate(state) {
+            return Err("quorum lost".into());
+        }
+        let src = match dedup {
+            Some(hash) => chunk::dedup_chunk_path(&backend, volume, &hash),
+            None => chunk::chunk_path(&backend, volume, file_id, idx),
+        };
+        let Ok(data) = std::fs::read(&src) else {
+            continue;
+        };
+        if sha.is_empty() || format!("{:x}", Sha256::digest(&data)) != sha {
+            tracing::warn!("Skipping unverifiable replica {}", src.display());
+            continue;
+        }
+        client
+            .push_chunk_versioned(
+                address,
+                volume,
+                file_id,
+                idx,
+                data,
+                path,
+                &state.node_id,
+                (version, &sha),
+            )
+            .await?;
+        if !record_ack(&state.db.write(), file_id, idx, version, &sha, peer) {
+            return Err("generation changed or acknowledgement failed".into());
+        }
+        completed = Some(idx);
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// Clean up old write_log entries periodically.
@@ -187,8 +211,9 @@ pub fn spawn_log_cleanup(state: Arc<CoreSanState>) {
             // Delete write_log entries older than 1 hour ONLY IF the file's chunks
             // have at least one synced replica on another node.
             // This prevents deleting logs for files that never got replicated.
-            let deleted = db.execute(
-                "DELETE FROM write_log WHERE written_at < datetime('now', '-1 hour')
+            let deleted = db
+                .execute(
+                    "DELETE FROM write_log WHERE written_at < datetime('now', '-1 hour')
                  AND file_id IN (
                     SELECT fm.id FROM file_map fm
                     WHERE NOT EXISTS (
@@ -199,19 +224,56 @@ pub fn spawn_log_cleanup(state: Arc<CoreSanState>) {
                                WHERE cr.chunk_id = fc.id AND cr.state = 'synced') < 2
                     )
                  )",
-                [],
-            ).unwrap_or(0);
+                    [],
+                )
+                .unwrap_or(0);
 
             // Also clean up very old entries (>24h) unconditionally as a safety net
             // to prevent unbounded growth if replication is permanently stuck
-            let forced = db.execute(
-                "DELETE FROM write_log WHERE written_at < datetime('now', '-24 hours')",
-                [],
-            ).unwrap_or(0);
+            let forced = db
+                .execute(
+                    "DELETE FROM write_log WHERE written_at < datetime('now', '-24 hours')",
+                    [],
+                )
+                .unwrap_or(0);
 
             if deleted > 0 || forced > 0 {
-                tracing::debug!("Write log cleanup: {} replicated, {} forced-expired", deleted, forced);
+                tracing::debug!(
+                    "Write log cleanup: {} replicated, {} forced-expired",
+                    deleted,
+                    forced
+                );
             }
         }
     });
+}
+
+/// An older in-flight push must never clear a newer write's stale marker.
+pub(super) fn record_ack(
+    db: &rusqlite::Connection,
+    file_id: i64,
+    idx: u32,
+    version: i64,
+    sha: &str,
+    peer: &str,
+) -> bool {
+    match db.execute(
+        "INSERT OR REPLACE INTO chunk_replicas(chunk_id,backend_id,node_id,state,synced_at)
+         SELECT fc.id,'',?1,'synced',?2 FROM file_chunks fc JOIN file_map f ON f.id=fc.file_id
+         WHERE f.id=?3 AND fc.chunk_index=?4 AND f.version=?5 AND fc.sha256=?6",
+        rusqlite::params![
+            peer,
+            chrono::Utc::now().to_rfc3339(),
+            file_id,
+            idx,
+            version,
+            sha
+        ],
+    ) {
+        Ok(n) => n == 1,
+        Err(e) => {
+            tracing::error!("Failed to record chunk acknowledgement: {e}");
+            false
+        }
+    }
 }

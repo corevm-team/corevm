@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 use crate::state::CoreSanState;
-use crate::services::chunk::ChunkService;
 use crate::peer::client::PeerClient;
 
 #[derive(Deserialize)]
@@ -917,7 +916,7 @@ pub async fn trigger_repair(
     for (chunk_id, file_id, chunk_index, volume_id, ftt, synced_nodes) in &under_replicated {
         let needed = (ftt + 1).saturating_sub(*synced_nodes);
         for _ in 0..needed {
-            match repair_single_chunk_inline(&state, &client, *chunk_id, *file_id, *chunk_index, volume_id).await {
+            match crate::engine::repair::repair_single_chunk(&state, &client, *chunk_id, *file_id, *chunk_index, volume_id).await {
                 Ok(true) => repaired += 1,
                 Ok(false) => {
                     // No progress but no hard error (e.g., no available peer)
@@ -935,151 +934,6 @@ pub async fn trigger_repair(
         id, repaired, remaining, errors.len());
 
     Ok(Json(RepairResponse { repaired, remaining, errors }))
-}
-
-/// Inline repair of a single chunk — reuses the same logic as engine/repair.rs
-/// but returns Result instead of bool for better error reporting.
-async fn repair_single_chunk_inline(
-    state: &CoreSanState,
-    client: &PeerClient,
-    chunk_id: i64,
-    file_id: i64,
-    chunk_index: u32,
-    volume_id: &str,
-) -> Result<bool, String> {
-    let source_node_id = {
-        let db = state.db.read();
-        ChunkService::find_chunk_source(&db, chunk_id)
-    };
-
-    let source_node_id = match source_node_id {
-        Some(id) => id,
-        None => return Err("no source node with synced replica".into()),
-    };
-
-    let nodes_with_chunk: Vec<String> = {
-        let db = state.db.read();
-        ChunkService::nodes_with_chunk(&db, chunk_id)
-    };
-
-    // Try local node first (pull from peer if we don't have it)
-    if !nodes_with_chunk.contains(&state.node_id) {
-        if source_node_id == state.node_id {
-            return Err("source is local but we don't have the chunk".into());
-        }
-
-        let peer_addr = match state.peers.get(&source_node_id) {
-            Some(p) => p.address.clone(),
-            None => return Err(format!("source peer {} not found", source_node_id)),
-        };
-
-        let data = client.pull_chunk(&peer_addr, volume_id, file_id, chunk_index).await
-            .map_err(|e| format!("pull from {}: {}", source_node_id, e))?;
-
-        let expected_sha = {
-            let db = state.db.read();
-            ChunkService::get_chunk_sha256(&db, chunk_id)
-        };
-
-        use sha2::{Sha256, Digest};
-        let actual_sha = format!("{:x}", Sha256::digest(&data));
-
-        if let Some(ref expected) = expected_sha {
-            if *expected != actual_sha {
-                return Err(format!("SHA256 mismatch from peer {}", source_node_id));
-            }
-        }
-
-        let local_backend = {
-            let db = state.db.read();
-            let local_raid: String = db.query_row(
-                "SELECT local_raid FROM volumes WHERE id = ?1",
-                rusqlite::params![volume_id], |row| row.get(0),
-            ).unwrap_or_else(|_| "stripe".into());
-            let placements = crate::storage::chunk::place_chunk(&db, volume_id, &state.node_id, chunk_index, &local_raid);
-            placements.into_iter().next()
-        };
-
-        if let Some((backend_id, backend_path)) = local_backend {
-            let dst = crate::storage::chunk::chunk_path(&backend_path, volume_id, file_id, chunk_index);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent).ok();
-            }
-
-            let tmp = dst.with_extension(format!("tmp.{}", Uuid::new_v4()));
-            std::fs::write(&tmp, &data).map_err(|e| format!("write tmp: {}", e))?;
-            if let Ok(f) = std::fs::File::open(&tmp) {
-                f.sync_all().ok();
-            }
-            std::fs::rename(&tmp, &dst).map_err(|e| {
-                std::fs::remove_file(&tmp).ok();
-                format!("rename: {}", e)
-            })?;
-
-            let db = state.db.write();
-            ChunkService::set_replica_synced(&db, chunk_id, &backend_id, &state.node_id)
-                .map_err(|e| format!("set_replica_synced: {}", e))?;
-            if expected_sha.is_none() {
-                ChunkService::update_chunk_sha256_by_id(&db, chunk_id, &actual_sha)
-                    .map_err(|e| format!("update sha256: {}", e))?;
-            }
-
-            tracing::info!("Repair(manual): pulled chunk {} (file {}, idx {}) from {}",
-                chunk_id, file_id, chunk_index, source_node_id);
-            return Ok(true);
-        }
-
-        return Err("no local backend available for placement".into());
-    }
-
-    // We have it locally — push to a peer that doesn't
-    let local_chunk_info = {
-        let db = state.db.read();
-        ChunkService::find_local_chunk_path(&db, chunk_id, &state.node_id)
-    };
-
-    let (backend_path, expected_sha) = match local_chunk_info {
-        Some(info) => info,
-        None => return Err("local chunk path not found".into()),
-    };
-
-    let src = crate::storage::chunk::chunk_path(&backend_path, volume_id, file_id, chunk_index);
-    let data = std::fs::read(&src).map_err(|e| format!("read local chunk: {}", e))?;
-
-    if !expected_sha.is_empty() {
-        use sha2::{Sha256, Digest};
-        let local_sha = format!("{:x}", Sha256::digest(&data));
-        if local_sha != expected_sha {
-            return Err(format!("local chunk {} is corrupt", chunk_id));
-        }
-    }
-
-    let target_peer = state.peers.iter()
-        .filter(|p| p.status == crate::state::PeerStatus::Online)
-        .find(|p| !nodes_with_chunk.contains(&p.node_id))
-        .map(|p| (p.node_id.clone(), p.address.clone()));
-
-    if let Some((target_node_id, target_addr)) = target_peer {
-        let rel_path = {
-            let db = state.db.read();
-            db.query_row("SELECT rel_path FROM file_map WHERE id = ?1",
-                rusqlite::params![file_id], |row| row.get::<_, String>(0))
-                .unwrap_or_default()
-        };
-
-        client.push_chunk_full(&target_addr, volume_id, file_id, chunk_index, data, &rel_path, &state.node_id).await
-            .map_err(|e| format!("push to {}: {}", target_node_id, e))?;
-
-        let db = state.db.write();
-        ChunkService::track_remote_replica(&db, chunk_id, &target_node_id)
-            .map_err(|e| format!("track_remote_replica: {}", e))?;
-
-        tracing::info!("Repair(manual): pushed chunk {} (file {}, idx {}) to {}",
-            chunk_id, file_id, chunk_index, target_node_id);
-        return Ok(true);
-    }
-
-    Err("no available peer to push chunk to".into())
 }
 
 // ── Feature: Remove Host from Volume ────────────────────────────

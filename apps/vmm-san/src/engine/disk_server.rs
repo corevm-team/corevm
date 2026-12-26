@@ -1,14 +1,14 @@
 //! Direct disk I/O server — serves VM disk reads/writes via Unix Domain Socket.
 //!
 //! Bypasses FUSE entirely. One UDS listener per volume, one tokio task per VM connection.
-//! Uses the same chunk_cache + write_chunk_data as FUSE, but without single-thread bottleneck.
+//! Each session caches verified chunk images and writes through the shared chunk store.
 
+use crate::state::CoreSanState;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
 use vmm_core::san_disk::*;
-use crate::state::CoreSanState;
 
 const MAX_CHUNK_CACHE: usize = 128;
 
@@ -16,6 +16,7 @@ const MAX_CHUNK_CACHE: usize = 128;
 struct ChunkBuf {
     data: Vec<u8>,
     dirty: bool,
+    written_end: u64,
     first_dirty: std::time::Instant,
     last_write: std::time::Instant,
 }
@@ -27,6 +28,8 @@ struct DiskSession {
     rel_path: String,
     chunk_size: u64,
     local_raid: String,
+    epoch: i64,
+    writers: Arc<dashmap::DashSet<i64>>,
     cache: HashMap<u32, ChunkBuf>, // chunk_index -> buffer
 }
 
@@ -34,11 +37,13 @@ struct DiskSession {
 pub fn spawn_all(state: Arc<CoreSanState>) {
     let volumes: Vec<(String, String)> = {
         let db = state.db.read();
-        let mut stmt = db.prepare(
-            "SELECT id, name FROM volumes WHERE status = 'online'"
-        ).unwrap();
+        let mut stmt = db
+            .prepare("SELECT id, name FROM volumes WHERE status = 'online'")
+            .unwrap();
         stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap().filter_map(|r| r.ok()).collect()
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect()
     };
 
     // Ensure socket directory exists
@@ -69,9 +74,17 @@ pub fn spawn_volume_listener(state: Arc<CoreSanState>, volume_id: String, volume
         };
 
         // Make socket world-accessible (vmm-server runs as root too)
-        std::fs::set_permissions(&sock_path, std::os::unix::fs::PermissionsExt::from_mode(0o666)).ok();
+        std::fs::set_permissions(
+            &sock_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o666),
+        )
+        .ok();
 
-        tracing::info!("Disk server: listening on {} (volume '{}')", sock_path, volume_name);
+        tracing::info!(
+            "Disk server: listening on {} (volume '{}')",
+            sock_path,
+            volume_name
+        );
 
         loop {
             match listener.accept().await {
@@ -93,12 +106,14 @@ pub fn spawn_volume_listener(state: Arc<CoreSanState>, volume_id: String, volume
     });
 }
 
-use std::os::unix::fs::PermissionsExt;
+use crate::state::QuorumStatus;
+use crate::storage::chunk;
+use rusqlite::params;
 
 async fn handle_connection(
     state: Arc<CoreSanState>,
     volume_id: String,
-    mut stream: UnixStream,
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 ) -> Result<(), String> {
     let mut session: Option<DiskSession> = None;
     let mut req_buf = [0u8; SanRequestHeader::SIZE];
@@ -112,18 +127,37 @@ async fn handle_connection(
 
         let req = SanRequestHeader::from_bytes(&req_buf);
         if req.magic != REQUEST_MAGIC {
-            send_response(&mut stream, SanResponseHeader::err(SanStatus::ErrProtocol), &[]).await;
+            send_response(
+                &mut stream,
+                SanResponseHeader::err(SanStatus::ErrProtocol),
+                &[],
+            )
+            .await;
             break;
         }
 
         let cmd = match SanCommand::from_u32(req.cmd) {
             Some(c) => c,
             None => {
-                send_response(&mut stream, SanResponseHeader::err(SanStatus::ErrProtocol), &[]).await;
+                send_response(
+                    &mut stream,
+                    SanResponseHeader::err(SanStatus::ErrProtocol),
+                    &[],
+                )
+                .await;
                 continue;
             }
         };
 
+        if (matches!(cmd, SanCommand::Open) && req.size > 4096) || req.size > 64 * 1024 * 1024 {
+            send_response(
+                &mut stream,
+                SanResponseHeader::err(SanStatus::ErrProtocol),
+                &[],
+            )
+            .await;
+            break;
+        }
         match cmd {
             SanCommand::Open => {
                 // Read rel_path from payload
@@ -131,360 +165,401 @@ async fn handle_connection(
                 if stream.read_exact(&mut path_buf).await.is_err() {
                     break;
                 }
-                let rel_path = String::from_utf8_lossy(&path_buf).to_string();
-
-                let result = {
-                    let db = state.db.read();
-
-                    // Deterministic file_id — same on every node, no AUTOINCREMENT
-                    let file_id = crate::storage::chunk::deterministic_file_id(&volume_id, &rel_path);
-
-                    // Verify file_map entry exists
-                    let file_exists: bool = db.query_row(
-                        "SELECT COUNT(*) FROM file_map WHERE id = ?1",
-                        rusqlite::params![file_id], |row| row.get::<_, i64>(0),
-                    ).unwrap_or(0) > 0;
-
-                    // Get volume config
-                    let vol_config = db.query_row(
-                        "SELECT chunk_size_bytes, local_raid FROM volumes WHERE id = ?1",
-                        rusqlite::params![&volume_id],
-                        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
-                    ).ok();
-
-                    match (file_exists, vol_config) {
-                        (true, Some((cs, lr))) => Ok((file_id, cs, lr)),
-                        (false, _) => {
-                            tracing::error!("Disk server: file_map entry missing for {}/{} (expected id={})", volume_id, rel_path, file_id);
-                            Err(SanStatus::ErrNotFound)
-                        }
-                        _ => Err(SanStatus::ErrNotFound),
-                    }
+                let result = if session.is_some() {
+                    Err(SanStatus::ErrLeaseDenied)
+                } else if let Ok(path) = String::from_utf8(path_buf) {
+                    DiskSession::open(&state, &volume_id, path)
+                } else {
+                    Err(SanStatus::ErrProtocol)
                 };
-
                 match result {
-                    Ok((file_id, chunk_size, local_raid)) => {
-                        // Acquire write lease
-                        let lease_ok = {
-                            let db = state.db.write();
-                            let quorum = *state.quorum_status.read().unwrap();
-                            crate::engine::write_lease::acquire_lease(
-                                &db, &volume_id, &rel_path, &state.node_id, quorum,
-                            )
-                        };
-
-                        match lease_ok {
-                            crate::engine::write_lease::LeaseResult::Acquired { .. } |
-                            crate::engine::write_lease::LeaseResult::Renewed { .. } => {
-                                tracing::info!("Disk server: opened {}/{} (file_id={})", volume_id, rel_path, file_id);
-                                session = Some(DiskSession {
-                                    volume_id: volume_id.clone(),
-                                    file_id,
-                                    rel_path,
-                                    chunk_size,
-                                    local_raid,
-                                    cache: HashMap::new(),
-                                });
-                                // Return file_id as data
-                                let fid_bytes = file_id.to_le_bytes();
-                                send_response(&mut stream, SanResponseHeader::ok(8), &fid_bytes).await;
-                            }
-                            crate::engine::write_lease::LeaseResult::Denied { .. } => {
-                                send_response(&mut stream, SanResponseHeader::err(SanStatus::ErrLeaseDenied), &[]).await;
-                            }
-                        }
+                    Ok(sess) => {
+                        let fid = sess.file_id.to_le_bytes();
+                        session = Some(sess);
+                        send_response(&mut stream, SanResponseHeader::ok(8), &fid).await;
                     }
                     Err(status) => {
-                        send_response(&mut stream, SanResponseHeader::err(status), &[]).await;
+                        send_response(&mut stream, SanResponseHeader::err(status), &[]).await
                     }
                 }
             }
-
             SanCommand::Read => {
-                let sess = match session.as_mut() {
-                    Some(s) => s,
-                    None => {
-                        send_response(&mut stream, SanResponseHeader::err(SanStatus::ErrNotFound), &[]).await;
-                        continue;
+                let result = session
+                    .as_mut()
+                    .ok_or(SanStatus::ErrNotFound)
+                    .and_then(|s| s.read(&state, req.offset, req.size).map_err(io_error));
+                match result {
+                    Ok(data) => {
+                        send_response(&mut stream, SanResponseHeader::ok(req.size), &data).await
                     }
-                };
-
-                let offset = req.offset;
-                let size = req.size as u64;
-
-                // Check cache first
-                let chunk_idx = (offset / sess.chunk_size) as u32;
-                let local_offset = (offset % sess.chunk_size) as usize;
-                let read_size = size as usize;
-
-                if let Some(buf) = sess.cache.get(&chunk_idx) {
-                    // Cache hit — serve from RAM
-                    let end = (local_offset + read_size).min(buf.data.len());
-                    let data = if local_offset < buf.data.len() {
-                        &buf.data[local_offset..end]
-                    } else {
-                        &[]
-                    };
-                    send_response(&mut stream, SanResponseHeader::ok(data.len() as u32), data).await;
-                } else {
-                    // Cache miss — read from chunk system
-                    let data = {
-                        let db = state.db.read();
-                        crate::storage::chunk::read_chunk_data(
-                            &db, sess.file_id, offset, size,
-                            &sess.volume_id, &state.node_id, sess.chunk_size,
-                        ).unwrap_or_else(|_| vec![0u8; size as usize])
-                    };
-                    send_response(&mut stream, SanResponseHeader::ok(data.len() as u32), &data).await;
+                    Err(status) => {
+                        send_response(&mut stream, SanResponseHeader::err(status), &[]).await
+                    }
                 }
             }
-
             SanCommand::Write => {
-                let sess = match session.as_mut() {
-                    Some(s) => s,
-                    None => {
-                        // Drain payload
-                        let mut discard = vec![0u8; req.size as usize];
-                        stream.read_exact(&mut discard).await.ok();
-                        send_response(&mut stream, SanResponseHeader::err(SanStatus::ErrNotFound), &[]).await;
-                        continue;
-                    }
-                };
-
-                // Read write data
-                let mut data = vec![0u8; req.size as usize];
+                let mut data = vec![0; req.size as usize];
                 if stream.read_exact(&mut data).await.is_err() {
                     break;
                 }
-
-                let offset = req.offset;
-
-                tracing::trace!(
-                    "Disk server WRITE: offset={} size={} file_id={}",
-                    offset, data.len(), sess.file_id
-                );
-
-                // Split write across chunk boundaries and patch each chunk's cache buffer.
-                let chunk_size = sess.chunk_size;
-                let mut remaining = &data[..];
-                let mut write_off = offset;
-
-                while !remaining.is_empty() {
-                    let chunk_idx = (write_off / chunk_size) as u32;
-                    let local_offset = (write_off % chunk_size) as usize;
-                    let space_in_chunk = chunk_size as usize - local_offset;
-                    let write_len = remaining.len().min(space_in_chunk);
-
-                    let buf = sess.cache.entry(chunk_idx).or_insert_with(|| {
-                        let chunk_data = {
-                            let db = state.db.read();
-                            crate::storage::chunk::read_chunk_data(
-                                &db, sess.file_id, chunk_idx as u64 * chunk_size,
-                                chunk_size, &sess.volume_id, &state.node_id, chunk_size,
-                            ).unwrap_or_else(|_| vec![0u8; chunk_size as usize])
-                        };
-                        let now = std::time::Instant::now();
-                        ChunkBuf { data: chunk_data, dirty: false, first_dirty: now, last_write: now }
-                    });
-
-                    let end = local_offset + write_len;
-                    if buf.data.len() < end {
-                        buf.data.resize(chunk_size as usize, 0);
-                    }
-                    buf.data[local_offset..end].copy_from_slice(&remaining[..write_len]);
-                    if !buf.dirty {
-                        buf.first_dirty = std::time::Instant::now();
-                    }
-                    buf.dirty = true;
-                    buf.last_write = std::time::Instant::now();
-
-                    remaining = &remaining[write_len..];
-                    write_off += write_len as u64;
-                }
-
-                // Flush stale chunks (>5s idle or >10s dirty)
-                flush_stale(&state, sess);
-
-                // Evict if cache too large
-                if sess.cache.len() > MAX_CHUNK_CACHE {
-                    evict_oldest(&state, sess);
-                }
-
-                send_response(&mut stream, SanResponseHeader::ok(0), &[]).await;
+                let result = session
+                    .as_mut()
+                    .ok_or(SanStatus::ErrNotFound)
+                    .and_then(|s| s.write(&state, req.offset, &data).map_err(io_error));
+                send_response(&mut stream, result_header(result), &[]).await;
             }
-
-            SanCommand::Flush => {
-                if let Some(sess) = session.as_mut() {
-                    tracing::info!("Disk server FLUSH: file_id={} cache_size={}", sess.file_id, sess.cache.len());
-                    flush_all(&state, sess);
-                    // Also update file_map size
-                    let max_size: u64 = sess.cache.iter()
-                        .map(|(idx, buf)| *idx as u64 * sess.chunk_size + buf.data.len() as u64)
-                        .max().unwrap_or(0);
-                    if max_size > 0 {
-                        let db = state.db.write();
-                        db.execute(
-                            "UPDATE file_map SET size_bytes = MAX(size_bytes, ?1) WHERE id = ?2",
-                            rusqlite::params![max_size as i64, sess.file_id],
-                        ).ok();
-                    }
+            SanCommand::Flush | SanCommand::Close => {
+                let result = session
+                    .as_mut()
+                    .ok_or(SanStatus::ErrNotFound)
+                    .and_then(|s| s.flush(&state).map_err(io_error));
+                if result.is_ok() && matches!(cmd, SanCommand::Close) {
+                    session.take().unwrap().release(&state);
                 }
-                send_response(&mut stream, SanResponseHeader::ok(0), &[]).await;
+                send_response(&mut stream, result_header(result), &[]).await;
             }
-
-            SanCommand::Close => {
-                if let Some(mut sess) = session.take() {
-                    flush_all(&state, &mut sess);
-                    // Release write lease
-                    let db = state.db.write();
-                    crate::engine::write_lease::release_lease(
-                        &db, &sess.volume_id, &sess.rel_path, &state.node_id,
-                    );
-                    tracing::info!("Disk server: closed {}/{}", sess.volume_id, sess.rel_path);
-                }
-                send_response(&mut stream, SanResponseHeader::ok(0), &[]).await;
-            }
-
             SanCommand::GetSize => {
-                let size = if let Some(sess) = &session {
-                    let db = state.db.read();
-                    db.query_row(
-                        "SELECT size_bytes FROM file_map WHERE id = ?1",
-                        rusqlite::params![sess.file_id], |row| row.get::<_, u64>(0),
-                    ).unwrap_or(0)
-                } else {
-                    0
-                };
-                send_response(&mut stream, SanResponseHeader::ok(8), &size.to_le_bytes()).await;
+                let result = session
+                    .as_ref()
+                    .ok_or(SanStatus::ErrNotFound)
+                    .and_then(|sess| {
+                        let stored = state
+                            .db
+                            .read()
+                            .query_row(
+                                "SELECT size_bytes FROM file_map WHERE id=?1",
+                                [sess.file_id],
+                                |row| row.get::<_, u64>(0),
+                            )
+                            .map_err(|e| io_error(e.to_string()))?;
+                        Ok(sess
+                            .cache
+                            .values()
+                            .fold(stored, |n, b| n.max(b.written_end)))
+                    });
+                match result {
+                    Ok(size) => {
+                        send_response(&mut stream, SanResponseHeader::ok(8), &size.to_le_bytes())
+                            .await
+                    }
+                    Err(status) => {
+                        send_response(&mut stream, SanResponseHeader::err(status), &[]).await
+                    }
+                }
             }
         }
     }
 
     // Connection closed — flush remaining data
     if let Some(mut sess) = session.take() {
-        flush_all(&state, &mut sess);
-        let db = state.db.write();
-        crate::engine::write_lease::release_lease(
-            &db, &sess.volume_id, &sess.rel_path, &state.node_id,
-        );
-        tracing::info!("Disk server: connection closed, flushed {}/{}", sess.volume_id, sess.rel_path);
+        let result = sess.flush(&state);
+        sess.release(&state);
+        result.map_err(|e| format!("disconnect flush failed for {}: {e}", sess.rel_path))?;
     }
 
     Ok(())
 }
 
-async fn send_response(stream: &mut UnixStream, header: SanResponseHeader, data: &[u8]) {
+async fn send_response(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    header: SanResponseHeader,
+    data: &[u8],
+) {
     let _ = stream.write_all(&header.to_bytes()).await;
     if !data.is_empty() {
         let _ = stream.write_all(data).await;
     }
 }
 
-/// Flush stale cached chunks to disk (>5s idle or >10s dirty).
-fn flush_stale(state: &CoreSanState, sess: &mut DiskSession) {
-    let now = std::time::Instant::now();
-    let idle = std::time::Duration::from_secs(5);
-    let max_dirty = std::time::Duration::from_secs(10);
+fn io_error(error: String) -> SanStatus {
+    tracing::error!("Disk server I/O failed: {error}");
+    SanStatus::ErrIo
+}
 
-    let dirty_count = sess.cache.values().filter(|b| b.dirty).count();
-    let stale: Vec<u32> = sess.cache.iter()
-        .filter(|(_, b)| b.dirty && (
-            now.duration_since(b.last_write) > idle ||
-            now.duration_since(b.first_dirty) > max_dirty
-        ))
-        .map(|(k, _)| *k)
-        .collect();
+fn result_header(result: Result<(), SanStatus>) -> SanResponseHeader {
+    match result {
+        Ok(()) => SanResponseHeader::ok(0),
+        Err(status) => SanResponseHeader::err(status),
+    }
+}
 
-    if !stale.is_empty() || dirty_count > 0 {
-        tracing::debug!(
-            "flush_stale: {} dirty chunks in cache, {} stale (idle>5s or dirty>10s)",
-            dirty_count, stale.len()
-        );
+fn writable(state: &CoreSanState) -> Result<std::sync::RwLockReadGuard<'_, QuorumStatus>, String> {
+    let quorum = state
+        .quorum_status
+        .read()
+        .map_err(|_| "quorum unavailable")?;
+    match *quorum {
+        QuorumStatus::Active | QuorumStatus::Degraded | QuorumStatus::Solo => Ok(quorum),
+        _ => Err("node fenced or sanitizing".into()),
+    }
+}
+
+impl Drop for DiskSession {
+    fn drop(&mut self) {
+        self.writers.remove(&self.file_id);
+    }
+}
+
+impl DiskSession {
+    fn open(state: &CoreSanState, volume: &str, path: String) -> Result<Self, SanStatus> {
+        use rusqlite::OptionalExtension;
+        let file_id = chunk::deterministic_file_id(volume, &path);
+        let db = state.db.write();
+        let _quorum = writable(state).map_err(|_| SanStatus::ErrLeaseDenied)?;
+        let (chunk_size, local_raid) = db.query_row(
+            "SELECT v.chunk_size_bytes, v.local_raid FROM volumes v JOIN file_map f ON v.id=f.volume_id
+             WHERE v.id=?1 AND f.id=?2 AND f.rel_path=?3 AND v.status='online'",
+            params![volume, file_id, path], |r| Ok((r.get::<_,u64>(0)?, r.get(1)?)),
+        ).optional().map_err(|_| SanStatus::ErrIo)?.ok_or(SanStatus::ErrNotFound)?;
+        if chunk_size == 0 || chunk_size > 128 * 1024 * 1024 {
+            return Err(SanStatus::ErrIo);
+        }
+        // The DB writer lock serializes opens. A node lease alone admits two
+        // connections with independent dirty caches on this process.
+        if state.disk_writers.contains(&file_id) {
+            return Err(SanStatus::ErrLeaseDenied);
+        }
+        // A single statement binds the session to the epoch actually acquired.
+        let now = chrono::Utc::now();
+        let epoch = db
+            .query_row(
+                "UPDATE file_map SET ownership_epoch=ownership_epoch+(write_owner<>?1),
+             write_owner=?1, write_lease_until=?2 WHERE id=?3 AND
+             (write_owner='' OR write_owner=?1 OR write_lease_until<?4) RETURNING ownership_epoch",
+                params![
+                    state.node_id,
+                    (now + chrono::Duration::seconds(30)).to_rfc3339(),
+                    file_id,
+                    now.to_rfc3339()
+                ],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| SanStatus::ErrIo)?
+            .ok_or(SanStatus::ErrLeaseDenied)?;
+        state.disk_writers.insert(file_id);
+        Ok(Self {
+            writers: state.disk_writers.clone(),
+            volume_id: volume.into(),
+            file_id,
+            rel_path: path,
+            chunk_size,
+            local_raid,
+            epoch,
+            cache: HashMap::new(),
+        })
     }
 
-    for idx in stale {
-        if let Some(buf) = sess.cache.get(&idx) {
-            if buf.dirty {
-                write_chunk(state, sess, idx, &buf.data);
+    fn release(&self, state: &CoreSanState) {
+        log_err!(state.db.write().execute(
+            "UPDATE file_map SET write_owner='',write_lease_until='' WHERE id=?1 AND write_owner=?2 AND ownership_epoch=?3",
+            params![self.file_id,state.node_id,self.epoch]), "release disk lease");
+    }
+
+    fn check_owner(&self, state: &CoreSanState, db: &rusqlite::Connection) -> Result<(), String> {
+        drop(writable(state)?);
+        db.query_row(
+            "SELECT 1 FROM file_map f JOIN volumes v ON f.volume_id=v.id
+            WHERE f.id=?1 AND f.write_owner=?2 AND f.ownership_epoch=?3 AND v.status='online'
+            AND v.id=?4 AND f.rel_path=?5 AND v.chunk_size_bytes=?6",
+            params![
+                self.file_id,
+                state.node_id,
+                self.epoch,
+                self.volume_id,
+                self.rel_path,
+                self.chunk_size
+            ],
+            |_| Ok(()),
+        )
+        .map_err(|e| format!("invalid disk lease or volume: {e}"))
+    }
+
+    fn ranges(&self, offset: u64, size: u64) -> Result<Vec<chunk::ChunkRange>, String> {
+        let end = offset.checked_add(size).ok_or("offset overflow")?;
+        if end > i64::MAX as u64 || end.div_ceil(self.chunk_size) > u32::MAX as u64 {
+            return Err("unrepresentable disk range".into());
+        }
+        if size > 0
+            && (end - 1) / self.chunk_size - offset / self.chunk_size >= MAX_CHUNK_CACHE as u64
+        {
+            return Err("request spans too many chunks".into());
+        }
+        Ok(chunk::affected_chunks(offset, size, self.chunk_size))
+    }
+
+    fn load(&self, state: &CoreSanState, idx: u32) -> Result<ChunkBuf, String> {
+        let data = chunk::read_chunk_data(
+            &state.db.read(),
+            self.file_id,
+            idx as u64 * self.chunk_size,
+            self.chunk_size,
+            &self.volume_id,
+            &state.node_id,
+            self.chunk_size,
+        )?;
+        let now = std::time::Instant::now();
+        Ok(ChunkBuf {
+            data,
+            dirty: false,
+            written_end: 0,
+            first_dirty: now,
+            last_write: now,
+        })
+    }
+
+    fn read(&mut self, state: &CoreSanState, offset: u64, size: u32) -> Result<Vec<u8>, String> {
+        let ranges = self.ranges(offset, size as u64)?;
+        let mut out = Vec::with_capacity(size as usize);
+        for r in ranges {
+            let start = r.local_offset as usize;
+            let part = start..start + r.size as usize;
+            if let Some(buf) = self.cache.get(&r.chunk_index) {
+                out.extend_from_slice(&buf.data[part]);
+            } else {
+                // Verify once on fill. A read must never force dirty writeback.
+                let buf = self.load(state, r.chunk_index)?;
+                out.extend_from_slice(&buf.data[part]);
+                if self.cache.len() == MAX_CHUNK_CACHE {
+                    if let Some(idx) = self
+                        .cache
+                        .iter()
+                        .filter(|(_, b)| !b.dirty)
+                        .min_by_key(|(_, b)| b.last_write)
+                        .map(|(&idx, _)| idx)
+                    {
+                        self.cache.remove(&idx);
+                    }
+                }
+                if self.cache.len() < MAX_CHUNK_CACHE {
+                    self.cache.insert(r.chunk_index, buf);
+                }
             }
         }
-        // Mark as clean but keep in cache — removing would lose data
-        // if a new write hits the same chunk before the next load.
-        if let Some(buf) = sess.cache.get_mut(&idx) {
-            buf.dirty = false;
-        }
-    }
-}
-
-/// Flush ALL dirty chunks to disk + trigger replication.
-fn flush_all(state: &CoreSanState, sess: &mut DiskSession) {
-    let dirty_indices: Vec<u32> = sess.cache.iter()
-        .filter(|(_, b)| b.dirty)
-        .map(|(k, _)| *k)
-        .collect();
-
-    for idx in &dirty_indices {
-        if let Some(buf) = sess.cache.get(idx) {
-            write_chunk(state, sess, *idx, &buf.data);
-        }
+        Ok(out)
     }
 
-    // Mark all flushed chunks as clean but keep them in cache.
-    // This avoids losing data when reads come in after flush
-    // and prevents unnecessary disk re-reads.
-    for idx in &dirty_indices {
-        if let Some(buf) = sess.cache.get_mut(idx) {
-            buf.dirty = false;
-        }
-    }
+    fn write(&mut self, state: &CoreSanState, offset: u64, data: &[u8]) -> Result<(), String> {
+        self.check_owner(state, &state.db.read())?;
+        let ranges = self.ranges(offset, data.len() as u64)?;
 
-    if !dirty_indices.is_empty() {
-        tracing::info!("Disk server: flushed {} chunks for file_id={}", dirty_indices.len(), sess.file_id);
-
-        // Trigger push replication
-        let version = {
-            let db = state.db.write();
-            db.execute(
-                "UPDATE file_map SET version = version + 1, updated_at = datetime('now') WHERE id = ?1",
-                rusqlite::params![sess.file_id],
-            ).ok();
-            db.query_row("SELECT version FROM file_map WHERE id = ?1",
-                rusqlite::params![sess.file_id], |row| row.get::<_, i64>(0)).unwrap_or(0)
-        };
-        let _ = state.write_tx.send(crate::engine::push_replicator::WriteEvent {
-            volume_id: sess.volume_id.clone(),
-            rel_path: sess.rel_path.clone(),
-            file_id: sess.file_id,
-            version,
-            writer_node_id: state.node_id.clone(),
-        });
-    }
-}
-
-/// Evict the oldest cached chunk.
-fn evict_oldest(state: &CoreSanState, sess: &mut DiskSession) {
-    let oldest = sess.cache.iter()
-        .min_by_key(|(_, b)| b.last_write)
-        .map(|(k, _)| *k);
-
-    if let Some(idx) = oldest {
-        if let Some(buf) = sess.cache.remove(&idx) {
-            if buf.dirty {
-                write_chunk(state, sess, idx, &buf.data);
+        let now = std::time::Instant::now();
+        let stale = self
+            .cache
+            .iter()
+            .filter(|(_, b)| {
+                b.dirty
+                    && (now.duration_since(b.last_write).as_secs() >= 5
+                        || now.duration_since(b.first_dirty).as_secs() >= 10)
+            })
+            .map(|(&idx, _)| idx)
+            .collect();
+        self.persist(state, stale)?;
+        // Prepare all buffers before patching any bytes from this request.
+        for r in &ranges {
+            if self.cache.contains_key(&r.chunk_index) {
+                continue;
             }
+            if self.cache.len() >= MAX_CHUNK_CACHE {
+                let victim = self
+                    .cache
+                    .iter()
+                    .filter(|(&idx, _)| {
+                        idx < ranges[0].chunk_index || idx > ranges.last().unwrap().chunk_index
+                    })
+                    .min_by_key(|(_, b)| (b.dirty, b.last_write))
+                    .map(|(&idx, _)| idx)
+                    .ok_or("cache full")?;
+                if self.cache[&victim].dirty {
+                    self.persist(state, vec![victim])?;
+                }
+                self.cache.remove(&victim);
+            }
+            let buf = self.load(state, r.chunk_index)?;
+            self.cache.insert(r.chunk_index, buf);
         }
+        let _quorum = writable(state)?;
+        let mut pos = 0;
+        for r in ranges {
+            let b = self.cache.get_mut(&r.chunk_index).unwrap();
+            let start = r.local_offset as usize;
+            let len = r.size as usize;
+            b.data[start..start + len].copy_from_slice(&data[pos..pos + len]);
+            if !b.dirty {
+                b.first_dirty = now;
+            }
+            b.written_end = b.written_end.max(offset + (pos + len) as u64);
+            b.dirty = true;
+            b.last_write = now;
+            pos += len;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, state: &CoreSanState) -> Result<(), String> {
+        let dirty: Vec<_> = self
+            .cache
+            .iter()
+            .filter(|(_, b)| b.dirty)
+            .map(|(&idx, _)| idx)
+            .collect();
+        if dirty.is_empty() {
+            return self.check_owner(state, &state.db.read());
+        }
+        self.persist(state, dirty)
+    }
+
+    fn persist(&mut self, state: &CoreSanState, indices: Vec<u32>) -> Result<(), String> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let mut db = state.db.write();
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        self.check_owner(state, &tx)?;
+        for &idx in &indices {
+            drop(writable(state)?);
+            chunk::write_chunk_image(
+                &tx,
+                self.file_id,
+                idx as u64 * self.chunk_size,
+                &self.cache[&idx].data,
+                &self.volume_id,
+                &state.node_id,
+                self.chunk_size,
+                &self.local_raid,
+                self.cache[&idx].written_end,
+            )?;
+        }
+        // Keep the final quorum decision stable through the metadata commit.
+        let _quorum = writable(state)?;
+        let version = tx
+            .query_row(
+                "UPDATE file_map SET version=version+1, updated_at=datetime('now'),
+            write_lease_until=?2 WHERE id=?1 RETURNING version",
+                params![
+                    self.file_id,
+                    (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339()
+                ],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        state
+            .write_tx
+            .send(crate::engine::push_replicator::WriteEvent {
+                volume_id: self.volume_id.clone(),
+                rel_path: self.rel_path.clone(),
+                file_id: self.file_id,
+                version,
+                writer_node_id: state.node_id.clone(),
+            })
+            .map_err(|_| "replication queue closed")?;
+        for idx in indices {
+            self.cache.get_mut(&idx).unwrap().dirty = false;
+        }
+        Ok(())
     }
 }
 
-/// Write a chunk to disk via the chunk system.
-fn write_chunk(state: &CoreSanState, sess: &DiskSession, chunk_index: u32, data: &[u8]) {
-    let offset = chunk_index as u64 * sess.chunk_size;
-    let db = state.db.write();
-    match crate::storage::chunk::write_chunk_data(
-        &db, sess.file_id, offset, data,
-        &sess.volume_id, &state.node_id, sess.chunk_size, &sess.local_raid,
-    ) {
-        Ok(_) => {}
-        Err(e) => tracing::error!("Disk server: write_chunk_data FAILED for {}/{}: {}", sess.volume_id, sess.rel_path, e),
-    }
-}
+#[cfg(test)]
+mod tests;

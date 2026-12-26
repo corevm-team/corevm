@@ -4,10 +4,10 @@
 //! and each chunk is placed on a different local disk (stripe) or mirrored across
 //! multiple local disks. Cross-node replication happens at the chunk level via FTT.
 
-use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
-use std::path::{Path, PathBuf};
 use rusqlite::Connection;
-use sha2::{Sha256, Digest};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 pub const DEFAULT_CHUNK_SIZE: u64 = 4 * 1024 * 1024; // 4 MB
 
 /// Deterministic file_id from (volume_id, rel_path).
@@ -31,8 +31,8 @@ pub fn deterministic_chunk_id(file_id: i64, chunk_index: u32) -> i64 {
 #[derive(Debug, Clone)]
 pub struct ChunkRange {
     pub chunk_index: u32,
-    pub local_offset: u64,  // offset within the chunk
-    pub size: u64,          // bytes affected in this chunk
+    pub local_offset: u64, // offset within the chunk
+    pub size: u64,         // bytes affected in this chunk
 }
 
 /// Calculate which chunks are affected by a read/write at [offset..offset+size].
@@ -86,16 +86,20 @@ pub fn place_chunk(
     local_raid: &str,
 ) -> Vec<(String, String)> {
     // Backends are a node-wide pool shared by all volumes
-    let backends: Vec<(String, String)> = {
-        let mut stmt = db.prepare(
-            "SELECT id, path FROM backends
-             WHERE node_id = ?1 AND status = 'online'
-             ORDER BY free_bytes DESC"
-        ).unwrap();
-        stmt.query_map(
-            rusqlite::params![node_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap().filter_map(|r| r.ok()).collect()
+    let candidates = (|| -> rusqlite::Result<Vec<(String, String)>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT id, path FROM backends WHERE node_id=?1 AND status='online'
+             ORDER BY free_bytes DESC, id",
+        )?;
+        let rows = stmt.query_map([node_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    })();
+    let backends = match candidates {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!("Backend placement query failed: {e}");
+            return Vec::new();
+        }
     };
 
     if backends.is_empty() {
@@ -132,27 +136,31 @@ pub fn place_chunk(
 }
 
 /// Ensure chunk entries exist in the database for a file of given size.
-/// Creates file_chunks rows and chunk_replicas for local placement.
-pub fn ensure_chunks(
+/// Placement is deferred until the first write.
+fn ensure_chunks(
     db: &Connection,
     file_id: i64,
     file_size: u64,
     chunk_size: u64,
-    volume_id: &str,
-    node_id: &str,
-    local_raid: &str,
-) {
-    let chunk_count = if file_size == 0 { 0 } else { ((file_size - 1) / chunk_size + 1) as u32 };
+) -> Result<(), String> {
+    let chunk_count = if file_size == 0 {
+        0
+    } else {
+        ((file_size - 1) / chunk_size + 1) as u32
+    };
 
     // Create missing file_chunks entries (cheap: INSERT OR IGNORE skips existing).
     // NOTE: We do NOT create chunk_replicas here. Replicas are created on-demand
     // when the chunk is actually written (in write_chunk_data's inline fallback).
     // This avoids marking thin-provisioned (never-written) chunks as "syncing"
     // which would incorrectly show them as "Lost" in the protection status.
-    let existing_count: u32 = db.query_row(
-        "SELECT COUNT(*) FROM file_chunks WHERE file_id = ?1",
-        rusqlite::params![file_id], |row| row.get(0),
-    ).unwrap_or(0);
+    let existing_count: u32 = db
+        .query_row(
+            "SELECT COUNT(*) FROM file_chunks WHERE file_id = ?1",
+            rusqlite::params![file_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
 
     for ci in existing_count..chunk_count {
         let chunk_id = deterministic_chunk_id(file_id, ci);
@@ -163,8 +171,13 @@ pub fn ensure_chunks(
              VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![chunk_id, file_id, ci, offset, size],
         ) {
-            tracing::error!("ensure_chunks: INSERT file_chunks failed for file_id={} chunk_index={}: {}", file_id, ci, e);
-            return;
+            tracing::error!(
+                "ensure_chunks: INSERT file_chunks failed for file_id={} chunk_index={}: {}",
+                file_id,
+                ci,
+                e
+            );
+            return Err(e.to_string());
         }
     }
 
@@ -172,7 +185,9 @@ pub fn ensure_chunks(
     db.execute(
         "UPDATE file_map SET chunk_count = ?1 WHERE id = ?2",
         rusqlite::params![chunk_count, file_id],
-    ).ok();
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Read bytes from a file by assembling data from multiple chunk backends.
@@ -185,108 +200,100 @@ pub fn read_chunk_data(
     node_id: &str,
     chunk_size: u64,
 ) -> Result<Vec<u8>, String> {
-    let ranges = affected_chunks(offset, size, chunk_size);
     let mut result = Vec::with_capacity(size as usize);
-
-    for range in ranges {
-        // Find ALL local replicas for this chunk with expected SHA256 and dedup status
-        let replicas: Vec<(String, String, String, Option<String>)> = {
-            let mut stmt = db.prepare(
-                "SELECT cr.backend_id, b.path, COALESCE(fc.sha256, ''), fc.dedup_sha256 FROM chunk_replicas cr
-                 JOIN backends b ON b.id = cr.backend_id
-                 JOIN file_chunks fc ON fc.id = cr.chunk_id
-                 WHERE fc.file_id = ?1 AND fc.chunk_index = ?2
-                   AND cr.node_id = ?3 AND cr.state = 'synced'"
-            ).unwrap();
-            stmt.query_map(
-                rusqlite::params![file_id, range.chunk_index, node_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            ).unwrap().filter_map(|r| r.ok()).collect()
-        };
-
+    let mut stmt = db.prepare_cached(
+        "SELECT b.path, fc.sha256, fc.dedup_sha256, cr.chunk_id IS NOT NULL, fc.size_bytes FROM file_chunks fc
+         LEFT JOIN chunk_replicas cr ON cr.chunk_id = fc.id
+         LEFT JOIN backends b ON b.id = cr.backend_id AND cr.node_id = ?3 AND cr.state = 'synced' AND b.status <> 'offline'
+         WHERE fc.file_id = ?1 AND fc.chunk_index = ?2"
+    ).map_err(|e| e.to_string())?;
+    for range in affected_chunks(offset, size, chunk_size) {
+        let mut rows = stmt
+            .query(rusqlite::params![file_id, range.chunk_index, node_id])
+            .map_err(|e| e.to_string())?;
+        let mut found = false;
         let mut read_ok = false;
-
-        // Try each local replica until one succeeds with valid data
-        for (backend_id, bp, expected_sha, dedup_sha) in &replicas {
-            let path = if let Some(ref dsha) = dedup_sha {
-                dedup_chunk_path(bp, volume_id, dsha)
-            } else {
-                chunk_path(bp, volume_id, file_id, range.chunk_index)
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let backend: Option<String> = row.get(0).map_err(|e| e.to_string())?;
+            let expected: String = row.get(1).map_err(|e| e.to_string())?;
+            let dedup: Option<String> = row.get(2).map_err(|e| e.to_string())?;
+            found |= !expected.is_empty()
+                || dedup.is_some()
+                || row.get::<_, bool>(3).map_err(|e| e.to_string())?;
+            let Some(bp) = backend else { continue };
+            let path = match &dedup {
+                Some(sha) => dedup_chunk_path(&bp, volume_id, sha),
+                None => chunk_path(&bp, volume_id, file_id, range.chunk_index),
             };
-
-            // For full-chunk reads (offset=0, size=full), verify SHA256 before serving.
-            // For partial reads within a chunk, skip verification (too expensive for FUSE seeks).
-            let is_full_chunk_read = range.local_offset == 0;
-
-            match std::fs::File::open(&path) {
-                Ok(mut file) => {
-                    // If we have an expected SHA and this is a full-chunk read, verify first
-                    if is_full_chunk_read && !expected_sha.is_empty() {
-                        // Read the whole chunk for verification
-                        let full_data = match std::fs::read(&path) {
-                            Ok(d) => d,
-                            Err(_) => { continue; }
-                        };
-                        let actual_sha = format!("{:x}", Sha256::digest(&full_data));
-                        if actual_sha != *expected_sha {
-                            tracing::warn!("Chunk SHA256 MISMATCH on read: {}/{}/idx{} backend={} — trying next replica",
-                                volume_id, file_id, range.chunk_index, backend_id);
-                            // Note: cannot mark as 'error' here — we're on a read-only connection.
-                            // The integrity engine will detect and flag corrupt replicas.
-                            continue; // Try next replica — this one is corrupt
-                        }
-                        // SHA verified — extract the requested range
-                        let end = (range.local_offset as usize + range.size as usize).min(full_data.len());
-                        let start = range.local_offset as usize;
-                        if start < full_data.len() {
-                            result.extend_from_slice(&full_data[start..end]);
-                            if (end - start) < range.size as usize {
-                                result.extend(std::iter::repeat(0u8).take(range.size as usize - (end - start)));
-                            }
-                        } else {
-                            result.extend(std::iter::repeat(0u8).take(range.size as usize));
-                        }
-                        read_ok = true;
-                        break;
-                    }
-
-                    // Partial read or no SHA available — read directly
-                    if file.seek(SeekFrom::Start(range.local_offset)).is_err() {
-                        continue;
-                    }
-                    let mut buf = vec![0u8; range.size as usize];
-                    match file.read(&mut buf) {
-                        Ok(n) => {
-                            result.extend_from_slice(&buf[..n]);
-                            if (n as u64) < range.size {
-                                result.extend(std::iter::repeat(0u8).take((range.size as usize) - n));
-                            }
-                            read_ok = true;
-                            break;
-                        }
-                        Err(e) => {
-                            tracing::warn!("Chunk read error on backend {}: {} — trying fallback", backend_id, e);
-                            continue;
-                        }
-                    }
-                }
-                Err(_) => {
-                    continue;
-                }
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let expected_len: u64 = row.get(4).map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > chunk_size || (bytes.len() as u64) < expected_len {
+                continue;
             }
+            if !expected.is_empty() && format!("{:x}", Sha256::digest(&bytes)) != expected {
+                continue;
+            }
+            let start = range.local_offset as usize;
+            let len = range.size as usize;
+            let available = bytes.len().saturating_sub(start).min(len);
+            if available > 0 {
+                result.extend_from_slice(&bytes[start..start + available]);
+            }
+            result.resize(result.len() + len - available, 0);
+            read_ok = true;
+            break;
         }
-
         if !read_ok {
-            // No local replica could serve this chunk — fill with zeros
-            // The repair engine will fetch the chunk from a peer later.
-            // TODO: Could do a synchronous peer fetch here for immediate recovery.
-            tracing::warn!("Chunk {}/{} idx {} unreadable on all local replicas",
-                volume_id, file_id, range.chunk_index);
-            result.extend(std::iter::repeat(0u8).take(range.size as usize));
+            // Thin-provisioned holes have neither a checksum nor any replica record.
+            if found {
+                return Err(format!(
+                    "No readable replica for file {file_id} chunk {}",
+                    range.chunk_index
+                ));
+            }
+            result.resize(result.len() + range.size as usize, 0);
         }
     }
-
     Ok(result)
+}
+
+// One-shot, thread-local faults keep parallel tests and production I/O isolated.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_SYNC: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn check_sync(stage: &str) -> std::io::Result<()> {
+    FAIL_SYNC.with(|fault| {
+        if fault.get() == Some(stage) {
+            fault.set(None);
+            return Err(std::io::Error::other("injected sync failure"));
+        }
+        Ok(())
+    })
+}
+
+/// Publish only complete files and propagate both file and directory sync errors.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        #[cfg(test)]
+        check_sync("file")?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        #[cfg(test)]
+        check_sync("directory")?;
+        std::fs::File::open(path.parent().unwrap())?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// Write bytes to a file by distributing across chunk backends.
@@ -301,33 +308,97 @@ pub fn write_chunk_data(
     chunk_size: u64,
     local_raid: &str,
 ) -> Result<Vec<(u32, String)>, String> {
-    let new_end = offset + data.len() as u64;
+    let end = offset
+        .checked_add(data.len() as u64)
+        .ok_or("offset overflow")?;
+    write_chunk_image(
+        db, file_id, offset, data, volume_id, node_id, chunk_size, local_raid, end,
+    )
+}
 
+/// The cached final chunk is padded to chunk_size. Padding is not file growth.
+pub(crate) fn write_chunk_image(
+    db: &Connection,
+    file_id: i64,
+    offset: u64,
+    data: &[u8],
+    volume_id: &str,
+    node_id: &str,
+    chunk_size: u64,
+    local_raid: &str,
+    new_end: u64,
+) -> Result<Vec<(u32, String)>, String> {
     // Ensure chunks exist for the new file size
-    let current_size: u64 = db.query_row(
-        "SELECT size_bytes FROM file_map WHERE id = ?1",
-        rusqlite::params![file_id], |row| row.get(0),
-    ).unwrap_or(0);
+    let (current_size, known_chunks): (u64, u32) = db
+        .query_row(
+            "SELECT size_bytes, chunk_count FROM file_map WHERE id = ?1",
+            rusqlite::params![file_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
     let new_size = current_size.max(new_end);
-    ensure_chunks(db, file_id, new_size, chunk_size, volume_id, node_id, local_raid);
+    if chunk_size == 0
+        || new_size > i64::MAX as u64
+        || new_size.div_ceil(chunk_size) > u32::MAX as u64
+    {
+        return Err("unrepresentable file size".into());
+    }
+    // Avoid a COUNT over every chunk for each overwrite of a provisioned VM disk.
+    // Missing placement for the specific target is handled inline below.
+    if new_size.div_ceil(chunk_size) > u64::from(known_chunks) {
+        ensure_chunks(db, file_id, new_size, chunk_size)?;
+    }
 
     let ranges = affected_chunks(offset, data.len() as u64, chunk_size);
     let mut changed = Vec::new();
     let mut data_offset = 0usize;
 
     for range in ranges {
+        // Build one verified image before placement, shared across mirrors and fallback.
+        let slice = &data[data_offset..data_offset + range.size as usize];
+        data_offset += slice.len();
+        let mut image;
+        let bytes = if range.size == chunk_size {
+            slice
+        } else {
+            image = read_chunk_data(
+                db,
+                file_id,
+                range.chunk_index as u64 * chunk_size,
+                chunk_size,
+                volume_id,
+                node_id,
+                chunk_size,
+            )?;
+            let start = range.local_offset as usize;
+            image[start..start + slice.len()].copy_from_slice(slice);
+            &image
+        };
+        // Never create a directory on the underlying filesystem of an offline mount.
+        db.execute(
+            "UPDATE chunk_replicas SET state='stale' WHERE node_id=?1
+            AND chunk_id=(SELECT id FROM file_chunks WHERE file_id=?2 AND chunk_index=?3)
+            AND backend_id IN (SELECT id FROM backends WHERE status='offline')",
+            rusqlite::params![node_id, file_id, range.chunk_index],
+        )
+        .map_err(|e| e.to_string())?;
         // Get all backends for this chunk (for mirror writes)
         let chunk_backends: Vec<(i64, String, String)> = {
-            let mut stmt = db.prepare(
+            let mut stmt = db.prepare_cached(
                 "SELECT fc.id, cr.backend_id, b.path FROM chunk_replicas cr
                  JOIN backends b ON b.id = cr.backend_id
                  JOIN file_chunks fc ON fc.id = cr.chunk_id
-                 WHERE fc.file_id = ?1 AND fc.chunk_index = ?2 AND cr.node_id = ?3"
-            ).unwrap();
-            stmt.query_map(
-                rusqlite::params![file_id, range.chunk_index, node_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            ).unwrap().filter_map(|r| r.ok()).collect()
+                 WHERE fc.file_id = ?1 AND fc.chunk_index = ?2 AND cr.node_id = ?3 AND b.status <> 'offline'"
+            ).map_err(|e|e.to_string())?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![file_id, range.chunk_index, node_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|e| e.to_string())?
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?;
+            rows
         };
 
         // If no backends found, create the replica placement inline and retry
@@ -340,7 +411,7 @@ pub fn write_chunk_data(
                 "INSERT OR IGNORE INTO file_chunks (id, file_id, chunk_index, offset_bytes, size_bytes)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![chunk_id, file_id, range.chunk_index, ci_offset, ci_size],
-            ).ok();
+            ).map_err(|e|e.to_string())?;
             // Place on local backends
             let placements = place_chunk(db, volume_id, node_id, range.chunk_index, local_raid);
             for (backend_id, _) in &placements {
@@ -348,19 +419,24 @@ pub fn write_chunk_data(
                     "INSERT OR IGNORE INTO chunk_replicas (chunk_id, backend_id, node_id, state)
                      VALUES (?1, ?2, ?3, 'syncing')",
                     rusqlite::params![chunk_id, backend_id, node_id],
-                ).ok();
+                )
+                .map_err(|e| e.to_string())?;
             }
             // Re-query
-            let mut stmt = db.prepare(
+            let mut stmt = db.prepare_cached(
                 "SELECT fc.id, cr.backend_id, b.path FROM chunk_replicas cr
                  JOIN backends b ON b.id = cr.backend_id
                  JOIN file_chunks fc ON fc.id = cr.chunk_id
-                 WHERE fc.file_id = ?1 AND fc.chunk_index = ?2 AND cr.node_id = ?3"
-            ).unwrap();
-            let retry: Vec<(i64, String, String)> = stmt.query_map(
-                rusqlite::params![file_id, range.chunk_index, node_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            ).unwrap().filter_map(|r| r.ok()).collect();
+                 WHERE fc.file_id = ?1 AND fc.chunk_index = ?2 AND cr.node_id = ?3 AND b.status <> 'offline'"
+            ).map_err(|e|e.to_string())?;
+            let retry: Vec<(i64, String, String)> = stmt
+                .query_map(
+                    rusqlite::params![file_id, range.chunk_index, node_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|e| e.to_string())?
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?;
 
             if retry.is_empty() {
                 tracing::error!(
@@ -377,54 +453,17 @@ pub fn write_chunk_data(
             chunk_backends
         };
 
-        let chunk_data_slice = &data[data_offset..data_offset + range.size as usize];
-        data_offset += range.size as usize;
-
-        // Copy-on-Write for deduplicated chunks: if this chunk lives in the
-        // content-addressed store, copy it back to the positional path first,
-        // then clear dedup_sha256 and decrement ref_count.
-        if let Some((chunk_id, _, _)) = chunk_backends.first() {
-            let dedup_sha: Option<String> = db.query_row(
-                "SELECT dedup_sha256 FROM file_chunks WHERE id = ?1",
-                rusqlite::params![chunk_id], |row| row.get(0),
-            ).ok().flatten();
-
-            if let Some(ref dsha) = dedup_sha {
-                // Copy dedup data back to positional paths on all backends
-                for (_cid, backend_id, backend_path) in &chunk_backends {
-                    let dedup_src = dedup_chunk_path(backend_path, volume_id, dsha);
-                    let pos_dst = chunk_path(backend_path, volume_id, file_id, range.chunk_index);
-
-                    if dedup_src.exists() {
-                        if let Some(parent) = pos_dst.parent() {
-                            std::fs::create_dir_all(parent).ok();
-                        }
-                        std::fs::copy(&dedup_src, &pos_dst).ok();
-                    }
-                }
-
-                // Clear dedup status
-                db.execute(
-                    "UPDATE file_chunks SET dedup_sha256 = NULL WHERE id = ?1",
-                    rusqlite::params![chunk_id],
-                ).ok();
-                // Decrement ref_count per backend (each backend has its own dedup_store entry)
-                for (_cid, bid, _bp) in &chunk_backends {
-                    db.execute(
-                        "UPDATE dedup_store SET ref_count = ref_count - 1
-                         WHERE sha256 = ?1 AND volume_id = ?2 AND backend_id = ?3",
-                        rusqlite::params![dsha, volume_id, bid],
-                    ).ok();
-                }
-
-                tracing::debug!("CoW: un-deduplicated chunk file_id={} idx={} (sha256={})",
-                    file_id, range.chunk_index, &dsha[..16.min(dsha.len())]);
-            }
-        }
-
+        let chunk_id = chunk_backends[0].0;
+        let dedup: Option<String> = db
+            .query_row(
+                "SELECT dedup_sha256 FROM file_chunks WHERE id=?1",
+                [chunk_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         // Write to each backend replica (mirror writes).
         // If a backend fails, mark it as error and try to write to a fallback backend.
-        let mut chunk_sha = String::new();
+        let chunk_sha = format!("{:x}", Sha256::digest(bytes));
         let mut at_least_one_write_ok = false;
 
         for (chunk_id, backend_id, backend_path) in &chunk_backends {
@@ -433,84 +472,63 @@ pub fn write_chunk_data(
             if let Some(parent) = path.parent() {
                 if std::fs::create_dir_all(parent).is_err() {
                     // Can't even create directory — backend is probably dead
-                    tracing::warn!("Chunk write: cannot create dir on backend {}, marking error", backend_id);
+                    tracing::warn!(
+                        "Chunk write: cannot create dir on backend {}, marking error",
+                        backend_id
+                    );
                     db.execute(
                         "UPDATE chunk_replicas SET state = 'error' WHERE chunk_id = ?1 AND backend_id = ?2",
                         rusqlite::params![chunk_id, backend_id],
-                    ).ok();
+                    ).map_err(|e|e.to_string())?;
                     db.execute(
                         "UPDATE backends SET status = 'degraded' WHERE id = ?1",
                         rusqlite::params![backend_id],
-                    ).ok();
+                    )
+                    .map_err(|e| e.to_string())?;
                     continue;
                 }
             }
 
-            // Read-modify-write: read existing chunk, patch, write back.
-            // IMPORTANT: Always ensure the buffer is full chunk_size so that
-            // partial writes don't produce undersized chunk files on disk.
-            // Undersized chunks corrupt data: subsequent writes read back the
-            // short file and zero-fill gaps that should contain real data.
-            let full = chunk_size as usize;
-            let mut existing = std::fs::read(&path).unwrap_or_default();
-            if existing.len() < full {
-                existing.resize(full, 0);
-            }
-            let end = range.local_offset as usize + chunk_data_slice.len();
-            existing[range.local_offset as usize..end].copy_from_slice(chunk_data_slice);
-
-            // Atomic write: temp + fsync + rename
-            let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-            match std::fs::write(&tmp, &existing) {
-                Ok(_) => {
-                    if let Ok(f) = std::fs::File::open(&tmp) {
-                        f.sync_all().ok();
-                    }
-                    match std::fs::rename(&tmp, &path) {
-                        Ok(_) => {
-                            let sha = format!("{:x}", Sha256::digest(&existing));
-                            chunk_sha = sha.clone();
-
-                            let now = chrono::Utc::now().to_rfc3339();
-                            db.execute(
-                                "UPDATE chunk_replicas SET state = 'synced', synced_at = ?1
-                                 WHERE chunk_id = ?2 AND backend_id = ?3",
-                                rusqlite::params![&now, chunk_id, backend_id],
-                            ).ok();
-                            at_least_one_write_ok = true;
-                        }
-                        Err(e) => {
-                            std::fs::remove_file(&tmp).ok();
-                            tracing::warn!("Chunk write rename failed on backend {}: {}", backend_id, e);
-                            db.execute(
-                                "UPDATE chunk_replicas SET state = 'error' WHERE chunk_id = ?1 AND backend_id = ?2",
-                                rusqlite::params![chunk_id, backend_id],
-                            ).ok();
-                            db.execute(
-                                "UPDATE backends SET status = 'degraded' WHERE id = ?1",
-                                rusqlite::params![backend_id],
-                            ).ok();
-                        }
-                    }
+            match atomic_write(&path, bytes) {
+                Ok(()) => {
+                    db.execute(
+                        "UPDATE chunk_replicas SET state='synced', synced_at=?1
+                         WHERE chunk_id=?2 AND backend_id=?3 AND node_id=?4",
+                        rusqlite::params![
+                            chrono::Utc::now().to_rfc3339(),
+                            chunk_id,
+                            backend_id,
+                            node_id
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    at_least_one_write_ok = true;
                 }
                 Err(e) => {
-                    tracing::warn!("Chunk write failed on backend {}: {} — marking degraded", backend_id, e);
-                    std::fs::remove_file(&tmp).ok();
+                    tracing::warn!(
+                        "Chunk write failed on backend {}: {} — marking degraded",
+                        backend_id,
+                        e
+                    );
                     db.execute(
                         "UPDATE chunk_replicas SET state = 'error' WHERE chunk_id = ?1 AND backend_id = ?2",
                         rusqlite::params![chunk_id, backend_id],
-                    ).ok();
+                    ).map_err(|e|e.to_string())?;
                     db.execute(
                         "UPDATE backends SET status = 'degraded' WHERE id = ?1",
                         rusqlite::params![backend_id],
-                    ).ok();
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
             }
         }
 
         // If ALL assigned backends failed, try writing to ANY other healthy local backend
         if !at_least_one_write_ok {
-            let assigned_ids: Vec<&str> = chunk_backends.iter().map(|(_, id, _)| id.as_str()).collect();
+            let assigned_ids: Vec<&str> = chunk_backends
+                .iter()
+                .map(|(_, id, _)| id.as_str())
+                .collect();
             let fallback = db.query_row(
                 "SELECT id, path FROM backends WHERE node_id = ?1 AND status = 'online' ORDER BY free_bytes DESC LIMIT 1",
                 rusqlite::params![node_id],
@@ -521,28 +539,15 @@ pub fn write_chunk_data(
                 if !assigned_ids.contains(&fb_id.as_str()) {
                     let path = chunk_path(&fb_path, volume_id, file_id, range.chunk_index);
                     if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent).ok();
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
-                    // Fallback write: also read existing data if available,
-                    // and always produce a full-size chunk.
-                    let full = chunk_size as usize;
-                    let mut existing = std::fs::read(&path).unwrap_or_default();
-                    if existing.len() < full {
-                        existing.resize(full, 0);
-                    }
-                    let end = range.local_offset as usize + chunk_data_slice.len();
-                    existing[range.local_offset as usize..end].copy_from_slice(chunk_data_slice);
-
-                    if std::fs::write(&path, &existing).is_ok() {
-                        let sha = format!("{:x}", Sha256::digest(&existing));
-                        chunk_sha = sha;
+                    if atomic_write(&path, bytes).is_ok() {
                         let now = chrono::Utc::now().to_rfc3339();
-                        let chunk_id = chunk_backends.first().map(|(id, _, _)| *id).unwrap_or(0);
                         db.execute(
                             "INSERT OR REPLACE INTO chunk_replicas (chunk_id, backend_id, node_id, state, synced_at)
                              VALUES (?1, ?2, ?3, 'synced', ?4)",
                             rusqlite::params![chunk_id, &fb_id, node_id, &now],
-                        ).ok();
+                        ).map_err(|e|e.to_string())?;
                         at_least_one_write_ok = true;
                         tracing::info!("Chunk write: fallback to backend {} succeeded", fb_id);
                     }
@@ -550,44 +555,60 @@ pub fn write_chunk_data(
             }
 
             if !at_least_one_write_ok {
-                return Err(format!("All backends failed for chunk {} of file {}", range.chunk_index, file_id));
+                return Err(format!(
+                    "All backends failed for chunk {} of file {}",
+                    range.chunk_index, file_id
+                ));
             }
         }
 
+        if let Some(sha) = dedup {
+            for (_, bid, _) in &chunk_backends {
+                db.execute(
+                    "UPDATE dedup_store SET ref_count=ref_count-1
+                    WHERE sha256=?1 AND volume_id=?2 AND backend_id=?3",
+                    rusqlite::params![sha, volume_id, bid],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         // Update chunk SHA256
-        if !chunk_sha.is_empty() {
+        {
             db.execute(
-                "UPDATE file_chunks SET sha256 = ?1
+                "UPDATE file_chunks SET sha256 = ?1, dedup_sha256 = NULL
                  WHERE file_id = ?2 AND chunk_index = ?3",
                 rusqlite::params![&chunk_sha, file_id, range.chunk_index],
-            ).ok();
+            )
+            .map_err(|e| e.to_string())?;
         }
 
-        // Mark chunk replicas on OTHER nodes as stale
-        if let Some((chunk_id, _, _)) = chunk_backends.first() {
+        // Persist the first pending transfer too. Without a placeholder a
+        // lost queue event or failed initial push leaves nothing to retry.
+        db.execute(
+            "INSERT OR IGNORE INTO chunk_replicas(chunk_id,backend_id,node_id,state)
+             SELECT ?1,'',node_id,'stale' FROM peers WHERE node_id<>?2",
+            rusqlite::params![chunk_id, node_id],
+        )
+        .map_err(|e| e.to_string())?;
+        {
             db.execute(
                 "UPDATE chunk_replicas SET state = 'stale'
                  WHERE chunk_id = ?1 AND node_id != ?2",
                 rusqlite::params![chunk_id, node_id],
-            ).ok();
+            )
+            .map_err(|e| e.to_string())?;
         }
 
         changed.push((range.chunk_index, chunk_sha));
     }
 
     // Update file size — use MAX to never shrink (writes only grow the logical size)
-    let old_size: u64 = db.query_row(
-        "SELECT size_bytes FROM file_map WHERE id = ?1",
-        rusqlite::params![file_id], |row| row.get(0),
-    ).unwrap_or(0);
-    if new_size > old_size {
-        tracing::info!("write_chunk_data: file {} size {} -> {} (grew)", file_id, old_size, new_size);
-    }
-    log_err!(db.execute(
+    db.execute(
         "UPDATE file_map SET size_bytes = MAX(size_bytes, ?1), updated_at = datetime('now')
          WHERE id = ?2",
         rusqlite::params![new_size as i64, file_id],
-    ), "write_chunk_data: UPDATE file size");
+    )
+    .map_err(|e| e.to_string())?;
 
     Ok(changed)
 }
@@ -602,42 +623,42 @@ pub fn compute_protection_status(db: &Connection, file_id: i64, ftt: u32) -> &'s
         return "unprotected";
     }
 
-    let required_copies = ftt + 1;
+    let required_copies = u64::from(ftt) + 1;
 
-    // Determine if we have online peers (multi-node) or are single-node.
-    let peer_count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM peers WHERE status != 'offline'",
-        [], |row| row.get(0),
-    ).unwrap_or(0);
+    // An outage must not switch a configured cluster to local mirror counting.
+    let peer_count: i64 = db
+        .query_row("SELECT COUNT(*) FROM peers", [], |row| row.get(0))
+        .unwrap_or(1);
 
     // Multi-node: count distinct nodes with synced replicas.
     // Single-node: count distinct backends with synced replicas (local disk mirrors).
     let count_expr = if peer_count > 0 {
         "COUNT(DISTINCT cr.node_id)"
     } else {
-        "COUNT(DISTINCT cr.backend_id)"
+        "COUNT(DISTINCT CASE WHEN cr.backend_id<>'' AND EXISTS (
+             SELECT 1 FROM backends b WHERE b.id=cr.backend_id AND b.node_id=cr.node_id AND b.status<>'offline'
+         ) THEN cr.backend_id END)"
     };
 
     // Find chunks with fewer than required replicas.
-    // Exclude thin-provisioned chunks (zero synced replicas = never written).
+    // Exclude only holes with neither checksum nor replica history.
     let query = format!(
         "SELECT COUNT(*) FROM file_chunks fc
          WHERE fc.file_id = ?1 AND (
              SELECT {} FROM chunk_replicas cr
              WHERE cr.chunk_id = fc.id AND cr.state = 'synced'
          ) < ?2
-         AND EXISTS (
-             SELECT 1 FROM chunk_replicas cr2
-             WHERE cr2.chunk_id = fc.id AND cr2.state = 'synced'
-         )",
+         AND (fc.sha256 <> '' OR fc.dedup_sha256 IS NOT NULL OR EXISTS (
+             SELECT 1 FROM chunk_replicas cr2 WHERE cr2.chunk_id = fc.id
+         ))",
         count_expr
     );
 
-    let degraded_count: u64 = db.query_row(
-        &query,
-        rusqlite::params![file_id, required_copies],
-        |row| row.get(0),
-    ).unwrap_or(0);
+    let degraded_count: u64 = db
+        .query_row(&query, rusqlite::params![file_id, required_copies], |row| {
+            row.get(0)
+        })
+        .unwrap_or(1);
 
     if degraded_count == 0 {
         "protected"

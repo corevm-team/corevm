@@ -1,0 +1,617 @@
+use super::*;
+use crate::engine::push_replicator::WriteEvent;
+use std::path::PathBuf;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn fixture() -> (TempDir, Arc<CoreSanState>, UnboundedReceiver<WriteEvent>) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!(".san-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).unwrap();
+    let dir = TempDir(path);
+    let db = crate::state::DbPool::new(&dir.0.join("test.sqlite")).unwrap();
+    {
+        let conn = db.write();
+        crate::db::init(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO volumes(id,name,status,chunk_size_bytes) VALUES ('v','test','online',8)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_map(id,volume_id,rel_path) VALUES (?1,'v','disk')",
+            [chunk::deterministic_file_id("v", "disk")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('b','local',?1)",
+            [dir.0.to_str().unwrap()],
+        )
+        .unwrap();
+    }
+    let (write_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let state = Arc::new(CoreSanState {
+        db,
+        write_tx,
+        peers: Default::default(),
+        config: Default::default(),
+        config_path: None,
+        disk_writers: Default::default(),
+        node_id: "local".into(),
+        hostname: "test".into(),
+        started_at: std::time::Instant::now(),
+        quorum_status: std::sync::RwLock::new(QuorumStatus::Active),
+        is_leader: Default::default(),
+    });
+    (dir, state, rx)
+}
+
+fn open(state: &CoreSanState) -> DiskSession {
+    DiskSession::open(state, "v", "disk".into()).unwrap()
+}
+
+async fn request(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    cmd: SanCommand,
+    offset: u64,
+    payload: &[u8],
+    expected: SanStatus,
+) -> Vec<u8> {
+    let req = SanRequestHeader {
+        magic: REQUEST_MAGIC,
+        cmd: cmd as u32,
+        file_id: 0,
+        offset,
+        size: payload.len() as u32,
+        flags: 0,
+    };
+    stream.write_all(&req.to_bytes()).await.unwrap();
+    if cmd != SanCommand::Read {
+        stream.write_all(payload).await.unwrap();
+    }
+    let mut bytes = [0; SanResponseHeader::SIZE];
+    stream.read_exact(&mut bytes).await.unwrap();
+    let response = SanResponseHeader::from_bytes(&bytes);
+    let status = response.status;
+    assert_eq!(status, expected as u32);
+    let mut out = vec![0; response.size as usize];
+    stream.read_exact(&mut out).await.unwrap();
+    out
+}
+
+#[tokio::test]
+async fn failed_flush_and_close_keep_session_retryable() {
+    use SanCommand::*;
+    let (_dir, state, mut rx) = fixture();
+    let (mut client, server) = tokio::io::duplex(1024);
+    let task = tokio::spawn(handle_connection(state.clone(), "v".into(), server));
+    request(&mut client, Open, 0, b"disk", SanStatus::Ok).await;
+    request(&mut client, Write, 6, b"abcdef", SanStatus::Ok).await;
+    request(&mut client, Open, 0, b"disk", SanStatus::ErrLeaseDenied).await;
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='offline'", [])
+        .unwrap();
+    for cmd in [Flush, Close] {
+        request(&mut client, cmd, 0, b"", SanStatus::ErrIo).await;
+    }
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        request(&mut client, Read, 6, &[0; 6], SanStatus::Ok).await,
+        b"abcdef"
+    );
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='online'", [])
+        .unwrap();
+    request(&mut client, Flush, 0, b"", SanStatus::Ok).await;
+    assert_eq!(rx.try_recv().unwrap().version, 1);
+    request(&mut client, Close, 0, b"", SanStatus::Ok).await;
+    assert!(rx.try_recv().is_err());
+    drop(client);
+    task.await.unwrap().unwrap();
+    assert_eq!(open(&state).read(&state, 6, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn mixed_read_and_unreadable_replica() {
+    let (dir, state, _rx) = fixture();
+    let mut s = open(&state);
+    s.write(&state, 0, b"abcdefghABCDEFGH").unwrap();
+    s.flush(&state).unwrap();
+    s.cache.clear();
+    s.write(&state, 8, b"xy").unwrap();
+    assert_eq!(s.read(&state, 6, 12).unwrap(), b"ghxyCDEFGH\0\0");
+    s.cache.remove(&0);
+    let path = chunk::chunk_path(dir.0.to_str().unwrap(), "v", s.file_id, 0);
+    std::fs::write(&path, b"corrupt!").unwrap();
+    assert!(s.read(&state, 1, 1).is_err());
+    assert!(s.write(&state, 1, b"x").is_err());
+    std::fs::remove_file(path).unwrap();
+    assert!(s.read(&state, 0, 8).is_err());
+    assert!(s.read(&state, u64::MAX, 2).is_err());
+}
+
+#[test]
+fn fenced_and_superseded_writer_cannot_flush() {
+    let (_dir, state, mut rx) = fixture();
+    let mut s = open(&state);
+    s.write(&state, 0, b"keep").unwrap();
+    for status in [QuorumStatus::Fenced, QuorumStatus::Sanitizing] {
+        *state.quorum_status.write().unwrap() = status;
+        assert!(s.write(&state, 0, b"lost").is_err());
+        assert!(s.flush(&state).is_err());
+        assert_eq!(s.read(&state, 0, 4).unwrap(), b"keep");
+    }
+    *state.quorum_status.write().unwrap() = QuorumStatus::Degraded;
+    state
+        .db
+        .write()
+        .execute("UPDATE file_map SET ownership_epoch=ownership_epoch+1", [])
+        .unwrap();
+    assert!(s.flush(&state).is_err());
+    s.release(&state);
+    assert_eq!(
+        state
+            .db
+            .read()
+            .query_row("SELECT write_owner FROM file_map", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "local"
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn failed_eviction_and_stale_flush_retain_dirty_bytes() {
+    let (_dir, state, mut rx) = fixture();
+    let mut s = open(&state);
+    for i in 0..MAX_CHUNK_CACHE {
+        s.write(&state, i as u64 * 8, &[i as u8]).unwrap();
+    }
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='offline'", [])
+        .unwrap();
+    assert!(s.write(&state, 1024, b"x").is_err());
+    assert_eq!(s.cache.len(), MAX_CHUNK_CACHE);
+    assert!(s.cache.values().all(|b| b.dirty));
+    s.cache.get_mut(&0).unwrap().last_write -= std::time::Duration::from_secs(6);
+    assert!(s.write(&state, 0, b"x").is_err());
+    assert_eq!(s.cache[&0].data[0], 0);
+    assert!(rx.try_recv().is_err());
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='online'", [])
+        .unwrap();
+    s.write(&state, 1024, b"x").unwrap();
+    assert_eq!(rx.try_recv().unwrap().version, 1);
+    s.write(&state, 1032, b"y").unwrap();
+    assert_eq!(rx.try_recv().unwrap().version, 2);
+    assert_eq!(s.cache.len(), MAX_CHUNK_CACHE);
+}
+
+#[test]
+fn metadata_failure_does_not_publish_or_clean() {
+    let (_dir, state, mut rx) = fixture();
+    let mut s = open(&state);
+    s.write(&state, 0, b"bytes").unwrap();
+    state.db.write().execute_batch("CREATE TRIGGER fail BEFORE UPDATE OF version ON file_map BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
+    assert!(s.flush(&state).is_err());
+    assert!(s.cache[&0].dirty);
+    assert!(rx.try_recv().is_err());
+    state.db.write().execute_batch("DROP TRIGGER fail").unwrap();
+    s.flush(&state).unwrap();
+    assert_eq!(rx.try_recv().unwrap().version, 1);
+}
+
+#[test]
+fn old_ack_cannot_clear_stale_or_mask_lost_replicas() {
+    use crate::engine::push_replicator::record_ack;
+    let (_dir, state, _rx) = fixture();
+    let mut s = open(&state);
+    assert!(matches!(
+        DiskSession::open(&state, "v", "disk".into()),
+        Err(SanStatus::ErrLeaseDenied)
+    ));
+    s.write(&state, 0, b"first").unwrap();
+    s.flush(&state).unwrap();
+    let sha: String = state
+        .db
+        .read()
+        .query_row("SELECT sha256 FROM file_chunks", [], |r| r.get(0))
+        .unwrap();
+    assert!(record_ack(&state.db.write(), s.file_id, 0, 1, &sha, "peer"));
+    s.write(&state, 0, b"later").unwrap();
+    s.flush(&state).unwrap();
+    let db = state.db.write();
+    assert!(!record_ack(&db, s.file_id, 0, 1, &sha, "peer"));
+    assert!(!record_ack(&db, s.file_id, 0, 2, &sha, "peer"));
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM chunk_replicas WHERE node_id='peer'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "stale"
+    );
+    db.execute("UPDATE chunk_replicas SET state='error'", [])
+        .unwrap();
+    assert_eq!(
+        chunk::compute_protection_status(&db, s.file_id, 1),
+        "degraded"
+    );
+    assert_eq!(
+        db.query_row("SELECT size_bytes FROM file_map", [], |r| r
+            .get::<_, u64>(0))
+            .unwrap(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn receiver_rejects_stale_version_checksum_and_metadata_errors() {
+    use axum::{
+        extract::{Path, State},
+        http::{HeaderMap, StatusCode},
+    };
+    let (_dir, state, _rx) = fixture();
+    let id = chunk::deterministic_file_id("v", "disk");
+    let receive = |headers| {
+        crate::api::chunks::write_chunk(
+            headers,
+            State(state.clone()),
+            Path(("v".into(), id, 0)),
+            axum::body::Bytes::from_static(b"received"),
+        )
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("X-CoreSAN-File-Version", "1".parse().unwrap());
+    assert_eq!(
+        receive(headers.clone()).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    headers.insert("X-CoreSAN-File-Version", "0".parse().unwrap());
+    headers.insert("X-CoreSAN-Chunk-SHA256", "wrong".parse().unwrap());
+    assert_eq!(
+        receive(headers.clone()).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    headers.remove("X-CoreSAN-Chunk-SHA256");
+    assert_eq!(
+        receive(headers.clone()).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    use sha2::{Digest, Sha256};
+    let sha = format!("{:x}", Sha256::digest(b"received"));
+    crate::api::chunks::sync_file_meta(
+        State(state.clone()),
+        axum::Json(serde_json::json!({
+            "volume_id":"v","rel_path":"disk","size_bytes":8,"version":1,"chunk_count":1,
+            "chunk_size_bytes":8,"pending_chunks":[[0,sha]]
+        })),
+    )
+    .await
+    .unwrap();
+    headers.insert("X-CoreSAN-File-Version", "1".parse().unwrap());
+    assert_eq!(
+        receive(HeaderMap::new()).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    state.db.write().execute_batch("CREATE TRIGGER fail BEFORE INSERT ON chunk_replicas BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
+    assert_eq!(
+        receive(headers.clone()).await.unwrap_err().0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    state.db.write().execute_batch("DROP TRIGGER fail").unwrap();
+    assert_eq!(receive(headers).await.unwrap(), StatusCode::OK);
+    assert_eq!(open(&state).read(&state, 0, 8).unwrap(), b"received");
+}
+
+#[test]
+fn mirror_recovers_corruption_and_skips_offline_backend() {
+    let (dir, state, _rx) = fixture();
+    let second = dir.0.join("mirror");
+    state
+        .db
+        .write()
+        .execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('m','local',?1)",
+            [second.to_str().unwrap()],
+        )
+        .unwrap();
+    state
+        .db
+        .write()
+        .execute("UPDATE volumes SET local_raid='mirror'", [])
+        .unwrap();
+    let mut s = open(&state);
+    s.write(&state, 0, b"original").unwrap();
+    s.flush(&state).unwrap();
+    let first = chunk::chunk_path(dir.0.to_str().unwrap(), "v", s.file_id, 0);
+    std::fs::write(&first, b"damaged!").unwrap();
+    s.cache.clear();
+    assert_eq!(s.read(&state, 1, 3).unwrap(), b"rig");
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='offline' WHERE id='b'", [])
+        .unwrap();
+    s.write(&state, 0, b"O").unwrap();
+    s.flush(&state).unwrap();
+    assert_eq!(std::fs::read(first).unwrap(), b"damaged!");
+    s.cache.clear();
+    assert_eq!(s.read(&state, 0, 8).unwrap(), b"Original");
+}
+
+#[test]
+fn replication_queue_failure_does_not_clean_cache() {
+    let (_dir, state, rx) = fixture();
+    drop(rx);
+    let mut s = open(&state);
+    s.write(&state, 0, b"test").unwrap();
+    assert!(s.flush(&state).is_err());
+    assert!(s.cache[&0].dirty);
+}
+
+#[tokio::test]
+async fn unix_disconnect_flushes_and_releases_writer() {
+    use SanCommand::*;
+    let (_dir, state, mut rx) = fixture();
+    let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+    let task = tokio::spawn(handle_connection(state.clone(), "v".into(), server));
+    request(&mut client, Open, 0, b"disk", SanStatus::Ok).await;
+    request(&mut client, Write, 7, b"abc", SanStatus::Ok).await;
+    assert_eq!(
+        request(&mut client, GetSize, 0, b"", SanStatus::Ok).await,
+        10u64.to_le_bytes()
+    );
+    drop(client);
+    task.await.unwrap().unwrap();
+    assert_eq!(rx.try_recv().unwrap().version, 1);
+    assert_eq!(open(&state).read(&state, 7, 3).unwrap(), b"abc");
+}
+
+#[tokio::test]
+async fn loopback_retries_remote_placeholder_after_writer_closes() {
+    use crate::engine::{push_replicator::push_pending, replication::process_stale_chunk_replicas};
+    use crate::peer::client::PeerClient;
+    use crate::state::{PeerConnection, PeerStatus};
+    let (src, state, _rx) = fixture();
+    let (_dst, mut remote, _remote_rx) = fixture();
+    Arc::get_mut(&mut remote).unwrap().node_id = "peer".into();
+    remote
+        .db
+        .write()
+        .execute("UPDATE backends SET node_id='peer'", [])
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let address = format!("http://{addr}");
+    let router = crate::api::router().with_state(remote.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    state.peers.insert(
+        "peer".into(),
+        PeerConnection {
+            node_id: "peer".into(),
+            address: address.clone(),
+            peer_port: addr.port(),
+            hostname: "test".into(),
+            status: PeerStatus::Online,
+            missed_heartbeats: 0,
+        },
+    );
+    state
+        .db
+        .write()
+        .execute(
+            "INSERT INTO peers(node_id,address,status) VALUES ('peer',?1,'online')",
+            [&address],
+        )
+        .unwrap();
+    let client = PeerClient::new("");
+    let mut disk = open(&state);
+    disk.write(&state, 0, b"abcdefghABCDEFGH").unwrap();
+    disk.flush(&state).unwrap();
+    let push = || push_pending(&state, &client, disk.file_id, "peer", &address, None);
+    assert_eq!(
+        state
+            .db
+            .read()
+            .query_row(
+                "SELECT COUNT(*) FROM chunk_replicas WHERE node_id='peer' AND state='stale'",
+                [],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+        2
+    );
+    assert_eq!(push().await.unwrap(), 2);
+    assert_eq!(push().await.unwrap(), 0);
+    let mut writer = open(&remote);
+    assert_eq!(writer.read(&remote, 6, 4).unwrap(), b"ghAB");
+    disk.write(&state, 8, b"xy").unwrap();
+    disk.flush(&state).unwrap();
+    let stale = || {
+        state.db.read().query_row("SELECT COUNT(*) FROM chunk_replicas WHERE node_id='peer' AND state='stale' AND backend_id=''",[],|r|r.get::<_,usize>(0)).unwrap()
+    };
+    assert_eq!(stale(), 1);
+    process_stale_chunk_replicas(&state, &client).await;
+    assert_eq!(stale(), 1);
+    assert_eq!(
+        remote
+            .db
+            .read()
+            .query_row("SELECT version FROM file_map", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    writer.release(&remote);
+    drop(writer);
+    // Metadata succeeds but the source disappears before the HTTP PUT.
+    let path = chunk::chunk_path(src.0.to_str().unwrap(), "v", disk.file_id, 1);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    process_stale_chunk_replicas(&state, &client).await;
+    assert_eq!(stale(), 1);
+    assert!(chunk::read_chunk_data(&remote.db.read(), disk.file_id, 8, 2, "v", "peer", 8).is_err());
+    assert_eq!(
+        chunk::read_chunk_data(&remote.db.read(), disk.file_id, 0, 2, "v", "peer", 8).unwrap(),
+        b"ab"
+    );
+    std::fs::write(&path, bytes).unwrap();
+    process_stale_chunk_replicas(&state, &client).await;
+    assert_eq!(stale(), 0);
+    assert_eq!(open(&remote).read(&remote, 6, 4).unwrap(), b"ghxy");
+    server.abort();
+    let _ = server.await;
+}
+
+#[test]
+fn pull_rechecks_checksum_and_backend_before_publication() {
+    use crate::engine::verified::Generation;
+    let (dir, state, _rx) = fixture();
+    let mut disk = open(&state);
+    disk.write(&state, 0, b"previous").unwrap();
+    disk.flush(&state).unwrap();
+    disk.write(&state, 0, b"new data").unwrap();
+    disk.flush(&state).unwrap();
+    let id = chunk::deterministic_chunk_id(disk.file_id, 0);
+    let path = chunk::chunk_path(dir.0.to_str().unwrap(), "v", disk.file_id, 0);
+    let generation = Generation::load(&state.db.read(), id).unwrap();
+    assert!(generation.install(&state, "b", b"previous").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"new data");
+    std::fs::remove_file(&path).unwrap();
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='offline'", [])
+        .unwrap();
+    assert!(generation.install(&state, "b", b"new data").is_err());
+    assert!(!path.exists());
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='online'", [])
+        .unwrap();
+    generation.install(&state, "b", b"new data").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"new data");
+}
+
+#[tokio::test]
+async fn received_chunk_replaces_dedup_reference_and_invalidates_old_peer() {
+    use axum::extract::{Path, State};
+    let (dir, state, _rx) = fixture();
+    let mut disk = open(&state);
+    disk.write(&state, 0, b"original").unwrap();
+    disk.flush(&state).unwrap();
+    let id = disk.file_id;
+    disk.release(&state);
+    drop(disk);
+    {
+        let db = state.db.write();
+        let sha: String = db
+            .query_row("SELECT sha256 FROM file_chunks", [], |r| r.get(0))
+            .unwrap();
+        let dest = chunk::dedup_chunk_path(dir.0.to_str().unwrap(), "v", &sha);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::rename(chunk::chunk_path(dir.0.to_str().unwrap(), "v", id, 0), dest).unwrap();
+        db.execute_batch("UPDATE file_chunks SET dedup_sha256=sha256;
+            INSERT INTO dedup_store(sha256,volume_id,backend_id,size_bytes) SELECT sha256,'v','b',8 FROM file_chunks;
+            INSERT INTO chunk_replicas(chunk_id,node_id,state) SELECT id,'old','synced' FROM file_chunks;").unwrap();
+    }
+    assert_eq!(
+        crate::api::chunks::read_chunk(State(state.clone()), Path(("v".into(), id, 0)))
+            .await
+            .unwrap()
+            .1,
+        b"original"
+    );
+    use sha2::{Digest, Sha256};
+    let received_sha = format!("{:x}", Sha256::digest(b"received"));
+    crate::api::chunks::sync_file_meta(
+        State(state.clone()),
+        axum::Json(serde_json::json!({
+            "volume_id":"v","rel_path":"disk","size_bytes":8,"version":2,"chunk_count":1,
+            "chunk_size_bytes":8,"pending_chunks":[[0,received_sha]]
+        })),
+    )
+    .await
+    .unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("X-CoreSAN-File-Version", "2".parse().unwrap());
+    crate::api::chunks::write_chunk(
+        headers,
+        State(state.clone()),
+        Path(("v".into(), id, 0)),
+        axum::body::Bytes::from_static(b"received"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(open(&state).read(&state, 0, 8).unwrap(), b"received");
+    let db = state.db.read();
+    assert_eq!(
+        db.query_row("SELECT ref_count FROM dedup_store", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM chunk_replicas WHERE node_id='old'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "stale"
+    );
+}
+
+#[tokio::test]
+async fn announced_first_copy_is_not_a_hole_and_rejects_wrong_payload() {
+    use axum::{
+        extract::{Path, State},
+        http::{HeaderMap, StatusCode},
+        Json,
+    };
+    use sha2::{Digest, Sha256};
+    let (dir, state, _rx) = fixture();
+    let id = chunk::deterministic_file_id("v", "disk");
+    let sha = format!("{:x}", Sha256::digest(b"expected"));
+    let meta = serde_json::json!({"volume_id":"v","rel_path":"disk","size_bytes":16,"version":1,
+        "chunk_count":2,"chunk_size_bytes":8,"pending_chunks":[[1,sha]]});
+    crate::api::chunks::sync_file_meta(State(state.clone()), Json(meta))
+        .await
+        .unwrap();
+    let read = |offset| chunk::read_chunk_data(&state.db.read(), id, offset, 8, "v", "local", 8);
+    assert_eq!(read(0).unwrap(), [0; 8]);
+    assert!(read(8).is_err());
+    let mut headers = HeaderMap::new();
+    headers.insert("X-CoreSAN-File-Version", "1".parse().unwrap());
+    let put = |bytes| {
+        crate::api::chunks::write_chunk(
+            headers.clone(),
+            State(state.clone()),
+            Path(("v".into(), id, 1)),
+            axum::body::Bytes::from_static(bytes),
+        )
+    };
+    assert_eq!(put(b"not same").await.unwrap_err().0, StatusCode::CONFLICT);
+    assert!(!chunk::chunk_path(dir.0.to_str().unwrap(), "v", id, 1).exists());
+    put(b"expected").await.unwrap();
+    assert_eq!(read(8).unwrap(), b"expected");
+}
+
+mod repair;

@@ -119,6 +119,7 @@ pub struct CoreSanState {
     pub started_at: std::time::Instant,
     /// Channel to push write events for immediate replication to peers.
     pub write_tx: WriteSender,
+    pub disk_writers: std::sync::Arc<dashmap::DashSet<i64>>,
     /// Current quorum status — checked on every write.
     pub quorum_status: std::sync::RwLock<QuorumStatus>,
     /// Whether this node is the elected leader (lowest node_id among active nodes).

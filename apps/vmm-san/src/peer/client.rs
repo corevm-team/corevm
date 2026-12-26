@@ -32,7 +32,8 @@ impl PeerClient {
         is_leader: bool,
     ) -> Result<(), String> {
         let url = format!("{}/api/peers/heartbeat", peer_address);
-        self.http.post(&url)
+        let response = self.http.post(&url)
+            .timeout(Duration::from_secs(5))
             .header(PEER_SECRET_HEADER, &self.secret)
             .json(&serde_json::json!({
                 "node_id": node_id,
@@ -43,7 +44,7 @@ impl PeerClient {
             }))
             .send().await
             .map_err(|e| format!("Heartbeat failed: {}", e))?;
-        Ok(())
+        heartbeat_result(response.status())
     }
 
     /// Push a file to a peer node.
@@ -189,33 +190,8 @@ impl PeerClient {
         Ok(body.get("allowed").and_then(|v| v.as_bool()).unwrap_or(false))
     }
 
-    /// Push a single chunk to a peer node.
-    pub async fn push_chunk(
-        &self,
-        peer_address: &str,
-        volume_id: &str,
-        file_id: i64,
-        chunk_index: u32,
-        data: Vec<u8>,
-    ) -> Result<(), String> {
-        self.push_chunk_with_path(peer_address, volume_id, file_id, chunk_index, data, "").await
-    }
-
-    /// Push a chunk with the file's rel_path so the receiver can resolve the local file_id.
-    pub async fn push_chunk_with_path(
-        &self,
-        peer_address: &str,
-        volume_id: &str,
-        file_id: i64,
-        chunk_index: u32,
-        data: Vec<u8>,
-        rel_path: &str,
-    ) -> Result<(), String> {
-        self.push_chunk_full(peer_address, volume_id, file_id, chunk_index, data, rel_path, "").await
-    }
-
-    /// Push a chunk with all metadata headers (rel_path + sender node_id).
-    pub async fn push_chunk_full(
+    /// A repair must identify both the generation and the authoritative hash.
+    pub async fn push_chunk_versioned(
         &self,
         peer_address: &str,
         volume_id: &str,
@@ -224,10 +200,16 @@ impl PeerClient {
         data: Vec<u8>,
         rel_path: &str,
         sender_node_id: &str,
+        generation: (i64, &str),
     ) -> Result<(), String> {
         let url = format!("{}/api/chunks/{}/{}/{}", peer_address, volume_id, file_id, chunk_index);
         let mut req = self.http.put(&url)
             .header(PEER_SECRET_HEADER, &self.secret);
+        {
+            let (version,sha) = generation;
+            req = req.header("X-CoreSAN-Chunk-SHA256", sha)
+                .header("X-CoreSAN-File-Version", version.to_string());
+        }
         if !rel_path.is_empty() {
             req = req.header("X-CoreSAN-Rel-Path", rel_path);
         }
@@ -252,6 +234,7 @@ impl PeerClient {
         volume_id: &str,
         file_id: i64,
         chunk_index: u32,
+        version: i64,
     ) -> Result<Vec<u8>, String> {
         let url = format!("{}/api/chunks/{}/{}/{}", peer_address, volume_id, file_id, chunk_index);
         let resp = self.http.get(&url)
@@ -260,6 +243,11 @@ impl PeerClient {
             .map_err(|e| format!("Chunk pull failed: {}", e))?;
 
         if resp.status().is_success() {
+            let received = resp.headers().get("X-CoreSAN-File-Version")
+                .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
+            if received != Some(version) {
+                return Err("peer generation missing or changed".into());
+            }
             resp.bytes().await
                 .map(|b| b.to_vec())
                 .map_err(|e| format!("Chunk pull read error: {}", e))
@@ -324,6 +312,28 @@ impl PeerClient {
             Ok(())
         } else {
             Err(format!("Volume delete sync returned status {}", resp.status()))
+        }
+    }
+}
+
+fn heartbeat_result(status: reqwest::StatusCode) -> Result<(), String> {
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("Heartbeat returned {status}"))
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::heartbeat_result;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn only_success_confirms_peer() {
+        assert!(heartbeat_result(StatusCode::NO_CONTENT).is_ok());
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::NOT_FOUND, StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(heartbeat_result(status).is_err());
         }
     }
 }

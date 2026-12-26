@@ -193,6 +193,7 @@ async fn main() {
         hostname,
         started_at: std::time::Instant::now(),
         write_tx,
+        disk_writers: Default::default(),
         quorum_status: std::sync::RwLock::new(initial_quorum),
         is_leader: std::sync::atomic::AtomicBool::new(false),
     });
@@ -211,10 +212,15 @@ async fn main() {
         let normal_quorum = if state.peers.is_empty() {
             crate::state::QuorumStatus::Solo
         } else {
-            crate::state::QuorumStatus::Active
+            // Persisted status is useful for sanitize, but cannot establish live quorum.
+            for mut peer in state.peers.iter_mut() {
+                peer.status = PeerStatus::Connecting;
+            }
+            // Wait for the first successful peer/witness quorum check.
+            crate::state::QuorumStatus::Fenced
         };
         *state.quorum_status.write().unwrap() = normal_quorum;
-        tracing::info!("Node is now available (quorum: {:?})", normal_quorum);
+        tracing::info!("Startup sanitize complete (quorum: {:?})", normal_quorum);
     }
 
     // ── Start background engines ────────────────────────────────────

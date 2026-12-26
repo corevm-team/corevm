@@ -93,6 +93,7 @@ impl FileService {
         version: i64,
         chunk_count: u32,
         chunk_size_bytes: u64,
+        pending: &[(u32, String)],
     ) -> DbResult<i64> {
         let now = chrono::Utc::now().to_rfc3339();
 
@@ -111,7 +112,14 @@ impl FileService {
                 rusqlite::params![local_file_id, volume_id, rel_path, size_bytes, sha256, version, chunk_count, &now],
             ).ctx("sync_metadata: UPSERT file_map")?;
 
-            for ci in 0..chunk_count {
+            // Avoid re-inserting every chunk on each VM flush. COUNT is
+            // restricted to the requested range so sparse gaps are repaired.
+            let existing: u32 = db.query_row(
+                "SELECT COUNT(*) FROM file_chunks WHERE file_id=?1 AND chunk_index>=0 AND chunk_index<?2",
+                rusqlite::params![local_file_id,chunk_count], |r|r.get(0),
+            ).ctx("sync_metadata: check layout")?;
+            let first = if existing == chunk_count { chunk_count } else { 0 };
+            for ci in first..chunk_count {
                 let offset = ci as u64 * chunk_size_bytes;
                 let size = chunk_size_bytes.min(size_bytes.saturating_sub(offset));
                 let chunk_id = deterministic_chunk_id(local_file_id, ci);
@@ -120,6 +128,23 @@ impl FileService {
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     rusqlite::params![chunk_id, local_file_id, ci, offset, size],
                 ).ctx("sync_metadata: INSERT file_chunks")?;
+            }
+
+            // Invalidate previous bytes within the metadata transaction.
+            // A nonempty expected hash also distinguishes a missing first
+            // transfer from a never-written thin-provisioned chunk.
+            for (idx, expected) in pending {
+                let changed = db.execute(
+                    "UPDATE file_chunks SET sha256=?1 WHERE file_id=?2 AND chunk_index=?3 AND sha256<>?1",
+                    rusqlite::params![expected,local_file_id,idx],
+                ).ctx("sync_metadata: expected checksum")?;
+                if changed != 0 {
+                    db.execute(
+                        "UPDATE chunk_replicas SET state='stale' WHERE chunk_id=(
+                          SELECT id FROM file_chunks WHERE file_id=?1 AND chunk_index=?2)",
+                        rusqlite::params![local_file_id,idx],
+                    ).ctx("sync_metadata: invalidate old copies")?;
+                }
             }
 
             Ok(local_file_id)

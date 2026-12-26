@@ -1,115 +1,139 @@
-//! Integrity engine — periodic checksum verification of chunk replicas.
-//!
-//! Verifies every chunk on every local backend by reading it and comparing SHA-256.
-//! Corrupt chunks are marked as 'error' and the repair engine fixes them.
-
-use std::sync::Arc;
-use sha2::{Sha256, Digest};
-use tokio::time::{interval, Duration};
+//! Checksum verification shared by startup and the periodic scrub.
+use super::verified::Generation;
+use crate::peer::client::PeerClient;
 use crate::state::CoreSanState;
-use crate::storage::chunk;
+use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use tokio::time::{interval, Duration};
 
-/// Spawn the integrity engine as a background task.
 pub fn spawn(state: Arc<CoreSanState>) {
     if !state.config.integrity.enabled {
-        tracing::info!("Integrity engine disabled");
         return;
     }
-
-    let check_interval = state.config.integrity.interval_secs;
     tokio::spawn(async move {
-        let mut tick = interval(Duration::from_secs(check_interval));
+        let mut tick = interval(Duration::from_secs(
+            state.config.integrity.interval_secs.max(1),
+        ));
         loop {
             tick.tick().await;
-            run_integrity_check(&state).await;
+            if let Err(e) = scan(&state, false).await {
+                tracing::error!("Integrity scan: {e}");
+            }
         }
     });
 }
 
-/// Run one full integrity check cycle — verifies all local chunk replicas.
-async fn run_integrity_check(state: &CoreSanState) {
-    // Get all local synced chunk replicas with expected checksums
-    let chunks: Vec<(i64, i64, String, u32, String, String, Option<String>)> = {
-        let db = state.db.read();
-        let mut stmt = db.prepare(
-            "SELECT fc.id, fc.file_id, fc.sha256, fc.chunk_index, cr.backend_id, b.path, fc.dedup_sha256
-             FROM chunk_replicas cr
-             JOIN file_chunks fc ON fc.id = cr.chunk_id
-             JOIN backends b ON b.id = cr.backend_id
-             JOIN file_map fm ON fm.id = fc.file_id
-             WHERE cr.node_id = ?1 AND cr.state = 'synced' AND fc.sha256 != ''"
-        ).unwrap();
-        stmt.query_map(
-            rusqlite::params![&state.node_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
-        ).unwrap().filter_map(|r| r.ok()).collect()
-    };
-
-    if chunks.is_empty() {
-        return;
-    }
-
-    tracing::info!("Integrity check: verifying {} local chunk replicas", chunks.len());
-
-    let mut passed = 0u64;
-    let mut failed = 0u64;
-
-    for (chunk_id, file_id, expected_sha256, chunk_index, backend_id, backend_path, dedup_sha256) in chunks {
-        // Get volume_id for chunk path
-        let volume_id: String = {
-            let db = state.db.read();
-            db.query_row(
-                "SELECT volume_id FROM file_map WHERE id = ?1",
-                rusqlite::params![file_id], |row| row.get(0),
-            ).unwrap_or_default()
-        };
-
-        let path = if let Some(ref dsha) = dedup_sha256 {
-            chunk::dedup_chunk_path(&backend_path, &volume_id, dsha)
-        } else {
-            chunk::chunk_path(&backend_path, &volume_id, file_id, chunk_index)
-        };
-
-        let actual_sha256 = match tokio::fs::read(&path).await {
-            Ok(data) => format!("{:x}", Sha256::digest(&data)),
-            Err(_) => {
-                mark_chunk_error(state, chunk_id, &backend_id, &expected_sha256, "MISSING");
-                failed += 1;
-                continue;
-            }
-        };
-
-        if actual_sha256 == expected_sha256 {
-            passed += 1;
-        } else {
-            failed += 1;
-            mark_chunk_error(state, chunk_id, &backend_id, &expected_sha256, &actual_sha256);
-            tracing::warn!("Integrity FAIL: chunk {} (expected={}, actual={})",
-                chunk_id, &expected_sha256[..8.min(expected_sha256.len())],
-                &actual_sha256[..8.min(actual_sha256.len())]);
-        }
-
-        // Log result
-        {
-            let db = state.db.write();
-            // Reuse integrity_log for chunk-level too (file_id for backwards compat)
-            db.execute(
-                "INSERT INTO integrity_log (file_id, backend_id, expected_sha256, actual_sha256, passed)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![file_id, &backend_id, &expected_sha256, &actual_sha256,
-                    (actual_sha256 == expected_sha256) as i32],
-            ).ok();
-        }
-    }
-
-    tracing::info!("Integrity check complete: {} passed, {} failed", passed, failed);
+#[derive(PartialEq)]
+pub(super) struct Sample {
+    generation: Generation,
+    backend: String,
+    root: String,
+    synced_at: Option<String>,
 }
 
-fn mark_chunk_error(state: &CoreSanState, chunk_id: i64, backend_id: &str, _expected: &str, _actual: &str) {
-    let db = state.db.write();
-    db.execute(
-        "UPDATE chunk_replicas SET state = 'error'
-         WHERE chunk_id = ?1 AND backend_id = ?2",
-        rusqlite::params![chunk_id, backend_id],
-    ).ok();
+impl Sample {
+    pub(super) fn load(
+        db: &Connection,
+        node: &str,
+        id: i64,
+        backend: &str,
+    ) -> Result<Self, String> {
+        let generation = Generation::load(db, id)?;
+        db.query_row("SELECT b.path,cr.synced_at FROM chunk_replicas cr JOIN backends b ON b.id=cr.backend_id
+            WHERE cr.chunk_id=?1 AND cr.backend_id=?2 AND cr.node_id=?3 AND b.node_id=?3
+            AND cr.state='synced' AND b.status<>'offline'",params![id,backend,node],|r|Ok(Self{
+                generation,backend:backend.into(),root:r.get(0)?,synced_at:r.get(1)?,
+            })).map_err(|e|e.to_string())
+    }
+
+    /// The file may have been replaced, repaired or deduplicated during read.
+    pub(super) fn record(
+        &self,
+        state: &CoreSanState,
+        actual: &str,
+        passed: bool,
+    ) -> Result<bool, String> {
+        let db = state.db.write();
+        let g = &self.generation;
+        if Self::load(&db, &state.node_id, g.id, &self.backend).as_ref() != Ok(self) {
+            return Ok(false);
+        }
+        if !passed {
+            db.execute("UPDATE chunk_replicas SET state='error' WHERE chunk_id=?1 AND backend_id=?2 AND node_id=?3",
+                params![g.id,self.backend,state.node_id]).map_err(|e|e.to_string())?;
+        }
+        log_err!(
+            db.execute(
+                "INSERT INTO integrity_log(file_id,backend_id,expected_sha256,actual_sha256,passed)
+            VALUES(?1,?2,?3,?4,?5)",
+                params![g.file, self.backend, g.sha, actual, passed]
+            ),
+            "integrity log"
+        );
+        Ok(true)
+    }
+}
+
+pub(super) async fn scan(state: &CoreSanState, startup: bool) -> Result<(u64, u64, u64), String> {
+    let keys = {
+        let db = state.db.read();
+        let mut stmt=db.prepare("SELECT chunk_id,backend_id FROM chunk_replicas WHERE node_id=?1 AND state='synced'")
+            .map_err(|e|e.to_string())?;
+        let rows = stmt
+            .query_map([&state.node_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let (mut passed, mut failed, mut repaired) = (0, 0, 0);
+    let client = PeerClient::new(&state.config.peer.secret);
+    for (id, backend) in keys {
+        let Ok(sample) = Sample::load(&state.db.read(), &state.node_id, id, &backend) else {
+            continue;
+        };
+        let g = &sample.generation;
+        let bytes = match g.path(&sample.root) {
+            Ok(path) => tokio::fs::read(path).await.ok(),
+            Err(_) => None,
+        };
+        let actual = bytes
+            .as_ref()
+            .map(|b| format!("{:x}", Sha256::digest(b)))
+            .unwrap_or_else(|| "MISSING OR UNVERIFIABLE".into());
+        let valid = bytes.as_ref().is_some_and(|b| g.matches(b.len(), &actual));
+        if !sample.record(state, &actual, valid)? {
+            continue;
+        }
+        if valid {
+            passed += 1;
+            continue;
+        }
+        failed += 1;
+        tracing::warn!("Integrity failure for chunk {id} on {backend}");
+        if !startup {
+            continue;
+        }
+        let peers: Vec<_> = state
+            .peers
+            .iter()
+            .filter(|p| p.status == crate::state::PeerStatus::Online)
+            .map(|p| p.address.clone())
+            .collect();
+        for address in peers {
+            let Ok(data) = g.fetch(&client, &address).await else {
+                continue;
+            };
+            let db = state.db.write();
+            if g.publish(&db, state, &backend, &data, None, true).is_ok() {
+                repaired += 1;
+                failed -= 1;
+                break;
+            }
+        }
+    }
+    tracing::info!("Integrity check: {passed} passed, {failed} failed, {repaired} repaired");
+    Ok((passed, failed, repaired))
 }

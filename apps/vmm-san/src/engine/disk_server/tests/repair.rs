@@ -1,0 +1,282 @@
+use super::*;
+use crate::engine::{dedup, integrity::Sample, rebalancer, sanitize, verified::Generation};
+use crate::state::{PeerConnection, PeerStatus};
+use std::fs;
+
+fn seed(state: &CoreSanState, bytes: &[u8]) -> Generation {
+    let mut disk = open(state);
+    disk.write(state, 0, bytes).unwrap();
+    disk.flush(state).unwrap();
+    disk.release(state);
+    let id = chunk::deterministic_chunk_id(disk.file_id, 0);
+    Generation::load(&state.db.read(), id).unwrap()
+}
+
+fn status(state: &CoreSanState, id: i64, backend: &str) -> String {
+    state.db.read().query_row("SELECT state FROM chunk_replicas WHERE chunk_id=?1 AND backend_id=?2 AND node_id='local'",
+        params![id,backend],|r|r.get(0)).unwrap()
+}
+
+fn age(state: &CoreSanState) {
+    state
+        .db
+        .write()
+        .execute(
+            "UPDATE file_map SET updated_at=datetime('now','-2 minutes')",
+            [],
+        )
+        .unwrap();
+}
+
+#[test]
+fn same_hash_after_concurrent_write_invalidates_repair_and_scrub() {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    let sample = Sample::load(&state.db.read(), "local", g.id, "b").unwrap();
+    let path = g.path(dir.0.to_str().unwrap()).unwrap();
+    let old_data = fs::read(&path).unwrap();
+    // Suspend the repair after reading. A writer publishes the same content
+    // under a different version before the repair or scrub can take its lock.
+    let writer = state.clone();
+    std::thread::spawn(move || {
+        let mut disk = open(&writer);
+        disk.write(&writer, 0, b"original").unwrap();
+        disk.flush(&writer).unwrap();
+    })
+    .join()
+    .unwrap();
+    let now = Generation::load(&state.db.read(), g.id).unwrap();
+    assert_eq!(g.sha, now.sha);
+    assert_ne!(g.version, now.version);
+    assert!(g.install(&state, "b", &old_data).is_err());
+    assert!(!sample.record(&state, "MISSING", false).unwrap());
+    assert_eq!(status(&state, g.id, "b"), "synced");
+    state
+        .db
+        .write()
+        .execute("UPDATE file_map SET ownership_epoch=ownership_epoch+1", [])
+        .unwrap();
+    assert!(now.install(&state, "b", &old_data).is_err());
+}
+
+#[test]
+fn sync_and_rename_failures_do_not_ack_or_leave_temporary_files() {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    let path = g.path(dir.0.to_str().unwrap()).unwrap();
+    let parent = path.parent().unwrap();
+    state
+        .db
+        .write()
+        .execute("UPDATE chunk_replicas SET state='error'", [])
+        .unwrap();
+    fs::write(&path, b"damaged!").unwrap();
+    chunk::FAIL_SYNC.with(|f| f.set(Some("file")));
+    assert!(g.install(&state, "b", b"original").is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"damaged!");
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(g.install(&state, "b", b"original").is_err());
+    assert!(path.is_dir());
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+    fs::remove_dir(&path).unwrap();
+    chunk::FAIL_SYNC.with(|f| f.set(Some("directory")));
+    assert!(g.install(&state, "b", b"original").is_err());
+    assert_eq!(status(&state, g.id, "b"), "error");
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+    state.db.write().execute_batch("CREATE TRIGGER reject BEFORE INSERT ON chunk_replicas BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
+    assert!(g.install(&state, "b", b"original").is_err());
+    assert_eq!(status(&state, g.id, "b"), "error");
+    state
+        .db
+        .write()
+        .execute_batch("DROP TRIGGER reject")
+        .unwrap();
+    g.install(&state, "b", b"original").unwrap();
+    assert_eq!(status(&state, g.id, "b"), "synced");
+}
+
+#[test]
+fn mirror_does_not_spread_a_corrupt_source() {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    let target = dir.0.join("mirror");
+    let root = target.to_str().unwrap();
+    state
+        .db
+        .write()
+        .execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('m','local',?1)",
+            [root],
+        )
+        .unwrap();
+    state
+        .db
+        .write()
+        .execute("UPDATE volumes SET local_raid='mirror'", [])
+        .unwrap();
+    fs::write(g.path(dir.0.to_str().unwrap()).unwrap(), b"damaged!").unwrap();
+    rebalancer::run_rebalance(&state);
+    assert_eq!(status(&state, g.id, "b"), "error");
+    assert!(!g.path(root).unwrap().exists());
+    g.install(&state, "b", b"original").unwrap();
+    rebalancer::run_rebalance(&state);
+    assert_eq!(fs::read(g.path(root).unwrap()).unwrap(), b"original");
+    assert_eq!(status(&state, g.id, "m"), "synced");
+}
+
+#[tokio::test]
+async fn dedup_failure_preserves_sources_and_repair_uses_shared_path() {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"originaloriginal");
+    age(&state);
+    let root = dir.0.to_str().unwrap();
+    let src = g.path(root).unwrap();
+    let obj = chunk::dedup_chunk_path(root, "v", &g.sha);
+    fs::create_dir_all(obj.parent().unwrap()).unwrap();
+    fs::write(&obj, b"damaged!").unwrap();
+    chunk::FAIL_SYNC.with(|f| f.set(Some("file")));
+    assert!(dedup::consolidate_sha256(&state, "v", &g.sha)
+        .await
+        .is_err());
+    assert_eq!(fs::read(&src).unwrap(), b"original");
+    state.db.write().execute_batch("CREATE TRIGGER reject BEFORE INSERT ON dedup_store BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
+    assert!(dedup::consolidate_sha256(&state, "v", &g.sha)
+        .await
+        .is_err());
+    assert_eq!(fs::read(&src).unwrap(), b"original");
+    assert_eq!(Generation::load(&state.db.read(), g.id).unwrap(), g);
+    state
+        .db
+        .write()
+        .execute_batch("DROP TRIGGER reject")
+        .unwrap();
+    dedup::consolidate_sha256(&state, "v", &g.sha)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&obj).unwrap(), b"original");
+    assert!(!src.exists());
+    assert!(g.install(&state, "b", b"original").is_err());
+    let shared = Generation::load(&state.db.read(), g.id).unwrap();
+    fs::write(&obj, b"damaged!").unwrap();
+    assert_eq!(sanitize::run_startup_sanitize(&state).await, (0, 2, 0));
+    assert!(shared.install(&state, "b", b"damaged!").is_err());
+    shared.install(&state, "b", b"original").unwrap();
+    assert_eq!(fs::read(&obj).unwrap(), b"original");
+    assert!(!src.exists());
+    let mut disk = open(&state);
+    disk.write(&state, 0, b"changed!").unwrap();
+    disk.flush(&state).unwrap();
+    dedup::cleanup_orphaned(&state, "v");
+    assert_eq!(fs::read(&obj).unwrap(), b"original");
+    assert_eq!(fs::read(&src).unwrap(), b"changed!");
+}
+
+#[tokio::test]
+async fn sanitize_rejects_wrong_generation_bad_sha_and_missing_authority() {
+    use axum::{routing::get, Router};
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    let path = g.path(dir.0.to_str().unwrap()).unwrap();
+    *state.quorum_status.write().unwrap() = QuorumStatus::Sanitizing;
+    for (version, body, ok) in [
+        (0, "original", false),
+        (1, "damaged!", false),
+        (1, "original", true),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/api/chunks/{vol}/{file}/{idx}",
+            get(move || async move { ([("X-CoreSAN-File-Version", version.to_string())], body) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        state.peers.insert(
+            "peer".into(),
+            PeerConnection {
+                node_id: "peer".into(),
+                address: format!("http://{addr}"),
+                peer_port: addr.port(),
+                hostname: "test".into(),
+                status: PeerStatus::Online,
+                missed_heartbeats: 0,
+            },
+        );
+        fs::write(&path, b"broken!!").unwrap();
+        state
+            .db
+            .write()
+            .execute("UPDATE chunk_replicas SET state='synced'", [])
+            .unwrap();
+        let result = sanitize::run_startup_sanitize(&state).await;
+        server.abort();
+        let _ = server.await;
+        assert_eq!(result, if ok { (0, 0, 1) } else { (0, 1, 0) });
+        assert_eq!(
+            status(&state, g.id, "b"),
+            if ok { "synced" } else { "error" }
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            if ok { b"original" } else { b"broken!!" }
+        );
+        assert_eq!(Generation::load(&state.db.read(), g.id).unwrap(), g);
+    }
+    state
+        .db
+        .write()
+        .execute("UPDATE file_chunks SET sha256=''", [])
+        .unwrap();
+    assert_eq!(sanitize::run_startup_sanitize(&state).await, (0, 1, 0));
+    assert_eq!(status(&state, g.id, "b"), "error");
+}
+
+#[tokio::test]
+async fn write_during_peer_fetch_preserves_new_generation() {
+    use axum::{routing::get, Router};
+    use tokio::sync::Notify;
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    let started = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let arrived = started.clone();
+    let release = resume.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api/chunks/{vol}/{file}/{idx}",
+        get(move || async move {
+            arrived.notify_one();
+            release.notified().await;
+            ([("X-CoreSAN-File-Version", "1")], "original")
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = crate::peer::client::PeerClient::new("");
+    let repair = async {
+        let data = g.fetch(&client, &address).await.unwrap();
+        g.install(&state, "b", &data)
+    };
+    let write = async {
+        started.notified().await;
+        let mut disk = open(&state);
+        disk.write(&state, 0, b"new data").unwrap();
+        disk.flush(&state).unwrap();
+        resume.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(repair, write)
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(result.is_err());
+    assert_eq!(
+        fs::read(g.path(dir.0.to_str().unwrap()).unwrap()).unwrap(),
+        b"new data"
+    );
+    assert_eq!(status(&state, g.id, "b"), "synced");
+    assert_eq!(Generation::load(&state.db.read(), g.id).unwrap().version, 2);
+}

@@ -143,7 +143,7 @@ impl ChunkService {
              JOIN backends b ON b.id = cr.backend_id
              JOIN file_chunks fc ON fc.id = cr.chunk_id
              WHERE fc.file_id = ?1 AND fc.chunk_index = ?2
-               AND cr.node_id = ?3 AND cr.state = 'synced'"
+               AND cr.node_id = ?3 AND cr.state = 'synced' AND b.status<>'offline' AND b.node_id=?3"
         ).unwrap();
         stmt.query_map(rusqlite::params![file_id, chunk_index, node_id], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap().filter_map(|r| r.ok()).collect()
@@ -263,19 +263,6 @@ impl ChunkService {
         }).unwrap().filter_map(|r| r.ok()).collect()
     }
 
-    /// Atomically move a chunk replica from one backend to another (for rebalancer).
-    pub fn move_replica(db: &Connection, chunk_id: i64, old_backend_id: &str, new_backend_id: &str, node_id: &str) -> DbResult<()> {
-        db_transaction(db, "ChunkService::move_replica", || {
-            let now = chrono::Utc::now().to_rfc3339();
-            db.execute(
-                "UPDATE chunk_replicas SET backend_id = ?1, synced_at = ?2
-                 WHERE chunk_id = ?3 AND node_id = ?4",
-                rusqlite::params![new_backend_id, &now, chunk_id, node_id],
-            ).ctx("move_replica UPDATE")?;
-            Ok(())
-        })
-    }
-
     /// Count all replicas pending replication.
     pub fn count_pending_replicas(db: &Connection) -> u64 {
         db.query_row(
@@ -292,11 +279,10 @@ impl ChunkService {
         chunk_size: u64,
         vol_chunk_size: u64,
         sha256: &str,
-        backend_id: &str,
+        placements: &[(String, String)],
         node_id: &str,
     ) -> DbResult<()> {
         let offset = chunk_index as u64 * vol_chunk_size;
-        let now = chrono::Utc::now().to_rfc3339();
 
         let chunk_id = deterministic_chunk_id(file_id, chunk_index);
 
@@ -307,16 +293,28 @@ impl ChunkService {
                 rusqlite::params![chunk_id, file_id, chunk_index, offset, chunk_size],
             ).ctx("receive_chunk: INSERT file_chunks")?;
 
+            // The new bytes were published at positional paths. Retire the
+            // old content-addressed references before changing the pointer.
             db.execute(
-                "UPDATE file_chunks SET sha256 = ?1, size_bytes = ?2 WHERE id = ?3",
+                "UPDATE dedup_store SET ref_count=ref_count-1
+                 WHERE sha256=(SELECT dedup_sha256 FROM file_chunks WHERE id=?1)
+                   AND volume_id=(SELECT volume_id FROM file_map WHERE id=?2)
+                   AND backend_id IN (SELECT backend_id FROM chunk_replicas WHERE chunk_id=?1 AND node_id=?3)",
+                rusqlite::params![chunk_id, file_id, node_id],
+            ).ctx("receive_chunk: release dedup references")?;
+            db.execute(
+                "UPDATE chunk_replicas SET state='stale' WHERE chunk_id=?1 AND
+                 (SELECT sha256 FROM file_chunks WHERE id=?1)<>?2",
+                rusqlite::params![chunk_id, sha256],
+            ).ctx("receive_chunk: invalidate previous copies")?;
+            db.execute(
+                "UPDATE file_chunks SET sha256 = ?1, size_bytes = ?2, dedup_sha256=NULL WHERE id = ?3",
                 rusqlite::params![sha256, chunk_size, chunk_id],
             ).ctx("receive_chunk: UPDATE sha256")?;
 
-            db.execute(
-                "INSERT OR REPLACE INTO chunk_replicas (chunk_id, backend_id, node_id, state, synced_at)
-                 VALUES (?1, ?2, ?3, 'synced', ?4)",
-                rusqlite::params![chunk_id, backend_id, node_id, &now],
-            ).ctx("receive_chunk: INSERT chunk_replica")?;
+            for (backend_id, _) in placements {
+                Self::set_replica_synced(db, chunk_id, backend_id, node_id)?;
+            }
 
             Ok(())
         })

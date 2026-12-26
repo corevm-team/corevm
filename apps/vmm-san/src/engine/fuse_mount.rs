@@ -278,7 +278,7 @@ impl CoreSanFS {
             ).ok()
         };
 
-        let (file_id, file_size, chunk_size, local_raid) = match file_info {
+        let (file_id, file_size, _chunk_size, local_raid) = match file_info {
             Some(info) => info,
             None => return false,
         };
@@ -287,7 +287,6 @@ impl CoreSanFS {
             return true;
         }
 
-        let chunk_count = ((file_size - 1) / chunk_size + 1) as u32;
 
         // Find peers that have chunks for this file
         let peer_sources: Vec<(u32, String)> = {
@@ -313,47 +312,15 @@ impl CoreSanFS {
                 None => continue,
             };
 
-            let ci = *chunk_index;
-            let fid = file_id;
-            let vid = volume_id.clone();
-            let addr = peer_addr.clone();
-
-            let data = self.rt.block_on(async {
-                client.pull_chunk(&addr, &vid, fid, ci).await.ok()
-            });
-
-            if let Some(data) = data {
-                // Store chunk locally
-                let db = self.state.db.write();
-                let placements = crate::storage::chunk::place_chunk(
-                    &db, &volume_id, &self.state.node_id, ci, &local_raid,
-                );
-                for (backend_id, backend_path) in &placements {
-                    let path = crate::storage::chunk::chunk_path(backend_path, &volume_id, fid, ci);
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent).ok();
-                    }
-                    if std::fs::write(&path, &data).is_ok() {
-                        // Ensure file_chunks entry exists
-                        let offset = ci as u64 * chunk_size;
-                        let size = chunk_size.min(file_size.saturating_sub(offset));
-                        let chunk_id = deterministic_chunk_id(fid, ci);
-                        db.execute(
-                            "INSERT OR IGNORE INTO file_chunks (id, file_id, chunk_index, offset_bytes, size_bytes)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            rusqlite::params![chunk_id, fid, ci, offset, size],
-                        ).ok();
-
-                        {
-                            let now = chrono::Utc::now().to_rfc3339();
-                            db.execute(
-                                "INSERT OR REPLACE INTO chunk_replicas (chunk_id, backend_id, node_id, state, synced_at)
-                                 VALUES (?1, ?2, ?3, 'synced', ?4)",
-                                rusqlite::params![chunk_id, backend_id, &self.state.node_id, &now],
-                            ).ok();
-                        }
-                    }
-                }
+            let id = deterministic_chunk_id(file_id,*chunk_index);
+            let Ok(generation)=super::verified::Generation::load(&self.state.db.read(),id) else {return false};
+            let Ok(data)=self.rt.block_on(generation.fetch(&client,&peer_addr)) else {return false};
+            let placements=crate::storage::chunk::place_chunk(
+                &self.state.db.read(),&volume_id,&self.state.node_id,*chunk_index,&local_raid,
+            );
+            if placements.is_empty() || placements.iter().any(|(backend,_)|
+                generation.install(&self.state,backend,&data).is_err()) {
+                return false;
             }
         }
 
