@@ -14,6 +14,12 @@ export function startFailure(error: unknown) {
       if (typeof details?.error === 'string') reason = details.error
     } catch { /* use the original controller message */ }
   }
+  if (/^(VM start rejected|VM failed to start|Failed to spawn VM thread):/i.test(reason)) {
+    return 'Native start failed. This request did not start the VM. ' + reason
+  }
+  if (!reason || /^(Connection failed|Invalid response|Cannot reach host|VM thread exited before confirming startup)/i.test(reason)) {
+    return 'Start unconfirmed. No reliable response was received. Check the VM state and host logs before another request.'
+  }
   if (/writer[ _-]handoff|missing CoreSAN handoff grant/i.test(reason)) return writerWarning
   const slot = reason.match(/Disk\((\d+)\)/i)?.[1]
   const location = slot ? 'Disk slot ' + slot : /\biso\b/i.test(reason) ? 'ISO' : 'Storage'

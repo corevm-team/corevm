@@ -1,6 +1,6 @@
 import VgpuPlanner from './VgpuPlanner'
 import axios from 'axios'
-import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useId, useLayoutEffect, useState } from 'react'
 import api from '../api/client'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
 import Button from './Button'
@@ -173,14 +173,7 @@ export default function GpuDiagnostics({ hostId, disconnected, refreshHost }: {
   const [revision, setRevision] = useState(0)
   const [reconnecting, setReconnecting] = useState(false)
   const [retryFailed, setRetryFailed] = useState(false)
-  const section = useRef<HTMLElement>(null)
   const refreshId = useId()
-  useLayoutEffect(() => {
-    const panel = section.current
-    return () => {
-      if (panel?.querySelector('article :focus')) document.getElementById(refreshId)?.focus()
-    }
-  }, [disconnected, revision, refreshId])
   async function refresh() {
     if (reconnecting) return
     if (!disconnected || !refreshHost) return setRevision(n => n + 1)
@@ -188,7 +181,7 @@ export default function GpuDiagnostics({ hostId, disconnected, refreshHost }: {
     setRetryFailed(false)
     try { await refreshHost() } catch { setRetryFailed(true) } finally { setReconnecting(false) }
   }
-  return <section ref={section} className="space-y-3 text-sm" aria-label="GPU diagnostics">
+  return <section className="space-y-3 text-sm" aria-label="GPU diagnostics">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="font-semibold text-lg">GPU diagnostics</h2>
       <Button id={refreshId} variant="outline" size="sm" aria-disabled={reconnecting} onClick={refresh}>Refresh GPUs</Button>
@@ -200,11 +193,18 @@ export default function GpuDiagnostics({ hostId, disconnected, refreshHost }: {
     </div>
     {disconnected ? <p role="alert">Host connection unavailable. Previous GPU results were cleared.
       {' '}{reconnecting ? 'Checking host connectivity…' : retryFailed ? 'Cannot refresh hosts. Check access and connectivity.' : 'Check the host agent, then use Refresh GPUs.'}</p>
-      : <GpuList key={endpoint + revision} endpoint={endpoint} />}
+      : <GpuList key={endpoint + revision} endpoint={endpoint} refreshId={refreshId} />}
   </section>
 }
 
-function GpuList({ endpoint }: { endpoint: string }) {
+function GpuList({ endpoint, refreshId }: { endpoint: string, refreshId: string }) {
+  // Restore focus only if the disappearing card itself held it.
+  useLayoutEffect(() => {
+    const refresh = document.getElementById(refreshId)
+    return () => {
+      if (refresh?.closest('section')?.querySelector('article :focus')) refresh.focus()
+    }
+  }, [refreshId])
   const [devices, setDevices] = useState<Device[]>([])
   const [failure, setFailure] = useState('')
   const load = useCallback(async () => {

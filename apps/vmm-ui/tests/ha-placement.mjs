@@ -89,3 +89,9 @@ test('explicit availability describes prerequisites independently of policy and 
   assert.equal(mirrorSummary({ mode: 'ram_mirror', ram_mirror: { available: true } }).availability, 'Unknown')
   assert.equal(mirrorSummary({ ...report, missing_evidence: [{ code: 'quorum', role: 'target', host_id: 'c' }] }).quorumMissing, false)
 })
+
+test('a disconnected agent invalidates the candidate even before the online flag changes', () => {
+  const agent = { ...host, connection_state: 'disconnected' }
+  assert.notEqual(placementKey([agent]), placementKey([host]))
+  assert.equal(currentTarget([agent], [target]), null)
+})

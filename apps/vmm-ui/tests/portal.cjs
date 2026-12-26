@@ -146,10 +146,27 @@ async function exercise(page, mode) {
     console.log(mode, width, 'navigation on VM creation')
     return
   }
+  if (process.argv.includes('--gpu-loss') || process.argv.includes('--native-start')) {
+    if (process.argv.includes('--gpu-loss')) await gpuLossChecks(page, visit, button, overrides, gpuPath, gpuKey, cluster)
+    else await nativeStartChecks(page, visit, button, overrides, storagePosts, cluster)
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(storagePosts, [])
+    return
+  }
   if (cluster && (process.argv.includes('--quorum') || process.argv.includes('--ha-inventory'))) {
     if (process.argv.includes('--quorum')) await quorumChecks(page, visit, button, overrides)
     else await haInventoryChecks(page, visit, button, overrides)
     assert(protectionRequests.every(([role, , method]) => role === 'admin' && method === 'GET'))
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    return
+  }
+  if (cluster && (process.argv.includes('--target-start') || process.argv.includes('--dual-hold'))) {
+    if (process.argv.includes('--target-start')) await targetStartChecks(page, visit, button, overrides)
+    else await dualHoldChecks(page, visit, button, overrides)
+    assert(protectionRequests.every(([role, , method]) => role === 'admin' && method === 'GET'))
+    assert(diagnoses.every(([, , method]) => method === 'GET'))
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
     return
@@ -684,6 +701,99 @@ async function clusterIdentityChecks(page, visit, button, overrides) {
   console.log(page.viewportSize().width, 'identical cluster labels, wizard and picker context, removed selection')
 }
 
+async function nativeStartChecks(page, visit, button, overrides, posts, cluster) {
+  const main = page.locator('main')
+  const reason = 'VM start rejected: DeviceUnavailable'
+  const rejected = cluster ? [{ error: JSON.stringify({ error: reason }) }, 502] : [{ error: reason }, 500]
+  const missing = cluster ? [{ error: 'Connection failed: agent timeout' }, 502] : [{ error: 'VM thread exited before confirming startup' }, 500]
+  for (const [path, name] of [['/machines/list', 'Power on billing-db'], ['/vms/vm0', 'Power On']]) {
+    await visit(path)
+    for (const [response, expected] of [[rejected, /Native start failed.*VM start rejected/], [missing, /Start unconfirmed.*No reliable response/]]) {
+      overrides.set('managed-start', response)
+      await button(name).press('Enter')
+      const alert = main.getByRole('alert').filter({ hasText: expected })
+      await alert.waitFor()
+      assert(await alert.evaluate(el => el === document.activeElement))
+      assert.equal(await main.getByText('starting', { exact: true }).count(), 0)
+      if (response === missing) assert.equal(await main.getByText(/Native start failed/).count(), 0)
+      await page.keyboard.press('Tab')
+      const link = alert.getByRole('link', { name: cluster ? 'Open cluster events' : 'Open VM activity' })
+      assert(await link.evaluate(el => el === document.activeElement))
+      await checkWidth(page)
+      if (response === missing) {
+        await page.keyboard.press('Enter')
+        await main.getByRole('heading', { name: cluster ? 'Events' : 'VM Activity Log', exact: true }).waitFor()
+      }
+      assert.deepEqual(posts.splice(0), [['vms/vm0/start', 'POST']])
+    }
+  }
+  console.log(page.viewportSize().width, 'native rejection, missing response, keyboard diagnosis and no retry')
+}
+
+async function gpuLossChecks(page, visit, button, overrides, path, key, cluster) {
+  const gpu = { model: 'RTX 5090', bdf: '0000:01:00.0', vendor: '10de', device: '2b85', driver: 'nvidia',
+    profiles: [], vram_bytes: 32 * GiB, group_members: [], exclusive_blockers: [], iommu_group: null }
+  const plan = page.getByRole('form', { name: 'CoreVM vGPU budget' })
+  const refresh = button('Refresh GPUs')
+  const positive = page.getByText(/No budget conflict reported/)
+  const inventory = [{ devices: [gpu] }]
+  overrides.set(key, inventory)
+  overrides.set(key + '/check', [{ planning_only: true, blockers: [], total_time_percent: 36, total_vram_bytes: 2 * GiB }])
+  await visit(path)
+  await button('GPU diagnostics').press('Enter')
+  async function submit() {
+    await plan.getByLabel('VM ID 1').fill('budget-a')
+    await plan.getByLabel('Time limit 1 (%)').fill('36')
+    await plan.getByLabel('Video memory 1').fill('2')
+    await button('Check CoreVM budget').press('Enter')
+    await plan.getByText(/Plan total/).waitFor()
+  }
+  for (const [response, text] of [
+    [[{}, 503], /Cannot read GPU inventory.*connectivity/],
+    [[{ devices: [] }], /No GPU devices reported/],
+    [[{ devices: [{ ...gpu, vram_bytes: null }] }], /VRAM capacity unknown/],
+  ]) {
+    await submit()
+    await positive.waitFor()
+    let release
+    overrides.set(key, new Promise(resolve => { release = resolve }))
+    await refresh.press('Enter')
+    await page.getByText('Loading GPUs…').waitFor()
+    assert.equal(await positive.count(), 0)
+    release(response)
+    await page.getByText(text).waitFor()
+    assert(await refresh.evaluate(el => el === document.activeElement))
+    assert.equal(await page.getByText(/Plan total/).count(), 0)
+    assert.equal(await positive.count(), 0)
+    if (await plan.count()) {
+      assert.equal(await plan.getByLabel('VM ID 1').inputValue(), '')
+      await submit()
+      await plan.getByText('Memory budget unconfirmed.').waitFor()
+      assert.equal(await positive.count(), 0)
+    }
+    await checkWidth(page)
+    overrides.set(key, inventory)
+    await refresh.press('Enter')
+    await plan.waitFor()
+  }
+  if (cluster) {
+    await submit()
+    await positive.waitFor()
+    overrides.set('hosts', [[{ ...hosts[0], connection_state: 'disconnected' }, hosts[1]]])
+    await refreshHostInventory(page, button)
+    await page.getByText(/Host connection unavailable.*Refresh GPUs/).waitFor()
+    assert.equal(await positive.count(), 0)
+    assert.equal(await plan.count(), 0)
+    overrides.set('hosts', [hosts])
+    await refresh.press('Enter')
+    await plan.waitFor()
+    assert(await refresh.evaluate(el => el === document.activeElement))
+    assert.equal(await plan.getByLabel('VM ID 1').inputValue(), '')
+    await checkWidth(page)
+  }
+  console.log(page.viewportSize().width, key, 'GPU disappearance, connectivity, missing VRAM and keyboard recovery')
+}
+
 async function vgpuChecks(page, visit, button, overrides, path, key) {
   const bdf = '0000:01:00.0'
   const gpu = { model: 'RTX 5090', bdf, vendor: '10de', device: '2b85', driver: 'nvidia', profiles: [],
@@ -782,6 +892,152 @@ async function vgpuChecks(page, visit, button, overrides, path, key) {
     await checkWidth(page)
   }
   console.log(page.viewportSize().width, key, 'profile-independent vGPU planning, keyboard and both limits')
+}
+
+function installedSnapshot() {
+  const steps = ['reserved', 'target_absent', 'check_target_intent', 'target_checked', 'check_source_intent',
+    'source_checked', 'preflight_running', 'stop_intent', 'stop_accepted', 'source_stopped', 'fence_intent',
+    'source_fenced', 'install_intent', 'target_installed']
+  const side = (node, pending, local_start) => ({ host_id: node, local_start, error: null, fence_matches_task: null,
+    observation: { node, vm: 'vm0', defined: true, runtime: 'stopped', fence: { state: 'clear' }, writer_handoff_pending: pending } })
+  return {
+    vm_id: 'vm0', migration_type: 'cold', migration_id: 8, status: 'needs_review', migration_blocked: true,
+    vm_operation_active: false, owner_host_id: 'h0', task: { task_id: 'transfer', task_status: 'failed', progress_pct: 65 },
+    last_confirmed_step: 'target_installed', pending_step: null,
+    ack_journal: { format: 'v1', entries: steps.map((step, i) => ({ seq: i + 1, step, recorded_at: '2026-03-01T10:01:00Z' })) },
+    source: { host_id: 'h0', observation: null, error: 'not_connected' }, target: side('h1', true, 'blocked'),
+    recovery: { cluster_start_blocked: true, ha_blocked: false, target_start: 'unconfirmed',
+      next_checks: [{ code: 'verify_coresan_writer_handoff', host_id: 'h1' }, { code: 'verify_target_runtime', host_id: 'h1' }] },
+  }
+}
+
+async function targetStartChecks(page, visit, button, overrides) {
+  const key = 'vms/vm0/migration/status'
+  const main = page.locator('main')
+  const target = main.getByRole('heading', { name: 'Destination · berlin-02 (h1)' }).locator('..')
+  const source = main.getByRole('heading', { name: 'Source · berlin-01 (h0)' }).locator('..')
+  const refresh = button('Refresh diagnosis')
+  const snapshot = installedSnapshot()
+  overrides.set(key, [snapshot])
+  await visit('/vms/vm0')
+  await button('Migration diagnosis').press('Enter')
+  await target.getByText('Destination start · Unconfirmed.', { exact: false }).waitFor()
+  await target.getByText('Runtime · stopped').waitFor()
+  assert.equal(await source.getByText(/Destination start/).count(), 0)
+  async function show(data, text) {
+    overrides.set(key, [data])
+    const response = page.waitForResponse(r => r.url().endsWith('/api/' + key))
+    await refresh.press('Enter')
+    await response
+    await target.getByText(text).waitFor()
+    assert(await refresh.evaluate(el => el === document.activeElement))
+    // The confirmation and its localized timestamp share one definition list value.
+    const last = main.getByText('Last confirmation', { exact: true }).locator('..').locator('dd')
+    await last.waitFor()
+    const recorded = data.ack_journal.entries.at(-1).recorded_at
+    const confirmation = await last.evaluate((dd, time) => ({
+      label: dd.firstChild?.textContent,
+      timestampMatches: dd.querySelector('div')?.textContent === new Date(time).toLocaleString(),
+    }), recorded)
+    assert.deepEqual(confirmation, { label: 'Destination definition installed', timestampMatches: true })
+    await main.getByText('No pending request recorded', { exact: true }).waitFor()
+    assert.equal(await button('Power On').count(), 0)
+    assert.equal(await main.getByRole('button', { name: /retry|start/i }).count(), 0)
+    await checkWidth(page)
+  }
+  const absent = { ...snapshot.target, local_start: 'unknown', observation: { ...snapshot.target.observation, runtime: 'absent' } }
+  await show({ ...snapshot, target: absent }, /Absent. This does not confirm a stop/)
+  await target.getByText(/Destination start · Unconfirmed/).waitFor()
+  const missing = { ...absent, local_start: 'undefined', observation: { ...absent.observation, defined: false } }
+  await show({ ...snapshot, target: missing, recovery: { ...snapshot.recovery, target_start: 'definition_missing',
+    next_checks: [snapshot.recovery.next_checks[0], { code: 'verify_target_definition', host_id: 'h1' }] } }, /Destination definition missing/)
+  assert.equal(await target.getByText(/Unconfirmed/).count(), 0)
+  await show({ ...snapshot, target: missing }, /Conflicting evidence/)
+  await show({ ...snapshot, recovery: { ...snapshot.recovery, target_start: null } }, 'Destination start · Status unknown')
+  assert.equal(await target.getByText(/Unconfirmed|Destination definition missing/).count(), 0)
+  await show({ ...snapshot, target: { host_id: 'h1', observation: null, error: 'not_connected' },
+    recovery: { ...snapshot.recovery, target_start: null, next_checks: [] } }, 'Host disconnected.')
+  await target.getByText('Destination start · Status unknown').waitFor()
+  const legacy = { ...snapshot.target, local_start: 'possible',
+    observation: { ...snapshot.target.observation, writer_handoff_pending: undefined } }
+  await show({ ...snapshot, target: legacy, recovery: { cluster_start_blocked: true, ha_blocked: false,
+    next_checks: [{ code: 'missing_writer_handoff_status', host_id: 'h1' }] } }, /Status missing/)
+  await target.getByText('Destination start · Status unknown').waitFor()
+  assert.equal(await target.getByText(/Technically possible|Unconfirmed|Destination definition missing/).count(), 0)
+  await button('General').press('Enter')
+  assert.equal(await button('Power On').count(), 0)
+  console.log(page.viewportSize().width, 'explicit target start, absent process, missing definition, null and old agent')
+}
+
+async function dualHoldChecks(page, visit, button, overrides) {
+  const key = 'vms/vm0/ha'
+  const diagnosis = 'vms/vm0/migration/status'
+  const main = page.locator('main')
+  const hold = main.getByRole('region', { name: 'CoreSAN handover' })
+  const review = main.getByText(/Activation is uncertain/)
+  function status(close, pending) {
+    const gaps = close ? [{ role: 'source', host_id: 'h0', code: 'verify_coresan_flush_and_close' }] : []
+    overrides.set(key, [{ ...policy, mode: 'restart', recovery_needs_review: pending,
+      missing_evidence: gaps, ram_mirror: { available: false, missing_evidence: gaps } }])
+  }
+  status(true, true)
+  const data = installedSnapshot()
+  overrides.set(diagnosis, [data])
+  await visit('/vms/vm0')
+  await button('HA policy').press('Enter')
+  await hold.waitFor()
+  await review.waitFor()
+  await button('Open migration diagnosis').press('Enter')
+  await main.getByText(/HA activation requires review/).waitFor()
+  await main.getByText(/Destination start · Unconfirmed/).waitFor()
+  const tail = ['target_assigned', 'start_intent', 'start_accepted', 'target_running', 'retire_intent', 'source_retired']
+  const entries = data.ack_journal.entries
+  const side = (node, defined) => ({ host_id: node, local_start: defined ? 'active' : 'undefined', error: null, fence_matches_task: null,
+    observation: { node, vm: 'vm0', defined, runtime: defined ? 'running' : 'absent', fence: { state: 'clear' }, writer_handoff_pending: false } })
+  const complete = { ...data, status: 'completed', migration_blocked: false, owner_host_id: 'h1',
+    task: { ...data.task, task_status: 'completed', progress_pct: 100 }, last_confirmed_step: 'source_retired',
+    ack_journal: { format: 'v1', entries: [...entries, ...tail.map((step, i) =>
+      ({ seq: entries.length + i + 1, step, recorded_at: '2026-03-01T10:01:01Z' }))] },
+    source: side('h0', false), target: side('h1', true),
+    recovery: { ha_blocked: false, cluster_start_blocked: false, target_start: null, next_checks: [] } }
+  overrides.set(diagnosis, [complete])
+  const completedTask = { ...datasets.tasks[0], id: 'transfer', status: 'completed' }
+  overrides.set('tasks/transfer', [completedTask])
+  overrides.set('tasks', [[completedTask]])
+  await button('Refresh diagnosis').press('Enter')
+  await main.getByText('Source definition retired').waitFor()
+  await main.getByText(/HA activation requires review/).waitFor()
+  await main.getByRole('link', { name: 'View migration task' }).press('Enter')
+  await main.getByText('Task ID transfer').waitFor()
+  await main.getByText(/HA activation requires review/).waitFor()
+  const reload = page.waitForRequest(req => req.method() === 'GET' && req.url().endsWith('/api/tasks'))
+  await button('Show all recent tasks').press('Enter')
+  await reload
+  await main.getByRole('link', { name: 'Review HA activation' }).waitFor()
+  await main.getByRole('link', { name: 'VM · vm0', exact: true }).press('Enter')
+  await button('Review HA · Activation uncertain').waitFor()
+  assert.equal(await button('Power On').count(), 0)
+  status(false, true)
+  await button('Review HA · Activation uncertain').press('Enter')
+  await main.getByLabel('Change policy').waitFor()
+  await review.waitFor()
+  assert.equal(await hold.count(), 0)
+  assert(await main.getByLabel('Change policy').isDisabled())
+  await checkWidth(page)
+  status(true, true)
+  await button('Refresh HA').press('Enter')
+  await hold.waitFor()
+  await review.waitFor()
+  status(true, false)
+  await button('Refresh HA').press('Enter')
+  await review.waitFor({ state: 'hidden' })
+  await hold.waitFor()
+  await button('General').press('Enter')
+  await button('Review HA · CoreSAN handover unresolved').waitFor()
+  assert.equal(await button('Power On').count(), 0)
+  assert.equal(await button('Cold migrate').count(), 0)
+  await checkWidth(page)
+  console.log(page.viewportSize().width, 'independent HA review and source close across completed migration and task refresh')
 }
 
 async function writerChecks(page, visit, button, overrides, posts) {
@@ -971,7 +1227,7 @@ async function haInventoryChecks(page, visit, button, overrides) {
   }
   try {
     for (const inventory of [[hosts[0]], [hosts[0], { ...hosts[1], maintenance_mode: true }],
-      [hosts[0], { ...hosts[1], status: 'offline' }]]) {
+      [hosts[0], { ...hosts[1], status: 'offline' }], [hosts[0], { ...hosts[1], connection_state: 'disconnected' }]]) {
       let release
       await change(inventory, new Promise(resolve => { release = resolve }))
       await current.getByText('Current destination · Checking…').waitFor()
@@ -2213,10 +2469,10 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = focused || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = focused || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

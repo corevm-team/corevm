@@ -1,3 +1,4 @@
+import { updateHolds, type HaHolds } from '../api/stopEvidence'
 import { writerWarning } from '../api/writerEvidence'
 import { startFailure, UnconfirmedStart } from '../api/startFailure'
 import { create } from 'zustand'
@@ -10,8 +11,8 @@ interface VmState {
   loading: boolean
   writerHolds: ReadonlySet<string>
   setWriterHold: (id: string, held: boolean) => void
-  closeHolds: ReadonlySet<string>
-  setCloseHold: (id: string, held: boolean) => void
+  haHolds: ReadonlyMap<string, HaHolds>
+  updateHaHolds: (id: string, changes: Partial<HaHolds>) => void
   fetchVms: () => Promise<void>
   startVm: (id: string, managed?: boolean) => Promise<void>
   stopVm: (id: string) => Promise<void>
@@ -30,13 +31,16 @@ export const useVmStore = create<VmState>((set, get) => ({
     else writerHolds.delete(id)
     return { writerHolds }
   }),
-  closeHolds: new Set(),
-  setCloseHold: (id, held) => set(state => {
-    if (state.closeHolds.has(id) === held) return state
-    const closeHolds = new Set(state.closeHolds)
-    if (held) closeHolds.add(id)
-    else closeHolds.delete(id)
-    return { closeHolds }
+  haHolds: new Map(),
+  updateHaHolds: (id, changes) => set(state => {
+    const previous = state.haHolds.get(id)
+    const next = updateHolds(previous, changes)
+    if (previous?.close === next.close && previous.review === next.review) return state
+    if (!previous && !next.close && !next.review) return state
+    const haHolds = new Map(state.haHolds)
+    if (next.close || next.review) haHolds.set(id, next)
+    else haHolds.delete(id)
+    return { haHolds }
   }),
 
   fetchVms: async () => {
@@ -50,11 +54,11 @@ export const useVmStore = create<VmState>((set, get) => ({
   },
 
   startVm: async (id, managed) => {
-    if (managed && get().closeHolds.has(id)) throw new UnconfirmedStart('CoreSAN handover unresolved. Refresh HA and review migration diagnosis.')
+    if (managed && get().haHolds.has(id)) throw new UnconfirmedStart('Recovery unresolved. Refresh HA and review migration diagnosis.')
     if (managed && get().writerHolds.has(id)) throw new UnconfirmedStart(writerWarning)
     try {
       const { data } = await api.post(`/api/vms/${id}/start`)
-      if (managed && (data?.ok !== true || data.state !== 'starting' || data.error)) {
+      if (data?.ok !== true || data.state !== (managed ? 'starting' : 'running') || data.error) {
         throw new UnconfirmedStart(typeof data?.error === 'string' ? data.error : '')
       }
     } catch (error) {

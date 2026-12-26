@@ -1,3 +1,4 @@
+import { useVmStore } from '../stores/vmStore'
 import CurrentHaTarget from '../components/CurrentHaTarget'
 import CopyLink from '../components/CopyLink'
 import { taskSelection } from '../api/haEvidence'
@@ -45,6 +46,7 @@ function TaskResults({ id }: { id: string }) {
   const [denied, setDenied] = useState(false)
   const [task, setTask] = useState<Task | null>(null)
   const { operator, admin } = useAccess()
+  const haHolds = useVmStore(state => state.haHolds)
   const { tasks, fetchTasks, backendMode } = useClusterStore()
   const load = useCallback(async () => {
     try {
@@ -104,7 +106,11 @@ function TaskResults({ id }: { id: string }) {
             {t.error && <div className="text-vmm-danger text-xs font-normal mt-1">{t.error}</div>}</div>],
           ['Status', t => <StateLabel value={t.status} />],
           ['Target', t => t.target_type === 'vm' && t.target_id
-            ? <Link className="text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}`}>VM · {t.target_id}</Link>
+            ? <div className="space-y-1">
+              <Link className="text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}`}>VM · {t.target_id}</Link>
+              {!id && operator && backendMode === 'cluster' && haHolds.get(t.target_id)?.review &&
+                <Link className="block text-vmm-warning" to={`/vms/${encodeURIComponent(t.target_id)}?tab=ha`}>Review HA activation</Link>}
+            </div>
             : <span>{t.target_type} · {t.target_id || '—'}</span>],
           ['Progress', t => t.status === 'running' && Number.isFinite(t.progress_pct) && t.progress_pct >= 0 && t.progress_pct <= 100 ? <div>{t.progress_pct}%
             <progress className="block w-24 h-2 accent-vmm-accent" value={t.progress_pct} max={100} /></div> : '—'],

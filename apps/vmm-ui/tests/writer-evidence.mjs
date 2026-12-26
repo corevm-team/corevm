@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = readFileSync(new URL('../src/api/writerEvidence.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { writerScope, writerState, pendingWriter, missingWriter } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { writerScope, writerState, targetStartStatus, pendingWriter, missingWriter } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 test('stopped, installed and locally possible are separate from writer evidence', () => {
   assert.equal(writerState(true, 'blocked', [pendingWriter]), 'pending')
@@ -29,4 +29,23 @@ test('writer and ordered slot evidence are scoped to one side with no guessed di
     assert.equal(writerScope(code, 'b', { disk: 0 }, 'a', 'b'), false)
   }
   assert(writerScope('compare_checkpoint_slot_order', null, undefined, 'a', 'b'))
+})
+
+test('target_start requires an explicit controller verdict and a matching observation', () => {
+  assert.equal(targetStartStatus('unconfirmed', true, true, true), 'unconfirmed')
+  assert.equal(targetStartStatus('definition_missing', true, false, true), 'definition_missing')
+  for (const absent of [null, undefined]) {
+    assert.equal(targetStartStatus(absent, true, true, true), 'unknown')
+    assert.equal(targetStartStatus(absent, true, false), 'unknown')
+    assert.equal(targetStartStatus(absent, true), 'unknown')
+  }
+  assert.equal(targetStartStatus('definition_missing', true, true), 'inconsistent')
+  assert.equal(targetStartStatus('unconfirmed', true, false, true), 'inconsistent')
+  assert.equal(targetStartStatus('unconfirmed', true, true, false), 'inconsistent')
+  assert.equal(targetStartStatus('unconfirmed', false, true, true), 'inconsistent')
+  assert.equal(targetStartStatus('unexpected', true), 'inconsistent')
+  for (const code of ['verify_target_definition', 'verify_target_runtime']) {
+    assert.equal(writerScope(code, 'a', undefined, 'a', 'b'), false)
+    assert.equal(writerScope(code, 'b', undefined, 'a', 'b'), true)
+  }
 })

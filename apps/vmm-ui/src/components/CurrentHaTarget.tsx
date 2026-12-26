@@ -1,3 +1,5 @@
+import { useVmStore } from '../stores/vmStore'
+import { closeHold } from '../api/stopEvidence'
 import MirrorStatus from './MirrorStatus'
 import { useEffect, useState } from 'react'
 import api from '../api/client'
@@ -12,7 +14,6 @@ interface Result {
   gaps: Gap[]
   report?: MirrorReport
   unavailable?: boolean
-  review?: boolean
   failed?: boolean
 }
 
@@ -22,6 +23,7 @@ interface Result {
 export default function CurrentHaTarget({ task }: { task: Task }) {
   const hosts = useClusterStore(state => state.hosts)
   const revision = useClusterStore(state => state.placementRevision)
+  const holds = useVmStore(state => state.haHolds.get(task.target_id))
   const [result, setResult] = useState<Result>()
   useEffect(() => {
     const controller = new AbortController()
@@ -33,9 +35,13 @@ export default function CurrentHaTarget({ task }: { task: Task }) {
         const gaps = data?.missing_evidence
         const ram = data?.ram_mirror?.missing_evidence
         if (data?.vm_id !== id || !evidence(gaps) || (ram !== undefined && !evidence(ram))) throw Error('Invalid HA status')
+        useVmStore.getState().updateHaHolds(id, {
+          close: closeHold(gaps, ram) ? true : undefined,
+          review: data.recovery_needs_review === true ? true : undefined,
+        })
         const all = [...gaps, ...(ram ?? [])]
         setResult({ task, revision, gaps: all, report: data,
-          review: data.recovery_needs_review === true, unavailable: all.some(g => g.code === unavailableCode) })
+          unavailable: all.some(g => g.code === unavailableCode) })
       }).catch(() => {
         if (current()) setResult({ task, revision, gaps: [], failed: true })
       })
@@ -51,7 +57,8 @@ export default function CurrentHaTarget({ task }: { task: Task }) {
     {active?.report && <MirrorStatus report={active.report} />}
     {active?.failed && <p>Cannot verify current HA evidence. Check access and refresh the task.</p>}
     {active?.unavailable && <p>The selected destination is unavailable. Check maintenance, host connectivity and CoreSAN.</p>}
-    {active?.review && task.status !== 'needs_review' && <p role="alert">Activation is uncertain. Check both hosts and exclusive ownership before any retry.</p>}
+    {holds?.close && <p role="alert">CoreSAN handover unresolved. Verify source FLUSH and CLOSE separately from HA activation.</p>}
+    {holds?.review && task.status !== 'needs_review' && <p role="alert">Activation is uncertain. Check both hosts and exclusive ownership. Refresh the VM’s HA policy before any action.</p>}
     <p>A candidate for verification does not confirm activation or permission to start.</p>
   </section>
 }

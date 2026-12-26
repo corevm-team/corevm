@@ -28,10 +28,10 @@ export function currentTarget(hosts: Host[], ...lists: unknown[]): string | null
   if (typeof id !== 'string' || !id || id.trim() !== id ||
     all.some(g => (g?.role === 'target' && g.host_id !== id) || (g?.role === 'source' && g.host_id === id))) return null
   const matches = hosts.filter(h => h.id === id)
-  if (matches.length !== 1 || matches.some(h => h.maintenance_mode || h.status !== 'online')) return null
+  if (matches.length !== 1 || matches.some(h => h.maintenance_mode || h.status !== 'online' || h.connection_state === 'disconnected')) return null
   return id
 }
 
 export function placementKey(hosts: Host[]) {
-  return JSON.stringify(hosts.map(h => JSON.stringify([h.cluster_id, h.id, h.status, !!h.maintenance_mode, h.san_enabled, h.san_node_id])).sort())
+  return JSON.stringify(hosts.map(h => JSON.stringify([h.cluster_id, h.id, h.status, h.connection_state, !!h.maintenance_mode, h.san_enabled, h.san_node_id])).sort())
 }

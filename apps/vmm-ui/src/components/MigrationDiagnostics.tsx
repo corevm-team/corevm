@@ -1,4 +1,4 @@
-import { missingWriter, pendingWriter, writerScope, writerState } from '../api/writerEvidence'
+import { missingWriter, pendingWriter, targetStartStatus, writerScope, writerState } from '../api/writerEvidence'
 import { useVmStore } from '../stores/vmStore'
 import { cvgCode, cvgHelp } from '../api/haPlacement'
 import { firmwareCode } from '../api/firmwareEvidence'
@@ -42,6 +42,7 @@ interface Snapshot {
   pending_step: string | null
   ack_journal: { format: string, entries?: { seq: number, step: string, recorded_at: string }[] }
   recovery?: {
+    target_start?: unknown
     cluster_start_blocked: boolean
     ha_blocked: boolean
     firmware_blocker?: string | null
@@ -255,16 +256,24 @@ function HostName({ id }: { id: string }) {
   return name && name !== id ? <>{name} ({id})</> : <>{id}</>
 }
 
-function HostObservation({ label, side, info }: { label: string, side: Side, info: ReturnType<typeof observation> }) {
+function HostObservation({ label, side, info, targetStart }: {
+  label: string, side: Side, info: ReturnType<typeof observation>, targetStart?: ReturnType<typeof targetStartStatus>
+}) {
   return <div className="space-y-1">
     <h4 className="font-semibold">{label} · <HostName id={side.host_id} /></h4>
+    {targetStart === 'unconfirmed' && <p className="text-vmm-warning">Destination start · Unconfirmed.
+      The definition is present. An open writer handoff does not prove a start request was sent.</p>}
+    {targetStart === 'definition_missing' && <p className="text-vmm-warning">Destination definition missing.
+      The controller recorded installation, but the destination no longer reports the definition.</p>}
+    {targetStart === 'unknown' && <p>Destination start · Status unknown</p>}
+    {targetStart === 'inconsistent' && <p className="text-vmm-warning">Destination start · Conflicting evidence. Check the controller and agent observations.</p>}
     {info ? <>
       <p>Runtime · {info.runtime === 'absent' ? 'Absent. This does not confirm a stop.' : info.runtime}</p>
       <p>VM definition · {info.defined ? 'Present' : 'Missing'}</p>
       <p>Local start lock · {info.lock}</p>
       {info.hold && <p className="text-vmm-warning">CoreSAN writer handoff · {info.writer === 'pending' ? 'Pending'
-        : info.writer === 'unknown' ? 'Status missing' : 'Inconsistent evidence'}. A stopped VM definition does not grant write access.</p>}
-      <p>Local start · {info.start}</p>
+        : info.writer === 'unknown' ? 'Status missing' : 'Inconsistent evidence'}. Verify exclusive write ownership for this checkpoint.</p>}
+      <p>Local start · {targetStart === 'inconsistent' && side.local_start === 'possible' ? 'Unknown' : info.start}</p>
       <p>Agent receipt · {info.receipt}</p>
     </> : <p className="text-vmm-warning">{side.error === 'not_connected' ? 'Host disconnected.' : 'No reliable host observation.'}</p>}
   </div>
@@ -300,9 +309,11 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
   const recovery = nextChecks(s)
   const source = observation(s.source, vm, s.task?.task_id, recovery)
   const target = observation(s.target, vm, s.task?.task_id, recovery)
+  const targetStart = targetStartStatus(recovery?.target_start, s.migration_blocked, target?.defined,
+    s.target.observation?.writer_handoff_pending)
   const bothActive = source && target && [source, target].every(info => ['running', 'paused', 'stopping'].includes(info.runtime))
   const checks = s.recovery?.next_checks
-  const writerBlocked = !!source?.hold || !!target?.hold || [s.source, s.target].some(side => side.observation?.writer_handoff_pending === true ||
+  const writerBlocked = s.recovery?.target_start != null || !!source?.hold || !!target?.hold || [s.source, s.target].some(side => side.observation?.writer_handoff_pending === true ||
     side.local_start === 'blocked') || (Array.isArray(checks) && checks.some(c => [pendingWriter, missingWriter].includes(c?.code)))
   const uncertain = writerBlocked || checkpoint === null || !recovery || recovery.cluster_start_blocked || recovery.next_checks.length > 0 ||
     s.status !== 'completed' || !steps || s.task?.task_status !== 'completed' ||
@@ -341,7 +352,8 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
     </div>
     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
       <HostObservation label="Source" side={s.source} info={source} />
-      <HostObservation label="Destination" side={s.target} info={target} />
+      <HostObservation label="Destination" side={s.target} info={target}
+        targetStart={s.migration_blocked || s.recovery?.target_start != null ? targetStart : undefined} />
     </div>
     <Checks recovery={recovery} />
     <p className="text-vmm-text-muted">Agent receipts and host observations do not replace controller confirmations. Neither registration nor local locks prove exclusive storage access.</p>
@@ -350,11 +362,15 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
 
 export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, haSource }: { vm: string, task?: string, taskStatus?: string, haTarget?: string | null, haSource?: string | null }) {
   const [revision, setRevision] = useState(0)
+  const holds = useVmStore(state => state.haHolds.get(vm))
   return <Card className="space-y-3 text-sm wrap-anywhere">
     <div className="flex flex-wrap gap-2 items-center justify-between">
       <h3 id="migration-diagnosis" tabIndex={-1} className="font-semibold text-base">Cold migration diagnosis</h3>
       <Button size="sm" variant="outline" onClick={() => setRevision(n => n + 1)}>Refresh diagnosis</Button>
     </div>
+    {holds?.review && <p role="alert" className="text-vmm-warning">HA activation requires review. A completed migration cannot confirm HA write ownership.
+      Do not start either copy. Verify both hosts and refresh the VM’s HA policy.</p>}
+    {holds?.close && <p className="text-vmm-warning">The HA policy still requires proof of source FLUSH and CLOSE.</p>}
     {haSource !== undefined && <p className="text-vmm-warning">HA CVG1 source · {haSource ? <HostName id={haSource} /> : 'Host unknown'}.
       {' '}{cvgHelp} This HA check is separate from the last cold migration.</p>}
     {haTarget !== undefined && <p className="text-vmm-warning">HA firmware destination · {haTarget ? <HostName id={haTarget} /> : 'Host unknown'}.

@@ -49,7 +49,8 @@ function editable(p: Policy, vm: Pick<VmDetail, 'host_id'>) {
 export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, stale: boolean, onDiagnosis: (target?: string | null, source?: string | null) => void }) {
   const id = vm.id
   const hostId = vm.host_id
-  const setCloseHold = useVmStore(state => state.setCloseHold)
+  const updateHaHolds = useVmStore(state => state.updateHaHolds)
+  const remembered = useVmStore(state => state.haHolds.get(id))
   const hosts = useClusterStore(state => state.hosts)
   const path = '/api/vms/' + encodeURIComponent(id) + '/ha'
   const [policy, setPolicy] = useState<Policy | null>(null)
@@ -80,12 +81,19 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
     api.get<Policy>(path, { signal: controller.signal, timeout: 15000 }).then(({ data }) => {
       if (controller.signal.aborted) return
       if (data?.vm_id !== id) throw new Error('Unexpected VM')
-      if (policyHold(data)) setCloseHold(id, true)
-      else if (!stale && evidence(data.missing_evidence) && editable(data, { host_id: hostId })) setCloseHold(id, false)
+      const gaps = data.missing_evidence
+      const ram = data.ram_mirror?.missing_evidence
+      const consistent = !stale && evidence(gaps) && (ram === undefined || evidence(ram)) &&
+        matchesVm([...gaps, ...(ram ?? [])], { host_id: hostId })
+      updateHaHolds(id, {
+        close: policyHold(data) ? true : consistent && evidence(ram) ? false : undefined,
+        review: data.recovery_needs_review === true ? true
+          : data.recovery_needs_review === false && (consistent || (!stale && editable(data, { host_id: hostId }))) ? false : undefined,
+      })
       setPolicy(data)
     }).catch(() => { if (!controller.signal.aborted) setFailed(true) })
     return () => controller.abort()
-  }, [path, id, hostId, stale, revision, setCloseHold])
+  }, [path, id, hostId, stale, revision, updateHaHolds])
 
   const hold = closeHold(policy?.missing_evidence, policy?.ram_mirror?.missing_evidence, rejected)
   const lists = [policy?.missing_evidence, policy?.ram_mirror?.missing_evidence, rejected]
@@ -106,7 +114,7 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
   const destinations = firmware ? hosts.filter(h => h.id === firmware && h.cluster_id === vm.cluster_id) : []
   const source = hold?.source
   const matching = source ? hosts.filter(h => h.id === source && h.cluster_id === vm.cluster_id) : []
-  const blocked = !!hold || stale || !policy || !editable(policy, vm) || uncertain || busy
+  const blocked = !!remembered || !!hold || stale || !policy || !editable(policy, vm) || uncertain || busy
   async function save() {
     if (blocked || !choice || choice === policy.mode) return
     setBusy(true)
@@ -122,7 +130,7 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
       const body = response?.data
       if (response?.status === 409 && body?.vm_id === id && body.requested_mode === choice && body.mode === policy.mode) {
         setMessage(messages(body.blockers) && body.blockers.length ? body.blockers.join(' · ') : 'Policy change blocked.')
-        if (closeHold(body.missing_evidence)) setCloseHold(id, true)
+        if (closeHold(body.missing_evidence)) updateHaHolds(id, { close: true })
         if (evidence(body.missing_evidence) || closeHold(body.missing_evidence) || cvgSource(hostId, body.missing_evidence) !== undefined) setRejected(body.missing_evidence)
       } else {
         setUncertain(true)
@@ -133,9 +141,12 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
 
   return <section className="max-w-2xl space-y-4 text-sm wrap-anywhere">
     <div className="flex items-center justify-between flex-wrap gap-2">
-      <h2 className="text-lg font-semibold">High availability</h2>
+      <h2 id="ha-heading" tabIndex={-1} className="text-lg font-semibold">High availability</h2>
       <Button size="sm" variant="outline" aria-disabled={busy} onClick={() => { if (!busy) reload() }}>Refresh HA</Button>
     </div>
+    {remembered?.review && <p role="alert" className="text-vmm-warning">Activation is uncertain. HA may have changed write ownership before sending a start request.
+      Verify both hosts and exclusive storage ownership. Do not retry recovery or start either copy.</p>}
+    {remembered?.close && !hold && <p role="alert">The last CoreSAN handover check is unresolved. Refresh HA to verify source FLUSH and CLOSE.</p>}
     {stale ? <p role="alert">VM inventory is out of date. Wait for the VM to refresh.</p> : failed ? <p role="alert">Cannot read HA policy. Check administrator access and refresh.</p>
       : !policy ? <p role="status">Loading HA policy…</p> : <>
       <p>Restart HA attempts a new boot after failure. Unsaved memory is lost. A configured policy alone cannot guarantee recovery.</p>
@@ -164,9 +175,7 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
           For RAM recovery, the variables must match the memory and device checkpoint.</p>
       </section>}
       {specialized && <Button size="sm" variant="outline" onClick={() => onDiagnosis(firmware, cvg)}>Open migration diagnosis</Button>}
-      {policy.recovery_needs_review === true
-        ? <p role="alert" className="text-vmm-warning">Activation is uncertain. Check both hosts and exclusive storage ownership. Do not retry recovery or start either copy.</p>
-        : !hold && !editable(policy, vm) && <p role="alert">Incomplete policy or conflicting recovery status. Changes are disabled. Check current operations and refresh HA.</p>}
+      {!remembered && !hold && !editable(policy, vm) && <p role="alert">Incomplete policy or conflicting recovery status. Changes are disabled. Check current operations and refresh HA.</p>}
       {messages(policy.blockers) && !!policy.blockers.length &&
         <ul className="list-disc pl-5 text-vmm-warning">{policy.blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
       {policy.mode !== 'off' && showEvidence(policy.missing_evidence) &&

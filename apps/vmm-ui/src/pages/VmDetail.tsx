@@ -49,10 +49,10 @@ export default function VmDetail() {
   const volumeCluster = params.get('cluster_id')
   const backToVolume = volumeCluster && volumeCluster === vm?.cluster_id && volume && volumeUuid(volume) && name && pathPart(name)
     ? '/storage/coresan?' + new URLSearchParams({ cluster_id: volumeCluster, volume, name }) : null
-  const [activeTab, setActiveTab] = useState(volumeCluster && volume && name ? 'storage' : operator && params.get('tab') === 'ha' ? 'ha' : operator && params.get('tab') === 'migration' ? 'migration' : 'general')
+  const [activeTab, setActiveTab] = useState(volumeCluster && volume && name ? 'storage' : params.get('tab') === 'logs' ? 'logs' : operator && params.get('tab') === 'ha' ? 'ha' : operator && params.get('tab') === 'migration' ? 'migration' : 'general')
   const [haContext, setHaContext] = useState<{ key: string, target?: string | null, source?: string | null }>()
   const [activities, setActivities] = useState<AuditEntry[]>([])
-  const { startVm, stopVm, forceStopVm, deleteVm, writerHolds, closeHolds } = useVmStore()
+  const { startVm, stopVm, forceStopVm, deleteVm, writerHolds, haHolds } = useVmStore()
   const { backendMode, placementRevision } = useClusterStore()
   const isCluster = backendMode === 'cluster'
   const isMobileLandscape = useMobileLandscape()
@@ -62,9 +62,11 @@ export default function VmDetail() {
   const [deleting, setDeleting] = useState(false)
   const [showMigrateDialog, setShowMigrateDialog] = useState(false)
   const [powerError, setPowerError] = useState('')
+  const [failedStart, setFailedStart] = useState(false)
   const [switching, setSwitching] = useState(false)
   const writerHeld = !!id && isCluster && writerHolds.has(id)
-  const held = writerHeld || (!!id && isCluster && closeHolds.has(id))
+  const haHold = id && isCluster ? haHolds.get(id) : undefined
+  const held = writerHeld || !!haHold
   const diagnosis = activeTab === 'migration' || activeTab === 'ha'
   const showLandscapeConsole = !held && !diagnosis && isMobileLandscape && !landscapeExitOverride && !showMigrateDialog && !showDeleteConfirm
   const load = useCallback(async () => {
@@ -94,7 +96,8 @@ export default function VmDetail() {
       else await action(id)
       await load()
     } catch (e) {
-      setPowerError(isCluster && action === startVm ? startFailure(e) : axios.isAxiosError(e) && e.response?.data?.error || 'Power operation could not be confirmed. Check permissions and machine state.')
+      setFailedStart(action === startVm)
+      setPowerError(action === startVm ? startFailure(e) : axios.isAxiosError(e) && e.response?.data?.error || 'Power operation could not be confirmed. Check permissions and machine state.')
     } finally { setSwitching(false) }
   }
   const handleStart = () => power(startVm)
@@ -180,7 +183,11 @@ export default function VmDetail() {
   return (
     <div className="space-y-6">
       {state === 'error' && <p role="alert">Machine data may be out of date. Retrying…</p>}
-      {powerError && <PowerNotice message={powerError} cluster={isCluster} />}
+      {powerError && <PowerNotice message={powerError} cluster={isCluster} vmId={failedStart ? vm.id : undefined}
+        onLogs={() => {
+          setActiveTab('logs')
+          requestAnimationFrame(() => document.getElementById('vm-activity')?.focus())
+        }} />}
       {isCluster && backToVolume && <Link className="text-sm text-vmm-accent wrap-anywhere" to={backToVolume}>Return to CoreSAN · {name}<ClusterIdentity id={volumeCluster} /></Link>}
       {/* ── VM Header ─────────────────────────────────────────────── */}
       <div className="flex flex-col xl:flex-row xl:items-start xl:justify-between gap-3">
@@ -203,7 +210,10 @@ export default function VmDetail() {
           setActiveTab('migration')
           requestAnimationFrame(() => document.getElementById('migration-diagnosis')?.focus())
         }}>Review migration · CoreSAN writer handoff</Button>}
-        {operator && held && !writerHeld && !diagnosis && <Button variant="outline" onClick={() => setActiveTab('ha')}>Review HA · CoreSAN handover unresolved</Button>}
+        {operator && haHold && !diagnosis && <Button variant="outline" onClick={() => {
+          setActiveTab('ha')
+          requestAnimationFrame(() => document.getElementById('ha-heading')?.focus())
+        }}>Review HA · {haHold.review ? 'Activation uncertain' : 'CoreSAN handover unresolved'}</Button>}
         {operator && !diagnosis && !held && <div className="flex items-center gap-2 flex-wrap">
           {isStopped ? (
             <Button variant="primary" size="sm" icon={<Power size={14} />} disabled={pending} onClick={handleStart}>Power On</Button>
@@ -373,7 +383,7 @@ export default function VmDetail() {
       {/* ── Logs Tab ───────────────────────────────────────────────── */}
       {activeTab === 'logs' && (
         <Card>
-          <SectionLabel className="mb-4">VM Activity Log</SectionLabel>
+          <h2 id="vm-activity" tabIndex={-1} className="mb-4 font-semibold">VM Activity Log</h2>
           {activities.length === 0 ? (
             <div className="text-vmm-text-muted text-sm py-8 text-center">No log entries</div>
           ) : (

@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = readFileSync(new URL('../src/api/stopEvidence.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { closeHold, readCheckpoint } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { closeHold, readCheckpoint, updateHolds } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const gap = { code: 'verify_coresan_flush_and_close', role: 'source', host_id: 'node-a' }
 test('process-wide hold names only a unique explicit source', () => {
@@ -39,4 +39,17 @@ test('old responses stay readable and corrupt checkpoint evidence is never confi
   }
   assert.equal(readCheckpoint(cp, undefined), null)
   assert.equal(readCheckpoint(cp, []), null)
+})
+
+test('HA review and migration close survive independent updates in either order', () => {
+  for (const [first, second] of [['close', 'review'], ['review', 'close']]) {
+    const initial = updateHolds(undefined, { [first]: true })
+    const both = updateHolds(initial, { [second]: true })
+    assert.deepEqual(both, { close: true, review: true })
+    assert.deepEqual(updateHolds(both, { close: undefined, review: undefined }), both)
+    const one = updateHolds(both, { [first]: false })
+    assert.equal(one[first], false)
+    assert.equal(one[second], true)
+    assert.deepEqual(updateHolds(one, { [second]: false }), { close: false, review: false })
+  }
 })

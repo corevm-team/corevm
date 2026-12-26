@@ -30,3 +30,17 @@ export function readCheckpoint(value: unknown, entries?: { seq: number, step: st
     cp.target_verified !== entries?.some(entry => entry.step === 'stop_accepted')) return null
   return cp
 }
+
+export interface HaHolds {
+  close: boolean
+  review: boolean
+}
+
+// Missing fields preserve prior warnings. Only a fresh HA policy read can
+// explicitly clear them, independently of migration and task progress.
+export function updateHolds(previous: HaHolds | undefined, changes: Partial<HaHolds>): HaHolds {
+  return {
+    close: changes.close ?? previous?.close ?? false,
+    review: changes.review ?? previous?.review ?? false,
+  }
+}
