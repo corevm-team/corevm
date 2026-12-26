@@ -24,6 +24,45 @@ pub struct RunningVm {
     pub thread: JoinHandle<()>,
 }
 
+use vmm_core::cluster::ColdImageSlot;
+
+/// The agent must never turn a stale or mixed cluster request into local file I/O.
+pub(crate) fn check_managed_images(config: &VmConfig) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for (i, path) in config.disk_images.iter().enumerate() {
+        if path.is_empty() { continue; }
+        ColdImageSlot::Disk(i).split(path)?;
+        if !seen.insert(path) {
+            return Err(format!("Duplicate CoreSAN disk at slot {i}"));
+        }
+    }
+    if seen.is_empty() {
+        return Err("Cluster VM needs a CoreSAN disk".into());
+    }
+    if !config.iso_image.is_empty() {
+        ColdImageSlot::Iso.split(&config.iso_image)?;
+        if seen.contains(&config.iso_image) {
+            return Err("CoreSAN image already attached as a writable disk".into());
+        }
+    }
+    Ok(())
+}
+
+fn open_san_image(slot: ColdImageSlot, path: &str) -> Result<libcorevm::san_disk::SanDiskConnection, String> {
+    let (volume, rel) = slot.split(path)?;
+    let id = resolve_san_volume_id(volume)
+        .ok_or_else(|| format!("CoreSAN {slot:?} requires an unambiguous online volume"))?;
+    libcorevm::san_disk::SanDiskConnection::open(&id, rel)
+        .map_err(|e| format!("CoreSAN {slot:?} failed to open the native disk service: {e}"))
+}
+
+// Own the handle from allocation through startup. A failed disk attachment
+// must also release previously opened CoreSAN sessions.
+struct VmOwner(u64);
+impl Drop for VmOwner {
+    fn drop(&mut self) { corevm_destroy(self.0); }
+}
+
 /// Start a VM from config. Returns RunningVm on success.
 pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<RunningVm, String> {
     // Validate disk and ISO paths before allocating VM resources.
@@ -48,12 +87,12 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
             setup::get_last_error().unwrap_or_else(|| "Unknown error".into())));
     }
 
+    let owner = VmOwner(handle);
     let num_cpus = config.cpu_cores.max(1).min(32);
     corevm_set_cpu_count(handle, num_cpus);
 
     for cpu_id in 0..num_cpus {
         if corevm_create_vcpu(handle, cpu_id) != 0 {
-            corevm_destroy(handle);
             return Err(format!("Failed to create vCPU {}", cpu_id));
         }
     }
@@ -189,31 +228,14 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
 
     // Attach ISO (port 1 = CDROM)
     if !config.iso_image.is_empty() {
-        if config.iso_image.starts_with("/vmm/san/") {
-            // SAN ISO — open a read-only UDS connection for reliable I/O (bypasses FUSE)
-            let parts: Vec<&str> = config.iso_image.strip_prefix("/vmm/san/").unwrap().splitn(2, '/').collect();
-            let iso_via_uds = if parts.len() == 2 {
-                let volume_name = parts[0];
-                let rel_path = parts[1];
-                resolve_san_volume_id(volume_name).and_then(|vid| {
-                    libcorevm::san_disk::SanDiskConnection::open(&vid, rel_path).ok()
-                })
-            } else { None };
-
-            if let Some(conn) = iso_via_uds {
-                let size = conn.disk_size;
-                tracing::info!("SAN ISO attached: {} ({}B) via UDS on port 1", config.iso_image, size);
-                setup::attach_san_cdrom_to_ahci(handle, 1, size, Box::new(conn))?;
-            } else {
-                // Fallback to FUSE fd
-                tracing::warn!("SAN ISO {} — UDS failed, falling back to FUSE fd", config.iso_image);
-                setup::attach_image_to_ahci(handle, &config.iso_image, 1, true)?;
-            }
+        if ColdImageSlot::uses_coresan(&config.iso_image) {
+            let conn = open_san_image(ColdImageSlot::Iso, &config.iso_image)?;
+            setup::attach_san_cdrom_to_ahci(handle, 1, conn.disk_size, Box::new(conn))?;
         } else {
             setup::attach_image_to_ahci(handle, &config.iso_image, 1, true)?;
-        }
-        if is_windows {
-            let _ = setup::attach_cdrom_to_ide(handle, &config.iso_image);
+            if is_windows {
+                let _ = setup::attach_cdrom_to_ide(handle, &config.iso_image);
+            }
         }
     }
 
@@ -224,34 +246,9 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
     for (i, disk_path) in config.disk_images.iter().enumerate() {
         if !disk_path.is_empty() {
             if let Some(&port) = disk_ports.get(i) {
-                if disk_path.starts_with("/vmm/san/") {
-                    // SAN disk — connect directly to vmm-san via UDS (bypasses FUSE)
-                    // Parse: /vmm/san/<volume_name>/<rel_path>
-                    let parts: Vec<&str> = disk_path.strip_prefix("/vmm/san/").unwrap().splitn(2, '/').collect();
-                    if parts.len() == 2 {
-                        let volume_name = parts[0];
-                        let rel_path = parts[1];
-                        // Resolve volume_id from volume_name via SAN API
-                        let volume_id = resolve_san_volume_id(volume_name);
-                        if let Some(vid) = volume_id {
-                            match libcorevm::san_disk::SanDiskConnection::open(&vid, rel_path) {
-                                Ok(conn) => {
-                                    let size = conn.disk_size;
-                                    tracing::info!("SAN disk attached: {} ({}B) via UDS on port {}", disk_path, size, port);
-                                    setup::attach_san_disk_to_ahci(handle, port, size, Box::new(conn))?;
-                                }
-                                Err(e) => {
-                                    tracing::warn!("SAN disk {} failed, falling back to FUSE: {}", disk_path, e);
-                                    setup::attach_image_to_ahci(handle, disk_path, port, false)?;
-                                }
-                            }
-                        } else {
-                            tracing::warn!("Cannot resolve SAN volume '{}', falling back to FUSE", volume_name);
-                            setup::attach_image_to_ahci(handle, disk_path, port, false)?;
-                        }
-                    } else {
-                        setup::attach_image_to_ahci(handle, disk_path, port, false)?;
-                    }
+                if ColdImageSlot::uses_coresan(disk_path) {
+                    let conn = open_san_image(ColdImageSlot::Disk(i), disk_path)?;
+                    setup::attach_san_disk_to_ahci(handle, port, conn.disk_size, Box::new(conn))?;
                 } else {
                     // Local disk — standard fd-based I/O (unchanged)
                     setup::attach_image_to_ahci(handle, disk_path, port, false)?;
@@ -305,7 +302,7 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
         runtime.start();
         runtime.wait();
         corevm_ahci_flush_caches(handle);
-        corevm_destroy(handle);
+        drop(owner);
     });
 
     Ok(RunningVm {
@@ -328,16 +325,64 @@ fn resolve_san_volume_id(volume_name: &str) -> Option<String> {
     stream.write_all(req.as_bytes()).ok()?;
 
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).ok();
+    stream.read_to_end(&mut buf).ok()?;
     let response = String::from_utf8_lossy(&buf);
-    let body = response.split("\r\n\r\n").nth(1)?;
-
+    let (headers, body) = response.split_once("\r\n\r\n")?;
+    if headers.lines().next()?.split_whitespace().nth(1)? != "200" {
+        return None;
+    }
     let volumes: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    volumes.as_array()?.iter().find_map(|v| {
-        if v["name"].as_str() == Some(volume_name) {
-            v["id"].as_str().map(|s| s.to_string())
-        } else {
-            None
+    unique_volume(&volumes, volume_name)
+}
+
+fn unique_volume(volumes: &serde_json::Value, name: &str) -> Option<String> {
+    let mut found = volumes.as_array()?.iter().filter(|v| v["name"].as_str() == Some(name));
+    let volume = found.next()?;
+    if found.next().is_some() || volume["status"] != "online" {
+        return None;
+    }
+    let id = volume["id"].as_str()?;
+    let parsed = uuid::Uuid::parse_str(id).ok()?;
+    (!parsed.is_nil() && parsed.to_string() == id).then(|| id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn managed_storage_rejects_mixed_paths_before_allocating_a_vm() {
+        let disk = "/vmm/san/main/images/disk.raw";
+        let mut cfg = VmConfig::default();
+        cfg.disk_images = vec![disk.into(), "".into(), "/vmm/san/second/data.raw".into()];
+        cfg.iso_image = "/vmm/san/main/boot.iso".into();
+        check_managed_images(&cfg).unwrap();
+        for bad in ["/local.raw", "/vmm/san/main/../disk", "/vmm/san/main", disk] {
+            cfg.iso_image = bad.into();
+            assert!(check_managed_images(&cfg).is_err());
+            cfg.iso_image.clear();
+            cfg.disk_images[1] = bad.into();
+            assert!(check_managed_images(&cfg).is_err());
+            cfg.disk_images[1].clear();
         }
-    })
+        cfg.disk_images = vec!["".into(); 5];
+        assert!(check_managed_images(&cfg).is_err());
+        cfg.disk_images.push(disk.into());
+        assert!(check_managed_images(&cfg).is_err());
+    }
+
+    #[test]
+    fn ambiguous_or_unavailable_volume_cannot_select_a_socket() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut v = json!({"id":id, "name":"main","status":"online"});
+        assert_eq!(unique_volume(&json!([v]),"main").as_deref(),Some(id.as_str()));
+        assert!(unique_volume(&json!([v,v]),"main").is_none());
+        assert!(unique_volume(&json!([v]),"other").is_none());
+        v["id"] = json!("invalid");
+        assert!(unique_volume(&json!([v]),"main").is_none());
+        v["id"] = json!(id);
+        v["status"] = json!("offline");
+        assert!(unique_volume(&json!([v]),"main").is_none());
+    }
 }

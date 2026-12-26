@@ -256,6 +256,8 @@ pub async fn start_vm(
             .ok_or_else(|| conflict("VM not found"))?;
         drop(db);
         ensure_stopped(&vm)?;
+        crate::vm::manager::check_managed_images(&vm.config)
+            .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
         let running = crate::vm::manager::start_vm(&vm.config, &state.config.vms.bios_search_paths)
             .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         vm.state = VmState::Running;
