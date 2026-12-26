@@ -153,6 +153,44 @@ async function exercise(page, mode) {
     console.log(mode, width, 'navigation on VM creation')
     return
   }
+  if (process.argv.includes('--gpu-unmeasured')) {
+    const gpu = { model: 'Same GPU', vendor: '10de', device: '2b85', driver: 'nvidia', profiles: [],
+      group_members: [], exclusive_blockers: [], iommu_group: null }
+    const measured = '0000:01:00.0'
+    const missing = '0000:02:00.0'
+    overrides.set(gpuKey, [{ devices: [
+      { ...gpu, bdf: measured, vram_bytes: 16 * GiB }, { ...gpu, bdf: missing, vram_bytes: null },
+    ] }])
+    await visit(gpuPath)
+    await button('GPU diagnostics').press('Enter')
+    const select = page.getByRole('combobox', { name: 'GPU for budget planning' })
+    const plan = page.getByRole('form', { name: 'CoreVM vGPU budget' })
+    const time = plan.getByLabel('Time limit 1 (%)', { exact: true })
+    await plan.getByLabel('VM ID 1').fill('vm0')
+    await time.fill('27')
+    await plan.getByLabel('Video memory 1').fill('3')
+    await plan.getByText(/13 GiB of reported VRAM left/).waitFor()
+    await plan.getByText(/73% of scheduled time left in this plan/).waitFor()
+    await select.press('ArrowDown')
+    await plan.getByText('Plan balance · ' + missing).waitFor()
+    await plan.getByText(/VRAM capacity unknown/).waitFor()
+    assert.equal(await plan.getByText(/of reported VRAM left|Memory limit exceeded/).count(), 0)
+    await time.fill('46')
+    await plan.getByText(/54% of scheduled time left in this plan/).waitFor()
+    assert.equal(await plan.getByText(/73% of scheduled time/).count(), 0)
+    await plan.getByText(/cannot establish free capacity/).waitFor()
+    await checkWidth(page)
+    await select.press('ArrowUp')
+    await plan.getByText('Plan balance · ' + measured).waitFor()
+    await plan.getByText(/13 GiB of reported VRAM left/).waitFor()
+    await plan.getByText(/54% of scheduled time left in this plan/).waitFor()
+    assert.equal(await plan.getByText(/VRAM capacity unknown|73% of scheduled time/).count(), 0)
+    assert(gpuRequests.every(([, method]) => method === 'GET'))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(mode, width, 'same GPU model, missing VRAM, current draft only, no hardware action')
+    return
+  }
   if (process.argv.includes('--gpu-switch')) {
     await gpuSwitchChecks(page, visit, button, overrides, gpuPath, gpuKey)
     assert.deepEqual(errors, [])
@@ -210,15 +248,8 @@ async function exercise(page, mode) {
     console.log(mode, width, 'same VM name, ID search, group and detail, cancelled with zero writes')
     return
   }
-  if (cluster && process.argv.includes('--drs-targets')) {
+  if (cluster && (process.argv.includes('--drs-targets') || process.argv.includes('--drs-refresh'))) {
     const main = page.locator('main')
-    overrides.set('hosts', [hosts.map(host => ({ ...host, cpu_model: 'Same model' }))])
-    await visit('/')
-    const guidance = main.locator('details').filter({ hasText: 'CPU profile guidance' })
-    await guidance.locator('summary').press('Enter')
-    await guidance.getByText(/Matching CPU model names do not prove compatibility/).waitFor()
-    assert.deepEqual(await guidance.locator('code').allTextContents(), ['unavailable', 'source_only', 'incompatible'])
-    await checkWidth(page)
     const list = 'drs/recommendations'
     const plan = [1, 2].map(id => ({ id, cluster_id: 'c1', vm_id: 'vm0', vm_name: 'billing-db',
       source_host_id: 'h0', source_host_name: 'source', target_host_id: 'h' + id, target_host_name: 'backup',
@@ -226,6 +257,57 @@ async function exercise(page, mode) {
     const row = i => main.getByRole('article', { name: 'Recommendation ' + i, exact: true })
     const apply = i => row(i).getByRole('button', { name: 'Apply' })
     overrides.set('vms/vm0/ha', [{ ...policy, missing_evidence: [], ram_mirror: { ...policy.ram_mirror, missing_evidence: [] } }])
+    if (process.argv.includes('--drs-refresh')) {
+      const reload = button('Refresh recommendations')
+      const warning = main.getByRole('alert').filter({ hasText: 'Plan refresh failed' })
+      const task = row(1).getByRole('link', { name: 'Review migration task' })
+      const reads = []
+      page.on('request', req => {
+        if (req.url().endsWith('/api/' + list)) reads.push(req.method())
+      })
+      overrides.set(list, [plan])
+      overrides.set('drs/1/apply:write', [{ ok: true, action: 'migration_started', migration_type: 'cold', task_id: 'accepted-1' }])
+      await visit('/cluster/drs')
+      await apply(1).waitFor()
+      await row(1).getByText(/Checking VM recovery/).waitFor({ state: 'hidden' })
+      assert(await apply(1).isEnabled())
+      overrides.set(list, [{ error: 'Controller unavailable' }, 503])
+      await apply(1).press('Enter')
+      for (const retry of [false, true]) {
+        await page.waitForFunction(() => document.activeElement?.textContent?.includes('Plan refresh failed') &&
+          document.activeElement.getAttribute('role') === 'alert')
+        assert.match(await warning.innerText(), /accepted for VM vm0/)
+        assert.match(await warning.innerText(), /without repeating the action/)
+        assert.equal(await task.getAttribute('href'), '/operations/tasks?id=accepted-1')
+        for (const id of [1, 2]) {
+          assert(await apply(id).isDisabled())
+          assert(await row(id).getByRole('button', { name: 'Dismiss' }).isDisabled())
+        }
+        await checkWidth(page)
+        await page.keyboard.press('Tab')
+        assert(await reload.evaluate(el => el === document.activeElement))
+        if (retry) overrides.set(list, [[{ ...plan[0], reason: 'Still pending on controller' }]])
+        await page.keyboard.press('Enter')
+      }
+      await row(1).getByText(/Still pending on controller/).waitFor()
+      await row(1).getByText(/Checking VM recovery/).waitFor({ state: 'hidden' })
+      assert.equal(await warning.count(), 0)
+      assert(await reload.evaluate(el => el === document.activeElement))
+      assert(await apply(1).isDisabled())
+      assert.equal(await task.getAttribute('href'), '/operations/tasks?id=accepted-1')
+      assert.deepEqual(reads, ['GET', 'GET', 'GET', 'GET'])
+      assert.deepEqual(writes, ['drs/1/apply'])
+      assert.deepEqual(errors, [])
+      console.log(width, 'accepted DRS action, two failed reads, focus, GET-only reload and stale plan locked')
+      return
+    }
+    overrides.set('hosts', [hosts.map(host => ({ ...host, cpu_model: 'Same model' }))])
+    await visit('/')
+    const guidance = main.locator('details').filter({ hasText: 'CPU profile guidance' })
+    await guidance.locator('summary').press('Enter')
+    await guidance.getByText(/Matching CPU model names do not prove compatibility/).waitFor()
+    assert.deepEqual(await guidance.locator('code').allTextContents(), ['unavailable', 'source_only', 'incompatible'])
+    await checkWidth(page)
     for (const [response, expected] of [
       [{ ok: true, action: 'migration_started', migration_type: 'cold', task_id: 'move-1' }, /Cold migration requested for destination h1/],
       [{ ok: true }, /Outcome unknown for destination h1/],
@@ -2896,10 +2978,10 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets'].some(arg => process.argv.includes(arg))
+    const focused = ['--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = focused || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = focused || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

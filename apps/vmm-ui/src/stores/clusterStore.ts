@@ -31,7 +31,7 @@ interface ClusterState {
   tasks: Task[]
   events: ClusterEvent[]
   drsRecommendations: DrsRecommendation[]
-  drsRefreshFailed: boolean
+  drsRefreshFailedFor: string | null
   drsDecisions: ReadonlyMap<string, DrsDecision>
   alarms: Alarm[]
 
@@ -77,7 +77,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   events: [],
   drsRecommendations: [],
   drsDecisions: new Map(),
-  drsRefreshFailed: false,
+  drsRefreshFailedFor: null,
   alarms: [],
 
   detectBackend: async () => {
@@ -144,7 +144,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       if (refresh && decision.phase === 'rejected') drsDecisions.delete(vm)
       if (!data.some(r => r?.vm_id === vm && r.status === 'pending' && decision.ids.includes(r.id))) drsDecisions.delete(vm)
     }
-    set({ drsRecommendations: data, drsDecisions, drsRefreshFailed: false })
+    set({ drsRecommendations: data, drsDecisions, drsRefreshFailedFor: null })
   },
 
   fetchAlarms: async () => {
@@ -214,9 +214,11 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         mark(axios.isAxiosError(error) && error.response?.status === 409 ? 'rejected' : 'unknown')
         throw error
       } finally {
-        void get().fetchDrsRecommendations().catch(() => {
-          // Preserve the POST result and interlock if the subsequent read fails.
-          set({ drsRefreshFailed: true })
+        const reload = get().fetchDrsRecommendations()
+        const request = drsRequest
+        void reload.catch(() => {
+          // A delayed failure must not invalidate a newer plan.
+          if (request === drsRequest) set({ drsRefreshFailedFor: vm })
         })
       }
     } finally {

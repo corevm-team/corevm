@@ -51,7 +51,7 @@ function Recommendation({ rec, status, admin, operator }: {
   const holds = useVmStore(state => state.haHolds.get(vm))
   const writer = useVmStore(state => state.writerHolds.has(vm))
   const decision = useClusterStore(state => state.drsDecisions.get(vm))
-  const refreshFailed = useClusterStore(state => state.drsRefreshFailed)
+  const refreshFailed = useClusterStore(state => !!state.drsRefreshFailedFor)
   const busy = !!decision || refreshFailed
   const [notice, setNotice] = useState('')
   const [historyBlocked, setHistoryBlocked] = useState(false)
@@ -144,13 +144,19 @@ function Recommendation({ rec, status, admin, operator }: {
 
 export default function DrsRecommendations() {
   const { admin, operator } = useAccess()
-  const { drsRecommendations, drsRefreshFailed, fetchDrsRecommendations, placementRevision } = useClusterStore()
+  const { drsRecommendations, drsRefreshFailedFor, drsDecisions, fetchDrsRecommendations, placementRevision } = useClusterStore()
   const { key } = useLocation()
   const navigation = useNavigationType()
   const section = useRef<HTMLElement>(null)
   const [revision, setRevision] = useState(0)
   const [loaded, setLoaded] = useState<number>()
   const [failed, setFailed] = useState(false)
+  const refreshWarning = useRef<HTMLParagraphElement>(null)
+  const stale = !!drsRefreshFailedFor && (failed || loaded === revision)
+  const accepted = drsRefreshFailedFor && drsDecisions.get(drsRefreshFailedFor)?.phase === 'requested'
+  useEffect(() => {
+    if (stale) refreshWarning.current?.focus()
+  }, [stale, drsRefreshFailedFor])
   useEffect(() => {
     let active = true
     fetchDrsRecommendations(revision > 0).then(() => {
@@ -172,12 +178,15 @@ export default function DrsRecommendations() {
   return <section ref={section} tabIndex={-1} aria-label="Pending recommendations" className="space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <SectionLabel>Pending recommendations</SectionLabel>
+      {stale && <p ref={refreshWarning} role="alert" tabIndex={-1} className="w-full text-sm text-vmm-warning wrap-anywhere">
+        {accepted && <>Cold migration request accepted for VM {drsRefreshFailedFor}. </>}
+        Plan refresh failed. These recommendations are out of date. Refresh recommendations to reload the list without repeating the action.
+      </p>}
       <Button variant="outline" size="sm" onClick={() => { setFailed(false); setRevision(n => n + 1) }}>Refresh recommendations</Button>
     </div>
     <p className="text-sm text-vmm-text-dim">Applying requests a cold migration with downtime. Pending means proposed. The controller checks placement and CoreSAN before migration.</p>
-    {drsRefreshFailed && <p role="alert">Plan refresh failed. Check tasks and refresh recommendations before acting.</p>}
-    {failed ? <p role="alert">Cannot read recommendations. Check access and refresh.</p>
-      : loaded !== revision ? <p role="status">Loading recommendations…</p>
+    {failed && !stale ? <p role="alert">Cannot read recommendations. Check access and refresh.</p>
+      : !stale && loaded !== revision ? <p role="status">Loading recommendations…</p>
         : <Pending key={JSON.stringify([admin, placementRevision, drsRecommendations])} rows={drsRecommendations} admin={admin} operator={operator} />}
   </section>
 }
