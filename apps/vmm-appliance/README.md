@@ -27,6 +27,16 @@ tools/build-iso.sh --check-boot-files
 
 Der Builder bevorzugt diese Dateien und berücksichtigt anschließend die Systemverzeichnisse für isolinux und syslinux-common. Fehlende, nicht lesbare oder leere Dateien werden zusammen gemeldet. Den Pfad korrigieren und die Prüfung wiederholen. Dafür ist kein Cache-Reset nötig. Vor dem Kopieren prüft der Builder dieselben Quellpfade erneut.
 
+## Cargo-Jobs im Bookworm-Builder
+
+`COREVM_ISO_JOBS` begrenzt die parallelen Cargo-Jobs beim Rust-Bau im Chroot. Ohne gesetzte Variable verwendet der Builder wie bisher **3**. Zulässig ist genau eine Ziffer von **1 bis 8**. Die Prüfung erfolgt vor allen Schreibzugriffen, auch bei `--check-boot-files`. Ein leerer Wert, Leerzeichen, Vorzeichen und führende Nullen führen zum Abbruch. Die Einstellung ändert weder den UI-Bau noch die Anzahl der SquashFS-Prozessoren.
+
+Für den nächsten lastreduzierten Lauf in der isolierten Buildkopie mit den üblichen Build-Rechten und dem bisherigen Abhängigkeitspfad ausführen. Die Variable muss im aufrufenden Builder ankommen. Dieser übergibt den geprüften Wert direkt an die innere Bash.
+
+```bash
+COREVM_ISO_JOBS=1 tools/build-iso.sh --no-bump
+```
+
 ## Cargo.lock in der isolierten Buildkopie
 
 Git führt die Workspace-Datei `Cargo.lock` in diesem Projektstand nicht mit. Der Builder prüft sie vor der automatischen Versionsänderung. Die folgenden Cargo-Schritte laufen im Bookworm-Chroot im eingebundenen Workspace der Buildkopie.
@@ -37,7 +47,7 @@ Git führt die Workspace-Datei `Cargo.lock` in diesem Projektstand nicht mit. De
 | Vorhandene Sperrdatei und `--no-bump` | Der Builder verwendet die Datei unverändert. Ein Widerspruch zu den Manifesten führt zum Abbruch. Die zur Revision passende Sperrdatei und die Manifeste prüfen. |
 | Vorhandene Sperrdatei und automatischer Versionssprung | Nach `bump-version.sh` gleicht `cargo update --workspace` die lokalen Paketversionen ab. Weiterhin passende externe Abhängigkeiten bleiben auf den gesperrten Versionen. |
 
-Der eigentliche Rust-Bau läuft immer mit `cargo build --locked -j 3`. Eine symbolisch verlinkte Sperrdatei wird abgewiesen. Für einen reproduzierbaren Folgebau die gesicherte Sperrdatei als reguläre Datei in die passende isolierte Quellkopie übernehmen und `--no-bump` verwenden. Eine neue Erstauflösung kann je nach Paketindex andere Versionen auswählen. `--resume-iso` überspringt die Rust-Phase vollständig.
+Der Rust-Bau verwendet immer `cargo build --locked` mit der geprüften Jobzahl für `-j`. Eine symbolisch verlinkte Sperrdatei wird abgewiesen. Für einen reproduzierbaren Folgebau die gesicherte Sperrdatei als reguläre Datei in die passende isolierte Quellkopie übernehmen und `--no-bump` verwenden. Eine neue Erstauflösung kann je nach Paketindex andere Versionen auswählen. `--resume-iso` überspringt die Rust-Phase vollständig.
 
 ## Bedienung auf der Konsole
 

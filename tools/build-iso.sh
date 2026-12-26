@@ -1,6 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 
+# Validate before touching the build tree. Only an unset option gets the default.
+iso_jobs=${COREVM_ISO_JOBS-3}
+case "$iso_jobs" in
+    [12345678]) ;;
+    *) echo "COREVM_ISO_JOBS must be a single integer from 1 to 8 (default 3)." >&2; exit 1 ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="$ROOT/dist/iso-build"
@@ -430,8 +437,9 @@ chroot "$ROOTFS_DIR" bash -eo pipefail -c '
         keep) ;; # A supplied lock with --no-bump must pass unchanged.
         *) echo "Invalid lockfile action." >&2; exit 1 ;;
     esac
-    cargo build --locked -j 3 --release -p vmm-appliance -p vmm-server -p vmm-cluster -p vmm-san -p vmm-s3gw
-' corevm-cargo "$lock_action"
+    echo "Building Rust packages with $2 Cargo job(s)."
+    cargo build --locked -j "$2" --release -p vmm-appliance -p vmm-server -p vmm-cluster -p vmm-san -p vmm-s3gw
+' corevm-cargo "$lock_action" "$iso_jobs"
 
 # Copy chroot-built binaries to where the rest of the script expects them
 mkdir -p "$ROOT/target/release"

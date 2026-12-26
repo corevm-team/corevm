@@ -1,4 +1,4 @@
-"""Exercise only version selection and the final Cargo commands, fully offline."""
+"""Exercise job selection, version changes and the final Cargo commands offline."""
 import json
 import os
 from pathlib import Path
@@ -13,12 +13,21 @@ BUILDER = (TOOLS / "build-iso.sh").read_text()
 BUMP = BUILDER[BUILDER.index("# Auto-bump patch version"):BUILDER.index("# Read version from VERSION")]
 # Retain the real bash -c argument passing, but omit chroot, packages and Rust setup.
 CARGO = BUILDER[BUILDER.index("    cd /build\n"):BUILDER.index("# Copy chroot-built binaries")]
-SCRIPT = """
-set -euo pipefail
+PREFLIGHT = BUILDER[:BUILDER.index("SCRIPT_DIR=")]
+# Drop the original environment option at the chroot boundary. Observe the
+# actual build arguments in the inner shell before forwarding them to Cargo.
+INNER = """
+env -u COREVM_ISO_JOBS bash -eo pipefail -c '
+    cargo() {
+        echo "fixture cargo $*"
+        command cargo "$@"
+    }
+"""
+SCRIPT = PREFLIGHT + """
 ROOT=$PWD
 SCRIPT_DIR=$ROOT/tools
 resume_iso=0
-""" + BUMP + "bash -eo pipefail -c '\n" + CARGO.replace("    cd /build\n", "")
+""" + BUMP + INNER + CARGO.replace("    cd /build\n", "")
 APPS = ("vmm-appliance", "vmm-server", "vmm-cluster", "vmm-san", "vmm-s3gw")
 
 
@@ -31,6 +40,7 @@ class CargoLock(unittest.TestCase):
         self.env = dict(os.environ, CARGO_HOME=str(self.root / "cargo-home"),
                         CARGO_NET_OFFLINE="true", CARGO_TARGET_DIR=str(self.root / "target"),
                         TMPDIR=tmp.name)
+        self.env.pop("COREVM_ISO_JOBS", None)
         self.lock = self.root / "Cargo.lock"
         (self.root / "tools").mkdir()
         shutil.copy2(TOOLS / "bump-version.sh", self.root / "tools")
@@ -80,13 +90,36 @@ foreign = "1"
         self.assertFalse(self.lock.exists())
         result = self.run_builder("--no-bump")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fixture cargo build --locked -j 3 --release", result.stdout)
         self.assertEqual(self.packages()["vmm-server"]["version"], "0.2.72")
         saved = self.lock.read_bytes()
         self.foreign("1.1.0")
+        self.env["COREVM_ISO_JOBS"] = "1"
         result = self.run_builder("--no-bump")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.lock.read_bytes(), saved)
-        self.assertIn("cargo build --locked -j 3", CARGO)
+        self.assertIn("fixture cargo build --locked -j 1 --release", result.stdout)
+
+    def test_job_limits_before_any_build_writes(self):
+        # Stop just before the builder would resolve paths. No build or sudo.
+        guard = PREFLIGHT + 'printf "%s" "$iso_jobs"'
+        for value in ("", "0", "-1", "+1", "01", "9", "10", "1.5", " 1", "1 ", "1\n",
+                      "auto", "1+1", "1; touch unexpected", "999999999999999999999999"):
+            with self.subTest(value=value):
+                result = subprocess.run(["bash", "-c", guard], cwd=self.root, text=True,
+                                        env={**self.env, "COREVM_ISO_JOBS": value}, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("COREVM_ISO_JOBS", result.stderr)
+                self.assertFalse(result.stdout)
+        self.assertFalse((self.root / "unexpected").exists())
+        self.assertFalse((self.root / "dist").exists())
+        self.assertFalse(self.lock.exists())
+        self.assertEqual((self.root / "VERSION").read_text(), "0.2.72\n")
+        for value in "12345678":
+            result = subprocess.run(["bash", "-c", guard], cwd=self.root, text=True,
+                                    env={**self.env, "COREVM_ISO_JOBS": value}, capture_output=True,
+                                    check=True)
+            self.assertEqual(result.stdout, value)
 
     def test_first_checkout_with_automatic_bump(self):
         result = self.run_builder()
