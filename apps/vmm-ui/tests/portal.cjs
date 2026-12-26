@@ -155,7 +155,7 @@ async function exercise(page, mode) {
     console.log(mode, width, 'navigation on VM creation')
     return
   }
-  if (process.argv.includes('--vgpu-guide-edge')) {
+  if (process.argv.includes('--vgpu-guide-edge') || process.argv.includes('--vgpu-retry')) {
     await vgpuGuideEdgeChecks(page, visit, button, overrides, gpuPath, gpuKey)
     assert.equal(gpuRequests.filter(([, method]) => method !== 'GET').length, width === 390 ? 3 : 0)
     assert.deepEqual(writes, [])
@@ -1708,22 +1708,36 @@ async function vgpuGuideEdgeChecks(page, visit, button, overrides, path, key) {
   const check = button('Check CoreVM budget')
   const failure = plan.getByText(/Plan unconfirmed. Your entries are unchanged/)
   const expected = { mode: 'corevm_vgpu', bdf, assignments: [{ vm_id: 'draft', time_percent: 2, vram_bytes: 1.5 * GiB }] }
+  async function submitReview() {
+    await focused(page.getByRole('heading', { name: /Review and check/ }))
+    for (const target of [button('Cancel guide'), button('Back'), check]) {
+      await page.keyboard.press('Tab')
+      await focused(target)
+    }
+    await page.keyboard.press('Enter')
+  }
   const requests = []
   page.on('request', req => { if (req.method() === 'POST') requests.push(req.postDataJSON()) })
   for (const timeout of [false, true]) {
     let release
     overrides.set(key + '/check', new Promise(resolve => { release = resolve }))
-    await check.press('Enter')
+    await submitReview()
     await plan.getByText(/Checking the plan/).waitFor()
     await focused(check)
+    assert.equal(await check.getAttribute('aria-disabled'), 'true')
     await page.keyboard.press('Enter')
     await page.keyboard.press('Enter')
     if (!timeout) release([{ error: 'Unavailable' }, 503])
     await failure.waitFor({ timeout: 23000 })
     if (timeout) release([{ error: 'Late reply' }, 503])
+    assert.match(await failure.innerText(), timeout ? /timed out after 15 seconds/ : /HTTP 503/)
+    assert.match(await failure.innerText(), /Use Back to edit the plan.*Check CoreVM budget/)
     await focused(check)
+    assert.equal(await check.getAttribute('aria-disabled'), 'false')
     assert.deepEqual(requests, Array(timeout ? 2 : 1).fill(expected))
-    await button('Back').press('Enter')
+    await page.keyboard.press('Shift+Tab')
+    await focused(button('Back'))
+    await page.keyboard.press('Enter')
     await focused(page.getByRole('heading', { name: /Set VM limits/ }))
     assert.equal(await field('Video memory 1').inputValue(), '1,5')
     await review.press('Enter')
@@ -1731,7 +1745,7 @@ async function vgpuGuideEdgeChecks(page, visit, button, overrides, path, key) {
     await checkWidth(page)
   }
   overrides.set(key + '/check', [{ planning_only: true, blockers: [], total_time_percent: 2, total_vram_bytes: 1.5 * GiB }])
-  await check.press('Enter')
+  await submitReview()
   await plan.getByText(/No budget conflict reported/).waitFor()
   assert.equal(await failure.count(), 0)
   assert.deepEqual(requests, Array(3).fill(expected))
@@ -4006,10 +4020,10 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--cpu-timeout') ? [390] : focused || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

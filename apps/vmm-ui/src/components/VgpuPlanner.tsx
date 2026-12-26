@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
+import axios from 'axios'
 import api from '../api/client'
 import { assignmentRows, changeMemoryUnit, checkedPlan, GiB, maxAssignments, planBalance, planRequest, type PlanRow, type PlanResult } from '../api/vgpuBudget'
 import Button from './Button'
@@ -90,7 +91,7 @@ function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
   const nextKey = useRef(Math.max(...rows.map(row => row.key)) + 1)
   const focusKey = useRef<number | null>(null)
   const request = useRef<AbortController | null>(null)
-  const [result, setResult] = useState<PlanResult | 'loading' | 'failed'>()
+  const [result, setResult] = useState<PlanResult | 'loading' | 'failed' | 'timeout' | 'unavailable'>()
   const form = useRef<HTMLFormElement>(null)
   const [review, setReview] = useState(0)
   useLayoutEffect(() => {
@@ -138,8 +139,12 @@ function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
     try {
       const { data } = await api.post<PlanResult>(endpoint + '/check', body, { signal: controller.signal, timeout: 15000 })
       if (!controller.signal.aborted) setResult(checkedPlan(data, body.assignments))
-    } catch {
-      if (!controller.signal.aborted) setResult('failed')
+    } catch (error) {
+      if (controller.signal.aborted) return
+      const failure = axios.isAxiosError(error) ? error : undefined
+      if (failure?.code === 'ECONNABORTED' || failure?.code === 'ETIMEDOUT') setResult('timeout')
+      else if (failure?.response?.status === 503) setResult('unavailable')
+      else setResult('failed')
     } finally {
       if (request.current === controller) request.current = null
     }
@@ -236,8 +241,13 @@ function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
     </div>}
     {showCheck && <div role="status" className="space-y-1">
       {busy && 'Checking the plan…'}
-      {result === 'failed' && <p className="text-vmm-warning">Plan unconfirmed. Your entries are unchanged.
-        Check host connectivity, access and planner support, then select “Check CoreVM budget” to try again.</p>}
+      {(result === 'failed' || result === 'timeout' || result === 'unavailable') && <p className="text-vmm-warning">
+        Plan unconfirmed. Your entries are unchanged.{' '}
+        {result === 'timeout' ? 'The check timed out after 15 seconds. Check the host connection.'
+          : result === 'unavailable' ? 'The planner is temporarily unavailable (HTTP 503). Wait before retrying.'
+          : 'Check host connectivity, access and planner support.'}{' '}
+        {step === 2 && 'Use Back to edit the plan. '}Select “Check CoreVM budget” to try again.
+      </p>}
       {result && typeof result === 'object' && <>
         {step === 2 && <p>Budget check for {bdf} · {rows.length} {rows.length === 1 ? 'VM' : 'VMs'}. No hardware was reserved.</p>}
         <p className="font-semibold">Plan total · {result.total_time_percent}% GPU time · {memoryLabel(result.total_vram_bytes)}</p>
