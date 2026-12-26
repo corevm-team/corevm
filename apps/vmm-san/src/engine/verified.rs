@@ -116,8 +116,30 @@ impl Generation {
         if *quorum == QuorumStatus::Fenced || (*quorum == QuorumStatus::Sanitizing && !startup) {
             return Err("repair fenced".into());
         }
+        // The rename and SQLite commit cannot be atomic together. Record the
+        // exact generation first. Never replay removal of the healthy source.
+        if evacuate.is_none() {
+            db.execute(
+                "INSERT OR REPLACE INTO repair_intents_v1
+                (chunk_id,backend_id,node_id,file_id,content_tag,version,sha256,root)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    self.id,
+                    backend,
+                    state.node_id,
+                    self.file,
+                    self.tag,
+                    self.version,
+                    self.sha,
+                    root
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         std::fs::create_dir_all(dst.parent().unwrap()).map_err(|e| e.to_string())?;
-        chunk::atomic_write(&dst, data).map_err(|e| e.to_string())?;
+        if !sync_existing(&dst, data).map_err(|e| e.to_string())? {
+            chunk::atomic_write(&dst, data).map_err(|e| e.to_string())?;
+        }
         self.verify(&std::fs::read(&dst).map_err(|e| e.to_string())?)?;
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
         crate::services::chunk::ChunkService::set_replica_synced(
@@ -139,6 +161,11 @@ impl Generation {
                 recount(&tx, &self.volume, &self.sha, id, &state.node_id, data.len())?;
             }
         }
+        tx.execute(
+            "DELETE FROM repair_intents_v1 WHERE chunk_id=?1 AND backend_id=?2 AND node_id=?3",
+            params![self.id, backend, state.node_id],
+        )
+        .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
 }
@@ -158,4 +185,123 @@ pub(super) fn recount(
         ON CONFLICT(sha256,volume_id,backend_id) DO UPDATE SET ref_count=excluded.ref_count,size_bytes=excluded.size_bytes",
         params![sha,volume,backend,size,node]).map_err(|e|e.to_string())?;
     Ok(())
+}
+
+// A previous attempt may already have renamed the correct bytes. Re-sync the
+// existing inode and its directory instead of allocating another full copy.
+fn sync_existing(path: &std::path::Path, data: &[u8]) -> std::io::Result<bool> {
+    use std::{
+        fs::File,
+        io::{ErrorKind, Read},
+    };
+    let info = match std::fs::symlink_metadata(path) {
+        Ok(info) => info,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !info.is_file() {
+        return Err(std::io::Error::other("invalid repair target"));
+    }
+    if info.len() != data.len() as u64 {
+        return Ok(false);
+    }
+    let mut file = File::open(path)?;
+    let mut buf = vec![0; 64 * 1024];
+    for part in data.chunks(buf.len()) {
+        file.read_exact(&mut buf[..part.len()])?;
+        if &buf[..part.len()] != part {
+            return Ok(false);
+        }
+    }
+    file.sync_all()?;
+    File::open(path.parent().unwrap())?.sync_all()?;
+    Ok(true)
+}
+
+// Called during startup, before any sessions or background workers exist.
+// Verify the destination first, then try healthy local mirrors and peers.
+// Never infer completion from an intent alone.
+pub(super) async fn resume_repairs(state: &CoreSanState) -> Result<(u64, u64), String> {
+    let pending = {
+        let db = state.db.read();
+        let mut stmt=db.prepare("SELECT i.chunk_id,i.backend_id,i.root FROM repair_intents_v1 i
+            JOIN file_chunks c ON c.id=i.chunk_id AND c.file_id=i.file_id AND c.sha256=i.sha256
+            JOIN file_map f ON f.id=i.file_id AND f.content_tag=i.content_tag AND f.version=i.version
+            JOIN backends b ON b.id=i.backend_id AND b.path=i.root AND b.node_id=i.node_id
+            WHERE i.node_id=?1 AND b.status='online'").map_err(|e|e.to_string())?;
+        let rows = stmt
+            .query_map([&state.node_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let mut completed = 0;
+    let total = pending.len() as u64;
+    let client = crate::peer::client::PeerClient::new(&state.config.peer.secret);
+    for (id, backend, root) in pending {
+        let result = resume_one(state, &client, id, &backend, root).await;
+        match result {
+            Ok(()) => completed += 1,
+            Err(e) => tracing::warn!("Repair {id} on {backend} still pending: {e}"),
+        }
+    }
+    Ok((completed, total - completed))
+}
+
+async fn resume_one(
+    state: &CoreSanState,
+    client: &crate::peer::client::PeerClient,
+    id: i64,
+    backend: &str,
+    root: String,
+) -> Result<(), String> {
+    use crate::services::chunk::ChunkService;
+    let g = Generation::load(&state.db.read(), id)?;
+    let mut roots = vec![root];
+    for (bid, path) in
+        ChunkService::get_local_replicas(&state.db.read(), g.file, g.idx, &state.node_id)
+    {
+        if bid != backend {
+            roots.push(path);
+        }
+    }
+    for path in roots {
+        let src = g.path(&path)?;
+        if !tokio::fs::symlink_metadata(&src)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() <= g.capacity)
+        {
+            continue;
+        }
+        let Ok(data) = tokio::fs::read(src).await else {
+            continue;
+        };
+        if g.verify(&data).is_ok() {
+            return g.publish(&state.db.write(), state, backend, &data, None, true);
+        }
+    }
+    let peers = ChunkService::nodes_with_chunk(&state.db.read(), id);
+    for node in peers {
+        let Some(address) = state
+            .peers
+            .get(&node)
+            .filter(|p| p.status == crate::state::PeerStatus::Online)
+            .map(|p| p.address.clone())
+        else {
+            continue;
+        };
+        let Ok(data) = g.fetch(client, &address).await else {
+            continue;
+        };
+        if g.verify(&data).is_ok() {
+            return g.publish(&state.db.write(), state, backend, &data, None, true);
+        }
+    }
+    Err("no verified repair source".into())
 }

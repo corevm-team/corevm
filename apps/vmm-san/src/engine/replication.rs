@@ -81,7 +81,7 @@ pub(super) async fn retry_page(state: &CoreSanState, client: &PeerClient, after:
         .collect::<Vec<_>>()
     };
 
-    let next = if stale.len() == 200 {
+    let mut next = if stale.len() == 200 {
         stale.last().unwrap().rowid
     } else {
         0
@@ -90,9 +90,14 @@ pub(super) async fn retry_page(state: &CoreSanState, client: &PeerClient, after:
     tracing::debug!("Replication: {} stale chunk replicas to sync", stale.len());
 
     let mut retried = std::collections::HashSet::new();
-    let mut failed = std::collections::HashSet::new();
+    let mut failed = std::collections::HashMap::new();
     for replica in stale {
-        if failed.contains(&replica.node_id) {
+        if let Some(&rowid) = failed.get(&replica.node_id) {
+            // Resume after the failed file even on a short page. Otherwise
+            // a disk-specific conflict starves every other disk on this peer.
+            if next == 0 && !retried.contains(&(replica.file_id, replica.node_id.clone())) {
+                next = rowid;
+            }
             continue;
         }
         if replica.node_id == state.node_id {
@@ -114,7 +119,7 @@ pub(super) async fn retry_page(state: &CoreSanState, client: &PeerClient, after:
                 )
                 .await
                 {
-                    failed.insert(replica.node_id.clone());
+                    failed.insert(replica.node_id.clone(), replica.rowid);
                     tracing::warn!("Retry to {} failed: {e}", replica.node_id);
                 }
             }

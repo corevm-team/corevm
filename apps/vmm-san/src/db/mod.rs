@@ -321,6 +321,20 @@ CREATE TABLE IF NOT EXISTS dedup_store (
     PRIMARY KEY (sha256, volume_id, backend_id)
 );
 
+-- Durable repair intent. Never replay a destructive evacuation on restart.
+CREATE TABLE IF NOT EXISTS repair_intents_v1 (
+    chunk_id INTEGER NOT NULL REFERENCES file_chunks(id) ON DELETE CASCADE,
+    backend_id TEXT NOT NULL REFERENCES backends(id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    file_id INTEGER NOT NULL REFERENCES file_map(id) ON DELETE CASCADE,
+    content_tag BLOB NOT NULL,
+    version INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    root TEXT NOT NULL,
+    PRIMARY KEY (chunk_id,backend_id,node_id)
+);
+CREATE INDEX IF NOT EXISTS idx_repair_intent_file ON repair_intents_v1(file_id);
+
 -- One current disk receipt per target file. This is not a VM checkpoint.
 CREATE TABLE IF NOT EXISTS replication_receipts_v1 (
     file_id INTEGER PRIMARY KEY REFERENCES file_map(id) ON DELETE CASCADE,
@@ -338,15 +352,18 @@ pub fn init(db: &Connection) -> Result<(), String> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
         .map_err(|e| format!("Failed to set PRAGMA: {}", e))?;
 
+    // One durable schema commit. In particular, never expose a half-replaced
+    // chunk_replicas table to a restart after a failed migration.
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
     // Create schema first (CREATE TABLE IF NOT EXISTS), then migrate existing DBs
-    db.execute_batch(SCHEMA)
+    tx.execute_batch(SCHEMA)
         .map_err(|e| format!("Failed to create schema: {}", e))?;
 
     // Migrate existing databases (adds columns that may not exist in older schemas)
-    migrate(db);
-    install_content_fences(db).map_err(|e| format!("Failed to install content fences: {e}"))?;
+    migrate(&tx).map_err(|e| format!("Failed to migrate replicas: {e}"))?;
+    install_content_fences(&tx).map_err(|e| format!("Failed to install content fences: {e}"))?;
 
-    Ok(())
+    tx.commit().map_err(|e| format!("Failed to commit schema: {e}"))
 }
 
 // The wire version is not advanced by every local writer. Track logical edits
@@ -361,6 +378,16 @@ fn install_content_fences(db: &Connection) -> rusqlite::Result<()> {
             DEFAULT X'00000000000000000000000000000000';")?;
     }
     db.execute_batch("
+        CREATE TABLE IF NOT EXISTS file_instances_v1 (
+            file_id INTEGER PRIMARY KEY REFERENCES file_map(id) ON DELETE CASCADE,
+            instance_id BLOB NOT NULL UNIQUE CHECK(length(instance_id)=16)
+        );
+        CREATE TRIGGER IF NOT EXISTS san_new_instance AFTER INSERT ON file_map BEGIN
+            INSERT OR REPLACE INTO file_instances_v1 VALUES (NEW.id,randomblob(16));
+        END;
+        INSERT INTO file_instances_v1(file_id,instance_id)
+            SELECT f.id,randomblob(16) FROM file_map f
+            WHERE NOT EXISTS (SELECT 1 FROM file_instances_v1 i WHERE i.file_id=f.id);
         CREATE TRIGGER IF NOT EXISTS san_file_created AFTER INSERT ON file_map BEGIN
             UPDATE file_map SET content_tag=randomblob(16) WHERE id=NEW.id;
         END;
@@ -388,6 +415,9 @@ fn install_content_fences(db: &Connection) -> rusqlite::Result<()> {
         WHEN OLD.chunk_size_bytes IS NOT NEW.chunk_size_bytes BEGIN
             UPDATE file_map SET content_tag=randomblob(16) WHERE volume_id=NEW.id;
         END;
+        CREATE TRIGGER IF NOT EXISTS san_cancel_repair AFTER UPDATE OF content_tag ON file_map BEGIN
+            DELETE FROM repair_intents_v1 WHERE file_id=NEW.id;
+        END;
         CREATE TRIGGER IF NOT EXISTS san_revoke_receipt AFTER UPDATE OF content_tag ON file_map BEGIN
             DELETE FROM replication_receipts_v1 WHERE file_id=NEW.id;
         END;")
@@ -398,7 +428,7 @@ pub(crate) fn content_tag(db: &Connection, file: i64) -> rusqlite::Result<[u8; 1
 }
 
 /// Apply schema migrations for existing databases.
-fn migrate(db: &Connection) {
+fn migrate(db: &Connection) -> rusqlite::Result<()> {
     // Add write_owner column if missing
     db.execute_batch(
         "ALTER TABLE file_map ADD COLUMN write_owner TEXT NOT NULL DEFAULT '';"
@@ -444,12 +474,12 @@ fn migrate(db: &Connection) {
     // SQLite can't ALTER constraints, so we recreate the table if the old schema has
     // backend_id as part of the PK. We detect this by trying to insert a test row
     // with empty backend_id — if it fails with FK error, we need to migrate.
-    migrate_chunk_replicas(db);
+    migrate_chunk_replicas(db)
 }
 
 /// Recreate chunk_replicas: remove FK on backend_id, use PK (chunk_id, backend_id, node_id).
 /// This allows: multiple local backends per node (mirror) AND remote-tracking with empty backend_id.
-fn migrate_chunk_replicas(db: &Connection) {
+fn migrate_chunk_replicas(db: &Connection) -> rusqlite::Result<()> {
     let needs_migrate = db.query_row(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunk_replicas'",
         [], |row| row.get::<_, String>(0),
@@ -458,16 +488,16 @@ fn migrate_chunk_replicas(db: &Connection) {
         sql.contains("REFERENCES backends(id)") ||
         sql.contains("PRIMARY KEY (chunk_id, backend_id)") && !sql.contains("PRIMARY KEY (chunk_id, backend_id, node_id)") ||
         sql.contains("PRIMARY KEY (chunk_id, node_id)")
-    }).unwrap_or(false);
+    })?;
 
     if !needs_migrate {
-        return;
+        return Ok(());
     }
 
     tracing::info!("Migrating chunk_replicas → PK (chunk_id, backend_id, node_id), no FK on backend_id");
 
     db.execute_batch("
-        CREATE TABLE IF NOT EXISTS chunk_replicas_new (
+        CREATE TABLE chunk_replicas_new (
             chunk_id        INTEGER NOT NULL REFERENCES file_chunks(id) ON DELETE CASCADE,
             backend_id      TEXT NOT NULL DEFAULT '',
             node_id         TEXT NOT NULL,
@@ -475,15 +505,15 @@ fn migrate_chunk_replicas(db: &Connection) {
             synced_at       TEXT,
             PRIMARY KEY (chunk_id, backend_id, node_id)
         );
-        INSERT OR IGNORE INTO chunk_replicas_new (chunk_id, backend_id, node_id, state, synced_at)
+        INSERT INTO chunk_replicas_new (chunk_id, backend_id, node_id, state, synced_at)
             SELECT chunk_id, backend_id, node_id, state, synced_at FROM chunk_replicas;
         DROP TABLE chunk_replicas;
         ALTER TABLE chunk_replicas_new RENAME TO chunk_replicas;
-    ").ok();
+    ")?;
 
     db.execute_batch("
         CREATE INDEX IF NOT EXISTS idx_chunk_replicas_chunk ON chunk_replicas(chunk_id);
         CREATE INDEX IF NOT EXISTS idx_chunk_replicas_backend ON chunk_replicas(backend_id);
         CREATE INDEX IF NOT EXISTS idx_chunk_replicas_node ON chunk_replicas(node_id);
-    ").ok();
+    ")
 }

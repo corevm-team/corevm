@@ -34,6 +34,9 @@ pub(crate) struct FlushPoint {
     pub epoch: i64,
     pub tag: [u8; 16],
     pub token: uuid::Uuid,
+    pub instance: [u8; 16],
+    pub session: uuid::Uuid,
+    pub client_pid: Option<i32>,
 }
 
 pub(crate) type Writers = Arc<dashmap::DashMap<i64, Option<FlushPoint>>>;
@@ -47,6 +50,9 @@ struct DiskSession {
     local_raid: String,
     epoch: i64,
     tag: [u8; 16],
+    instance: [u8; 16],
+    session: uuid::Uuid,
+    client_pid: Option<i32>,
     writers: Writers,
     cache: HashMap<u32, ChunkBuf>, // chunk_index -> buffer
 }
@@ -72,6 +78,36 @@ pub fn spawn_all(state: Arc<CoreSanState>) {
     }
 }
 
+async fn bind_disk_socket(path: &std::path::Path) -> std::io::Result<UnixListener> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    // Volume creation and startup can both ask for the same listener.
+    static BIND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = BIND.lock().await;
+    let occupied = match UnixListener::bind(path) {
+        Err(e) if e.kind() == ErrorKind::AddrInUse => e,
+        result => return result,
+    };
+    let before = std::fs::symlink_metadata(path)?;
+    if !before.file_type().is_socket() {
+        return Err(occupied);
+    }
+    let probe = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        tokio::net::UnixStream::connect(path),
+    )
+    .await;
+    if !matches!(probe, Ok(Err(ref e)) if e.kind() == ErrorKind::ConnectionRefused) {
+        return Err(occupied);
+    }
+    let now = std::fs::symlink_metadata(path)?;
+    if (now.dev(), now.ino()) != (before.dev(), before.ino()) {
+        return Err(occupied);
+    }
+    std::fs::remove_file(path)?;
+    UnixListener::bind(path)
+}
+
 /// Spawn a single UDS listener for a volume.
 pub fn spawn_volume_listener(state: Arc<CoreSanState>, volume_id: String, volume_name: String) {
     // Ensure socket directory exists
@@ -79,11 +115,8 @@ pub fn spawn_volume_listener(state: Arc<CoreSanState>, volume_id: String, volume
 
     let sock_path = socket_path(&volume_id);
 
-    // Remove stale socket
-    std::fs::remove_file(&sock_path).ok();
-
     tokio::spawn(async move {
-        let listener = match UnixListener::bind(&sock_path) {
+        let listener = match bind_disk_socket(std::path::Path::new(&sock_path)).await {
             Ok(l) => l,
             Err(e) => {
                 tracing::error!("Disk server: cannot bind {}: {}", sock_path, e);
@@ -131,6 +164,16 @@ use rusqlite::params;
 async fn handle_connection(
     state: Arc<CoreSanState>,
     volume_id: String,
+    stream: tokio::net::UnixStream,
+) -> Result<(), String> {
+    let pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
+    handle_stream(state, volume_id, pid, stream).await
+}
+
+async fn handle_stream(
+    state: Arc<CoreSanState>,
+    volume_id: String,
+    client_pid: Option<i32>,
     mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 ) -> Result<(), String> {
     let mut session: Option<DiskSession> = None;
@@ -191,7 +234,8 @@ async fn handle_connection(
                     Err(SanStatus::ErrProtocol)
                 };
                 match result {
-                    Ok(sess) => {
+                    Ok(mut sess) => {
+                        sess.client_pid = client_pid;
                         let fid = sess.file_id.to_le_bytes();
                         session = Some(sess);
                         send_response(&mut stream, SanResponseHeader::ok(8), &fid).await;
@@ -245,8 +289,8 @@ async fn handle_connection(
                             .db
                             .read()
                             .query_row(
-                                "SELECT size_bytes FROM file_map WHERE id=?1",
-                                [sess.file_id],
+                                "SELECT size_bytes FROM file_map WHERE id=?1 AND content_tag=?2",
+                                params![sess.file_id, sess.tag],
                                 |row| row.get::<_, u64>(0),
                             )
                             .map_err(|e| io_error(e.to_string()))?;
@@ -324,10 +368,11 @@ impl DiskSession {
         let file_id = chunk::deterministic_file_id(volume, &path);
         let db = state.db.write();
         let _quorum = writable(state).map_err(|_| SanStatus::ErrLeaseDenied)?;
-        let (chunk_size, local_raid) = db.query_row(
-            "SELECT v.chunk_size_bytes, v.local_raid FROM volumes v JOIN file_map f ON v.id=f.volume_id
+        let (chunk_size, local_raid, instance) = db.query_row(
+            "SELECT v.chunk_size_bytes, v.local_raid, i.instance_id FROM volumes v JOIN file_map f ON v.id=f.volume_id
+             JOIN file_instances_v1 i ON i.file_id=f.id
              WHERE v.id=?1 AND f.id=?2 AND f.rel_path=?3 AND v.status='online'",
-            params![volume, file_id, path], |r| Ok((r.get::<_,u64>(0)?, r.get(1)?)),
+            params![volume, file_id, path], |r| Ok((r.get::<_,u64>(0)?, r.get(1)?,r.get(2)?)),
         ).optional().map_err(|_| SanStatus::ErrIo)?.ok_or(SanStatus::ErrNotFound)?;
         if chunk_size == 0 || chunk_size > 128 * 1024 * 1024 {
             return Err(SanStatus::ErrIo);
@@ -359,6 +404,9 @@ impl DiskSession {
         state.disk_writers.insert(file_id, None);
         Ok(Self {
             tag,
+            instance,
+            session: uuid::Uuid::new_v4(),
+            client_pid: None,
             writers: state.disk_writers.clone(),
             volume_id: volume.into(),
             file_id,
@@ -372,8 +420,9 @@ impl DiskSession {
 
     fn release(&self, state: &CoreSanState) {
         log_err!(state.db.write().execute(
-            "UPDATE file_map SET write_owner='',write_lease_until='' WHERE id=?1 AND write_owner=?2 AND ownership_epoch=?3",
-            params![self.file_id,state.node_id,self.epoch]), "release disk lease");
+            "UPDATE file_map SET write_owner='',write_lease_until='' WHERE id=?1 AND write_owner=?2 AND ownership_epoch=?3
+             AND EXISTS (SELECT 1 FROM file_instances_v1 WHERE file_id=?1 AND instance_id=?4)",
+            params![self.file_id,state.node_id,self.epoch,self.instance]), "release disk lease");
     }
 
     fn check_owner(&self, state: &CoreSanState, db: &rusqlite::Connection) -> Result<(), String> {
@@ -553,6 +602,9 @@ impl DiskSession {
             epoch: self.epoch,
             tag: self.tag,
             token: uuid::Uuid::new_v4(),
+            instance: self.instance,
+            session: self.session,
+            client_pid: self.client_pid,
         });
         Ok(())
     }

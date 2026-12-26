@@ -19,12 +19,24 @@ pub async fn run_startup_sanitize(state: &Arc<CoreSanState>) -> (u64, u64, u64) 
     // Phase 0: Clean up orphaned .tmp files from previous crashed writes
     cleanup_orphaned_tmp_files(state);
 
-    super::integrity::scan(state, true)
+    let (resumed, pending) = super::verified::resume_repairs(state)
         .await
         .unwrap_or_else(|e| {
-            tracing::error!("Startup integrity scan failed: {e}");
-            (0, 1, 0)
-        })
+            tracing::error!("Failed to load pending repairs: {e}");
+            (0, 1)
+        });
+    let (passed, failed, repaired) =
+        super::integrity::scan(state, true)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!("Startup integrity scan failed: {e}");
+                (0, 1, 0)
+            });
+    (
+        passed.saturating_sub(resumed),
+        failed + pending,
+        repaired + resumed,
+    )
 }
 
 fn cleanup_orphaned_tmp_files(state: &CoreSanState) {

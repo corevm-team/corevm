@@ -270,6 +270,9 @@ fn check_sync(stage: &str) -> std::io::Result<()> {
     FAIL_SYNC.with(|fault| {
         if fault.get() == Some(stage) {
             fault.set(None);
+            if stage == "space" {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            }
             return Err(std::io::Error::other("injected sync failure"));
         }
         Ok(())
@@ -281,6 +284,11 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
     let mut file = std::fs::File::create_new(&tmp)?;
     let result = (|| {
+        #[cfg(test)]
+        if FAIL_SYNC.with(|fault| fault.get() == Some("space")) {
+            file.write_all(&bytes[..bytes.len() / 2])?;
+            check_sync("space")?;
+        }
         file.write_all(bytes)?;
         #[cfg(test)]
         check_sync("file")?;

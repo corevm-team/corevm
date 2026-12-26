@@ -491,3 +491,136 @@ async fn stale_local_copy_falls_back_after_oversized_peer_response() {
     assert_eq!(p.target.post("verify", &receipt).await.unwrap(), receipt);
     bad.stop().await;
 }
+
+#[tokio::test]
+async fn busy_disk_does_not_starve_another_disk_on_same_peer() {
+    use crate::engine::replication::retry_page;
+    let mut p = Pair::new().await;
+    let blocked = open(&p.dst);
+    p.disk.write(&p.src, 0, b"waiting!").unwrap();
+    p.disk.flush(&p.src).unwrap();
+    let other = chunk::deterministic_file_id("v", "other");
+    p.src
+        .db
+        .write()
+        .execute(
+            "INSERT INTO file_map(id,volume_id,rel_path) VALUES (?1,'v','other')",
+            [other],
+        )
+        .unwrap();
+    let mut disk = DiskSession::open(&p.src, "v", "other".into()).unwrap();
+    disk.write(&p.src, 0, b"arrived!").unwrap();
+    disk.flush(&p.src).unwrap();
+    let client = PeerClient::new(SECRET);
+    let next = retry_page(&p.src, &client, 0).await;
+    assert!(next > 0);
+    assert_eq!(retry_page(&p.src, &client, next).await, 0);
+    assert_eq!(
+        chunk::read_chunk_data(&p.dst.db.read(), other, 0, 8, "v", "target", 8).unwrap(),
+        b"arrived!"
+    );
+    assert!(!p.path(0).exists());
+    blocked.release(&p.dst);
+    drop(blocked);
+    retry_page(&p.src, &client, 0).await;
+    assert_eq!(fs::read(p.path(0)).unwrap(), b"waiting!");
+}
+
+#[tokio::test]
+async fn open_disk_proof_is_read_only_and_distinguishes_reused_names() {
+    use SanCommand::*;
+    let (_dir, mut state, _rx) = fixture();
+    identify(&mut state, "source");
+    let server = Server::start(&state).await;
+    let file = chunk::deterministic_file_id("v", "disk");
+    let url = format!("{}/api/replication/v1/open-disks/v/{file}", server.url);
+    let http = reqwest::Client::new();
+    let get = || http.get(&url).header(PEER_SECRET_HEADER, SECRET).send();
+    let connect = || {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        (
+            client,
+            tokio::spawn(handle_connection(state.clone(), "v".into(), server)),
+        )
+    };
+    assert_eq!(http.get(&url).send().await.unwrap().status(), 401);
+    assert_eq!(get().await.unwrap().status(), 409);
+    let (mut client, task) = connect();
+    request(&mut client, Open, 0, b"disk", SanStatus::Ok).await;
+    request(&mut client, Write, 0, b"original", SanStatus::Ok).await;
+    assert_eq!(get().await.unwrap().status(), 409);
+    request(&mut client, Flush, 0, b"", SanStatus::Ok).await;
+    let changes = || state.db.write().total_changes();
+    let before = changes();
+    let proof: Value = get()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(proof["client_pid"], std::process::id());
+    assert_eq!(proof["transport"], "coresan-uds");
+    assert_eq!(proof["file_id"], file.to_string());
+    assert_eq!(proof["version"], 1);
+    assert_eq!(get().await.unwrap().json::<Value>().await.unwrap(), proof);
+    assert_eq!(changes(), before);
+    state
+        .db
+        .write()
+        .execute("UPDATE volumes SET name='renamed'", [])
+        .unwrap();
+    assert_eq!(get().await.unwrap().json::<Value>().await.unwrap(), proof);
+    request(&mut client, Write, 0, b"new data", SanStatus::Ok).await;
+    assert_eq!(get().await.unwrap().status(), 409);
+    request(&mut client, Flush, 0, b"", SanStatus::Ok).await;
+    let changed: Value = get().await.unwrap().json().await.unwrap();
+    assert_eq!(proof["local_instance_id"], changed["local_instance_id"]);
+    assert_eq!(proof["session_id"], changed["session_id"]);
+    assert_ne!(proof["flush_id"], changed["flush_id"]);
+    state
+        .db
+        .write()
+        .execute("UPDATE file_map SET rel_path='renamed'", [])
+        .unwrap();
+    assert_eq!(get().await.unwrap().status(), 409);
+    state
+        .db
+        .write()
+        .execute("UPDATE file_map SET rel_path='disk'", [])
+        .unwrap();
+    assert_eq!(get().await.unwrap().status(), 409);
+    drop(client);
+    assert!(task.await.unwrap().is_err());
+    let (mut client, task) = connect();
+    request(&mut client, Open, 0, b"disk", SanStatus::Ok).await;
+    request(&mut client, Flush, 0, b"", SanStatus::Ok).await;
+    let reopened: Value = get().await.unwrap().json().await.unwrap();
+    assert_eq!(proof["local_instance_id"], reopened["local_instance_id"]);
+    assert_ne!(proof["session_id"], reopened["session_id"]);
+    request(&mut client, Close, 0, b"", SanStatus::Ok).await;
+    drop(client);
+    task.await.unwrap().unwrap();
+    assert_eq!(get().await.unwrap().status(), 409);
+    {
+        let db = state.db.write();
+        crate::services::file::FileService::delete(&db, "v", "disk").unwrap();
+        db.execute(
+            "INSERT INTO file_map(id,volume_id,rel_path) VALUES (?1,'v','disk')",
+            [file],
+        )
+        .unwrap();
+    }
+    let (mut client, task) = connect();
+    request(&mut client, Open, 0, b"disk", SanStatus::Ok).await;
+    request(&mut client, Write, 0, b"original", SanStatus::Ok).await;
+    request(&mut client, Flush, 0, b"", SanStatus::Ok).await;
+    let replaced: Value = get().await.unwrap().json().await.unwrap();
+    assert_eq!(proof["file_id"], replaced["file_id"]);
+    assert_eq!(proof["version"], replaced["version"]);
+    assert_ne!(proof["local_instance_id"], replaced["local_instance_id"]);
+    drop(client);
+    task.await.unwrap().unwrap();
+    server.stop().await;
+}

@@ -64,6 +64,7 @@ pub fn router() -> Router<Arc<CoreSanState>> {
         .route("/api/chunks/{volume_id}/{file_id}/{chunk_index}",
             get(chunks::read_chunk).put(chunks::write_chunk))
         .route("/api/file-meta/sync", post(chunks::sync_file_meta))
+        .route("/api/replication/v1/open-disks/{volume_id}/{file_id}", get(receipts::open_disk))
         .route("/api/replication/v1/confirm", post(receipts::confirm))
         .route("/api/replication/v1/seal", post(receipts::seal))
         .route("/api/replication/v1/validate", post(receipts::validate))

@@ -545,3 +545,55 @@ pub(crate) async fn verify(
     .await
     .map_err(failure)?
 }
+
+/// Only the actual UDS connection can establish this local binding. A path
+/// lookup or a mount of a similarly named filesystem is insufficient.
+/// This read-only endpoint cannot acquire or renew a lease or create a seal.
+pub(crate) async fn open_disk(
+    State(state): State<Arc<CoreSanState>>,
+    headers: HeaderMap,
+    axum::extract::Path((volume, file)): axum::extract::Path<(String, i64)>,
+) -> Result<Json<serde_json::Value>> {
+    authorize(&state, &headers)?;
+    let point = flushed(&state, file)?;
+    let pid = point
+        .client_pid
+        .filter(|p| *p > 0)
+        .ok_or_else(|| reject("missing UDS peer credentials"))?;
+    let db = state.db.read();
+    let (path, instance, tag, version, epoch): (String, [u8; 16], [u8; 16], i64, i64) = db
+        .query_row(
+            "SELECT f.rel_path,i.instance_id,f.content_tag,f.version,f.ownership_epoch
+         FROM file_map f JOIN volumes v ON v.id=f.volume_id
+         JOIN file_instances_v1 i ON i.file_id=f.id
+         WHERE f.id=?1 AND f.volume_id=?2 AND f.write_owner=?3 AND v.status='online'
+         AND EXISTS(SELECT 1 FROM node_settings WHERE key='node_id' AND value=?3)",
+            params![file, volume, state.node_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(failure)?
+        .ok_or_else(|| reject("no matching live disk"))?;
+    if chunk::deterministic_file_id(&volume, &path) != file
+        || point.instance != instance
+        || (point.tag, point.version, point.epoch) != (tag, version, epoch)
+        || flushed(&state, file)? != point
+    {
+        return Err(reject("opened disk changed"));
+    }
+    Ok(Json(serde_json::json!({
+        "format":1, "transport":"coresan-uds","node_id":state.node_id,
+        "volume_id":volume,"file_id":file.to_string(),"rel_path":path,
+        "local_instance_id":uuid::Uuid::from_bytes(instance).to_string(),
+        "session_id":point.session.to_string(),"client_pid":pid,
+        "version":version,"writer_epoch":epoch,"flush_id":point.token.to_string()
+    })))
+}

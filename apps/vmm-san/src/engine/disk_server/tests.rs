@@ -11,7 +11,8 @@ impl Drop for TempDir {
 }
 
 fn fixture() -> (TempDir, Arc<CoreSanState>, Receiver<WriteEvent>) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = std::env::current_dir()
+        .unwrap()
         .join(format!(".san-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&path).unwrap();
     let dir = TempDir(path);
@@ -90,7 +91,7 @@ async fn failed_flush_and_close_keep_session_retryable() {
     use SanCommand::*;
     let (_dir, state, mut rx) = fixture();
     let (mut client, server) = tokio::io::duplex(1024);
-    let task = tokio::spawn(handle_connection(state.clone(), "v".into(), server));
+    let task = tokio::spawn(handle_stream(state.clone(), "v".into(), None, server));
     request(&mut client, Open, 0, b"disk", SanStatus::Ok).await;
     request(&mut client, Write, 6, b"abcdef", SanStatus::Ok).await;
     request(&mut client, Open, 0, b"disk", SanStatus::ErrLeaseDenied).await;
@@ -638,4 +639,154 @@ fn disk_cache_bounds_include_unaligned_maximum_requests() {
         assert!(chunk::affected_chunks(chunk - 1, 64 * mib, chunk).len() <= slots);
     }
     assert_eq!(cache_limit(128 * mib), 2);
+}
+
+#[test]
+fn failed_replica_migration_rolls_back_and_retries() {
+    let (_dir, state, _rx) = fixture();
+    let mut disk = open(&state);
+    disk.write(&state, 0, b"survives").unwrap();
+    disk.flush(&state).unwrap();
+    let db = state.db.write();
+    db.execute_batch(
+        "ALTER TABLE chunk_replicas RENAME TO saved_replicas;
+        CREATE TABLE chunk_replicas (
+            chunk_id INTEGER, backend_id TEXT, node_id TEXT, state TEXT, synced_at TEXT,
+            PRIMARY KEY (chunk_id, backend_id));
+        INSERT INTO chunk_replicas SELECT * FROM saved_replicas;
+        DROP TABLE saved_replicas;
+        CREATE TABLE chunk_replicas_new(incompatible INTEGER);",
+    )
+    .unwrap();
+    assert!(crate::db::init(&db).is_err());
+    let count = || {
+        db.query_row(
+            "SELECT count(*) FROM chunk_replicas WHERE state='synced'",
+            [],
+            |r| r.get::<_, usize>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count(), 1);
+    db.execute_batch("DROP TABLE chunk_replicas_new").unwrap();
+    crate::db::init(&db).unwrap();
+    assert_eq!(count(), 1);
+    assert_eq!(
+        db.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn truncated_write_frame_does_not_modify_previous_bytes() {
+    let (_dir, state, mut rx) = fixture();
+    let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+    let task = tokio::spawn(handle_connection(state.clone(), "v".into(), server));
+    request(&mut client, SanCommand::Open, 0, b"disk", SanStatus::Ok).await;
+    request(
+        &mut client,
+        SanCommand::Write,
+        0,
+        b"retained",
+        SanStatus::Ok,
+    )
+    .await;
+    let hdr = SanRequestHeader {
+        magic: REQUEST_MAGIC,
+        cmd: SanCommand::Write as u32,
+        file_id: 0,
+        offset: 0,
+        size: 8,
+        flags: 0,
+    };
+    client.write_all(&hdr.to_bytes()).await.unwrap();
+    client.write_all(b"cut").await.unwrap();
+    drop(client);
+    task.await.unwrap().unwrap();
+    assert_eq!(rx.try_recv().unwrap().version, 1);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(open(&state).read(&state, 0, 8).unwrap(), b"retained");
+}
+
+mod guest;
+
+#[tokio::test]
+async fn socket_restart_preserves_regular_file_and_live_listener() {
+    let (dir, _state, _rx) = fixture();
+    let path = PathBuf::from(dir.0.file_name().unwrap()).join("v.sock");
+    std::fs::write(&path, b"keep").unwrap();
+    assert!(bind_disk_socket(&path).await.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    std::fs::remove_file(&path).unwrap();
+    let listener = bind_disk_socket(&path).await.unwrap();
+    assert!(bind_disk_socket(&path).await.is_err());
+    drop(listener);
+    assert!(bind_disk_socket(&path).await.is_ok());
+}
+
+#[tokio::test]
+async fn socket_restart_reopens_sqlite_and_reads_flushed_bytes() {
+    use SanCommand::*;
+    let (dir, state, _rx) = fixture();
+    let path = PathBuf::from(dir.0.file_name().unwrap()).join("v.sock");
+    let listener = bind_disk_socket(&path).await.unwrap();
+    let mut client = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    let worker = tokio::spawn(handle_connection(state, "v".into(), stream));
+    request(&mut client, Open, 0, b"disk", SanStatus::Ok).await;
+    request(&mut client, Write, 6, b"persist", SanStatus::Ok).await;
+    request(&mut client, Flush, 0, b"", SanStatus::Ok).await;
+    request(&mut client, Close, 0, b"", SanStatus::Ok).await;
+    drop(client);
+    worker.await.unwrap().unwrap();
+    drop(listener);
+
+    let (_unused, mut fresh, _fresh_rx) = fixture();
+    Arc::get_mut(&mut fresh).unwrap().db =
+        crate::state::DbPool::new(&dir.0.join("test.sqlite")).unwrap();
+    crate::db::init(&fresh.db.write()).unwrap();
+    assert_eq!(
+        crate::engine::sanitize::run_startup_sanitize(&fresh).await,
+        (2, 0, 0)
+    );
+    let listener = bind_disk_socket(&path).await.unwrap();
+    let mut client = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    let worker = tokio::spawn(handle_connection(fresh, "v".into(), stream));
+    request(&mut client, Open, 0, b"disk", SanStatus::Ok).await;
+    assert_eq!(
+        request(&mut client, Read, 5, &[0; 8], SanStatus::Ok).await,
+        b"\0persist"
+    );
+    request(&mut client, Close, 0, b"", SanStatus::Ok).await;
+    drop(client);
+    worker.await.unwrap().unwrap();
+}
+
+#[test]
+fn closing_deleted_disk_cannot_release_recreated_writer() {
+    let (_dir, state, _rx) = fixture();
+    let first = open(&state);
+    {
+        let db = state.db.write();
+        db.execute("DELETE FROM file_map WHERE id=?1", [first.file_id])
+            .unwrap();
+        db.execute(
+            "INSERT INTO file_map(id,volume_id,rel_path,write_owner,ownership_epoch)
+            VALUES (?1,'v','disk','local',?2)",
+            params![first.file_id, first.epoch],
+        )
+        .unwrap();
+    }
+    first.release(&state);
+    assert_eq!(
+        state
+            .db
+            .read()
+            .query_row("SELECT write_owner FROM file_map", [], |row| row
+                .get::<_, String>(0))
+            .unwrap(),
+        "local"
+    );
 }

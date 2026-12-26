@@ -327,3 +327,69 @@ async fn evacuation_keeps_shared_content_until_last_reference_moves() {
         b"originaloriginal"
     );
 }
+
+#[tokio::test]
+async fn interrupted_repair_restarts_after_enospc_and_metadata_rollback() {
+    use std::os::unix::fs::MetadataExt;
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    let source = g.path(dir.0.to_str().unwrap()).unwrap();
+    let healthy = fs::metadata(&source).unwrap().ino();
+    let root = dir.0.join("mirror");
+    let mirror = g.path(root.to_str().unwrap()).unwrap();
+    fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+    fs::write(&mirror, b"damaged!").unwrap();
+    {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('m','local',?1)",
+            [root.to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute("INSERT INTO chunk_replicas(chunk_id,node_id,backend_id,state) VALUES (?1,'local','m','error')",[g.id]).unwrap();
+    }
+    chunk::FAIL_SYNC.with(|f| f.set(Some("space")));
+    let err = g.install(&state, "m", b"original").unwrap_err();
+    assert!(err.contains("os error 28"), "{err}");
+    assert_eq!(fs::read(&mirror).unwrap(), b"damaged!");
+    assert_eq!(fs::read_dir(mirror.parent().unwrap()).unwrap().count(), 1);
+    assert_eq!(status(&state, g.id, "m"), "error");
+    state
+        .db
+        .write()
+        .execute_batch(
+            "CREATE TRIGGER reject_repair BEFORE INSERT ON chunk_replicas
+        WHEN NEW.backend_id='m' BEGIN SELECT RAISE(ABORT,'metadata full'); END;",
+        )
+        .unwrap();
+    drop(state);
+
+    let restart = || {
+        let (unused, mut next, rx) = fixture();
+        Arc::get_mut(&mut next).unwrap().db =
+            crate::state::DbPool::new(&dir.0.join("test.sqlite")).unwrap();
+        crate::db::init(&next.db.write()).unwrap();
+        *next.quorum_status.write().unwrap() = QuorumStatus::Sanitizing;
+        (unused, next, rx)
+    };
+    let (_tmp, next, _rx) = restart();
+    sanitize::run_startup_sanitize(&next).await;
+    assert_eq!(status(&next, g.id, "m"), "error");
+    assert_eq!(fs::read(&mirror).unwrap(), b"original");
+    let installed = fs::metadata(&mirror).unwrap().ino();
+    assert_eq!(fs::metadata(&source).unwrap().ino(), healthy);
+    next.db
+        .write()
+        .execute_batch("DROP TRIGGER reject_repair")
+        .unwrap();
+    drop(next);
+
+    let (_tmp, last, _rx) = restart();
+    sanitize::run_startup_sanitize(&last).await;
+    assert_eq!(status(&last, g.id, "m"), "synced");
+    assert_eq!(fs::metadata(&mirror).unwrap().ino(), installed);
+    assert_eq!(fs::metadata(&source).unwrap().ino(), healthy);
+    assert_eq!(fs::read(&source).unwrap(), b"original");
+    assert_eq!(fs::read(&mirror).unwrap(), b"original");
+    assert_eq!(fs::read_dir(mirror.parent().unwrap()).unwrap().count(), 1);
+}
