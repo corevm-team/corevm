@@ -1438,8 +1438,16 @@ mod migration_tests {
                     "local_instance_id":uuid(1),"session_id":uuid(2),"client_pid":42,
                     "version":3,"writer_epoch":4,"flush_id":uuid(3)
                 })).unwrap();
+                let confirmed: vmm_core::cluster::ColdSanReceipt = serde_json::from_value(serde_json::json!({
+                    "manifest":{"format":1,"request":{"checkpoint_id":uuid::Uuid::from_u128(5).to_string(),"source_node":"san-a",
+                        "target_node":"san-b","volume_id":id.volume_id,"rel_path":id.rel_path,"file_id":id.file_id},
+                        "version":3,"writer_epoch":4,"flush_id":uuid(3),"size_bytes":4096,
+                        "chunk_size":4096,"chunk_count":1,"manifest_sha256":"ab".repeat(32)},
+                    "receipt_id":uuid(4),"target_epoch":1,"target_tick":0
+                })).unwrap();
                 ColdSanProof {
-                    source_open:open,source_pid:42,target_receipt_id:uuid(4),
+                    source_open:open,source_pid:42,
+                    verified: confirmed.clone(), confirmed,
                     pinned: id.clone(),
                     source: id.clone(),
                     target: id,
@@ -1448,6 +1456,7 @@ mod migration_tests {
             .collect();
         let target = matches!(cmd.action, ColdAction::CheckTarget | ColdAction::Install);
         ColdSanGrant {
+            checkpoint_id: uuid::Uuid::from_u128(5).to_string(),
             san_nodes: ("san-a".into(), "san-b".into()),
             task: cmd.task.clone(),
             vm: cmd.vm.clone(),
@@ -1591,10 +1600,43 @@ mod migration_tests {
         let mut cmd = command();
         cmd.action = ColdAction::CheckTarget;
         let grant = test_grant(&cmd);
+        for (field, value) in [
+            ("/target_tick", serde_json::json!(1)),
+            (
+                "/manifest/manifest_sha256",
+                serde_json::json!("cd".repeat(32)),
+            ),
+            ("/manifest/request/file_id", serde_json::json!(456)),
+            ("/manifest/request/target_node", serde_json::json!("other")),
+            (
+                "/manifest/request/checkpoint_id",
+                serde_json::json!(uuid::Uuid::new_v4().to_string()),
+            ),
+            (
+                "/manifest/flush_id",
+                serde_json::json!(uuid::Uuid::new_v4().to_string()),
+            ),
+            ("/manifest/chunk_count", serde_json::json!(2)),
+            ("/manifest/version", serde_json::json!(2)),
+            ("/manifest/writer_epoch", serde_json::json!(3)),
+        ] {
+            let mut wrong = grant.clone();
+            let mut receipt = serde_json::to_value(&wrong.slots[0].confirmed).unwrap();
+            *receipt.pointer_mut(field).unwrap() = value;
+            wrong.slots[0].verified = serde_json::from_value(receipt).unwrap();
+            assert!(cmd.verify_storage(Some(&wrong)).is_err(), "{field}");
+            if !matches!(field, "/target_tick" | "/manifest/manifest_sha256") {
+                wrong.slots[0].confirmed = wrong.slots[0].verified.clone();
+                assert!(cmd.verify_storage(Some(&wrong)).is_err(), "{field}");
+            }
+        }
         assert!(apply_with_proof(&state, &cmd, Some(&grant)).is_ok());
         cmd.action = ColdAction::Install;
         let mut wrong = grant.clone();
-        wrong.slots[0].target_receipt_id = uuid::Uuid::new_v4().to_string();
+        let mut receipt = serde_json::to_value(&grant.slots[0].confirmed).unwrap();
+        receipt["receipt_id"] = uuid::Uuid::new_v4().to_string().into();
+        wrong.slots[0].confirmed = serde_json::from_value(receipt).unwrap();
+        wrong.slots[0].verified = wrong.slots[0].confirmed.clone();
         assert!(apply_with_proof(&state, &cmd, Some(&wrong)).is_err());
         let mut wrong = grant.clone();
         wrong.san_nodes.1 = "new-registration".into();

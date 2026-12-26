@@ -568,6 +568,75 @@ pub fn cold_inventory(
         .collect()
 }
 
+/// Exact CoreSAN /confirm and /verify wire format. Never accepted from a
+/// cold_v1 requester. A trusted provider obtains both responses independently.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColdSanReceipt {
+    manifest: ColdSanManifest,
+    receipt_id: String,
+    target_epoch: i64,
+    target_tick: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ColdSanManifest {
+    format: u32,
+    request: ColdSanRequest,
+    version: i64,
+    writer_epoch: i64,
+    flush_id: String,
+    size_bytes: u64,
+    chunk_size: u64,
+    chunk_count: u32,
+    manifest_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ColdSanRequest {
+    checkpoint_id: String,
+    source_node: String,
+    target_node: String,
+    volume_id: String,
+    rel_path: String,
+    file_id: i64,
+}
+
+impl ColdSanReceipt {
+    fn matches(&self, proof: &ColdSanProof, grant: &ColdSanGrant) -> bool {
+        let m = &self.manifest;
+        let r = &m.request;
+        let open = &proof.source_open;
+        let file = &proof.pinned;
+        self == &proof.verified
+            && self.target_epoch >= 0
+            && self.target_tick >= 0
+            && m.format == 1
+            && r.checkpoint_id == grant.checkpoint_id
+            && uuid::Uuid::parse_str(&r.checkpoint_id).is_ok_and(|id| !id.is_nil())
+            && r.source_node == grant.san_nodes.0
+            && r.target_node == grant.san_nodes.1
+            && r.volume_id == file.volume_id
+            && r.rel_path == file.rel_path
+            && r.file_id == file.file_id
+            && m.version > 0
+            && m.version == open.version
+            && m.writer_epoch > 0
+            && m.writer_epoch == open.writer_epoch
+            && m.flush_id == open.flush_id
+            && m.size_bytes > 0
+            && m.size_bytes == file.size_bytes
+            && m.chunk_size > 0
+            && m.size_bytes.div_ceil(m.chunk_size) == u64::from(m.chunk_count)
+            && m.manifest_sha256.len() == 64
+            && m.manifest_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+}
+
 /// Only a trusted local provider may supply these bindings after checking
 /// the pinned generation, writer exclusion and target receipt. No Deserialize.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -575,8 +644,8 @@ pub struct ColdSanProof {
     /// Source-side binding captured while the UDS handle was still open.
     pub source_open: ColdSanOpen,
     pub source_pid: u32,
-    /// ID pinned by the provider after exact confirm/verify comparison.
-    pub target_receipt_id: String,
+    pub confirmed: ColdSanReceipt,
+    pub verified: ColdSanReceipt,
     pub pinned: ColdSanIdentity,
     pub source: ColdSanIdentity,
     pub target: ColdSanIdentity,
@@ -584,6 +653,8 @@ pub struct ColdSanProof {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ColdSanGrant {
+    /// A single checkpoint spans all slots of this task and VM incarnation.
+    pub checkpoint_id: String,
     pub task: String,
     pub vm: String,
     pub source: String,
@@ -593,6 +664,48 @@ pub struct ColdSanGrant {
 }
 
 impl ColdSanGrant {
+    fn proof_uuid(value: &str) -> Result<uuid::Uuid, &'static str> {
+        uuid::Uuid::parse_str(value)
+            .ok()
+            .filter(|id| !id.is_nil())
+            .ok_or("Invalid CoreSAN proof UUID")
+    }
+
+    /// Both grants must also pass verify() against the same command inventory.
+    pub fn verify_drain(&self, final_grant: &Self) -> Result<(), &'static str> {
+        if self.task != final_grant.task
+            || self.vm != final_grant.vm
+            || self.source != final_grant.source
+            || self.target != final_grant.target
+            || self.san_nodes != final_grant.san_nodes
+            || Self::proof_uuid(&self.checkpoint_id)?
+                == Self::proof_uuid(&final_grant.checkpoint_id)?
+            || self.slots.is_empty()
+            || self.slots.len() != final_grant.slots.len()
+        {
+            return Err("Invalid final CoreSAN checkpoint");
+        }
+        // Freshness spans the whole VM, including evidence moved to another slot.
+        let mut receipts = std::collections::BTreeSet::new();
+        let mut flushes = std::collections::BTreeSet::new();
+        for slot in &self.slots {
+            receipts.insert(Self::proof_uuid(&slot.confirmed.receipt_id)?);
+            flushes.insert(Self::proof_uuid(&slot.source_open.flush_id)?);
+        }
+        for (old, new) in self.slots.iter().zip(&final_grant.slots) {
+            if old.pinned != new.pinned
+                || receipts.contains(&Self::proof_uuid(&new.confirmed.receipt_id)?)
+            {
+                return Err("Reused CoreSAN receipt or changed attachment");
+            }
+            old.source_open.after_drain(&new.source_open)?;
+            if flushes.contains(&Self::proof_uuid(&new.source_open.flush_id)?) {
+                return Err("Reused CoreSAN FLUSH from another slot");
+            }
+        }
+        Ok(())
+    }
+
     pub fn verify(
         &self,
         task: &str,
@@ -623,6 +736,8 @@ impl ColdSanGrant {
             return Err("Missing or mismatched CoreSAN handoff binding".into());
         }
         let mut files = std::collections::BTreeSet::new();
+        let mut sessions = std::collections::BTreeSet::new();
+        let mut flushes = std::collections::BTreeSet::new();
         let mut receipts = std::collections::BTreeSet::new();
         for (binding, image) in self.slots.iter().zip(images) {
             binding.source_open.check_source(
@@ -630,7 +745,22 @@ impl ColdSanGrant {
                 &self.san_nodes.0,
                 binding.source_pid,
             )?;
-            let receipt = uuid::Uuid::parse_str(&binding.target_receipt_id)
+            if binding.source_pid != self.slots[0].source_pid {
+                return Err(format!(
+                    "CoreSAN {:?}: OPEN belongs to another VM process",
+                    image.slot
+                ));
+            }
+            if !sessions.insert(Self::proof_uuid(&binding.source_open.session_id)?) {
+                return Err(format!("CoreSAN {:?}: reused OPEN session", image.slot));
+            }
+            if !flushes.insert(Self::proof_uuid(&binding.source_open.flush_id)?) {
+                return Err(format!("CoreSAN {:?}: reused FLUSH", image.slot));
+            }
+            if !binding.confirmed.matches(binding, self) {
+                return Err(format!("CoreSAN {:?}: target receipt does not match checkpoint, source FLUSH or independent verification", image.slot));
+            }
+            let receipt = uuid::Uuid::parse_str(&binding.confirmed.receipt_id)
                 .map_err(|_| format!("CoreSAN {:?}: invalid target receipt", image.slot))?;
             if receipt.is_nil() || !receipts.insert(receipt) {
                 return Err(format!(
@@ -972,6 +1102,139 @@ mod cold_v1_tests {
                 .compare_coresan(path, &fallback, &fallback, &fallback)
                 .is_err());
         }
+    }
+
+    fn two_slot_grant(stage: u128) -> (ColdSanGrant, Vec<ColdSanImage>) {
+        let id = |n: u128| uuid::Uuid::from_u128(0xabc000 + n).to_string();
+        let checkpoint = id(stage * 100 + 1);
+        let mut grant = ColdSanGrant {
+            checkpoint_id: checkpoint.clone(),
+            task: "task".into(),
+            vm: "vm".into(),
+            source: "src".into(),
+            target: "dst".into(),
+            san_nodes: ("a".into(), "b".into()),
+            slots: Vec::new(),
+        };
+        let mut images = Vec::new();
+        for index in 0..2 {
+            let slot = ColdImageSlot::Disk(index);
+            let name = format!("disk-{index}");
+            let volume = id(2);
+            let file = ColdSanIdentity {
+                slot,
+                volume_id: volume.clone(),
+                rel_path: name.clone(),
+                file_id: index as i64 + 10,
+                size_bytes: 4096,
+                uds_socket: Some(format!("/run/vmm-san/{volume}.sock")),
+            };
+            let base = 10 + index as u128 * 10;
+            let flush = id(stage * 100 + base + 3);
+            let source_open = from_value(json!({
+                "format":1,"transport":"coresan-uds","node_id":"a",
+                "volume_id":volume,"rel_path":name,"file_id":file.file_id.to_string(),
+                "local_instance_id":id(base),"session_id":id(base+1),"client_pid":42,
+                "version":3,"writer_epoch":4,"flush_id":flush
+            }))
+            .unwrap();
+            let confirmed: ColdSanReceipt = from_value(json!({
+                "manifest":{"format":1,"request":{"checkpoint_id":checkpoint,
+                    "source_node":"a","target_node":"b","volume_id":volume,
+                    "rel_path":name,"file_id":file.file_id},
+                    "version":3,"writer_epoch":4,"flush_id":flush,"size_bytes":4096,
+                    "chunk_size":4096,"chunk_count":1,"manifest_sha256":"ab".repeat(32)},
+                "receipt_id":id(stage*100+base+4),"target_epoch":1,"target_tick":0
+            }))
+            .unwrap();
+            grant.slots.push(ColdSanProof {
+                source_open,
+                source_pid: 42,
+                verified: confirmed.clone(),
+                confirmed,
+                source: file.clone(),
+                target: file.clone(),
+                pinned: file,
+            });
+            images.push(ColdSanImage {
+                slot,
+                path: format!("/vmm/san/demo/{name}"),
+                volume_id: volume,
+            });
+        }
+        (grant, images)
+    }
+
+    fn set_flush(slot: &mut ColdSanProof, flush: String) {
+        slot.source_open.flush_id = flush.clone();
+        slot.confirmed.manifest.flush_id = flush;
+        slot.verified = slot.confirmed.clone();
+    }
+
+    #[test]
+    fn cold_multislot_requires_one_process_and_distinct_open_and_flush() {
+        let (grant, images) = two_slot_grant(0);
+        let verify = |g: &ColdSanGrant| g.verify("task", "vm", "src", "dst", &images);
+        verify(&grant).unwrap();
+        let first = &grant.slots[0].source_open;
+        for reason in ["another VM process", "reused OPEN", "reused FLUSH"] {
+            let mut changed = grant.clone();
+            let second = &mut changed.slots[1];
+            match reason {
+                "another VM process" => {
+                    second.source_pid = 43;
+                    second.source_open.client_pid = 43;
+                }
+                "reused OPEN" => second.source_open.session_id = first.session_id.to_uppercase(),
+                _ => set_flush(second, first.flush_id.replace('-', "")),
+            }
+            // Each slot must still be a valid proof in isolation.
+            for (slot, image) in changed.slots.iter().zip(&images) {
+                let single = ColdSanGrant {
+                    slots: vec![slot.clone()],
+                    ..changed.clone()
+                };
+                single
+                    .verify("task", "vm", "src", "dst", std::slice::from_ref(image))
+                    .unwrap();
+            }
+            assert!(verify(&changed).unwrap_err().contains(reason), "{reason}");
+        }
+    }
+
+    #[test]
+    fn cold_multislot_drain_rejects_old_uuid_on_another_slot() {
+        let (prior, images) = two_slot_grant(0);
+        let (drained, _) = two_slot_grant(1);
+        let verify = |g: &ColdSanGrant| g.verify("task", "vm", "src", "dst", &images).unwrap();
+        verify(&prior);
+        verify(&drained);
+        prior.verify_drain(&drained).unwrap();
+        let mut same_checkpoint = drained.clone();
+        same_checkpoint.checkpoint_id = prior.checkpoint_id.to_uppercase();
+        for proof in &mut same_checkpoint.slots {
+            proof.confirmed.manifest.request.checkpoint_id = same_checkpoint.checkpoint_id.clone();
+            proof.verified = proof.confirmed.clone();
+        }
+        verify(&same_checkpoint);
+        assert!(prior.verify_drain(&same_checkpoint).is_err());
+
+        let old = &prior.slots[0];
+        for index in [0, 1] {
+            let mut changed = drained.clone();
+            let new = &mut changed.slots[index];
+            new.confirmed.receipt_id = old.confirmed.receipt_id.to_uppercase();
+            new.verified = new.confirmed.clone();
+            verify(&changed);
+            assert!(prior.verify_drain(&changed).is_err());
+        }
+        let mut changed = drained.clone();
+        set_flush(
+            &mut changed.slots[1],
+            old.source_open.flush_id.to_uppercase(),
+        );
+        verify(&changed);
+        assert!(prior.verify_drain(&changed).is_err());
     }
 
     #[test]

@@ -856,6 +856,7 @@ mod tests {
         images: &[vmm_core::cluster::ColdSanImage],
     ) -> Result<ColdSanGrant, String> {
         use vmm_core::cluster::{ColdSanIdentity, ColdSanProof};
+        let checkpoint = uuid::Uuid::from_u128(5).to_string();
         let slots = images
             .iter()
             .enumerate()
@@ -875,8 +876,16 @@ mod tests {
                     "local_instance_id":uuid(1),"session_id":uuid(2),"client_pid":42,
                     "version":3,"writer_epoch":4,"flush_id":uuid(3)
                 })).unwrap();
+                let confirmed: vmm_core::cluster::ColdSanReceipt = serde_json::from_value(serde_json::json!({
+                    "manifest":{"format":1,"request":{"checkpoint_id":checkpoint,"source_node":format!("san-{source}"),
+                        "target_node":format!("san-{target}"),"volume_id":id.volume_id,"rel_path":id.rel_path,"file_id":id.file_id},
+                        "version":3,"writer_epoch":4,"flush_id":uuid(3),"size_bytes":4096,
+                        "chunk_size":4096,"chunk_count":1,"manifest_sha256":"ab".repeat(32)},
+                    "receipt_id":uuid(4),"target_epoch":1,"target_tick":0
+                })).unwrap();
                 ColdSanProof {
-                    source_open:open,source_pid:42,target_receipt_id:uuid(4),
+                    source_open:open,source_pid:42,
+                    verified: confirmed.clone(), confirmed,
                     pinned: id.clone(),
                     source: id.clone(),
                     target: id,
@@ -884,6 +893,7 @@ mod tests {
             })
             .collect();
         Ok(ColdSanGrant {
+            checkpoint_id: checkpoint,
             san_nodes: (format!("san-{source}"), format!("san-{target}")),
             task: task.into(),
             vm: vm.into(),

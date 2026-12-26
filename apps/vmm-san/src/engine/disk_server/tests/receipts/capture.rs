@@ -6,7 +6,7 @@ use axum::{
 };
 use vmm_core::cluster::ColdSanOpen;
 
-async fn proof(state: &Arc<CoreSanState>, file: i64) -> Result<ColdSanOpen, StatusCode> {
+pub(super) async fn proof(state: &Arc<CoreSanState>, file: i64) -> Result<ColdSanOpen, StatusCode> {
     let mut headers = HeaderMap::new();
     headers.insert(PEER_SECRET_HEADER, SECRET.parse().unwrap());
     let response = open_disk(State(state.clone()), headers, Path(("v".into(), file)))

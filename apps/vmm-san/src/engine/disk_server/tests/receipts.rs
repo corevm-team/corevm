@@ -317,6 +317,7 @@ async fn stale_seal_cannot_replace_the_latest_checkpoint_even_with_identical_byt
 }
 
 mod capture;
+mod grant;
 mod thin;
 mod races;
 
@@ -794,7 +795,9 @@ async fn concurrent_uds_flushes_during_peer_repair_survive_restart() {
 async fn same_volume_slots_keep_independent_writers_and_receipts() {
     use crate::engine::push_replicator::push_pending;
     use SanCommand::*;
-    let p = Pair::new().await;
+    let mut p = Pair::new().await;
+    let checkpoint = uuid::Uuid::new_v4().to_string();
+    p.query["checkpoint_id"] = json!(checkpoint);
     p.disk.release(&p.src);
     drop(p.disk);
     let first = chunk::deterministic_file_id("v", "disk");
@@ -885,6 +888,14 @@ async fn same_volume_slots_keep_independent_writers_and_receipts() {
     assert_ne!(ra["receipt_id"], rb["receipt_id"]);
     assert_eq!(ra["manifest"]["flush_id"], pa["flush_id"]);
     assert_eq!(rb["manifest"]["flush_id"], pb["flush_id"]);
+    grant::check(
+        &p.src,
+        &p.dst,
+        &p.target,
+        &checkpoint,
+        [("disk", &pa, &ra), ("data", &pb, &rb)],
+    )
+    .await;
     let mut mixed = ra.clone();
     mixed["manifest"] = rb["manifest"].clone();
     assert!(p.target.post("verify", &mixed).await.is_err());
