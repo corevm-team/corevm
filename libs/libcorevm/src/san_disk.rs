@@ -21,8 +21,27 @@ const CMD_FLUSH: u32 = 3;
 const CMD_CLOSE: u32 = 4;
 const CMD_GETSIZE: u32 = 5;
 
-fn socket_path(volume_id: &str) -> String {
-    format!("/run/vmm-san/{}.sock", volume_id)
+fn socket_path(volume_id: &str) -> Result<String, String> {
+    // The native KVM barrier test must only contact its disposable daemon.
+    // Keep the installed client and regular guest tests on their normal path.
+    #[cfg(test)]
+    if volume_id.starts_with("hv-barrier-") {
+        return lab_socket_path(volume_id, std::env::var("VMM_SAN_SOCK_DIR").ok().as_deref());
+    }
+    Ok(format!("/run/vmm-san/{}.sock", volume_id))
+}
+
+#[cfg(test)]
+fn lab_socket_path(id: &str, directory: Option<&str>) -> Result<String, String> {
+    let dir = std::path::Path::new(directory.ok_or("Set VMM_SAN_SOCK_DIR for the KVM lab")?);
+    if !dir.is_absolute() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        return Err("Invalid CoreSAN lab socket location".into());
+    }
+    let dir = dir.canonicalize().map_err(|e| format!("Missing CoreSAN lab directory: {e}"))?;
+    if dir.starts_with("/run/vmm-san") || !dir.is_dir() {
+        return Err("Use a private CoreSAN lab socket directory".into());
+    }
+    Ok(dir.join(format!("{id}.sock")).display().to_string())
 }
 
 #[repr(C)]
@@ -68,7 +87,7 @@ pub struct SanDiskConnection {
 impl SanDiskConnection {
     /// Open a SAN disk file. Connects to vmm-san, acquires write lease, returns connection.
     pub fn open(volume_id: &str, rel_path: &str) -> Result<Self, String> {
-        let sock_path = socket_path(volume_id);
+        let sock_path = socket_path(volume_id)?;
 
         let mut stream = UnixStream::connect(&sock_path)
             .map_err(|e| format!("Cannot connect to SAN at {}: {}", sock_path, e))?;
@@ -231,6 +250,18 @@ impl crate::devices::ahci::DiskIoBackend for SanDiskConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn barrier_socket_requires_an_explicit_lab_directory() {
+        let id = "hv-barrier-test";
+        assert!(lab_socket_path(id, None).is_err());
+        assert!(lab_socket_path(id, Some(".")).is_err());
+        assert!(lab_socket_path(id, Some("/run/vmm-san")).is_err());
+        assert!(lab_socket_path("hv-barrier-invalid/file", Some("/tmp")).is_err());
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(lab_socket_path(id, cwd.to_str()).unwrap(), cwd.join("hv-barrier-test.sock").to_str().unwrap());
+        assert_eq!(socket_path("normal").unwrap(), "/run/vmm-san/normal.sock");
+    }
 
     #[test]
     fn flush_requires_valid_reply_and_allows_retry_on_io_error() {
