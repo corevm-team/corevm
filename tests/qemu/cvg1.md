@@ -110,10 +110,92 @@ python3 -B tests/qemu/cvg1_reproduce.py \
   --driver-diagnostic QZTcii10-phase
 ```
 
-Der native CPU-Helfer akzeptiert dafür ausschließlich qa-0043/hv-verified
-mit SHA256 `c737641af6968680a941e0c81b9c6616776008ecf054d6db0acf2aa7ea89a877`.
+Der native CPU-Helfer akzeptiert für dieselbe Initrd genau zwei feste Paare.
+
+| Binärdatei | SHA256 |
+| --- | --- |
+| `dist/qa-0043/hv-verified` | `c737641af6968680a941e0c81b9c6616776008ecf054d6db0acf2aa7ea89a877` |
+| `dist/qa-0052/hv-verified` (GSI16) | `5df65617c5431c92253617558e4eb91eaf28ae08d3dfb114719d37fb43def394` |
+
+qa-0052 ist nur für QZTcii10-phase zugelassen.
 Das Modul hat SHA256 `d6f7832f08b81372a089538a59718a2476222beac51ed6486454aef7e973ca00`,
 die Initrd `1971bc67b81d6d49fde51d7a415f41613d0d5aca45f8736c5867bee8bd90173b`.
 Bei einer separaten COM1-Auswertung ebenfalls
 `--driver-diagnostic QZTcii10-phase` angeben. Der Aufruf für fXwOR6Ga-phase
 bleibt an qa-0026 gebunden.
+
+## Abnahme auf GSI 16 mit isoliertem CPU-Transport
+
+Allgemein hat den nativen Debian/KVM-Einzelgast `cpu-c309px7_` mit
+`QZTcii10-phase` und dem isolierten Testbinary aus qa-0052 erfolgreich
+beendet. Der Lauf auf Basis von `099e06f` nutzte zusätzlich die
+GSI16-Zuordnung in `cvg1_native.py`. Ein unveränderter Checkout dieses
+Commits allein enthält diese Zuordnung noch nicht.
+
+| Nachweis | Ergebnis |
+| --- | --- |
+| `dist/coordination/cvg1-gsi16-0053.log` | CPU-Challenge, zwei exakte Frames und EOF bestätigt |
+| `dist/qemu-lab/QEMU/cpu-c309px7_/com1.raw` | Debian 6.1.0-50-amd64, Frames 0 und 1 mit jeweils 16 384 Byte, PASS |
+| `dist/qemu-lab/QEMU/cpu-c309px7_/pci.log` | PCI_FIRST_STATUS_CHANGED, letzter Status 0f, controlq aktiv, PCI_AHCI_OVERLAP_NONE |
+
+Der Test `runtime::cvg1_boot::cpu::kvm_cvg1_linux_cpu_transport` lief ohne
+Renderer und ohne Host-GPU-Zugriff. Die getrennte Debian/KVM-Prüfung in
+`dist/coordination/vgpu-0047.log` bestand mit 60 von 60 Worker-Tests
+einschließlich der CVB1-Prozessgrenze. Ein gemeinsamer GPU-Lauf, eine
+Produktivfreigabe oder die genaue Ursache von EBUSY auf qa-0043 lassen
+sich daraus nicht ableiten. Die alte IRQ-Gegenprobe entfällt.
+
+### Reproduktion nach gesonderter Freigabe
+
+Benötigt werden der Helfer mit dem festen Pin für qa-0052, der oben
+angegebene Hypervisor-Build und die exakten QZTcii10-Dateien. Der
+native Helfer erwartet Kernel und CPIO unter
+`dist/qemu-lab/QEMU/cvg1-diagnostic-QZTcii10-phase/`. Der Kernel hat
+SHA256 `d8808aa4ca188560da1e6d749dcb930c87a5fd8b11ebff1f3fa6d728af35203d`.
+Falls die Bootdateien fehlen, nach der obigen Offline-Reproduktion
+`cvg1_initramfs.py` mit denselben drei Argumenten ausführen.
+Die Firmware-Prüfsummen unten beschreiben die lokalen Referenzdateien.
+Der CLI-Helfer prüft die Binärdatei, die Bootdateien und ihre Marker.
+Die folgenden Dateiprüfungen sind separat und starten keinen Gast.
+
+```bash
+sha256sum -c - <<'SUMS'
+5df65617c5431c92253617558e4eb91eaf28ae08d3dfb114719d37fb43def394  dist/qa-0052/hv-verified
+d8808aa4ca188560da1e6d749dcb930c87a5fd8b11ebff1f3fa6d728af35203d  dist/qemu-lab/QEMU/cvg1-diagnostic-QZTcii10-phase/cvg1-bzImage
+1971bc67b81d6d49fde51d7a415f41613d0d5aca45f8736c5867bee8bd90173b  dist/qemu-lab/QEMU/cvg1-diagnostic-QZTcii10-phase/cvg1-initramfs.cpio
+ae6f6aa973aaccc143f57aa960fb035fd9de4daee4ad0cd713322f8c259e7650  apps/vmmanager/assets/bios/bios.bin
+a7ea86bb06a58ff969fd0942e73b8eae00cb58e4c90bccbd900f6a3a01f54fbb  apps/vmmanager/assets/bios/vgabios.bin
+9ee0ec17fb867e9363014df8cd38234a019b74c2bd7123e737e1ea4465578a67  /usr/share/qemu/linuxboot_dma.bin
+SUMS
+```
+
+Der folgende Befehl dokumentiert den bestandenen Lauf. Für einen späteren
+Lauf muss Allgemein das KVM-Fenster ausdrücklich freigeben, alle obigen
+Prüfungen müssen bestehen und der vorherige eigene Gast muss beendet sein.
+Der Helfer nutzt die Laborsperre, die Einzelreservierung für Allgemein
+und VMPreview. Bei belegter Sperre abbrechen. Keine automatische Wiederholung.
+
+```bash
+python3 -B tests/qemu/cvg1_native.py --authorized-kvm --cpu-transport \
+  --driver-diagnostic QZTcii10-phase --binary dist/qa-0052/hv-verified
+```
+
+`Native.test_gsi16_cpu_success_publishes_to_private_monitor` prüft
+den Erfolgsweg offline mit einem synthetischen Prozess und echter,
+temporärer VMPreview. Die Statuskarte muss `passed` und den CPU-Transport
+mit beiden PCI-Diagnosen anzeigen. Der Test erteilt keine Startfreigabe.
+
+## Separater IRQ-Logabgleich auf qa-0043
+
+`QZTcii10-irq` verwendet das gleiche Gastmodul wie QZTcii10-phase und
+ausschließlich qa-0043. Zusätzliche Quellen sind cvg1-irq.sh, cvg1-irq.awk
+und test_cvg1_irq.py. Reproduktion mit dem obigen QZTcii10-Befehl und
+`--driver-diagnostic QZTcii10-irq`. Die neue Initrd hat SHA256
+`0db85bed7a163368cdbcca4a586df2ff7015bb2f03921752eee45261350f5288`.
+
+Nur bei EBUSY_PHASE_ENABLE prüft der Gast denselben einmalig gelesenen
+Kernel-Logauszug auf eine eindeutige fehlgeschlagene GSI-Registrierung
+für virtio-pci an 0000:00:06.0, Pin A, vor der einzigen Probe-Fehlermeldung
+dieser Funktion. IRQ_GSI_FAILED bestätigt diese Fehlermeldung. Die konkrete
+Leitung und ein möglicher zweiter Beleger sind daraus nicht ablesbar.
+IRQ_UNCONFIRMED lässt die Ursache offen. Keine Ausgabe des Kernelprotokolls.

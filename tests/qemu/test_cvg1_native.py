@@ -300,6 +300,9 @@ n.supervise(Path(sys.argv[1]), {'COREVM_CVG1_LAB': sys.argv[2]}, lambda: stop, M
     def test_reservation_requires_own_archive_and_unique_guest_markers(self):
         self.check_archive(native.images.RESERVATION_DRIVER)
 
+    def test_irq_requires_own_archive_and_guest_filter(self):
+        self.check_archive(native.images.IRQ_DRIVER)
+
     def test_pid1_requires_new_archive_and_guest_codes(self):
         self.check_archive(native.images.PID1_DRIVER)
 
@@ -365,6 +368,53 @@ with open(os.environ['COREVM_CVG1_LAB']+'/com1.raw','x') as f:
                                (out.encode(), native.CPU_PROOF+b'\n'+native.CPU_PROOF)):
             with self.assertRaises(ValueError):
                 native.verify(stdout, stderr, {}, cpu=True)
+
+    def test_gsi16_cpu_success_publishes_to_private_monitor(self):
+        variant = native.images.PID1_DRIVER
+        boot = self.base/('cvg1-diagnostic-' + variant)
+        boot.mkdir()
+        archive = b'\n'.join(native.INITRD_MARKERS[variant])
+        (boot/'cvg1-bzImage').write_bytes(b'kernel')
+        (boot/'cvg1-initramfs.cpio').write_bytes(archive)
+        pci = (FirstStatus.sample('prepare') + FirstStatus.sample('attached') +
+               FirstStatus.sample('serial', ' ahci_command=0107 ahci_bar5=febfc000 '
+                                  'ahci_overlap=none first_status=01', status='0f')
+               .replace(b'bar=feb00000', b'bar=febf8000').replace(b'controlq=false', b'controlq=true'))
+        self.fixture(f"""
+# {b' '.join(native.AHCI_BINARY_MARKERS).decode()}
+from pathlib import Path
+assert sys.argv[1:] == ['--exact', {native.CPU!r}, '--ignored', '--nocapture', '--test-threads=1']
+assert 'COREVM_CVG1_RENDERER' not in os.environ and 'COREVM_CVG1_ADAPTER' not in os.environ
+assert Path(os.environ['COREVM_CVG1_INITRD']) == Path({str(boot)!r})/'cvg1-initramfs.cpio'
+root = Path(os.environ['COREVM_CVG1_LAB'])
+(root/'pci.log').write_bytes({pci!r})
+(root/'com1.raw').write_text({SERIAL!r})
+print({OUT.replace(native.TEST, native.CPU)!r})
+print({native.CPU_PROOF.decode()!r}, file=sys.stderr)
+""")
+        monitor = self.base/'monitor'
+        lock = self.base/'cluster.lock'
+        with patch.object(native, 'GSI16_BINARY', self.fake), \
+                patch.object(native, 'GSI16_SHA256', native.images.sha(self.fake.read_bytes())), \
+                patch.object(native.images, 'OUT', self.base), patch('preview.ROOT', monitor), \
+                patch.dict(native.DIGESTS, KERNEL=native.images.sha(b'kernel')), \
+                patch.dict(native.DIAGNOSTICS, {variant: native.images.sha(archive)}), \
+                patch.dict(native.single.qemu, LOCK=lock), patch.object(native.single, 'accelerator') as kvm, \
+                patch.dict(os.environ, COREVM_CVG1_RENDERER='stale', COREVM_CVG1_ADAPTER='stale'), \
+                patch('builtins.print') as output:
+            native.run(self.fake, lambda: False, cpu=True, diagnostic=variant)
+        kvm.assert_called_once_with('kvm')
+        record, = monitor.glob('*.json')
+        card = json.loads(record.read_text())
+        self.assertEqual(card['status'], 'passed')
+        self.assertIn('CPU-Transport', card['name'])
+        self.assertEqual(card['step'], 'Nur CPU-Gasttransport · Challenge, zwei Frames und EOF · '
+                         'PCI_FIRST_STATUS_CHANGED · PCI_AHCI_OVERLAP_NONE')
+        output.assert_any_call('KVM CVG1 CPU transport only, 1 guest, challenge, 2 frames, EOF.')
+        self.assertNotIn('Worker', record.read_text())
+        self.assertNotIn('slot=', record.read_text())
+        with lock.open('r') as lab:
+            fcntl.flock(lab, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_cpu_monitor_has_no_worker_claim(self):
         with patch.object(native.images, 'OUT', self.base), \
@@ -505,7 +555,7 @@ class DiagnosticBinary(unittest.TestCase):
 
     def check_binary_markers(self, variant, name='STATUS'):
         binary = self.base/'hv-verified'
-        markers = native.AHCI_BINARY_MARKERS if name in ('AHCI', 'PID1') else native.CHILD_BINARY_MARKERS
+        markers = native.AHCI_BINARY_MARKERS if name in ('AHCI', 'PID1', 'GSI16') else native.CHILD_BINARY_MARKERS
         for missing in markers:
             data = b'\0'.join(m for m in markers if m != missing)
             binary.write_bytes(data)
@@ -516,6 +566,31 @@ class DiagnosticBinary(unittest.TestCase):
                 native.run(binary, lambda: False, cpu=True, diagnostic=variant)
         self.kvm.assert_not_called()
         self.spawn.assert_not_called()
+
+    def test_gsi16_only_for_pid1_phase(self):
+        path = self.base/'qa-0052'/'hv-verified'
+        path.parent.mkdir()
+        data = b'GSI16' + b'\0'.join(native.AHCI_BINARY_MARKERS)
+        path.write_bytes(data)
+        path.chmod(0o700)
+        with patch.object(native, 'GSI16_BINARY', path), patch.object(native, 'GSI16_SHA256', native.images.sha(data)):
+            for variant in (None, *native.DIAGNOSTICS):
+                if variant == native.images.PID1_DRIVER:
+                    with native.checked_binary(path, variant) as binary:
+                        self.assertTrue(Path(native.launch_target(binary)[0]).samefile(path))
+                        (self.base/'pci.log').write_bytes(b''.join(
+                            FirstStatus.sample(stage) for stage in ('prepare', 'attached', 'serial')))
+                        self.assertEqual(native.cpu_status(self.base, binary), 'PCI_FIRST_STATUS_UNCHANGED_ZERO')
+                else:
+                    with self.assertRaises(native.BinaryMismatch), native.checked_binary(path, variant):
+                        self.fail('unexpected GSI16 pairing')
+            path.write_bytes(data + b'changed')
+            with self.assertRaisesRegex(native.BinaryMismatch, 'SHA-256'), native.checked_binary(path, native.images.PID1_DRIVER):
+                self.fail('accepted modified GSI16 binary')
+        self.spawn.assert_not_called()
+
+    def test_gsi16_requires_all_markers(self):
+        self.check_binary_markers(native.images.PID1_DRIVER, 'GSI16')
 
     def test_separate_pci_and_bar_pins(self):
         pins = {}
@@ -537,6 +612,7 @@ class DiagnosticBinary(unittest.TestCase):
             self.enterContext(patch.object(native, name+'_BINARY', path))
             self.enterContext(patch.object(native, name+'_SHA256', native.images.sha(path.read_bytes())))
             pins[variant] = path
+        pins['QZTcii10-irq'] = pins['QZTcii10-phase']
         pins['fXwOR6Ga-phase'] = pins['fXwOR6Ga-iomem'] = pins['fXwOR6Ga-ahci']
         pins['fXwOR6Ga-errno'] = pins['fXwOR6Ga-child'] = pins['fXwOR6Ga-bar-first-status']
         self.assertTrue(pins.keys() <= native.DIAGNOSTICS.keys())

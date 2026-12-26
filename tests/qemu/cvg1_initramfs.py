@@ -20,6 +20,8 @@ AHCI_DRIVER = PROBE_DRIVER + '-ahci'
 IOMEM_DRIVER = PROBE_DRIVER + '-iomem'
 PHASE_DRIVER = PROBE_DRIVER + '-phase'
 PID1_DRIVER = 'QZTcii10-phase'
+IRQ_DRIVER = 'QZTcii10-irq'
+PID1_VARIANTS = (PID1_DRIVER, IRQ_DRIVER)
 PHASE_CODES = ('ENABLE', 'BAR0', 'AFTER_BAR', 'REGISTER', 'UNKNOWN')
 RESERVATION_CODES = ('PCI_BAR0_RESERVE_FAILED', 'PCI_RESERVATION_UNCONFIRMED')
 IOMEM_CODES = ('EXACT', 'FOREIGN', 'NOT_VISIBLE', 'UNKNOWN')
@@ -30,6 +32,7 @@ DRIVERS = {
     'nnMjGgdz': '47aee04f36605039bcab9dd14267a489040e9bd5bb1786d9e7b8c04bc0a4e87e',
     'wOh9Rmcz': 'ab2163adea0cebf71bc5570157750614e967309cbfe300556bf8ab0f96fcdc9f',
 }
+DRIVERS[IRQ_DRIVER] = DRIVERS[PID1_DRIVER]
 for variant in (PCI_DRIVER, BAR_DRIVER, CHILD_DRIVER, ERRNO_DRIVER, RESERVATION_DRIVER, AHCI_DRIVER, IOMEM_DRIVER, PHASE_DRIVER):
     DRIVERS[variant] = DRIVERS[PROBE_DRIVER]
 DRIVER_CODES = ('pci_module_missing', 'pci_unregistered', 'pci_unbound', 'pci_probe_failed',
@@ -76,6 +79,8 @@ def driver_failure(data, diagnostic=None):
             return None
         allowed = PCI_ERRORS + tuple('EBUSY_' + code for code in RESERVATION_CODES)
         allowed += tuple('EBUSY_PHASE_' + code for code in PHASE_CODES)
+        if diagnostic == IRQ_DRIVER:
+            allowed += ('EBUSY_PHASE_ENABLE_IRQ_GSI_FAILED', 'EBUSY_PHASE_ENABLE_IRQ_UNCONFIRMED')
         if record.startswith(b'CVG1 FAIL pci_probe_failed_bar_assigned_'):
             allowed += tuple('EBUSY_' + r + '_IOMEM_' + c for r in RESERVATION_CODES for c in IOMEM_CODES)
         name = next((name for name in allowed if label == name.encode()), None)
@@ -86,7 +91,7 @@ def driver_failure(data, diagnostic=None):
         prefix = b'CVG1 FAIL ' + stage.encode()
         if record == prefix:
             return stage + suffix
-        for reason in (PID1_CODES if diagnostic == PID1_DRIVER else PROBE_CODES):
+        for reason in (PID1_CODES if diagnostic in PID1_VARIANTS else PROBE_CODES):
             if record == prefix + b'_probe_' + reason.encode():
                 return stage + '_probe_' + reason + suffix
     return None
@@ -167,7 +172,7 @@ def assemble(guest, reopen=False, diagnostic=None, *, rootfs=ROOT):
     reservation_filter = 'cvg1-reservation-v1.awk'
     # Keep the original module pin even when sharing an older hook sequence.
     revision = diagnostic or ('nnMjGgdz' if reopen else None)
-    phase = diagnostic in (PHASE_DRIVER, PID1_DRIVER)
+    phase = diagnostic == PHASE_DRIVER or diagnostic in PID1_VARIANTS
     if phase:
         required = ('CONFIG_KPROBES=y', 'CONFIG_KRETPROBES=y', 'CONFIG_KPROBE_EVENTS=y', 'CONFIG_TRACING=y')
         if not set(required).issubset(config):
@@ -185,7 +190,7 @@ def assemble(guest, reopen=False, diagnostic=None, *, rootfs=ROOT):
             binding = b'. ./cvg1-driver.sh 2>/dev/null || fail driver_script\n'
             binding += b'check_driver /sys /dev 2>/dev/null || '
             if diagnostic in (PROBE_DRIVER, PCI_DRIVER, BAR_DRIVER, CHILD_DRIVER, ERRNO_DRIVER, RESERVATION_DRIVER):
-                probe = 'cvg1-probe-pid1.sh' if revision == PID1_DRIVER else 'cvg1-probe.sh'
+                probe = 'cvg1-probe-pid1.sh' if revision in PID1_VARIANTS else 'cvg1-probe.sh'
                 files['guest/cvg1-driver.sh'] += Path(__file__).with_name(probe).read_bytes()
                 binding += b'{ '
                 if diagnostic in (PCI_DRIVER, BAR_DRIVER, CHILD_DRIVER, ERRNO_DRIVER, RESERVATION_DRIVER):
@@ -196,6 +201,10 @@ def assemble(guest, reopen=False, diagnostic=None, *, rootfs=ROOT):
                         files['guest/cvg1-reservation.awk'] = Path(__file__).with_name(reservation_filter).read_bytes()
                         files['guest/cvg1-driver.sh'] += Path(__file__).with_name('cvg1-reservation.sh').read_bytes()
                         binding += b'pci_with_reservation 2>/dev/null; '
+                    elif revision == IRQ_DRIVER:
+                        files['guest/cvg1-irq.awk'] = Path(__file__).with_name('cvg1-irq.awk').read_bytes()
+                        files['guest/cvg1-driver.sh'] += Path(__file__).with_name('cvg1-irq.sh').read_bytes()
+                        binding += b'pci_with_irq 2>/dev/null; '
                     else:
                         binding += b'pci_reason 2>/dev/null; '
                 if diagnostic in (BAR_DRIVER, CHILD_DRIVER, ERRNO_DRIVER, RESERVATION_DRIVER):
@@ -227,6 +236,8 @@ def assemble(guest, reopen=False, diagnostic=None, *, rootfs=ROOT):
     fi
 ''' + loader)
                     binding += b'append_phase; '
+                    if revision == IRQ_DRIVER:
+                        binding += b'append_irq; '
                 if diagnostic == RESERVATION_DRIVER:
                     binding += b'append_reservation; '
                     if iomem:

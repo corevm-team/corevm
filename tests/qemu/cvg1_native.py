@@ -46,8 +46,9 @@ INITRD_MARKERS[images.AHCI_DRIVER] = INITRD_MARKERS[images.RESERVATION_DRIVER] +
     b'( 64bit)?( pref)?( window)?( disabled)?', b'\n{\n    sub(/^<[0-9]+>/, "")',
 )
 AHCI_VARIANTS = (images.AHCI_DRIVER, images.IOMEM_DRIVER, images.PHASE_DRIVER)
+PHASE_EXIT = b'append_pci_errno; append_phase; fail "$driver_error"'
 INITRD_MARKERS[images.PHASE_DRIVER] = CHILD_INITRD_MARKERS + (
-    b'append_pci_errno; append_phase; fail "$driver_error"',
+    PHASE_EXIT,
     b'phase_start >/dev/null 2>&1', b'phase_stop >/dev/null 2>&1',
     b'probe pret virtio_pci:virtio_pci_probe', b'enable enret pci_enable_device',
     b'modern mret virtio_pci_modern_dev:vp_modern_probe',
@@ -65,7 +66,15 @@ INITRD_MARKERS[images.PID1_DRIVER] = INITRD_MARKERS[images.PHASE_DRIVER] + (
     b'0)  reason=no_result ;;', b'24) reason=queue_ebusy ;;', b'30) reason=misc_register ;;',
     b'${driver_error}_probe_unavailable', b'probe_reason /sys 2>/dev/null;',
 )
+INITRD_MARKERS[images.IRQ_DRIVER] = tuple(
+    m for m in INITRD_MARKERS[images.PID1_DRIVER] if m != PHASE_EXIT
+) + (
+    b'append_pci_errno; append_phase; append_irq; fail "$driver_error"',
+    b'pci_with_irq 2>/dev/null;', b'-f ./cvg1-irq.awk',
+    b'PCI INT A: failed to register GSI', b'print "GSI_FAILED"',
+)
 DIAGNOSTICS = {
+    images.IRQ_DRIVER: '0db85bed7a163368cdbcca4a586df2ff7015bb2f03921752eee45261350f5288',
     images.PID1_DRIVER: '1971bc67b81d6d49fde51d7a415f41613d0d5aca45f8736c5867bee8bd90173b',
     images.PHASE_DRIVER: 'a319b635e89f773c6b72381b7b08d59075e060d7ae78096da2ba8143116b14f3',
     images.IOMEM_DRIVER: 'c8a1fa2971758b78a25864d14d58e2533f8012aafe88f4ccc8d001c8d8babc62',
@@ -99,6 +108,10 @@ STATUS_BINARY = images.REPO / 'dist/qa-2358/hv-verified'
 STATUS_SHA256 = 'ffa213a1ff6579cb2f41c2417b0c63b69a661163c133e1210869f44d713db6ef'
 
 
+GSI16_BINARY = images.REPO / 'dist/qa-0052/hv-verified'
+GSI16_SHA256 = '5df65617c5431c92253617558e4eb91eaf28ae08d3dfb114719d37fb43def394'
+
+
 PID1_BINARY = images.REPO / 'dist/qa-0043/hv-verified'
 PID1_SHA256 = 'c737641af6968680a941e0c81b9c6616776008ecf054d6db0acf2aa7ea89a877'
 
@@ -123,11 +136,13 @@ def identity(info):
 def checked_binary(path, diagnostic):
     if not diagnostic:
         resolved = path.resolve(strict=True)
-        if any(p.exists() and resolved.samefile(p) for p in (PCI_BINARY, BAR_BINARY, STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY, PID1_BINARY)):
+        if any(p.exists() and resolved.samefile(p) for p in (PCI_BINARY, BAR_BINARY, STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY, PID1_BINARY, GSI16_BINARY)):
             raise BinaryMismatch('PCI diagnostic variant required')
         yield resolved
         return
-    if diagnostic == images.PID1_DRIVER:
+    if diagnostic == images.PID1_DRIVER and path.absolute() == GSI16_BINARY:
+        pinned, digest = GSI16_BINARY, GSI16_SHA256
+    elif diagnostic in images.PID1_VARIANTS:
         pinned, digest = PID1_BINARY, PID1_SHA256
     elif diagnostic in AHCI_VARIANTS:
         pinned, digest = AHCI_BINARY, AHCI_SHA256
@@ -156,7 +171,7 @@ def checked_binary(path, diagnostic):
         if diagnostic in INITRD_MARKERS:
             stream.seek(0)
             data = stream.read()
-            markers = AHCI_BINARY_MARKERS if pinned in (AHCI_BINARY, PID1_BINARY) else CHILD_BINARY_MARKERS
+            markers = AHCI_BINARY_MARKERS if pinned in (AHCI_BINARY, PID1_BINARY, GSI16_BINARY) else CHILD_BINARY_MARKERS
             if any(marker not in data for marker in markers):
                 raise BinaryMismatch('missing CPU diagnostic marker')
             del data
@@ -353,7 +368,7 @@ def cpu_results(root, executable):
             fd, expected, pinned = executable
             if identity(os.fstat(fd)) != expected:
                 return NO_SAMPLE
-            instrumented = pinned in (STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY, PID1_BINARY)
+            instrumented = pinned in (STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY, PID1_BINARY, GSI16_BINARY)
         return pci_results(data, instrumented=instrumented)
     except OSError:
         return NO_SAMPLE
