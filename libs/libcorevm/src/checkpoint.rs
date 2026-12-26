@@ -33,6 +33,7 @@ pub fn require_native_checkpoint() -> Result<(), &'static [Blocker]> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RamError {
+    Cvg1(crate::devices::virtio_gpu::cvg1::CheckpointBlocker),
     Version,
     Stream,
     Sequence,
@@ -65,7 +66,15 @@ fn read_u64(input: &mut &[u8]) -> Result<u64, RamError> {
     Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
 }
 
+pub(crate) fn check_cvg1(gpu: Option<&crate::devices::virtio_gpu::VirtioGpu>) -> Result<(), RamError> {
+    match gpu.and_then(|gpu| gpu.cvg1_checkpoint_blocker()) {
+        Some(reason) => Err(RamError::Cvg1(reason)),
+        None => Ok(()),
+    }
+}
+
 fn layout(vm: &Vm) -> Result<Vec<RamSlot>, RamError> {
+    check_cvg1(vm.virtio_gpu_ref())?;
     vm.backend
         .ram_slots(&vm.memory)
         .map_err(|_| RamError::Layout)

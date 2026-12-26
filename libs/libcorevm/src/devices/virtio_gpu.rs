@@ -22,8 +22,11 @@
 //!
 //! # Virtqueues
 //!
-//! - Queue 0: controlq — 2D/3D GPU commands
+//! - Queue 0: controlq — 2D commands and optional private CVG1 transport
 //! - Queue 1: cursorq — cursor updates
+
+#[cfg(feature = "std")]
+pub mod cvg1;
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -56,8 +59,8 @@ const VIRTIO_GPU_RESP_OK_CAPSET_INFO: u32 = 0x1102;
 const VIRTIO_GPU_RESP_OK_CAPSET: u32 = 0x1103;
 const VIRTIO_GPU_RESP_OK_EDID: u32 = 0x1104;
 const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
-const VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1202;
-const VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER: u32 = 0x1203;
+const VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
+const VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 
 // Resource formats
 const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
@@ -181,6 +184,8 @@ struct Scanout {
 pub struct VirtioGpu {
     // ── VirtIO transport state ──
 
+    #[cfg(feature = "std")]
+    cvg1: cvg1::Transport,
     /// Device features offered to the driver.
     device_features: u64,
     /// Features selected by the driver.
@@ -252,9 +257,14 @@ impl VirtioGpu {
 
         // Allocate page-aligned framebuffer for hypervisor memory mapping.
         let fb_size = (DEFAULT_WIDTH as usize) * (DEFAULT_HEIGHT as usize) * 4;
-        let framebuffer = alloc_page_aligned(fb_size.max(vram_bytes));
+        Self::with_framebuffer(alloc_page_aligned(fb_size.max(vram_bytes)))
+    }
+
+    fn with_framebuffer(framebuffer: Vec<u8>) -> Self {
 
         VirtioGpu {
+            #[cfg(feature = "std")]
+            cvg1: cvg1::Transport::default(),
             device_features: VIRTIO_F_VERSION_1 | VIRTIO_GPU_F_EDID,
             driver_features: 0,
             device_feature_sel: 0,
@@ -331,6 +341,13 @@ impl VirtioGpu {
         Some(unsafe { self.guest_mem_ptr.add(offset) })
     }
 
+    /// Validate the entire transfer before touching guest memory.
+    fn valid_dma(&self, gpa: u64, len: usize) -> bool {
+        let Some(end) = gpa.checked_add(len as u64) else { return false; };
+        len != 0 && !(gpa < PCI_HOLE_END && end > PCI_HOLE_START)
+            && self.gpa_to_host(gpa).is_some() && self.gpa_to_host(end - 1).is_some()
+    }
+
     /// Read bytes from guest physical memory.
     fn dma_read(&self, gpa: u64, buf: &mut [u8]) -> bool {
         let ptr = match self.gpa_to_host(gpa) {
@@ -370,7 +387,7 @@ impl VirtioGpu {
     /// Process pending commands on all virtqueues.
     /// Called periodically from the VM run loop.
     pub fn process(&mut self) {
-        if self.status & VIRTIO_STATUS_DRIVER_OK == 0 {
+        if self.status & (VIRTIO_STATUS_DRIVER_OK | VIRTIO_STATUS_FAILED) != VIRTIO_STATUS_DRIVER_OK {
             return;
         }
         self.process_controlq();
@@ -388,6 +405,12 @@ impl VirtioGpu {
         let avail_addr = q.avail_addr;
         let used_addr = q.used_addr;
         let qsize = q.size;
+        let n = usize::from(qsize);
+        if used_addr == 0 || !self.valid_dma(desc_addr, 16 * n)
+            || !self.valid_dma(avail_addr, 4 + 2 * n) || !self.valid_dma(used_addr, 4 + 8 * n)
+        {
+            return;
+        }
         let mut last_avail = q.last_avail_idx;
 
         // Read the available ring index.
@@ -396,6 +419,15 @@ impl VirtioGpu {
             return;
         }
         let avail_idx = u16::from_le_bytes(avail_idx_buf);
+        #[cfg(feature = "std")]
+        if self.cvg1.pending() && !(1..=qsize).contains(&avail_idx.wrapping_sub(last_avail)) {
+            self.cvg1.reset();
+            self.status |= VIRTIO_STATUS_FAILED;
+            return;
+        }
+        if avail_idx.wrapping_sub(last_avail) > qsize {
+            return;
+        }
 
         // Read avail ring flags (offset 0) to check VRING_AVAIL_F_NO_INTERRUPT.
         let mut avail_flags_buf = [0u8; 2];
@@ -416,16 +448,34 @@ impl VirtioGpu {
         let mut used_count = 0u16;
 
         while last_avail != avail_idx {
-            // Read the descriptor chain head index from avail ring.
-            let avail_offset = 4 + (last_avail % qsize) as u64 * 2;
-            let mut head_buf = [0u8; 2];
-            if !self.dma_read(avail_addr + avail_offset, &mut head_buf) {
-                break;
-            }
-            let head_idx = u16::from_le_bytes(head_buf);
-
-            // Walk the descriptor chain, collecting read and write buffers.
-            let total_written = self.process_descriptor_chain(desc_addr, head_idx, qsize);
+            // Keep the original head and output descriptors across polls.
+            // A pending host job must never be resubmitted or completed twice.
+            #[cfg(feature = "std")]
+            let pending = self.cvg1.pending();
+            #[cfg(not(feature = "std"))]
+            let pending = false;
+            let (head_idx, total_written) = if pending {
+                #[cfg(feature = "std")]
+                match self.poll_cvg1(std::time::Instant::now()) {
+                    Some(completion) => completion,
+                    None => break,
+                }
+                #[cfg(not(feature = "std"))]
+                unreachable!()
+            } else {
+                let avail_offset = 4 + (last_avail % qsize) as u64 * 2;
+                let mut head_buf = [0u8; 2];
+                if !self.dma_read(avail_addr + avail_offset, &mut head_buf) {
+                    break;
+                }
+                let head = u16::from_le_bytes(head_buf);
+                let written = self.process_descriptor_chain(desc_addr, head, qsize);
+                #[cfg(feature = "std")]
+                if self.cvg1.pending() {
+                    break;
+                }
+                (head, written)
+            };
 
             // Write to used ring.
             let used_ring_idx_addr = used_addr + 2;
@@ -542,18 +592,20 @@ impl VirtioGpu {
         let mut write_bufs: Vec<(u64, u32)> = Vec::new();
 
         let mut idx = head;
-        let mut chain_len = 0u32;
+        let mut visited = [false; VIRTQUEUE_MAX_SIZE as usize];
+        let mut readable = 0usize;
+        // A maximum-size 2D resource may supply one entry per 4 KiB page.
+        const MAX_COMMAND: usize = 32 + 16 * (512 * 1024 * 1024 / 4096);
 
         loop {
-            if chain_len > 256 {
-                break; // Safety limit
+            if idx >= qsize || qsize > VIRTQUEUE_MAX_SIZE || visited[idx as usize] {
+                return 0;
             }
-            chain_len += 1;
-
-            let desc_offset = (idx % qsize) as u64 * 16;
+            visited[idx as usize] = true;
+            let Some(entry) = desc_table.checked_add(u64::from(idx) * 16) else { return 0; };
             let mut desc = [0u8; 16];
-            if !self.dma_read(desc_table + desc_offset, &mut desc) {
-                break;
+            if !self.dma_read(entry, &mut desc) {
+                return 0;
             }
 
             let addr = u64::from_le_bytes([
@@ -564,9 +616,18 @@ impl VirtioGpu {
             let flags = u16::from_le_bytes([desc[12], desc[13]]);
             let next = u16::from_le_bytes([desc[14], desc[15]]);
 
+            if flags & !(VRING_DESC_F_WRITE | VRING_DESC_F_NEXT) != 0
+                || !self.valid_dma(addr, len as usize)
+            {
+                return 0;
+            }
             if flags & VRING_DESC_F_WRITE != 0 {
                 write_bufs.push((addr, len));
             } else {
+                if !write_bufs.is_empty() || len as usize > MAX_COMMAND - readable {
+                    return 0;
+                }
+                readable += len as usize;
                 read_bufs.push((addr, len));
             }
 
@@ -577,12 +638,27 @@ impl VirtioGpu {
             }
         }
 
-        // Read the command header from device-readable buffers.
-        let mut cmd_data = Vec::new();
-        for (addr, len) in &read_bufs {
-            let mut buf = vec![0u8; *len as usize];
-            if self.dma_read(*addr, &mut buf) {
-                cmd_data.extend_from_slice(&buf);
+        // Snapshot once. Reject oversized private requests after the opcode,
+        // before allocating or copying their full descriptor payload.
+        let mut cmd_data = Vec::with_capacity(readable.min(24));
+        for (addr, len) in read_bufs {
+            let mut copied = 0;
+            while copied < len as usize {
+                let start = cmd_data.len();
+                let mut chunk = len as usize - copied;
+                if start < 4 {
+                    chunk = chunk.min(4 - start);
+                } else {
+                    #[cfg(feature = "std")]
+                    if cmd_data[..4] == cvg1::SUBMIT.to_le_bytes() && readable != 24 + cvg1::REQUEST_BYTES {
+                        return self.cvg1_command(head, cvg1::SUBMIT, &cmd_data[..4], write_bufs);
+                    }
+                }
+                cmd_data.resize(start + chunk, 0);
+                if !self.dma_read(addr + copied as u64, &mut cmd_data[start..]) {
+                    return 0;
+                }
+                copied += chunk;
             }
         }
 
@@ -621,13 +697,9 @@ impl VirtioGpu {
             VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING => {
                 self.cmd_resource_detach_backing(&cmd_data, &write_bufs)
             }
-            VIRTIO_GPU_CMD_GET_CAPSET_INFO => {
-                // No capability sets supported yet — return zeroed response.
-                let resp = [0u8; 16]; // capset_info response body (after header)
-                self.write_response(&write_bufs, VIRTIO_GPU_RESP_OK_CAPSET_INFO, &resp)
-            }
-            VIRTIO_GPU_CMD_GET_CAPSET => {
-                self.write_response(&write_bufs, VIRTIO_GPU_RESP_OK_CAPSET, &[])
+            #[cfg(feature = "std")]
+            VIRTIO_GPU_CMD_GET_CAPSET_INFO | VIRTIO_GPU_CMD_GET_CAPSET | cvg1::SUBMIT => {
+                self.cvg1_command(head, cmd_type, &cmd_data, write_bufs)
             }
             VIRTIO_GPU_CMD_GET_EDID => {
                 self.cmd_get_edid(&cmd_data, &write_bufs)
@@ -661,7 +733,9 @@ impl VirtioGpu {
                 break;
             }
             let chunk = (*len as usize).min(response.len() - resp_offset);
-            self.dma_write(*addr, &response[resp_offset..resp_offset + chunk]);
+            if !self.dma_write(*addr, &response[resp_offset..resp_offset + chunk]) {
+                return 0;
+            }
             resp_offset += chunk;
             written += chunk as u32;
         }
@@ -1104,6 +1178,14 @@ impl VirtioGpu {
 
     // ── Common config register access ──
 
+    fn offered_features(&self) -> u64 {
+        #[cfg(feature = "std")]
+        if self.cvg1.available() {
+            return self.device_features | cvg1::FEATURE;
+        }
+        self.device_features
+    }
+
     fn read_common_cfg(&self, offset: u64, size: u8) -> u64 {
         let val = match offset {
             // device_feature_sel
@@ -1111,7 +1193,7 @@ impl VirtioGpu {
             // device_feature (returns low or high 32 bits based on sel)
             0x04 => {
                 if self.device_feature_sel == 0 {
-                    (self.device_features & 0xFFFF_FFFF) as u64
+                    (self.offered_features() & 0xFFFF_FFFF) as u64
                 } else {
                     ((self.device_features >> 32) & 0xFFFF_FFFF) as u64
                 }
@@ -1193,10 +1275,15 @@ impl VirtioGpu {
     }
 
     fn write_common_cfg(&mut self, offset: u64, _size: u8, val: u64) {
+        #[cfg(feature = "std")]
+        if self.cvg1.pending() && self.queue_select == 0 && (0x18..=0x34).contains(&offset) {
+            return;
+        }
         match offset {
             0x00 => self.device_feature_sel = val as u32,
             0x08 => self.driver_feature_sel = val as u32,
             0x0C => {
+                if self.status & VIRTIO_STATUS_FEATURES_OK != 0 { return; }
                 if self.driver_feature_sel == 0 {
                     self.driver_features = (self.driver_features & 0xFFFF_FFFF_0000_0000)
                         | (val & 0xFFFF_FFFF);
@@ -1210,6 +1297,9 @@ impl VirtioGpu {
                 let new_status = val as u8;
                 if new_status == 0 {
                     // Device reset.
+                    #[cfg(feature = "std")]
+                    self.cvg1.reset();
+                    self.irq_pending = false;
                     self.status = 0;
                     self.driver_features = 0;
                     for q in &mut self.queues {
@@ -1217,6 +1307,12 @@ impl VirtioGpu {
                         q.last_avail_idx = 0;
                     }
                     self.isr_status = 0;
+                    return;
+                }
+                if new_status & VIRTIO_STATUS_FEATURES_OK != 0
+                    && self.driver_features & !self.offered_features() != 0
+                {
+                    self.status = new_status & !(VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK);
                     return;
                 }
                 self.status = new_status;
@@ -1287,7 +1383,10 @@ impl VirtioGpu {
             0x00 => 0,                   // events_read
             0x04 => 0,                   // events_clear
             0x08 => MAX_SCANOUTS as u64, // num_scanouts
-            0x0C => 0,                   // num_capsets (Phase 2: Virgl3D)
+            #[cfg(feature = "std")]
+            0x0C => self.cvg1_enabled() as u64,
+            #[cfg(not(feature = "std"))]
+            0x0C => 0,
             _ => 0,
         }
     }

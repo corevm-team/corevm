@@ -19,6 +19,7 @@ pub enum Error {
     Busy,
     OutstandingAllocations,
     InvalidTicket,
+    WrongPool,
     MissingMeasurement,
 }
 
@@ -44,6 +45,16 @@ pub struct Usage {
     pub used_bytes: u64,
     pub weight: u8,
     pub gpu_ns: u128,
+}
+
+/// Consumed when reconnecting the same VM to the same pool. Carries the
+/// scheduling position only. No allocations or capacity remain reserved.
+pub struct Detached {
+    pool: usize,
+    vm: u64,
+    weight: u8,
+    limit_bytes: u64,
+    virtual_time: u128,
 }
 
 struct Client {
@@ -125,6 +136,10 @@ impl Scheduler {
     }
 
     pub fn unregister(&mut self, vm: u64) -> Result<(), Error> {
+        self.detach(vm).map(drop)
+    }
+
+    pub fn detach(&mut self, vm: u64) -> Result<Detached, Error> {
         let c = self.clients.get(&vm).ok_or(Error::UnknownVm)?;
         if c.ready || self.running.is_some_and(|t| t.vm == vm) {
             return Err(Error::Busy);
@@ -134,7 +149,25 @@ impl Scheduler {
         }
         self.reserved -= c.usage.limit_bytes;
         self.weight -= c.usage.weight;
+        let detached = Detached {
+            pool: self.pool,
+            vm,
+            weight: c.usage.weight,
+            limit_bytes: c.usage.limit_bytes,
+            virtual_time: c.virtual_time,
+        };
         self.clients.remove(&vm);
+        Ok(detached)
+    }
+
+    /// Recheck capacity and preserve service debt without awarding idle credit.
+    pub fn reattach(&mut self, prior: Detached) -> Result<(), Error> {
+        if prior.pool != self.pool {
+            return Err(Error::WrongPool);
+        }
+        self.register(prior.vm, prior.weight, prior.limit_bytes)?;
+        let c = self.clients.get_mut(&prior.vm).ok_or(Error::UnknownVm)?;
+        c.virtual_time = self.floor.max(prior.virtual_time);
         Ok(())
     }
 

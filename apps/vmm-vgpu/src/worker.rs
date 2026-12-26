@@ -1,0 +1,264 @@
+//! One trusted local broker endpoint per VM. No guest-controlled routing.
+//! Reader credits cover pending, executing and unwritten results together.
+use super::{hardware, next_request, schedule, PIXELS, STAGING};
+use libcorevm::gpu::scheduler::{Allocation, Scheduler};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs,
+    io::{Read, Write},
+    net::Shutdown,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixStream,
+    },
+    path::PathBuf,
+    sync::mpsc::{self, SyncSender},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const PAYLOAD: u64 = STAGING + PIXELS as u64 + 16;
+const DEPTH: usize = 4;
+const MAX_SESSIONS: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    Weighted,
+    Cap,
+}
+
+#[derive(Clone)]
+struct Config {
+    vm: u64,
+    percent: u8,
+    limit: u64,
+    mode: Mode,
+    path: PathBuf,
+}
+
+impl Config {
+    fn parse(arg: &str) -> Result<Self, String> {
+        let mut fields = arg.splitn(5, ':');
+        let mut next = || {
+            fields
+                .next()
+                .ok_or("Expected VM:PERCENT:BYTES:weighted|cap:SOCKET")
+        };
+        let vm = next()?.parse().map_err(|_| "Invalid VM")?;
+        let percent = next()?.parse().map_err(|_| "Invalid percent")?;
+        let limit = next()?.parse().map_err(|_| "Invalid bytes")?;
+        let mode = match next()? {
+            "weighted" => Mode::Weighted,
+            "cap" => Mode::Cap,
+            _ => return Err("Invalid mode".into()),
+        };
+        let path = PathBuf::from(next()?);
+        if !path.is_absolute() {
+            return Err("Require absolute socket path".into());
+        }
+        Ok(Self {
+            vm,
+            percent,
+            limit,
+            mode,
+            path,
+        })
+    }
+}
+
+fn reserve(capacity: u64, configs: &[Config]) -> Result<Scheduler, String> {
+    if !(1..=MAX_SESSIONS).contains(&configs.len()) {
+        return Err("Expected 1..32 sessions".into());
+    }
+    let mut pool = schedule(Scheduler::new(capacity))?;
+    for c in configs {
+        let outcome = pool
+            .register(c.vm, c.percent, c.limit)
+            .and_then(|_| pool.allocate(c.vm, PAYLOAD));
+        if let Err(reason) = outcome {
+            let rejection=format!("vgpu_reject vm={} generation=0 percent={} limit_bytes={} pool_bytes={capacity} required_bytes={PAYLOAD} violations=1 reason={reason:?}",c.vm,c.percent,c.limit);
+            return Err(rejection);
+        }
+    }
+    Ok(pool)
+}
+
+pub fn start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let name = args.next().ok_or("Missing adapter")?;
+    let capacity = args
+        .next()
+        .ok_or("Missing pool bytes")?
+        .parse()
+        .map_err(|_| "Invalid pool")?;
+    let mut args = args.peekable();
+    let reconnects = if args.peek().is_some_and(|s| s == "--reconnect") {
+        args.next();
+        args.next()
+            .ok_or("Missing reconnect count")?
+            .parse::<u16>()
+            .map_err(|_| "Invalid reconnect count")?
+    } else {
+        0
+    };
+    let configs = args
+        .map(|s| Config::parse(&s))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Validate the entire policy before touching Vulkan or any broker.
+    reserve(capacity, &configs)?;
+    let mut endpoints = std::collections::BTreeSet::new();
+    let mut pins = BTreeMap::new();
+    for c in &configs {
+        let pin = endpoint(c)?;
+        if !endpoints.insert(pin) {
+            return Err("Duplicate broker socket".into());
+        }
+        pins.insert(c.vm, pin);
+    }
+    let gpu = hardware(&name)?;
+    let streams = configs
+        .iter()
+        .map(|c| pinned(c, pins[&c.vm]))
+        .collect::<Result<Vec<_>, _>>()?;
+    eprintln!(
+        "Vulkan adapter={name} sessions={} pool_bytes={capacity}",
+        configs.len()
+    );
+    let mut pool = schedule(Scheduler::new(capacity))?;
+    serve(
+        &mut pool,
+        configs,
+        streams,
+        reconnects,
+        move |c| pinned(c, pins[&c.vm]),
+        |_| gpu.buffers(),
+        |_, buf, frame| gpu.render(buf, frame),
+        |_| {},
+    )
+}
+
+// The broker is trusted. Reconnection is restricted to the same private
+// listener, never a new endpoint that happens to reuse the pathname.
+fn endpoint(c: &Config) -> Result<(u64, u64), String> {
+    let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
+    let dir = fs::symlink_metadata(c.path.parent().ok_or("Missing parent")?)
+        .map_err(|e| e.to_string())?;
+    let socket = fs::symlink_metadata(&c.path).map_err(|e| e.to_string())?;
+    if !dir.is_dir()
+        || dir.uid() != uid
+        || dir.mode() & 0o077 != 0
+        || !socket.file_type().is_socket()
+        || socket.uid() != uid
+    {
+        return Err("Require private broker socket in owned 0700 directory".into());
+    }
+    Ok((socket.dev(), socket.ino()))
+}
+
+fn pinned(c: &Config, pin: (u64, u64)) -> Result<Channel, String> {
+    if endpoint(c)? != pin {
+        return Err("Broker socket changed".into());
+    }
+    let stream = Channel::open(&c.path).map_err(|e| e.to_string())?;
+    if endpoint(c)? != pin {
+        return Err("Broker socket changed".into());
+    }
+    Ok(stream)
+}
+
+struct Channel {
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+    shutdown: Option<UnixStream>,
+}
+impl Channel {
+    fn open(path: &PathBuf) -> std::io::Result<Self> {
+        let socket = UnixStream::connect(path)?;
+        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Ok(Self {
+            reader: Box::new(socket.try_clone()?),
+            writer: Box::new(socket.try_clone()?),
+            shutdown: Some(socket),
+        })
+    }
+}
+
+type Frame = Box<[u8; PIXELS]>;
+struct Reply {
+    data: Vec<u8>,
+    release: Instant,
+}
+pub(super) fn interval(ns: u64, percent: u8) -> Result<Duration, String> {
+    if ns == 0 || !(1..=100).contains(&percent) {
+        return Err("Invalid timing".into());
+    }
+    let period = (u128::from(ns) * 100).div_ceil(percent.into());
+    Ok(Duration::from_nanos(
+        period.try_into().map_err(|_| "Pacing overflow")?,
+    ))
+}
+
+mod sessions;
+use sessions::serve;
+
+pub(super) struct Single {
+    pool: Scheduler,
+    config: Config,
+}
+
+impl Single {
+    pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut capacity = 4 << 30;
+        let mut config = Config {
+            vm: 1,
+            percent: 20,
+            limit: 4 << 30,
+            mode: Mode::Weighted,
+            path: PathBuf::new(),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(key) = args.next() {
+            if !seen.insert(key.clone()) {
+                return Err(format!("Duplicate {key}"));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| format!("Missing value for {key}"))?;
+            match key.as_str() {
+                "--pool-bytes" => capacity = value.parse().map_err(|_| "Invalid pool")?,
+                "--limit-bytes" => config.limit = value.parse().map_err(|_| "Invalid limit")?,
+                "--percent" => config.percent = value.parse().map_err(|_| "Invalid percent")?,
+                "--mode" => {
+                    config.mode = match value.as_str() {
+                        "cap" => Mode::Cap,
+                        "weighted" => Mode::Weighted,
+                        _ => return Err("Invalid mode".into()),
+                    }
+                }
+                _ => return Err(format!("Unknown option {key}")),
+            }
+        }
+        let pool = reserve(capacity, std::slice::from_ref(&config))?;
+        Ok(Self { pool, config })
+    }
+
+    pub(super) fn execute(
+        self,
+        render: impl FnOnce() -> Result<(Vec<u8>, u64), String>,
+    ) -> Result<(Vec<u8>, u64), String> {
+        let Self { mut pool, config } = self;
+        schedule(pool.set_ready(config.vm, true))?;
+        let ticket = schedule(pool.dispatch())?.ok_or("Missing GPU dispatch")?;
+        let start = Instant::now();
+        let (data, ns) = render()?;
+        schedule(pool.complete(ticket, ns))?;
+        if config.mode == Mode::Cap {
+            let period = interval(ns, config.percent)?;
+            let deadline = start.checked_add(period).ok_or("Clock overflow")?;
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+        Ok((data, ns))
+    }
+}
+
+#[cfg(test)]
+mod tests;

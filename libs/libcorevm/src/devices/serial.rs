@@ -25,6 +25,8 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use crate::error::Result;
 use crate::io::IoHandler;
+#[cfg(feature = "linux")]
+pub(crate) mod state;
 
 /// Line Status Register bit masks.
 const LSR_DATA_READY: u8 = 0x01;

@@ -304,3 +304,28 @@ fn callbacks_cannot_cross_renderer_pools() {
     current.complete(ticket, 10).unwrap();
     current.free(1, allocation).unwrap();
 }
+
+#[test]
+fn reconnect_releases_capacity_but_keeps_service_debt() {
+    let mut s = Scheduler::new(8 * GIB).unwrap();
+    for (vm, weight) in [(1, 10), (2, 90)] {
+        s.register(vm, weight, 4 * GIB).unwrap();
+        s.set_ready(vm, true).unwrap();
+    }
+    let first = s.dispatch().unwrap().unwrap();
+    assert_eq!(first.vm(), 1);
+    s.complete(first, 100).unwrap();
+    s.set_ready(1, false).unwrap();
+    let detached = s.detach(1).unwrap();
+    assert_eq!(s.reserved_bytes(), 4 * GIB);
+    assert_eq!(s.usage(1), Err(Error::UnknownVm));
+    s.reattach(detached).unwrap();
+    s.set_ready(1, true).unwrap();
+    let next = s.dispatch().unwrap().unwrap();
+    assert_eq!(next.vm(), 2);
+    s.complete(next, 100).unwrap();
+    s.set_ready(1, false).unwrap();
+    let mut other = Scheduler::new(8 * GIB).unwrap();
+    assert_eq!(other.reattach(s.detach(1).unwrap()), Err(Error::WrongPool));
+    assert_eq!(other.reserved_bytes(), 0);
+}

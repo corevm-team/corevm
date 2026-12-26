@@ -10,13 +10,70 @@ use crate::{checkpoint::Stream, runtime::VcpuPause};
 use std::mem::{offset_of, size_of};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const REGISTER_VERSION: u32 = 1;
+// Version 1 lacks the debug bank. Never silently supply reset values.
+pub const REGISTER_VERSION: u32 = 2;
+const KVM_CAP_DEBUGREGS: u64 = 50;
+const KVM_GET_DEBUGREGS: u64 = 0x8080_aea1;
+const KVM_SET_DEBUGREGS: u64 = 0x4080_aea2;
+
+/// Linux x86 kvm_debugregs. Only the six architectural values are on
+/// the wire. Unknown flag semantics must not be discarded on export.
+#[repr(C)]
+#[derive(Clone, Default, PartialEq, Eq)]
+struct DebugRegs {
+    db: [u64; 4],
+    dr6: u64,
+    dr7: u64,
+    flags: u64,
+    reserved: [u64; 9],
+}
+
+impl DebugRegs {
+    fn validate(&self) -> Result<()> {
+        if self.flags != 0 || self.reserved != [0; 9] {
+            return Err(RegisterError::Incompatible);
+        }
+        if self.dr6 >> 32 != 0 || self.dr7 >> 32 != 0 {
+            return Err(RegisterError::Malformed);
+        }
+        Ok(())
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        for value in self.db.into_iter().chain([self.dr6, self.dr7]) {
+            out.extend(value.to_le_bytes());
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != DEBUG_BYTES {
+            return Err(RegisterError::Malformed);
+        }
+        let mut debug = Self::default();
+        for (field, word) in debug
+            .db
+            .iter_mut()
+            .chain([&mut debug.dr6, &mut debug.dr7])
+            .zip(bytes.chunks_exact(8))
+        {
+            *field = u64::from_le_bytes(word.try_into().unwrap());
+        }
+        Ok(debug)
+    }
+}
+
 const MAGIC: &[u8; 8] = b"CVX86REG";
 const REGS: usize = size_of::<KvmRegs>();
 const SREGS: usize = size_of::<KvmSregs>();
-const RECORD: usize = 4 + REGS + SREGS;
+const DEBUG_BYTES: usize = 6 * size_of::<u64>();
+const RECORD: usize = 4 + REGS + SREGS + DEBUG_BYTES;
 const _: () = assert!(
-    REGS == 144
+    size_of::<DebugRegs>() == 128
+        && offset_of!(DebugRegs, dr6) == 32
+        && offset_of!(DebugRegs, dr7) == 40
+        && offset_of!(DebugRegs, flags) == DEBUG_BYTES
+        && offset_of!(DebugRegs, reserved) == 56
+        && REGS == 144
         && SREGS == 312
         && size_of::<KvmSegment>() == 24
         && size_of::<KvmDtable>() == 16
@@ -41,6 +98,7 @@ pub enum RegisterError {
     Version,
     Generation,
     Incompatible,
+    DebugCapability(i64),
     Malformed,
     Ioctl {
         cpu: u32,
@@ -58,6 +116,7 @@ type Result<T> = std::result::Result<T, RegisterError>;
 struct Bank {
     regs: [u8; REGS],
     sregs: [u8; SREGS],
+    debug: DebugRegs,
 }
 
 impl Bank {
@@ -75,6 +134,7 @@ impl Bank {
     }
 
     fn validate(&self) -> Result<()> {
+        self.debug.validate()?;
         let mut canonical = self.clone();
         canonical.clear_reserved();
         let cr8 = offset_of!(KvmSregs, cr8);
@@ -89,6 +149,7 @@ impl Bank {
 }
 
 trait RegisterIo {
+    fn debug_capability(&self) -> i64;
     fn profile(&self, cpu: u32, header: &mut Vec<u8>) -> Result<()>;
     fn read(&self, cpu: u32) -> Result<Bank>;
     fn write(&self, cpu: u32, bank: &Bank) -> Result<()>;
@@ -102,6 +163,10 @@ fn checked(cpu: u32, operation: &'static str, rc: i64) -> Result<()> {
 }
 
 impl RegisterIo for KvmBackend {
+    fn debug_capability(&self) -> i64 {
+        unsafe { sys_ioctl(self.kvm_fd, super::KVM_CHECK_EXTENSION, KVM_CAP_DEBUGREGS) }
+    }
+
     fn profile(&self, cpu: u32, header: &mut Vec<u8>) -> Result<()> {
         let fd = self.get_vcpu(cpu).map_err(|_| RegisterError::Topology)?.fd;
         let khz = unsafe { sys_ioctl(fd, KVM_GET_TSC_KHZ, 0) };
@@ -138,12 +203,20 @@ impl RegisterIo for KvmBackend {
         let mut bank = Bank {
             regs: [0; REGS],
             sregs: [0; SREGS],
+            debug: DebugRegs::default(),
         };
         checked(cpu, "GET_REGS", unsafe {
             sys_ioctl(fd, KVM_GET_REGS, bank.regs.as_mut_ptr() as u64)
         })?;
         checked(cpu, "GET_SREGS", unsafe {
             sys_ioctl(fd, KVM_GET_SREGS, bank.sregs.as_mut_ptr() as u64)
+        })?;
+        checked(cpu, "GET_DEBUGREGS", unsafe {
+            sys_ioctl(
+                fd,
+                KVM_GET_DEBUGREGS,
+                &mut bank.debug as *mut DebugRegs as u64,
+            )
         })?;
         bank.clear_reserved();
         Ok(bank)
@@ -156,6 +229,13 @@ impl RegisterIo for KvmBackend {
         })?;
         checked(cpu, "SET_REGS", unsafe {
             sys_ioctl(fd, KVM_SET_REGS, bank.regs.as_ptr() as u64)
+        })?;
+        checked(cpu, "SET_DEBUGREGS", unsafe {
+            sys_ioctl(
+                fd,
+                KVM_SET_DEBUGREGS,
+                &bank.debug as *const DebugRegs as u64,
+            )
         })
     }
 }
@@ -168,6 +248,11 @@ fn header(io: &impl RegisterIo, count: u32, g: Generation) -> Result<Vec<u8>> {
     }
     if count == 0 || count as usize > MAX_VCPUS {
         return Err(RegisterError::Topology);
+    }
+    // Probe both source and destination independently before any vCPU SET.
+    let capability = io.debug_capability();
+    if capability <= 0 {
+        return Err(RegisterError::DebugCapability(capability));
     }
     let mut h = MAGIC.to_vec();
     h.extend(REGISTER_VERSION.to_le_bytes());
@@ -191,6 +276,7 @@ fn capture(io: &impl RegisterIo, count: u32, g: Generation) -> Result<Vec<u8>> {
         frame.extend(id.to_le_bytes());
         frame.extend(bank.regs);
         frame.extend(bank.sregs);
+        bank.debug.encode(&mut frame);
     }
     Ok(frame)
 }
@@ -222,7 +308,8 @@ fn restore(
         }
         let bank = Bank {
             regs: record[4..4 + REGS].try_into().unwrap(),
-            sregs: record[4 + REGS..].try_into().unwrap(),
+            sregs: record[4 + REGS..4 + REGS + SREGS].try_into().unwrap(),
+            debug: DebugRegs::decode(&record[4 + REGS + SREGS..])?,
         };
         bank.validate()?;
         banks.push(bank);
@@ -278,7 +365,7 @@ impl KvmBackend {
         )
     }
 
-    /// Capture REGS and SREGS for every parked vCPU. No implicit re-entry
+    /// Capture REGS, SREGS and DEBUGREGS for every parked vCPU. No implicit re-entry
     /// is attempted to complete pending IO/MMIO exits.
     pub fn capture_registers(&self, pause: &VcpuPause, generation: Generation) -> Result<Vec<u8>> {
         pause
@@ -289,7 +376,7 @@ impl KvmBackend {
             .ok_or(RegisterError::NotPaused)?
     }
 
-    /// Stage only REGS and SREGS, then verify every vCPU by reading it back.
+    /// Stage REGS, SREGS and DEBUGREGS, then verify every vCPU by reading it back.
     /// After SET begins this destination stays parked until stop, even on error.
     pub fn restore_registers_only(
         &mut self,
@@ -330,6 +417,9 @@ mod tests {
         writes: Cell<usize>,
         fail: Option<u32>,
         mismatch: bool,
+        debug_cap: i64,
+        debug_error: Option<&'static str>,
+        debug_mismatch: bool,
     }
     impl Mock {
         fn new() -> Self {
@@ -338,6 +428,17 @@ mod tests {
                 let mut bank = Bank {
                     regs: [0; REGS],
                     sregs: [0; SREGS],
+                    debug: DebugRegs {
+                        db: [
+                            0xffff_8000_0000_0010 + id,
+                            0x2000 + id,
+                            0x3000 + id,
+                            0x4000 + id,
+                        ],
+                        dr6: 0xffff_0ff0 | id,
+                        dr7: 0x400 | id,
+                        ..Default::default()
+                    },
                 };
                 for (i, word) in bank.regs.chunks_exact_mut(8).enumerate() {
                     word.copy_from_slice(&(100 * id + i as u64).to_le_bytes());
@@ -357,16 +458,33 @@ mod tests {
                 writes: Cell::new(0),
                 fail: None,
                 mismatch: false,
+                debug_cap: 1,
+                debug_error: None,
+                debug_mismatch: false,
             }
         }
     }
     impl RegisterIo for Mock {
+        fn debug_capability(&self) -> i64 {
+            self.debug_cap
+        }
+
         fn profile(&self, id: u32, h: &mut Vec<u8>) -> Result<()> {
             h.extend((3000 + id).to_le_bytes());
             Ok(())
         }
         fn read(&self, id: u32) -> Result<Bank> {
+            if self.debug_error == Some("GET_DEBUGREGS") && id == 1 {
+                return Err(RegisterError::Ioctl {
+                    cpu: id,
+                    operation: "GET_DEBUGREGS",
+                    rc: -5,
+                });
+            }
             let mut bank = self.banks.borrow()[id as usize].clone();
+            if self.debug_mismatch && id == 1 {
+                bank.debug.dr7 ^= 1;
+            }
             if self.mismatch && id == 1 {
                 bank.sregs[offset_of!(KvmSregs, cr8)] ^= 1;
             }
@@ -376,6 +494,9 @@ mod tests {
             self.writes.set(self.writes.get() + 1);
             if self.fail == Some(id) {
                 return checked(id, "SET_REGS", -22);
+            }
+            if self.debug_error == Some("SET_DEBUGREGS") && id == 1 {
+                return checked(id, "SET_DEBUGREGS", -22);
             }
             self.banks.borrow_mut()[id as usize] = bank.clone();
             Ok(())
@@ -406,6 +527,7 @@ mod tests {
         for bank in dst.banks.borrow_mut().iter_mut() {
             bank.regs.fill(0);
             bank.sregs.fill(0);
+            bank.debug = DebugRegs::default();
         }
         let frame = capture(&src, 2, GEN).unwrap();
         let blocked = AtomicBool::new(false);
@@ -418,6 +540,116 @@ mod tests {
             Err(RegisterError::DestinationUsed)
         );
         assert_eq!(dst.writes.get(), 2);
+    }
+
+    #[test]
+    fn v2_debug_words_have_fixed_order_and_width_on_each_cpu() {
+        let frame = capture(&Mock::new(), 2, GEN).unwrap();
+        assert_eq!(&frame[8..12], &2u32.to_le_bytes());
+        let records = &frame[frame.len() - 2 * RECORD..];
+        for (i, rec) in records.chunks_exact(RECORD).enumerate() {
+            let id = i as u64;
+            let fields = [
+                0xffff_8000_0000_0010 + id,
+                0x2000 + id,
+                0x3000 + id,
+                0x4000 + id,
+                0xffff_0ff0 + id,
+                0x400 + id,
+            ];
+            let expected: Vec<_> = fields.into_iter().flat_map(u64::to_le_bytes).collect();
+            assert_eq!(&rec[4 + 144 + 312..], expected);
+        }
+    }
+
+    #[test]
+    fn v1_missing_bank_and_invalid_last_cpu_fail_before_any_set() {
+        let io = Mock::new();
+        let blocked = AtomicBool::new(false);
+        let frame = capture(&io, 2, GEN).unwrap();
+        let start = frame.len() - 2 * RECORD;
+        let mut old = frame[..start].to_vec();
+        for rec in frame[start..].chunks_exact(RECORD) {
+            old.extend_from_slice(&rec[..RECORD - DEBUG_BYTES]);
+        }
+        assert_eq!(
+            restore(&io, 2, GEN, &old, &blocked),
+            Err(RegisterError::Malformed)
+        );
+        old[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            restore(&io, 2, GEN, &old, &blocked),
+            Err(RegisterError::Version)
+        );
+        for offset in [32, 40] {
+            let mut corrupted = frame.clone();
+            corrupted[frame.len() - DEBUG_BYTES + offset + 4] = 1;
+            assert_eq!(
+                restore(&io, 2, GEN, &corrupted, &blocked),
+                Err(RegisterError::Malformed)
+            );
+        }
+        assert_eq!(io.writes.get(), 0);
+        assert!(!blocked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn debug_support_and_reserved_state_are_mandatory_checks() {
+        let frame = capture(&Mock::new(), 2, GEN).unwrap();
+        let blocked = AtomicBool::new(false);
+        for rc in [0, -5] {
+            let mut io = Mock::new();
+            io.debug_cap = rc;
+            assert_eq!(
+                capture(&io, 2, GEN),
+                Err(RegisterError::DebugCapability(rc))
+            );
+            assert_eq!(
+                restore(&io, 2, GEN, &frame, &blocked),
+                Err(RegisterError::DebugCapability(rc))
+            );
+            assert_eq!(io.writes.get(), 0);
+            assert!(!blocked.load(Ordering::Acquire));
+        }
+        let io = Mock::new();
+        io.banks.borrow_mut()[1].debug.flags = 1;
+        assert_eq!(capture(&io, 2, GEN), Err(RegisterError::Incompatible));
+        io.banks.borrow_mut()[1].debug.flags = 0;
+        io.banks.borrow_mut()[1].debug.reserved[8] = 42;
+        assert_eq!(capture(&io, 2, GEN), Err(RegisterError::Incompatible));
+    }
+
+    #[test]
+    fn debug_ioctl_errors_and_readback_mismatch_never_allow_resume() {
+        let frame = capture(&Mock::new(), 2, GEN).unwrap();
+        for operation in [Some("GET_DEBUGREGS"), Some("SET_DEBUGREGS"), None] {
+            let mut io = Mock::new();
+            io.debug_error = operation;
+            io.debug_mismatch = operation.is_none();
+            let blocked = AtomicBool::new(false);
+            if operation == Some("GET_DEBUGREGS") {
+                assert!(matches!(
+                    capture(&io, 2, GEN),
+                    Err(RegisterError::Ioctl {
+                        cpu: 1,
+                        operation: "GET_DEBUGREGS",
+                        ..
+                    })
+                ));
+            }
+            let err = restore(&io, 2, GEN, &frame, &blocked).unwrap_err();
+            match operation {
+                Some(op) => {
+                    assert!(matches!(err,RegisterError::Ioctl{cpu:1,operation,..} if operation==op))
+                }
+                None => assert_eq!(err, RegisterError::Readback(1)),
+            }
+            assert!(blocked.load(Ordering::Acquire));
+            assert_eq!(
+                restore(&io, 2, GEN, &frame, &blocked),
+                Err(RegisterError::DestinationUsed)
+            );
+        }
     }
 
     #[test]
@@ -545,6 +777,8 @@ mod tests {
             bank.regs[offset_of!(KvmRegs, rsp)] = 0x63;
             bank.sregs[offset_of!(KvmSregs, cr2)] = 0x74;
             bank.sregs[offset_of!(KvmSregs, cr8)] = 5 + id as u8;
+            // Keep hardware breakpoints disabled while changing their addresses.
+            bank.debug.db = [0x1000 + u64::from(id), 0x2000, 0x3000, 0x4000];
             backend.write(id, &bank).unwrap();
             assert!(backend.read(id).unwrap() == bank);
         }
