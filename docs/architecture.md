@@ -129,6 +129,10 @@ If the run stops after the CoreSAN checks, inspect `registration_progress` in th
 
 ## Consumer GPUs and CoreVM vGPU
 
+The Linux [worker supervisor](../apps/vmm-server/src/vm/gpu_worker.rs) reads the original stderr pipe of one child and waits for that child to exit. The caller supplies the host, PCI address, inventory generation, worker generation, pool ceilings and expected session keys before launch. A reconnect changes the session generation. An open, finish and matching release must arrive for every expected session. A sequence gap, truncated record, unmatched release or unsuccessful process exit leaves the plan unresolved. The last booking is historical even after a clean exit.
+
+The supervisor is tested with a CPU worker. Production startup still needs to bind these observations to the active controller ledger and native guest device. Keep reservations until the controller reconciles the current generation and per-VM limits. GPU time share and buffer bytes are independent. Neither establishes a guaranteed application throughput.
+
 CoreVM vGPU targets hardware with a host Vulkan driver, including consumer cards. The guest sends work to a host renderer. The host keeps its display driver. The experimental [worker](../apps/vmm-vgpu/src/main.rs) accepts one fixed-length operation over standard input. The [Debian lab](../tests/qemu/vgpu.py) bridges a private VirtIO serial port to the worker. A request contains the four ASCII bytes `CVG1` followed by a 64 × 64 RGBA8 tile in row order. The worker inverts RGB on the selected GPU, preserves alpha and returns the raw tile. The guest cannot supply executable shader code. The lab checks every channel on the host and compares the SHA-256 digest computed inside Debian.
 
 Run from the root with the Debian nocloud image described in the QEMU lab. Use the exact Vulkan adapter name. Software adapters and ambiguous names are rejected.
