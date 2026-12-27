@@ -462,7 +462,7 @@ async function exercise(page, mode) {
       const main = page.locator('main')
       await open()
       await main.locator('#volume-heading:focus').waitFor()
-      await main.getByText(de ? /Kein Speicher gemeldet.*Storage Backends/ : /No storage reported.*Storage Backends/).waitFor()
+      await main.getByText(de ? /meldende Knoten zählt keine Datenträger.*Storage Backends/ : /reporting node counts no disks.*Storage Backends/).waitFor()
       await main.getByText(de ? /FTT=1 benötigt 2 Knoten/ : /FTT=1 requires 2 nodes/).waitFor()
       await main.getByRole('button', { name: /Storage Backends.*0/i }).press('Enter')
       await main.getByText(de ? /Liste kann unvollständig sein/ : /list may be incomplete/).waitFor()
@@ -483,6 +483,41 @@ async function exercise(page, mode) {
       _host_id: hosts[index].id, _host_name: hosts[index].hostname,
     }))
     const completePool = [poolRows, 200, { 'X-CoreVM-Inventory': 'complete' }]
+    if (process.argv.includes('--volume-return') && process.argv.includes('--pool-capacity')) {
+      role = 'viewer'
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      overrides.set('san/volumes:c1', [[{ ...volume, backend_count: 0, total_bytes: 0, free_bytes: 0 }]])
+      const rows = [
+        { ...poolRows[0], status: 'offline', claimed_disk_id: 'disk-a', total_bytes: 12 * GiB },
+        { ...poolRows[1], claimed_disk_id: '', total_bytes: 16 * GiB },
+      ]
+      overrides.set('san/volumes/' + id + '/backends', [rows, 200, { 'X-CoreVM-Inventory': 'complete' }])
+      await open()
+      const main = page.locator('main')
+      await main.locator('#volume-heading:focus').waitFor()
+      await main.getByText(de ? /meldende Knoten zählt keine Datenträger/ : /reporting node counts no disks/).waitFor()
+      await main.getByText(de ? /Nutzbare Kapazität am meldenden Knoten/ : /Usable capacity on the reporting node/).waitFor()
+      await main.getByText('0 B', { exact: true }).waitFor()
+      const toggle = main.getByRole('button', { name: /Storage Backends.*2/ })
+      await toggle.press('Enter')
+      await toggle.and(page.locator(':focus')).waitFor()
+      for (const [path, reason] of [
+        ['/node1', de ? /Nicht online.*Kapazität/ : /Not online.*capacity/],
+        ['/node2', de ? /Keine Datenträgerbindung.*Kapazität/ : /No disk claim.*capacity/],
+      ]) {
+        const row = main.getByText(path, { exact: true }).locator('../..')
+        await row.getByText(reason).waitFor()
+        assert.doesNotMatch(await row.innerText(), /GB/)
+      }
+      assert.doesNotMatch(await main.innerText(), /Speicherpools sind leer|storage pools are empty|No backends configured|0 confirmed|0 bestätigt/)
+      assert.equal(await main.getByTitle(/^Remove (Host|Backend)$/).count(), 0)
+      await checkWidth(page)
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'offline and unclaimed pool entries remain visible without usable capacity')
+      return
+    }
     if (process.argv.includes('--volume-return') && process.argv.includes('--backend-empty-confirmed')) {
       const de = width === 320
       await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
@@ -570,6 +605,99 @@ async function exercise(page, mode) {
       assert.deepEqual(writes, [])
       assert.deepEqual(errors, [])
       console.log(width, 'reader distinguishes unavailable and partial CoreSAN backend lists')
+      return
+    }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--remove-host-conflict')) {
+      role = 'operator'
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      const key = 'san/volumes/' + id
+      const node = 'node-' + 'abcdef'.repeat(12)
+      const rows = [{ ...poolRows[0], node_id: node }, poolRows[1]]
+      const pool = [rows, 200, { 'X-CoreVM-Inventory': 'complete' }]
+      const main = page.locator('main')
+      const posts = []
+      const dialogs = []
+      page.on('dialog', async dialog => {
+        dialogs.push([dialog.type(), dialog.message()])
+        if (dialog.type() === 'confirm') await dialog.accept()
+        else await dialog.dismiss()
+      })
+      const conflict = { code: 'coresan_ftt_insufficient', node_id: node, volume_id: id, error: 'opaque controller message' }
+      const success = { node_id: node, volume_id: id, success: true, replicas_removed: 2, message: 'Removed 2 replica records for this node and volume.' }
+      const cases = [
+        [409, conflict, /zu wenige Kopien|Too few copies/],
+        [409, { ...conflict, code: 'coresan_replicas_pending' }, /Replikate oder Reparaturen|Replicas or repairs/],
+        [409, { ...conflict, code: 'coresan_no_replicas' }, /keine Replikatzuordnungen|No replica mappings/],
+        [409, { ...conflict, code: 'coresan_removal_incomplete' }, /Entfernung zurückgerollt|Removal rolled back/],
+        [409, { error: 'CoreSAN volume or host registration changed. Refresh the cluster inventory.' }, /Registrierung|registration/],
+        [409, { ...conflict, node_id: 'other-node' }],
+        [409, { ...conflict, volume_id: 'other-volume' }],
+        [502, { error: 'SAN https://san.internal.test/api/volumes/' + id + '/remove-host returned 409 Conflict: blocked' }],
+        [200, { ...success, replicas_removed: 0 }],
+        [200, { ...success, node_id: 'other-node' }],
+        [200, { ...success, volume_id: 'other-volume' }],
+        [200, null],
+        [200, success, /Entfernte Replikatzuordnungen für dieses Volume: 2|Replica mappings removed for this volume: 2/],
+      ]
+      let reply
+      await page.route(url => url.hostname === 'portal.test' && url.pathname === '/api/' + key + '/remove-host', route => {
+        const req = route.request()
+        posts.push([req.method(), new URL(req.url()).search, req.postDataJSON()])
+        if (reply.json?.code === 'coresan_ftt_insufficient' && reply.json.node_id === node && reply.json.volume_id === id)
+          overrides.set(key + '/backends', [{ error: 'No online CoreSAN host in this cluster.' }, 503])
+        if (reply.status === 502) overrides.set('san/volumes:c1', [{ error: 'No online CoreSAN host in this cluster.' }, 503])
+        return route.fulfill(reply)
+      })
+      const successOnly = process.argv.includes('--remove-host-success')
+      for (const [status, json, message] of (successOnly ? cases.slice(-1) : cases)) {
+        reply = json ? { status, json } : { status, body: '' }
+        overrides.set(key + '/backends', pool)
+        overrides.set('san/volumes:c1', [[volume]])
+        await open()
+        await main.locator('#volume-heading:focus').waitFor()
+        await main.getByRole('button', { name: /Storage Backends/ }).press('Enter')
+        const postCount = posts.length
+        await main.getByTitle('Remove Host').first().press('Enter')
+        const notice = main.getByRole(json === success ? 'status' : 'alert').filter({ hasText: node })
+        if (status === 502) await main.getByText('CoreSAN Not Available').waitFor()
+        if (json === conflict) await main.getByText(de ? /Speicherdaten nicht abrufbar/ : /Storage details unavailable/).waitFor()
+        await notice.and(page.locator(':focus')).waitFor()
+        assert.match(await notice.innerText(), message || /Entfernen nicht bestätigt|Removal unconfirmed/)
+        assert.match(await notice.innerText(), /Volume archive/)
+        assert.doesNotMatch(await main.innerText(), /san.internal.test|opaque controller message|other-node|other-volume/)
+        assert(await notice.evaluate(el => {
+          const r = el.getBoundingClientRect()
+          return r.left >= 0 && r.right <= innerWidth && el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))
+        }))
+        await checkWidth(page)
+        await page.keyboard.press('Tab')
+        await button(status === 502 ? 'Retry' : 'Refresh CoreSAN').and(page.locator(':focus')).waitFor()
+        overrides.set('san/volumes:c1', [[volume]])
+        const read = page.waitForResponse(r => r.request().method() === 'GET' && new URL(r.url()).pathname === '/api/san/volumes')
+        await page.keyboard.press('Enter')
+        await read
+        await main.locator('#volume-heading').waitFor()
+        await notice.waitFor()
+        if (json === success) {
+          await button('Refresh CoreSAN').and(page.locator(':focus')).waitFor()
+          await main.getByText('/node1', { exact: true }).waitFor()
+          await main.getByText('/node2', { exact: true }).waitFor()
+          assert.match(await notice.innerText(), message)
+          assert.match(await notice.innerText(), /Knotenpools bleiben erhalten|Node pools are unchanged/)
+        }
+        assert.equal(await main.getByTitle('Remove Host').count(), 0)
+        assert.equal(dialogs.length, postCount + 1)
+        const [type, prompt] = dialogs.at(-1)
+        assert.equal(type, 'confirm')
+        assert(prompt.includes(node) && prompt.includes('archive'))
+        assert.match(prompt, /Replikatzuordnungen|replica mappings/)
+        assert.doesNotMatch(prompt, /backend|drain/i)
+        assert.deepEqual(posts.slice(postCount), [['POST', '?cluster_id=c1', { node_id: node }]])
+      }
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, successOnly ? 'confirmed removal, node pools preserved' : 'structured host removal, empty repeat, exact IDs, keyboard focus and read-only follow-up')
       return
     }
     if (process.argv.includes('--volume-return') && process.argv.includes('--backend-actions')) {

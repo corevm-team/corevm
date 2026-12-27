@@ -429,6 +429,7 @@ export interface CoreSanVolume {
 }
 
 export interface CoreSanBackend {
+  claimed_disk_id?: string | null
   _host_id?: string
   id: string
   // CoreSAN lists a node pool without a per-volume binding.

@@ -2,7 +2,7 @@ import useAccess from '../hooks/useAccess'
 import ClusterIdentity from '../components/coresan/ClusterIdentity'
 import VolumeScope from '../components/coresan/VolumeScope'
 import Dialog from '../components/Dialog'
-import { adminVolumeUrl, pathPart, volumeUuid } from '../api/coreSan'
+import { removalReceipt, adminVolumeUrl, pathPart, volumeUuid } from '../api/coreSan'
 import VolumeMachines from '../components/coresan/VolumeMachines'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
@@ -25,6 +25,32 @@ import AutoClaimDialog from '../components/coresan/AutoClaimDialog'
 import SmartDetailDialog from '../components/coresan/SmartDetailDialog'
 import CreateFileDiskDialog from '../components/coresan/CreateFileDiskDialog'
 import EventFeed from '../components/EventFeed'
+
+function removalMessage(result: ReturnType<typeof removalReceipt>, de: boolean) {
+  if (typeof result === 'number') return de
+    ? `Entfernte Replikatzuordnungen für dieses Volume: ${result}. Die Knotenpools bleiben erhalten.`
+    : `Replica mappings removed for this volume: ${result}. Node pools are unchanged.`
+  switch (result) {
+    case 'registration':
+      return de ? 'Entfernen abgelehnt. Die Host- oder Volume-Registrierung hat sich geändert.'
+        : 'Removal rejected. The host or volume registration changed.'
+    case 'coresan_replicas_pending':
+      return de ? 'Replikate oder Reparaturen sind noch offen. Prüfen Sie deren Status.'
+        : 'Replicas or repairs are pending. Check their status.'
+    case 'coresan_ftt_insufficient':
+      return de ? 'Es blieben zu wenige Kopien. Prüfen Sie die Replikate auf den anderen Knoten.'
+        : 'Too few copies would remain. Check the replicas on the other nodes.'
+    case 'coresan_no_replicas':
+      return de ? 'Für diesen Knoten wurden keine Replikatzuordnungen gefunden. Das bestätigt keine frühere Entfernung.'
+        : 'No replica mappings were found for this node. This does not confirm an earlier removal.'
+    case 'coresan_removal_incomplete':
+      return de ? 'Entfernung zurückgerollt. Lassen Sie die Replikatzuordnungen prüfen.'
+        : 'Removal rolled back. Have the replica mappings checked.'
+    default:
+      return de ? 'Entfernen nicht bestätigt. Senden Sie den Auftrag nicht erneut.'
+        : 'Removal unconfirmed. Do not send the request again.'
+  }
+}
 
 function uniqueVolume(volumes: CoreSanVolume[], id: string | null, name: string | null) {
   if (!volumeUuid(id) || !pathPart(name)) return
@@ -111,7 +137,13 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   } | null>(null)
   const [healthLoading, setHealthLoading] = useState(false)
 
-  // Remove host from volume
+  const [removal, setRemoval] = useState<{ node: string, volume: string, result: ReturnType<typeof removalReceipt> }>()
+  const removalNotice = useRef<HTMLParagraphElement>(null)
+  const removing = useRef(false)
+  useLayoutEffect(() => {
+    if (removal && (document.activeElement === document.body || document.activeElement?.getAttribute('title') === 'Remove Host'))
+      removalNotice.current?.focus()
+  }, [removal, sanAvailable])
 
   // SMART detail dialog
   const [smartDisk, setSmartDisk] = useState<DiscoveredDisk | null>(null)
@@ -394,15 +426,21 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   }
 
   const handleRemoveHost = async (nodeId: string) => {
-    if (!canRemove || !await verifySelection()) return
-    const resp = await sanFetch(sanApi(`/api/volumes/${selectedVolume}/remove-host`), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ node_id: nodeId }),
-    })
-    if (!resp.ok) {
-      const data = await resp.json().catch(() => ({}))
-      alert(data.error || 'Failed to remove host')
+    if (!canRemove || !sel || removing.current || removal) return
+    removing.current = true
+    try {
+      if (!await verifySelection()) return
+      const resp = await sanFetch(sanApi(`/api/volumes/${selectedVolume}/remove-host`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node_id: nodeId }),
+      })
+      const result = removalReceipt(resp.status, await resp.json(), selectedVolume, nodeId)
+      setRemoval({ node: nodeId, volume: sel.name, result })
+    } catch {
+      setRemoval({ node: nodeId, volume: sel.name, result: 'unknown' })
+    } finally {
+      removing.current = false
     }
     reloadBackends()
     refresh()
@@ -566,6 +604,15 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
     return <div className="p-6 text-vmm-text-dim">Loading CoreSAN status...</div>
   }
 
+  const removed = typeof removal?.result === 'number'
+  const notice = removal && <p ref={removalNotice} role={removed ? 'status' : 'alert'} tabIndex={-1}
+    lang={de ? 'de' : 'en'} className={removed ? 'text-sm wrap-anywhere' : 'text-sm text-vmm-warning wrap-anywhere'}>
+    <strong>{de ? 'Knoten' : 'Node'} <bdi>{removal.node}</bdi> · Volume <bdi>{removal.volume}</bdi></strong>
+    {' · '}{removalMessage(removal.result, de)}
+    {' '}{de ? 'Laden Sie das Inventar neu und prüfen Sie Cluster, Volume und Knoten. Bei Lesefehlern nichts entfernen.'
+      : 'Reload the inventory and check the cluster, volume and node. Do not remove anything if the read fails.'}
+  </p>
+
   if (!sanAvailable) {
     return (
       <div className="p-6 max-w-2xl mx-auto">
@@ -578,6 +625,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
             <p ref={unavailable} tabIndex={-1} className="text-sm text-vmm-text-dim text-center max-w-md">
               Cannot reach CoreSAN. Check the service and access permissions before managing volumes.
             </p>
+            {notice}
             <Button onClick={reloadInventory}>Retry</Button>
           </div>
         </Card>
@@ -585,6 +633,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
     )
   }
 
+  const zeroCapacity = isCluster && volumes.length > 0 && volumes.every(v => v.backend_count === 0)
   const totalBytes = volumes.reduce((sum, v) => sum + v.total_bytes, 0)
   const freeBytes = volumes.reduce((sum, v) => sum + v.free_bytes, 0)
   const usedBytes = totalBytes - freeBytes
@@ -592,6 +641,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
 
   return (
     <div className="sm:p-6 space-y-6 max-w-7xl wrap-anywhere">
+      {notice}
       {/* Header */}
       <div className="flex flex-wrap gap-2 items-center justify-between">
         <div className="flex items-center gap-3">
@@ -671,10 +721,12 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
           </div>
         </Card>
         <Card>
-          <div className="text-xs text-vmm-text-muted mb-1">Total Capacity</div>
-          <div className="text-lg font-bold text-vmm-text">{formatBytes(totalBytes)}</div>
-          <ProgressBar value={usedPct} detail={`${formatBytes(usedBytes)} used`}
-            color={usedPct > 80 ? 'bg-vmm-danger' : usedPct > 60 ? 'bg-vmm-warning' : 'bg-vmm-accent'} />
+          <div className="text-xs text-vmm-text-muted mb-1">{zeroCapacity
+            ? (de ? 'Nutzbare Kapazität am meldenden Knoten' : 'Usable capacity on the reporting node')
+            : 'Total Capacity'}</div>
+          <div className="text-lg font-bold text-vmm-text">{zeroCapacity && (totalBytes !== 0 || freeBytes !== 0) ? '—' : formatBytes(totalBytes)}</div>
+          {!zeroCapacity && <ProgressBar value={usedPct} detail={`${formatBytes(usedBytes)} used`}
+            color={usedPct > 80 ? 'bg-vmm-danger' : usedPct > 60 ? 'bg-vmm-warning' : 'bg-vmm-accent'} />}
         </Card>
         <Card>
           <div className="text-xs text-vmm-text-muted mb-1">Volumes</div>
@@ -957,8 +1009,8 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                     <div className="flex items-center gap-2 py-1 text-xs text-vmm-warning">
                       <AlertTriangle size={12} />
                       {!isCluster && operator ? 'No backends — add hosts to provide storage'
-                        : <span lang={de ? 'de' : 'en'}>{de ? 'Kein Speicher gemeldet. Prüfen Sie „Storage Backends“ in den Volume-Details.'
-                          : 'No storage reported. Review Storage Backends in the volume details.'}</span>}
+                        : <span lang={de ? 'de' : 'en'}>{de ? 'Der meldende Knoten zählt keine Datenträger zur Kapazität. Prüfen Sie „Storage Backends“ in den Volume-Details.'
+                          : 'The reporting node counts no disks toward capacity. Review Storage Backends in the volume details.'}</span>}
                     </div>
                   ) : (
                     <>
@@ -1031,7 +1083,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                   <SpecRow label="FTT" value={fttLabels[sel.ftt] || `FTT=${sel.ftt}`} icon={<Shield size={14} />} />
                   <SpecRow label="Local RAID" value={raidLabels[sel.local_raid] || sel.local_raid} />
                   <SpecRow label="Chunk Size" value={`${sel.chunk_size_bytes / (1024 * 1024)} MB`} icon={<Zap size={14} />} />
-                  <SpecRow label="Backends" value={`${sel.backend_count}`} icon={<HardDrive size={14} />} />
+                  <SpecRow label={isCluster ? (de ? 'Für Kapazität gezählt (meldender Knoten)' : 'Counted for capacity (reporting node)') : 'Backends'} value={`${sel.backend_count}`} icon={<HardDrive size={14} />} />
                 </div>
                 {sel.dedup && sel.dedup_stats && (
                   <div className="mt-3 pt-3 border-t border-vmm-border">
@@ -1162,9 +1214,11 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                                 <Server size={12} className={isLocal || peer?.status === 'online' ? 'text-vmm-success' : 'text-vmm-danger'} />
                                 <span className="text-xs font-semibold text-vmm-text-muted uppercase tracking-wider">{nodeName}</span>
                                 {isLocal && <span className="text-[9px] text-vmm-text-muted">(local)</span>}
-                                {canRemove && Object.keys(backendsByNode).length >= 2 && (
+                                {canRemove && !removal && Object.keys(backendsByNode).length >= 2 && (
                                   <button
-                                    onClick={() => { if (confirm(`Remove host "${nodeName}" from this volume? Its backends will be drained.`)) handleRemoveHost(nodeId) }}
+                                    onClick={() => { if (confirm(de
+                                      ? `Replikatzuordnungen für Knoten „${nodeId}“ aus Volume „${sel.name}“ entfernen?`
+                                      : `Remove replica mappings for node "${nodeId}" from volume "${sel.name}"?`)) handleRemoveHost(nodeId) }}
                                     className="p-0.5 rounded hover:bg-vmm-danger/10 text-vmm-text-muted hover:text-vmm-danger transition-colors cursor-pointer ml-auto"
                                     title="Remove Host">
                                     <X size={12} />
@@ -1172,6 +1226,9 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                                 )}
                               </div>
                               {nodeBackends.map(b => {
+                                // The cluster list spans node pools. Only online, claimed
+                                // disks contribute to their own node's capacity.
+                                const excluded = isCluster && (b.status !== 'online' || typeof b.claimed_disk_id !== 'string' || !b.claimed_disk_id.trim())
                                 const bUsed = b.total_bytes - b.free_bytes
                                 const bPct = b.total_bytes > 0 ? (bUsed / b.total_bytes) * 100 : 0
                                 return (
@@ -1182,8 +1239,13 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                                         <span className="text-xs font-medium text-vmm-text truncate">{b.path}</span>
                                         <Badge label={b.status} color={statusColors[b.status] || statusColors.offline} />
                                       </div>
-                                      <ProgressBar value={bPct} detail={`${formatBytes(bUsed)} / ${formatBytes(b.total_bytes)}`}
-                                        color={bPct > 80 ? 'bg-vmm-danger' : 'bg-vmm-accent'} />
+                                      {excluded ? <p lang={de ? 'de' : 'en'} className="text-xs text-vmm-text-dim wrap-anywhere">
+                                        {b.status !== 'online'
+                                          ? (de ? 'Nicht online. Zählt nicht zur Kapazität.' : 'Not online. Excluded from capacity.')
+                                          : (de ? 'Keine Datenträgerbindung gemeldet. Zählt nicht zur Kapazität.'
+                                            : 'No disk claim reported. Excluded from capacity.')}
+                                      </p> : <ProgressBar value={bPct} detail={`${formatBytes(bUsed)} / ${formatBytes(b.total_bytes)}`}
+                                        color={bPct > 80 ? 'bg-vmm-danger' : 'bg-vmm-accent'} />}
                                     </div>
                                     {canRemove && b.volume_id === selectedVolume && <button
                                       onClick={() => setDeleteBackend(b)}

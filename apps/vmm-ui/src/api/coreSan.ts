@@ -148,3 +148,29 @@ export function diskAssignmentHelp(reason: string) {
       return slot + ' · Multiple disk records match. Compare the registered paths and VM owners.'
   }
 }
+
+export function removalReceipt(status: number, body: unknown, volume: string, node: string) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) || !volume.trim() || !node.trim())
+    return 'unknown'
+  const data = body as Record<string, unknown>
+  if (status === 200 && data.success === true && !('error' in data) && !('code' in data) &&
+      data.volume_id === volume && data.node_id === node &&
+      typeof data.replicas_removed === 'number' && Number.isSafeInteger(data.replicas_removed) && data.replicas_removed > 0)
+    return data.replicas_removed
+
+  if (status !== 409 || typeof data.error !== 'string' || !data.error.trim()) return 'unknown'
+  // The controller can reject a changed registration before contacting CoreSAN.
+  if (Object.keys(data).length === 1 &&
+      data.error === 'CoreSAN volume or host registration changed. Refresh the cluster inventory.')
+    return 'registration'
+  if (Object.keys(data).length !== 4 || data.node_id !== node || data.volume_id !== volume) return 'unknown'
+  switch (data.code) {
+    case 'coresan_replicas_pending':
+    case 'coresan_ftt_insufficient':
+    case 'coresan_no_replicas':
+    case 'coresan_removal_incomplete':
+      return data.code
+    default:
+      return 'unknown'
+  }
+}

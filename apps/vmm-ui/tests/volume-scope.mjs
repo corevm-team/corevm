@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 // Use the project's TypeScript compiler even on Node builds without native TS support.
 const source = readFileSync(new URL('../src/api/coreSan.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { adminVolumeUrl, volumeQuery, matchRegisteredVolumes, coldBlocker, diskAssignmentHelp, volumeReferences, indexedMachines, configuredMedia } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { removalReceipt, adminVolumeUrl, volumeQuery, matchRegisteredVolumes, coldBlocker, diskAssignmentHelp, volumeReferences, indexedMachines, configuredMedia } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const cluster = 'West + & #1/ß'
 const name = 'media + ? & = #'
@@ -145,4 +145,37 @@ test('unreadable disk slots flag partial results without discarding disk or ISO 
   }
   assert.deepEqual(configuredMedia(roots, { disk_images: ['', other, '/local/image.raw'], iso_image: '' }, false),
     { disk: false, iso: false, incomplete: false })
+})
+
+test('remove-host conflicts require the exact volume, node and response shape', () => {
+  const registration = { error: 'CoreSAN volume or host registration changed. Refresh the cluster inventory.' }
+  const check = (body, status = 409) => removalReceipt(status, body, uuid, 'n1')
+  assert.equal(check(registration), 'registration')
+  assert.equal(check({ ...registration, code: null }), 'unknown')
+  for (const code of ['coresan_replicas_pending', 'coresan_ftt_insufficient', 'coresan_no_replicas', 'coresan_removal_incomplete']) {
+    const body = { code, node_id: 'n1', volume_id: uuid, error: 'independent of wording' }
+    assert.equal(check(body), code)
+    for (const key of Object.keys(body)) {
+      const partial = { ...body }
+      delete partial[key]
+      assert.equal(check(partial), 'unknown')
+    }
+    for (const change of [{ code: 'other' }, { node_id: 'n2' }, { volume_id: uuid.toUpperCase() },
+      { error: ' ' }, { error: 1 }, { success: true }, { replicas_removed: 1 }])
+      assert.equal(check({ ...body, ...change }), 'unknown')
+    for (const status of [200, 400, 502]) assert.equal(check(body, status), 'unknown')
+  }
+})
+
+test('remove-host success requires positive confirmed replica removals', () => {
+  const check = body => removalReceipt(200, body, uuid, 'n1')
+  const ok = { node_id: 'n1', volume_id: uuid, success: true, replicas_removed: 2, message: 'done' }
+  assert.equal(check(ok), 2)
+  for (const replicas_removed of [0, -1, null, undefined, '2', 1.5, true, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])
+    assert.equal(check({ ...ok, replicas_removed }), 'unknown')
+  for (const change of [{ node_id: undefined }, { volume_id: undefined }, { success: false }, { success: 1 }, { success: undefined }, { error: 'failed' },
+    { code: 'other' }, { node_id: 'n2' }, { volume_id: null }])
+    assert.equal(check({ ...ok, ...change }), 'unknown')
+  for (const bad of [null, [], {}, '', { error: 'SAN endpoint returned 409 Conflict' }]) assert.equal(check(bad), 'unknown')
+  assert.equal(removalReceipt(409, ok, uuid, 'n1'), 'unknown')
 })
