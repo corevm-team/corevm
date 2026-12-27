@@ -104,3 +104,21 @@ python3 -B apps/vmm-appliance/tests/cargo_lock.py -v
 ```
 
 Der Test übernimmt die Prüfung von `COREVM_ISO_JOBS`, die Versionsauswahl und den abschließenden Cargo-Abschnitt aus dem Builder. Er prüft die Grenzen 1 bis 8 und verwirft ungültige Werte vor der Pfadauflösung. Vor der inneren Bash entfernt das Fixture die Umgebungsvariable und prüft direkt an den Cargo-Argumenten die Übergabe von standardmäßig 3 Jobs und explizit 1 Job. Er führt eine Kopie von `bump-version.sh` nur im temporären Mini-Workspace aus. Fünf kleine Bibliotheken, die ausgeschlossene Pfadabhängigkeit `libcorevm` und zwei lokale Versionen eines externen Testpakets bilden die relevanten Abhängigkeiten ab. Alle Cargo-Aufrufe verwenden Offline-Modus, ein eigenes Cargo-Home, ein eigenes Zielverzeichnis und eine lokale Paketquelle. Geprüft werden Erstauflösung mit und ohne Versionssprung, strikte Wiederverwendung, Abbruch bei veralteter Sperrdatei, Ablehnung von Symlinks und der Erhalt der gesperrten Fremdversion beim Sprung. Kein Chroot, kein Installer und keine Projekt-Sperrdatei werden dafür benötigt.
+
+## Gepackte Dienste im fertigen ISO offline prüfen
+
+Nach Abschluss des Builders die unveränderte, vertrauenswürdige Buildkopie desselben Laufs aufbewahren. Im Checkout mit dem Prüfskript den Pfad zum veröffentlichten ISO einsetzen. Vorher die zugehörige SHA256-Datei im Ausgabeverzeichnis mit `sha256sum -c` prüfen.
+
+```bash
+python3 -B tools/iso/verify_payload.py --build-copy dist/qa-0626-iso --iso /pfad/zur/fertigen.iso
+```
+
+Der Helfer benötigt Python 3.10 oder neuer, xorriso und unsquashfs mit `-cat`. In `TMPDIR` muss Platz für `/live/filesystem.squashfs` sein. Nur diese Datei wird temporär kopiert. Aus dem darin enthaltenen `opt/vmm/rootfs.tar.gz` liest er die beiden Programme unter `opt/vmm` und die beiden Units unter `etc/systemd/system` im Datenstrom. Keine Mounts, keine Root-Rechte, keine Ausführung der geprüften Dateien.
+
+Exit 0 und vier SHA256-Zeilen bestätigen die Übereinstimmung von `vmm-server` und `vmm-san` mit `target/release/` sowie ihrer Service-Dateien mit `tools/iso/` der angegebenen Kopie. Bei Fehlern die Zuordnung zum Build und die gemeldete Datei prüfen. Keine Referenzen aus dem ISO ersetzen. Der Vergleich prüft weder den Dienststart noch die Herkunft der Referenzen.
+
+Der isolierte Regressionstest verwendet kleine echte gzip-Tar-Archive und simuliert die ISO- und SquashFS-Leser. Er benötigt kein fertiges Image.
+
+```bash
+python3 -B apps/vmm-appliance/tests/packed_payload.py -v
+```
