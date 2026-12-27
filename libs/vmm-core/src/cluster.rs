@@ -537,8 +537,14 @@ pub fn cold_images(config: &serde_json::Value) -> Result<Vec<(ColdImageSlot, &st
             list.push((ColdImageSlot::Iso, path));
         }
     }
-    for (slot, path) in &list {
+    let mut attached = std::collections::BTreeMap::new();
+    for &(slot, path) in &list {
         slot.split(path)?;
+        if let Some(first) = attached.insert(path, slot) {
+            return Err(format!(
+                "CoreSAN {slot:?}: image already attached as writable {first:?}"
+            ));
+        }
     }
     Ok(list)
 }
@@ -551,11 +557,12 @@ pub fn cold_inventory(
     if images.len() != roots.len() {
         return Err("Incomplete CoreSAN slot inventory".into());
     }
+    let mut attached = std::collections::BTreeMap::new();
     images
         .into_iter()
         .zip(roots)
         .map(|((slot, path), (root, source, kind))| {
-            let (name, _) = slot.split(path)?;
+            let (name, rel) = slot.split(path)?;
             let id = source.strip_prefix("coresan://").unwrap_or_default();
             if kind != "coresan"
                 || root != &format!("/vmm/san/{name}")
@@ -563,6 +570,11 @@ pub fn cold_inventory(
             {
                 return Err(format!(
                     "CoreSAN {slot:?}: invalid volume UUID, backend or inventory path"
+                ));
+            }
+            if let Some(first) = attached.insert((id, rel), slot) {
+                return Err(format!(
+                    "CoreSAN {slot:?}: volume file already attached as writable {first:?}"
                 ));
             }
             Ok(ColdSanImage {
@@ -1357,6 +1369,25 @@ mod cold_v1_tests {
         assert!(cmd.storage_inventory().is_err());
         cmd.config.iso_image = "/tmp/local.iso".into();
         assert!(cmd.storage_inventory().unwrap_err().contains("Iso"));
+    }
+
+    #[test]
+    fn cold_v1_rejects_duplicate_disk_and_iso_even_under_a_volume_alias() {
+        let mut cmd = request().cold_v1;
+        let path = cmd.config.disk_images[0].clone();
+        cmd.config.disk_images.extend([String::new(), path.clone()]);
+        cmd.roots.push(cmd.roots[0].clone());
+        let error = cmd.storage_inventory().unwrap_err();
+        assert!(error.contains("Disk(2)") && error.contains("Disk(0)"));
+        cmd.config.disk_images.pop();
+        cmd.config.iso_image = path.clone();
+        let error = cmd.storage_inventory().unwrap_err();
+        assert!(error.contains("Iso") && error.contains("Disk(0)"));
+        cmd.config.iso_image = path.replace("/demo/", "/alias/");
+        cmd.roots[1].0 = "/vmm/san/alias".into();
+        assert!(cmd.storage_inventory().unwrap_err().contains("Iso"));
+        cmd.config.iso_image.push_str(".iso");
+        assert!(cmd.storage_inventory().is_ok());
     }
 
     #[test]

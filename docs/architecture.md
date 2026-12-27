@@ -36,6 +36,8 @@ Heartbeat reports update only VMs assigned to the reporting host. Reconciliation
 
 The [migration service](../apps/vmm-cluster/src/services/migration.rs) implements **cold** migration. Manual requests, maintenance and DRS share admission checks. Only CoreSAN images qualify. Each slot needs the actual CoreSAN Unix socket binding and matching replica evidence. Local, mixed and foreign storage must be rejected. An unavailable proof provider blocks handover. Expect downtime. Inspect the returned task ID via `GET /api/tasks/{id}`, including when the task has left the recent list.
 
+Each writable file may occupy only one slot. The inventory compares the CoreSAN volume UUID and the relative path, so attaching the same file under two mount names also fails. This check covers the ISO slot when it points at a writable disk. Different files on the same volume are valid and need separate OPEN and FLUSH evidence.
+
 Before retrying a failed move, determine which agent can still start the VM. For `needs_review`, preserve both copies and identify the authoritative disk writer and registered owner first. A lost response after a start request can mean a running guest. The legacy direct disk upload has incompatible sender and receiver semantics and is disabled.
 
 ### Checking a proposed destination
