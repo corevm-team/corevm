@@ -182,7 +182,7 @@ impl Generation {
         // The rename and SQLite commit cannot be atomic together. Record the
         // exact generation first. Never replay removal of the healthy source.
         if evacuate.is_none() {
-            db.execute(
+            let recorded = db.execute(
                 "INSERT OR REPLACE INTO repair_intents_v1
                 (chunk_id,backend_id,node_id,file_id,content_tag,version,sha256,root)
                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -198,6 +198,9 @@ impl Generation {
                 ],
             )
             .map_err(|e| e.to_string())?;
+            if recorded != 1 {
+                return Err("repair intent unconfirmed".into());
+            }
         }
         std::fs::create_dir_all(dst.parent().unwrap()).map_err(|e| e.to_string())?;
         if !sync_existing(&dst, data).map_err(|e| e.to_string())? {
@@ -212,6 +215,10 @@ impl Generation {
             &state.node_id,
         )
         .map_err(|e| e.to_string())?;
+        // An older synced row can mask an ignored INSERT in the final lookup.
+        if tx.changes() != 1 {
+            return Err("replica update unconfirmed".into());
+        }
         if let Some(old) = evacuate {
             let removed=tx.execute("DELETE FROM chunk_replicas WHERE chunk_id=?1 AND node_id=?2 AND backend_id=?3 AND state='synced'",
                 params![self.id,state.node_id,old]).map_err(|e|e.to_string())?;
@@ -224,29 +231,29 @@ impl Generation {
                 recount(&tx, &self.volume, &self.sha, id, &state.node_id, data.len())?;
             }
         }
-        tx.execute(
+        let cleared = tx.execute(
             "DELETE FROM repair_intents_v1 WHERE chunk_id=?1 AND backend_id=?2 AND node_id=?3",
             params![self.id, backend, state.node_id],
         )
         .map_err(|e| e.to_string())?;
-        if evacuate.is_some() {
-            // A successful statement may have affected no rows (RAISE(IGNORE)).
-            // Check the final mapping before the caller can retire the source.
-            let confirmed: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM chunk_replicas r JOIN backends b
-                     ON b.id=r.backend_id AND b.node_id=r.node_id
-                     WHERE r.chunk_id=?1 AND r.node_id=?2 AND r.backend_id=?3
-                       AND r.state='synced' AND b.status='online' AND b.path=?4)",
-                    params![self.id, state.node_id, backend, root],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            if !confirmed {
-                return Err("evacuation target unconfirmed".into());
-            }
-            self.current(&tx)?;
+        if evacuate.is_none() && cleared != 1 {
+            return Err("repair intent removal unconfirmed".into());
         }
+        // Both normal repairs and evacuations must still refer to the verified path.
+        let confirmed: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chunk_replicas r JOIN backends b
+                 ON b.id=r.backend_id AND b.node_id=r.node_id
+                 WHERE r.chunk_id=?1 AND r.node_id=?2 AND r.backend_id=?3
+                   AND r.state='synced' AND b.status='online' AND b.path=?4)",
+                params![self.id, state.node_id, backend, root],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !confirmed {
+            return Err("repair target unconfirmed".into());
+        }
+        self.current(&tx)?;
         tx.commit().map_err(|e| e.to_string())
     }
 }

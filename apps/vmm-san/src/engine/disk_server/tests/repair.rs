@@ -624,3 +624,156 @@ fn refresh_rechecks_path_after_probe_and_preserves_existing_files() {
         .unwrap();
     assert_eq!(saved, ("online".into(), 500, 300));
 }
+
+fn restart_repair_state(dir: &TempDir) -> Arc<CoreSanState> {
+    let (_unused, mut state, _rx) = fixture();
+    Arc::get_mut(&mut state).unwrap().db =
+        crate::state::DbPool::new(&dir.0.join("test.sqlite")).unwrap();
+    crate::db::init(&state.db.write()).unwrap();
+    *state.quorum_status.write().unwrap() = QuorumStatus::Sanitizing;
+    state
+}
+
+async fn failed_publication(trigger: &str, prior: &str) {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    let other = dir.0.join("other");
+    let root = other.to_str().unwrap();
+    {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('m','local',?1)",
+            [root],
+        )
+        .unwrap();
+        db.execute("INSERT INTO chunk_replicas(chunk_id,node_id,backend_id,state) VALUES (?1,'local','m',?2)",params![g.id,prior]).unwrap();
+        db.execute_batch(trigger).unwrap();
+    }
+    let pending = |s: &CoreSanState| {
+        s.db.read().query_row(
+        "SELECT COUNT(*) FROM repair_intents_v1 i JOIN backends b ON b.id=i.backend_id AND b.path=i.root
+         WHERE i.chunk_id=?1 AND i.node_id='local' AND i.backend_id='m' AND i.root=?2 AND i.version=?3 AND i.sha256=?4",
+        params![g.id,root,g.version,g.sha], |r|r.get::<_,i64>(0)).unwrap()
+    };
+    let result = g.install(&state, "m", b"original");
+    g.verify(&fs::read(g.path(root).unwrap()).unwrap()).unwrap();
+    assert_eq!((result.is_err(), pending(&state)), (true, 1));
+    assert_eq!(status(&state, g.id, "m"), prior);
+    drop(state);
+    let state = restart_repair_state(&dir);
+    assert_eq!(pending(&state), 1);
+    sanitize::run_startup_sanitize(&state).await;
+    assert_eq!(pending(&state), 0);
+    assert_eq!(status(&state, g.id, "m"), "synced");
+    g.verify(&fs::read(g.path(root).unwrap()).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn publish_guard_path_changed_after_insert() {
+    failed_publication(
+        "CREATE TEMP TRIGGER change_root AFTER INSERT ON chunk_replicas
+        WHEN NEW.backend_id='m' BEGIN UPDATE backends SET path=path||'/changed' WHERE id='m'; END;",
+        "error",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn publish_guard_ignored_insert() {
+    failed_publication(
+        "CREATE TEMP TRIGGER skip BEFORE INSERT ON chunk_replicas
+        WHEN NEW.backend_id='m' BEGIN SELECT RAISE(IGNORE); END;",
+        "error",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn publish_guard_ignored_insert_with_old_synced_row() {
+    failed_publication(
+        "CREATE TEMP TRIGGER skip BEFORE INSERT ON chunk_replicas
+        WHEN NEW.backend_id='m' BEGIN SELECT RAISE(IGNORE); END;",
+        "synced",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn publish_guard_interrupted_drain_restart_reads_source() {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    let other = dir.0.join("other");
+    {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('m','local',?1)",
+            [other.to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "UPDATE backends SET status='draining' WHERE id='b';
+            CREATE TEMP TRIGGER skip BEFORE INSERT ON chunk_replicas
+            WHEN NEW.backend_id='m' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    }
+    rebalancer::run_rebalance(&state);
+    g.verify(&fs::read(g.path(other.to_str().unwrap()).unwrap()).unwrap())
+        .unwrap();
+    drop(state);
+    let state = restart_repair_state(&dir);
+    sanitize::run_startup_sanitize(&state).await;
+    let db = state.db.read();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM repair_intents_v1", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM chunk_replicas WHERE backend_id='m'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        chunk::read_chunk_data(&db, g.file, 0, 8, "v", "local", 8).unwrap(),
+        b"original"
+    );
+}
+
+#[tokio::test]
+async fn publish_guard_ignored_intent_removal() {
+    failed_publication(
+        "CREATE TEMP TRIGGER keep_intent BEFORE DELETE ON repair_intents_v1
+         BEGIN SELECT RAISE(IGNORE); END;",
+        "error",
+    )
+    .await;
+}
+
+#[test]
+fn publish_guard_ignored_intent_cannot_start_copy() {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    let other = dir.0.join("other");
+    {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('m','local',?1)",
+            [other.to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TEMP TRIGGER skip_intent BEFORE INSERT ON repair_intents_v1
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    }
+    assert!(g.install(&state, "m", b"original").is_err());
+    assert!(!other.try_exists().unwrap());
+    assert_eq!(status(&state, g.id, "b"), "synced");
+}
