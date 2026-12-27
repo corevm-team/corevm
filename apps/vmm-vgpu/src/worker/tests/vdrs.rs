@@ -180,3 +180,128 @@ fn reconnect_releases_backing_and_starts_new_measurement() {
     assert_eq!(seen, [(7, 42, 1, 1, 0, 1), (7, 42, 2, 2, 0, 1)]);
     assert!(p.usage(7).is_err());
 }
+
+#[test]
+fn full_pool_hands_off_before_idle_client_reads_and_accepts_it_again() {
+    // The reader asks for another opcode only after queuing the previous
+    // Event::Frame. Synchronize on that boundary, not on socket write timing.
+    struct Queued(Box<dyn Read + Send>, usize, Option<SyncSender<()>>);
+    impl Read for Queued {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1 == 4 + PIXELS {
+                if let Some(tx) = self.2.take() {
+                    tx.send(()).unwrap();
+                }
+            }
+            let n = self.0.read(buf)?;
+            self.1 += n;
+            Ok(n)
+        }
+    }
+
+    // Hold A's first response inside its writer until B has made progress.
+    struct Gate(Box<dyn Write + Send>, Option<mpsc::Receiver<()>>);
+    impl Write for Gate {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Some(rx) = self.1.take() {
+                rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    let (mut a, mut x) = socket_pair();
+    let (mut b, mut y) = socket_pair();
+    let (busy, started) = mpsc::sync_channel(1);
+    let (queued, waiting) = mpsc::sync_channel(1);
+    let (resume, gate) = mpsc::sync_channel(1);
+    y.reader = Box::new(Queued(y.reader, 0, Some(queued)));
+    x.writer = Box::new(Gate(x.writer, Some(gate)));
+    let clients = thread::spawn(move || {
+        send(&mut a, 1);
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        for tag in [2, 3] {
+            send(&mut b, tag);
+            receive(&mut b, tag);
+        }
+        resume.send(()).unwrap();
+        receive(&mut a, 1);
+        send(&mut a, 4);
+        receive(&mut a, 4);
+        send(&mut b, 5);
+        receive(&mut b, 5);
+    });
+    let mut pool = worker_pool(PAYLOAD, true).unwrap();
+    let live = Cell::new(false);
+    let mut order = Vec::new();
+    let mut releases = BTreeMap::new();
+    serve(
+        &mut pool,
+        None,
+        vec![cfg(1), cfg(2)],
+        vec![x, y],
+        0,
+        |_| unreachable!(),
+        |_| {
+            assert!(!live.replace(true));
+            Ok(Backing(&live))
+        },
+        |vm, _, frame| {
+            assert!(live.get());
+            order.push((vm, frame[0]));
+            if frame[0] == 1 {
+                busy.send(()).unwrap();
+                waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            Ok((invert(frame), 10))
+        },
+        |m| {
+            assert_eq!(
+                (m.reason, m.discarded, m.pool_used, m.pool_reserved),
+                ("eof", 0, 0, 0)
+            );
+            assert!(releases
+                .insert(m.vm, (m.generation, m.frames, m.delivered))
+                .is_none());
+        },
+    )
+    .unwrap();
+    clients.join().unwrap();
+    assert_eq!(order, [(1, 1), (2, 2), (2, 3), (1, 4), (2, 5)]);
+    assert_eq!(releases, BTreeMap::from([(1, (1, 2, 2)), (2, (1, 3, 3))]));
+    assert!(!live.get());
+    assert_eq!((pool.used_bytes(), pool.reserved_bytes()), (0, 0));
+    assert_eq!(pool.vdrs_capacity(), Some(PAYLOAD));
+    for vm in [1, 2] {
+        assert!(pool.usage(vm).is_err());
+    }
+}
+
+#[test]
+fn long_idle_cannot_buy_a_burst_on_return() {
+    let mut pool = worker_pool(PAYLOAD, true).unwrap();
+    for vm in [1, 2] {
+        pool.register_vdrs(vm).unwrap();
+    }
+    // The returning VM wins ties by ID. Even then it may not run twice
+    // before the continuously ready peer receives its next equal-cost turn.
+    pool.set_ready(1, true).unwrap();
+    let first = pool.dispatch().unwrap().unwrap();
+    pool.complete(first, 10).unwrap();
+    pool.set_ready(1, false).unwrap();
+    pool.set_ready(2, true).unwrap();
+    for _ in 0..4096 {
+        let t = pool.dispatch().unwrap().unwrap();
+        assert_eq!(t.vm(), 2);
+        pool.complete(t, 10).unwrap();
+    }
+    pool.set_ready(1, true).unwrap();
+    for expected in [1, 2, 1, 2, 1, 2] {
+        let t = pool.dispatch().unwrap().unwrap();
+        assert_eq!(t.vm(), expected);
+        pool.complete(t, 10).unwrap();
+    }
+}
