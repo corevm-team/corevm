@@ -13,8 +13,19 @@ pub(crate) struct LocalDisk {
 
 /// Pass the local read connection and the independently expected target node.
 /// None means there is no exact usable binding. Database errors propagate.
+#[cfg(test)]
 pub(crate) fn lookup(
     db: &Connection,
+    expected_node: &str,
+    volume_id: &str,
+    rel_path: &str,
+) -> rusqlite::Result<Option<LocalDisk>> {
+    lookup_reusing(db, &mut None, expected_node, volume_id, rel_path)
+}
+
+fn lookup_reusing<'db>(
+    db: &'db Connection,
+    prepared: &mut Option<rusqlite::Statement<'db>>,
     expected_node: &str,
     volume_id: &str,
     rel_path: &str,
@@ -31,12 +42,18 @@ pub(crate) fn lookup(
     }
     // One statement keeps registration, online status and file in one snapshot.
     // The volume and path are unique together, even without any chunk rows.
-    db.query_row(
-        "SELECT n.value, v.id, f.rel_path, f.id, f.size_bytes
-         FROM node_settings n JOIN volumes v ON v.id=?2
-         JOIN file_map f ON f.volume_id=v.id AND f.rel_path=?3
-         WHERE n.key='node_id' AND n.value=?1 AND v.status='online'
-           AND f.id=?4 AND f.id>0 AND f.size_bytes>0",
+    // Prepare only after validation, including for the first path of a batch.
+    let stmt = match prepared {
+        Some(stmt) => stmt,
+        None => prepared.insert(db.prepare(
+            "SELECT n.value, v.id, f.rel_path, f.id, f.size_bytes
+             FROM node_settings n JOIN volumes v ON v.id=?2
+             JOIN file_map f ON f.volume_id=v.id AND f.rel_path=?3
+             WHERE n.key='node_id' AND n.value=?1 AND v.status='online'
+               AND f.id=?4 AND f.id>0 AND f.size_bytes>0",
+        )?),
+    };
+    stmt.query_row(
         params![
             expected_node,
             volume_id,
@@ -64,12 +81,14 @@ pub(crate) fn lookup_batch<'a>(
 ) -> rusqlite::Result<Option<Vec<LocalDisk>>> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
     let mut result = Vec::new();
+    let mut prepared = None;
     for (volume, path) in disks {
-        let Some(disk) = lookup(&tx, expected_node, volume, path)? else {
+        let Some(disk) = lookup_reusing(&tx, &mut prepared, expected_node, volume, path)? else {
             return Ok(None);
         };
         result.push(disk);
     }
+    drop(prepared);
     tx.commit()?;
     Ok((!result.is_empty()).then_some(result))
 }
@@ -179,6 +198,48 @@ mod tests {
         db.execute_batch("DROP TABLE node_settings").unwrap();
         assert!(lookup(&db, NODE, VOL, PATH).is_err());
     }
+    #[test]
+    fn batch_six_rebinds_volume_and_requires_last_path() {
+        let mut db = fixture();
+        let other = "abcdef02-2222-4333-8444-555555555555";
+        db.execute(
+            "INSERT INTO volumes(id,name,status) VALUES(?1,'second','online')",
+            [other],
+        )
+        .unwrap();
+        let paths = [
+            (VOL, PATH),
+            (other, PATH),
+            (VOL, "b"),
+            (other, "b"),
+            (VOL, "c"),
+            (other, "c"),
+        ];
+        for (i, &(vol, path)) in paths.iter().enumerate().skip(1) {
+            db.execute(
+                "INSERT INTO file_map(id,volume_id,rel_path,size_bytes) VALUES(?1,?2,?3,?4)",
+                params![deterministic_file_id(vol, path), vol, path, i],
+            )
+            .unwrap();
+        }
+        db.execute_batch("PRAGMA query_only=ON").unwrap();
+        let mut missing = paths;
+        missing[5].1 = "missing";
+        assert_eq!(lookup_batch(&mut db, NODE, missing).unwrap(), None);
+        assert!(db.is_autocommit());
+        let rows = lookup_batch(&mut db, NODE, paths).unwrap().unwrap();
+        assert_eq!(rows.len(), paths.len());
+        for (i, (row, (vol, path))) in rows.iter().zip(paths).enumerate() {
+            assert_eq!(row.volume_id, vol);
+            assert_eq!(row.rel_path, path);
+            assert_eq!(row.file_id, deterministic_file_id(vol, path));
+            assert_eq!(
+                row.size_bytes,
+                if i == 0 { 9007199254740993 } else { i as u64 }
+            );
+        }
+    }
+
     #[test]
     fn batch_missing_second_returns_nothing() {
         let mut db = fixture();

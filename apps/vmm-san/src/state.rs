@@ -21,7 +21,7 @@ pub struct DbPool {
     write: Mutex<Connection>,
 }
 
-const READ_POOL_SIZE: usize = 8;
+pub(crate) const READ_POOL_SIZE: usize = 8;
 
 impl DbPool {
     /// Create a new pool with multiple read connections and one write connection.
@@ -56,6 +56,14 @@ impl DbPool {
     pub fn read(&self) -> std::sync::MutexGuard<'_, Connection> {
         let idx = self.read_next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.read_pool.len();
         self.read_pool[idx].lock().unwrap()
+    }
+
+    /// INSPECT only: never queue a blocking worker behind a busy reader.
+    pub(crate) fn try_inspect_read(&self) -> Option<std::sync::MutexGuard<'_, Connection>> {
+        let start = self.read_next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % self.read_pool.len();
+        let (head, tail) = self.read_pool.split_at(start);
+        tail.iter().chain(head).find_map(|slot| slot.try_lock().ok())
     }
 
     /// Acquire the write connection (INSERT/UPDATE/DELETE).

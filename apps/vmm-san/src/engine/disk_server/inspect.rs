@@ -1,7 +1,7 @@
 //! Single-use local inventory before OPEN. No disk session or lease.
 use super::*;
 use tokio::net::UnixStream;
-use tokio::time::{timeout, Duration};
+use tokio::time::{Duration, Instant};
 
 const DEADLINE: Duration = Duration::from_secs(2);
 
@@ -17,8 +17,9 @@ pub(super) async fn serve(
     mut header: [u8; SanRequestHeader::SIZE],
 ) {
     // One deadline for the rest of the header, body, lookup and response.
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    let result = timeout(DEADLINE - Duration::from_millis(100), async {
+    let deadline = Instant::now() + DEADLINE;
+    let lookup_deadline = deadline - Duration::from_millis(100);
+    let result = tokio::time::timeout_at(lookup_deadline, async {
         let cred = stream.peer_cred().map_err(|_| SanStatus::ErrLeaseDenied)?;
         if !allowed(cred.uid(), cred.pid()) {
             return Err(SanStatus::ErrLeaseDenied);
@@ -53,7 +54,7 @@ pub(super) async fn serve(
         {
             return Err(SanStatus::ErrProtocol);
         }
-        tokio::task::spawn_blocking(move || lookup(&state, request))
+        tokio::task::spawn_blocking(move || lookup(&state, request, lookup_deadline))
             .await
             .map_err(|_| SanStatus::ErrIo)?
     })
@@ -71,15 +72,28 @@ pub(super) async fn serve(
     .await;
 }
 
-fn lookup(state: &CoreSanState, request: InspectRequest) -> Result<Vec<u8>, SanStatus> {
+fn lookup(
+    state: &CoreSanState,
+    request: InspectRequest,
+    deadline: Instant,
+) -> Result<Vec<u8>, SanStatus> {
     let paths = request
         .disks
         .iter()
         .map(|d| (d.volume_id.as_str(), d.rel_path.as_str()));
-    let rows =
-        crate::services::local_disk::lookup_batch(&mut state.db.read(), &state.node_id, paths)
+    let rows = {
+        // A queued spawn_blocking closure can start after its caller timed out.
+        if Instant::now() >= deadline {
+            return Err(SanStatus::ErrProtocol);
+        }
+        let mut reader = state.db.try_inspect_read().ok_or(SanStatus::ErrIo)?;
+        if Instant::now() >= deadline {
+            return Err(SanStatus::ErrProtocol);
+        }
+        crate::services::local_disk::lookup_batch(&mut reader, &state.node_id, paths)
             .map_err(|_| SanStatus::ErrIo)?
-            .ok_or(SanStatus::ErrNotFound)?;
+            .ok_or(SanStatus::ErrNotFound)?
+    };
     let node_id = rows.first().ok_or(SanStatus::ErrNotFound)?.node_id.clone();
     let disks = rows
         .into_iter()
@@ -101,6 +115,7 @@ fn lookup(state: &CoreSanState, request: InspectRequest) -> Result<Vec<u8>, SanS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::timeout;
     const NODE: &str = "11111111-2222-4333-8444-555555555555";
     const A: &str = "aaaaaaaa-2222-4333-8444-555555555555";
     const B: &str = "bbbbbbbb-2222-4333-8444-555555555555";
@@ -203,6 +218,55 @@ mod tests {
         assert_eq!(&bytes[..SanResponseHeader::SIZE], &reply.to_bytes());
         bytes.split_off(SanResponseHeader::SIZE)
     }
+    #[test]
+    fn inspect_pool_skips_busy_first_and_wraps() {
+        let (_dir, s) = fixture();
+        let data = payload(&[A, B]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // One complete round puts the cursor back at the first held reader.
+        let mut held: Vec<_> = (0..crate::state::READ_POOL_SIZE)
+            .map(|_| s.db.read())
+            .collect();
+        drop(held.pop().unwrap());
+        let reply = rt.block_on(call(&s, header(data.len()), &data, SanStatus::Ok));
+        let result: InspectReply = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(result.disks.len(), 2);
+        // Reclaim the last slot and leave only slot 0 free behind the cursor.
+        held.push(s.db.try_inspect_read().unwrap());
+        drop(held.remove(0));
+        rt.block_on(call(&s, header(data.len()), &data, SanStatus::Ok));
+    }
+
+    #[test]
+    fn inspect_pool_full_returns_io_and_recovers() {
+        let (_dir, s) = fixture();
+        let data = payload(&[A]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let held: Vec<_> = (0..crate::state::READ_POOL_SIZE)
+            .map(|_| s.db.read())
+            .collect();
+        rt.block_on(call(&s, header(data.len()), &data, SanStatus::ErrIo));
+        // Distinguish an expired job from a pool miss: check before acquisition.
+        let request = serde_json::from_slice(&data).unwrap();
+        assert_eq!(
+            lookup(&s, request, Instant::now()),
+            Err(SanStatus::ErrProtocol)
+        );
+        drop(held);
+        let expired = serde_json::from_slice(&data).unwrap();
+        assert_eq!(
+            lookup(&s, expired, Instant::now()),
+            Err(SanStatus::ErrProtocol)
+        );
+        rt.block_on(call(&s, header(data.len()), &data, SanStatus::Ok));
+    }
+
     #[tokio::test]
     async fn ordered_single_use_without_lease() {
         let (_dir, s) = fixture();
