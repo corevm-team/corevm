@@ -223,21 +223,22 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
   useLayoutEffect(() => () => activeCheck.current?.abort(), [selectedVolume, sanAvailable])
 
   // An open dialog can outlive a volume rename or replacement. Never retarget by name.
-  async function verifySelection() {
+  async function verifySelection(cancel?: AbortSignal) {
     if (!sel) return false
     if (!isCluster) return true
     activeCheck.current?.abort()
     const check = new AbortController()
     activeCheck.current = check
+    const signal = cancel ? AbortSignal.any([cancel, check.signal]) : check.signal
     try {
       const response = await sanFetch(sanApi('/api/volumes'), {
-        cache: 'no-store', signal: AbortSignal.any([check.signal, AbortSignal.timeout(15000)]),
+        cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
       })
       const current = response.ok ? await response.json() : null
-      if (check.signal.aborted) return false
+      if (signal.aborted) return false
       if (Array.isArray(current) && uniqueVolume(current, sel.id, sel.name)) return true
     } catch {
-      if (check.signal.aborted) return false
+      if (signal.aborted) return false
     }
     ++currentRequest.current
     setVolumes([])

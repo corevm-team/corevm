@@ -64,7 +64,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -147,6 +147,18 @@ async function exercise(page, mode) {
     return respond(datasets[key] || [])
   })
 
+  if (process.argv.includes('--san-write')) {
+    await sanWriteChecks(page, visit, button, overrides)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    return
+  }
+  if (process.argv.includes('--san-delete')) {
+    await sanDeleteChecks(page, visit, button, overrides)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    return
+  }
   if (process.argv.includes('--san-paths')) {
     await sanPathChecks(page, visit, button, overrides)
     assert.deepEqual(writes, [])
@@ -1655,6 +1667,213 @@ async function nativeStartChecks(page, visit, button, overrides, posts, cluster)
     }
   }
   console.log(page.viewportSize().width, 'native rejection, missing response, keyboard diagnosis and no retry')
+}
+
+async function sanWriteChecks(page, visit, button, overrides) {
+  const id = datasets['storage/datastores'][0].mount_source.slice('coresan://'.length)
+  const volume = { id, name: 'archive', status: 'online', total_bytes: 100 * GiB, free_bytes: 64 * GiB,
+    ftt: 0, backend_count: 1, local_raid: 'stripe', chunk_size_bytes: 1048576 }
+  const base = 'san/volumes/' + id
+  const root = base + '/browse'
+  overrides.set('san/status', [[{ running: true, volumes: [], node_id: 'node1', hostname: 'berlin-01', quorum_status: 'active', _host_id: 'h0' }]])
+  overrides.set('san/volumes:c1', [[volume]])
+  overrides.set(root, [[{ name: 'source', is_dir: true }, { name: 'other', is_dir: true }]])
+  overrides.set(root + '/source', [[]])
+  overrides.set(root + '/other', [[]])
+  const calls = []
+  let release
+  const delayed = new Promise(resolve => { release = resolve })
+  await page.route(url => url.origin === origin && url.pathname.startsWith('/api/' + base + '/'), async route => {
+    const req = route.request()
+    if (!['POST', 'PUT'].includes(req.method())) return route.fallback()
+    const url = new URL(req.url())
+    calls.push([req.method(), url.pathname.slice(('/api/' + base).length), url.search,
+      req.method() === 'POST' ? req.postDataJSON().path : null])
+    if (req.method() === 'POST') return route.abort('connectionfailed')
+    if (calls.length === 3) {
+      await delayed
+      return route.fulfill({ status: 502, json: { error: 'Test failure' } })
+    }
+    return route.fulfill({ json: { success: true } })
+  })
+  await visit('/storage/coresan?cluster_id=c1')
+  await button('Select volume archive ' + id).press('Enter')
+  await button('Browse').press('Enter')
+  const dialog = page.getByRole('dialog')
+  const contents = dialog.getByRole('group', { name: 'Folder contents' })
+  const field = dialog.getByLabel('Folder name')
+  const focused = item => item.and(page.locator(':focus')).waitFor()
+  const enter = item => item.press('Enter')
+  const openFolder = async name => {
+    await enter(contents.getByRole('button', { name, exact: true }))
+    await contents.getByText('Empty directory').waitFor()
+    await focused(contents)
+  }
+  await openFolder('source')
+  await enter(button('New Folder'))
+  await focused(field)
+  await field.fill('old-draft')
+  await enter(button('Up'))
+  await openFolder('other')
+  assert.equal(await field.count(), 0)
+  await enter(button('New Folder'))
+  await focused(field)
+  assert.equal(await field.inputValue(), '')
+  const draft = 'directory'.repeat(9)
+  await field.fill(draft)
+  await page.keyboard.press('Enter')
+  await dialog.getByRole('alert').filter({ hasText: /unconfirmed/ }).waitFor()
+  assert.equal(await field.inputValue(), draft)
+  await checkWidth(page)
+  await enter(dialog.getByRole('button', { name: 'Cancel' }))
+  await focused(button('New Folder'))
+  assert.deepEqual(calls, [['POST', '/mkdir', '?cluster_id=c1', 'other/' + draft]])
+  await enter(button('Up'))
+  await openFolder('source')
+  const names = ['one.raw', 'nightly'.repeat(13) + ' two.raw', 'three.raw']
+  const upload = dialog.locator('input[type=file]')
+  await upload.setInputFiles(names.map(name => ({ name, mimeType: 'application/octet-stream', buffer: Buffer.from('fixture') })))
+  const report = dialog.getByRole('region', { name: 'Upload results' })
+  const row = i => report.getByRole('listitem').filter({ hasText: '/source/' + names[i] })
+  await row(1).getByText('Awaiting confirmation').waitFor()
+  await row(0).getByText('Confirmed', { exact: true }).waitFor()
+  await row(2).getByText('Not sent').waitFor()
+  await checkWidth(page)
+  await enter(button('Up'))
+  await openFolder('other')
+  release()
+  await row(1).getByText('Unconfirmed').waitFor()
+  await row(2).getByText('Not sent').waitFor()
+  await report.getByRole('status').filter({ hasText: /Nothing is retried/ }).waitFor()
+  await checkWidth(page)
+  assert.equal(await upload.inputValue(), '')
+  assert.deepEqual(calls.slice(1), names.slice(0, 2).map(name =>
+    ['PUT', '/files/' + encodeURIComponent('source/' + name), '?cluster_id=c1', null]))
+  console.log(page.viewportSize().width, 'CoreSAN draft isolation, unconfirmed mkdir, mocked XHR and unsent queue')
+}
+
+async function sanDeleteChecks(page, visit, button, overrides) {
+  const id = datasets['storage/datastores'][0].mount_source.slice('coresan://'.length)
+  const volume = { id, name: 'archive', status: 'online', total_bytes: 100 * GiB, free_bytes: 64 * GiB,
+    ftt: 0, backend_count: 1, local_raid: 'stripe', chunk_size_bytes: 1048576 }
+  const first = 'backup-A'
+  const second = 'backup-B'
+  const name = 'nightly'.repeat(10) + ' #2.raw'
+  const file = { name, is_dir: false, size_bytes: GiB, updated_at: '2026-03-16T13:20:00Z' }
+  const root = 'san/volumes/' + id + '/browse'
+  overrides.set('san/status', [[{ running: true, volumes: [], node_id: 'node1', hostname: 'berlin-01', quorum_status: 'active', _host_id: 'h0' }]])
+  overrides.set('san/volumes:c1', [[volume]])
+  overrides.set(root, [[first, second].map(folder => ({ name: folder, is_dir: true }))])
+  overrides.set(root + '/' + first, [[file]])
+  overrides.set(root + '/' + second, [[file]])
+  await visit('/storage/coresan?cluster_id=c1')
+  await button('Select volume archive ' + id).press('Enter')
+  await button('Browse').press('Enter')
+  const dialog = page.getByRole('dialog')
+  const contents = dialog.getByRole('group', { name: 'Folder contents' })
+  const prompt = dialog.getByRole('group', { name: 'Confirm file deletion' })
+  const trigger = button('Delete ' + name)
+  const focused = item => item.and(page.locator(':focus')).waitFor()
+  const key = value => page.keyboard.press(value)
+  async function folder(value) {
+    await contents.getByRole('button', { name: value, exact: true }).press('Enter')
+    await trigger.waitFor()
+    assert.equal(await prompt.count(), 0)
+  }
+  async function confirm(value) {
+    await trigger.press('Enter')
+    await focused(prompt)
+    await prompt.getByText('Cluster · c1', { exact: true }).waitFor()
+    await prompt.getByText('Volume · archive · ' + id, { exact: true }).waitFor()
+    await prompt.getByText('/' + value + '/' + name, { exact: true }).waitFor()
+    await checkWidth(page)
+    assert(await prompt.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+    await key('Tab')
+    await focused(prompt.getByRole('button', { name: 'Cancel', exact: true }))
+  }
+  function gate() {
+    let release
+    const wait = new Promise(resolve => { release = resolve })
+    return { wait, release }
+  }
+  const deletes = []
+  const sent = gate()
+  let check = gate()
+  let checks = 0
+  // Only this synthetic origin can receive the fake DELETE. The fixture's
+  // default read-only handler aborts every other non-GET request.
+  await page.route(url => url.origin === origin && url.pathname.startsWith('/api/san/volumes'), async route => {
+    const req = route.request()
+    const url = new URL(req.url())
+    if (req.method() === 'DELETE') {
+      deletes.push(url.pathname + url.search)
+      await sent.wait
+      return route.fulfill({ json: { success: true } })
+    }
+    if (req.method() === 'GET' && url.pathname === '/api/san/volumes') {
+      checks++
+      await check.wait
+      return route.fulfill({ json: [volume] })
+    }
+    return route.fallback()
+  })
+  async function startCheck() {
+    const request = page.waitForRequest(req => req.method() === 'GET' && new URL(req.url()).pathname === '/api/san/volumes')
+    await key('Tab')
+    await focused(prompt.getByRole('button', { name: 'Delete', exact: true }))
+    await key('Enter')
+    await request
+    await prompt.getByText(/Checking the original volume/).waitFor()
+    await key('Enter')
+    await key('Enter')
+  }
+  await folder(first)
+  await confirm(first)
+  await key('Enter')
+  await focused(trigger)
+  await confirm(first)
+  await button('Up').press('Enter')
+  await folder(second)
+  await confirm(second)
+  await startCheck()
+  await button('Up').press('Enter')
+  await folder(first)
+  await confirm(first)
+  check.release()
+  await key('Enter')
+  await focused(trigger)
+  assert.equal(checks, 1)
+  assert.deepEqual(deletes, [])
+
+  check = gate()
+  await confirm(first)
+  await startCheck()
+  await key('Escape')
+  await focused(button('Browse'))
+  check.release()
+  await button('Browse').press('Enter')
+  await folder(second)
+  assert.equal(checks, 2)
+  assert.deepEqual(deletes, [])
+
+  check = gate()
+  await confirm(second)
+  await startCheck()
+  const pending = page.waitForRequest(req => req.method() === 'DELETE')
+  check.release()
+  await pending
+  await prompt.getByText(/Deletion request sent/).waitFor()
+  await focused(prompt.getByRole('button', { name: 'Delete', exact: true }))
+  await key('Enter')
+  await key('Enter')
+  overrides.set(root + '/' + second, [[]])
+  sent.release()
+  await contents.getByText('Empty directory').waitFor()
+  await focused(contents)
+  assert.equal(await prompt.count(), 0)
+  assert.equal(checks, 3)
+  assert.deepEqual(deletes, ['/api/san/volumes/' + id + '/files/' + encodeURIComponent(second + '/' + name) + '?cluster_id=c1'])
+  console.log(page.viewportSize().width, 'CoreSAN file deletion bound to original folder, cancellation, stale checks and one intercepted DELETE')
 }
 
 async function sanPathChecks(page, visit, button, overrides) {
@@ -4214,7 +4433,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]

@@ -1,3 +1,4 @@
+import { pathPart } from '../api/coreSan'
 import ClusterIdentity from './coresan/ClusterIdentity'
 import { useEffect, useState, useLayoutEffect, useRef } from 'react'
 import { Folder, File, ArrowLeft, Trash2, Upload, FolderPlus } from 'lucide-react'
@@ -20,16 +21,43 @@ interface Props {
   volumeId: string
   volumeName: string
   sanApi: (path: string) => string
-  beforeWrite?: () => Promise<boolean>
+  beforeWrite?: (signal?: AbortSignal) => Promise<boolean>
   sanFetch?: (url: string, init?: RequestInit) => Promise<Response>
 }
 
-export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volumeName, sanApi, sanFetch, beforeWrite }: Props) {
+interface UploadRow {
+  path: string
+  state: 'Not sent' | 'Awaiting confirmation' | 'Confirmed' | 'Unconfirmed'
+}
+
+interface DeleteTarget {
+  entry: BrowseEntry
+  path: string
+  url: string
+  check: AbortController
+  trigger: HTMLButtonElement
+}
+
+export default function VolumeBrowser(props: Props) {
+  if (!props.open) return null
+  const scope = JSON.stringify([props.clusterId, props.volumeId, props.volumeName])
+  return <VolumeSession key={scope} {...props} />
+}
+
+function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi, sanFetch, beforeWrite }: Props) {
   const [writeError, setWriteError] = useState('')
+  const active = useRef<DeleteTarget | null>(null)
+  const folderRequest = useRef<AbortController | null>(null)
+  const batch = useRef<AbortController | null>(null)
   const mounted = useRef(false)
   useLayoutEffect(() => {
     mounted.current = true
-    return () => { mounted.current = false }
+    return () => {
+      mounted.current = false
+      active.current?.check.abort()
+      folderRequest.current?.abort()
+      batch.current?.abort()
+    }
   }, [])
   const doFetch = sanFetch || fetch
   const [currentPath, setCurrentPath] = useState('')
@@ -39,7 +67,33 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
   const entries = listing?.entries || []
   const [mkdirOpen, setMkdirOpen] = useState(false)
   const [newDirName, setNewDirName] = useState('')
-  const [deleteEntry, setDeleteEntry] = useState<BrowseEntry | null>(null)
+  const [creating, setCreating] = useState(false)
+  const newFolder = useRef<HTMLDivElement>(null)
+  const folderForm = useRef<HTMLFormElement>(null)
+  useLayoutEffect(() => {
+    if (mkdirOpen) folderForm.current?.querySelector('input')?.focus()
+  }, [mkdirOpen])
+
+  function discardFolder() {
+    folderRequest.current?.abort()
+    folderRequest.current = null
+    setCreating(false)
+    setMkdirOpen(false)
+    setNewDirName('')
+  }
+  const [target, setTarget] = useState<DeleteTarget>()
+  const [phase, setPhase] = useState<'ready' | 'checking' | 'sending'>('ready')
+  const confirmation = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (target) confirmation.current?.focus()
+  }, [target])
+
+  function discardDelete() {
+    active.current?.check.abort()
+    active.current = null
+    setTarget(undefined)
+    setPhase('ready')
+  }
   const [uploading, setUploading] = useState(false)
 
   useEffect(() => {
@@ -51,15 +105,25 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
       .then(async response => {
         if (!response.ok) throw Error()
         const data = await response.json()
-        if (!Array.isArray(data)) throw Error()
-        if (!signal.aborted) setListing({ path: currentPath, entries: data })
-      }).catch(() => { if (!signal.aborted) setListing({ path: currentPath, entries: null }) })
+        if (!Array.isArray(data) || data.some(entry => !pathPart(entry?.name) || typeof entry.is_dir !== 'boolean') ||
+          new Set(data.map(entry => entry.name)).size !== data.length) throw Error()
+        if (signal.aborted) return
+        discardDelete()
+        setListing({ path: currentPath, entries: data })
+      }).catch(() => {
+        if (signal.aborted) return
+        discardDelete()
+        setListing({ path: currentPath, entries: null })
+      })
     return () => controller.abort()
   }, [open, currentPath, doFetch, sanApi, volumeId, revision])
 
   const contents = useRef<HTMLDivElement>(null)
   const navigate = (path: string) => {
     if (path === currentPath) return
+    discardDelete()
+    discardFolder()
+    batch.current?.abort()
     contents.current?.focus()
     setListing(undefined)
     setCurrentPath(path)
@@ -75,37 +139,64 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
     navigate(currentPath ? `${currentPath}/${name}` : name)
   }
 
-  const handleMkdir = async () => {
-    if (!newDirName.trim() || (beforeWrite && !await beforeWrite())) return
-    const fullPath = currentPath ? `${currentPath}/${newDirName}` : newDirName
+  async function handleMkdir() {
+    if (!mkdirOpen || !pathPart(newDirName) || folderRequest.current) return
+    const path = currentPath ? `${currentPath}/${newDirName}` : newDirName
+    const request = new AbortController()
+    folderRequest.current = request
+    setCreating(true)
     setWriteError('')
-    const response = await doFetch(sanApi(`/api/volumes/${volumeId}/mkdir`), {
+    const verified = !beforeWrite || await beforeWrite(request.signal).catch(() => false)
+    if (request.signal.aborted) return
+    const response = verified ? await doFetch(sanApi(`/api/volumes/${volumeId}/mkdir`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: fullPath }),
-    }).catch(() => null)
-    if (!response?.ok) return setWriteError('Folder creation unconfirmed. Check the directory and permissions before retrying.')
-    setMkdirOpen(false)
-    setNewDirName('')
+      body: JSON.stringify({ path }),
+    }).catch(() => null) : null
+    if (request.signal.aborted) return
+    folderRequest.current = null
+    setCreating(false)
+    if (!response?.ok) {
+      setWriteError(verified
+        ? `Creation of /${path} is unconfirmed. Check the directory before trying again. Your name is preserved.`
+        : 'No folder created. Check volume access before trying again.')
+      return
+    }
+    discardFolder()
+    contents.current?.focus()
     setRevision(n => n + 1)
   }
 
-  const handleDelete = async () => {
-    if (!deleteEntry || (beforeWrite && !await beforeWrite())) return
-    const fullPath = currentPath ? `${currentPath}/${deleteEntry.name}` : deleteEntry.name
+  function confirmDelete(entry: BrowseEntry, trigger: HTMLButtonElement) {
+    if (active.current || entry.is_dir || loading || !entries.includes(entry)) return
+    const path = currentPath ? `${currentPath}/${entry.name}` : entry.name
+    const url = sanApi(`/api/volumes/${encodeURIComponent(volumeId)}/files/${encodeURIComponent(path)}`)
     setWriteError('')
-    const response = await doFetch(sanApi(`/api/volumes/${volumeId}/files/${encodeURIComponent(fullPath)}`), {
-      method: 'DELETE',
-    }).catch(() => null)
-    if (!response?.ok) return setWriteError('Deletion unconfirmed. Check the directory and permissions before retrying.')
-    setDeleteEntry(null)
+    setTarget({ entry, path, url, trigger, check: new AbortController() })
+  }
+
+  async function handleDelete() {
+    if (!target || active.current || loading || !entries.includes(target.entry)) return
+    // Take the lock before awaiting the live volume check. A new confirmation,
+    // even for the same path, must never inherit an earlier check.
+    active.current = target
+    setPhase('checking')
+    const valid = () => mounted.current && active.current === target
+    const verified = !beforeWrite || await beforeWrite(target.check.signal).catch(() => false)
+    if (!valid()) return
+    if (verified) setPhase('sending')
+    const response = verified ? await doFetch(target.url, { method: 'DELETE' }).catch(() => null) : null
+    if (!valid()) return
+    discardDelete()
+    contents.current?.focus()
+    if (!verified) return setWriteError('The volume could not be verified. No deletion was sent.')
+    if (!response?.ok) setWriteError(`Deletion unconfirmed for ${target.path}. Check the folder before trying again.`)
+    setListing(undefined)
     setRevision(n => n + 1)
   }
 
   const [uploadPercent, setUploadPercent] = useState(0)
-  const [uploadFileName, setUploadFileName] = useState('')
-  const [uploadFileIdx, setUploadFileIdx] = useState(0)
-  const [uploadFileTotal, setUploadFileTotal] = useState(0)
+  const [uploads, setUploads] = useState<UploadRow[]>([])
 
   const uploadFile = (url: string, file: File): Promise<boolean> => {
     return new Promise((resolve) => {
@@ -118,51 +209,57 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
         if (e.lengthComputable) setUploadPercent(Math.round((e.loaded / e.total) * 100))
       }
       xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300)
-      xhr.onerror = () => resolve(false)
+      xhr.onerror = xhr.onabort = xhr.ontimeout = () => resolve(false)
       xhr.send(file)
     })
   }
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files
-    if (!files || files.length === 0) return
+    const files = Array.from(e.target.files || [])
+    if (!files.length || batch.current || target || mkdirOpen) return
+    e.target.value = ''
+    const request = new AbortController()
+    batch.current = request
+    const rows: UploadRow[] = files.map(file => ({
+      path: currentPath ? `${currentPath}/${file.name}` : file.name, state: 'Not sent',
+    }))
+    function update(index: number, state: UploadRow['state']) {
+      rows[index] = { ...rows[index], state }
+      setUploads([...rows])
+    }
+    setUploads([...rows])
     setWriteError('')
     setUploading(true)
-    setUploadFileTotal(files.length)
-
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i]
-      const fullPath = currentPath ? `${currentPath}/${file.name}` : file.name
-      setUploadFileName(file.name)
-      setUploadFileIdx(i + 1)
-      setUploadPercent(0)
-
-      if (!mounted.current) break
-      if (beforeWrite && !await beforeWrite()) break
-      if (!mounted.current) break
-      const ok = await uploadFile(
-        sanApi(`/api/volumes/${volumeId}/files/${encodeURIComponent(fullPath)}`),
-        file,
-      )
-      if (!ok) {
-        setWriteError(`Upload unconfirmed for ${file.name}. Check the directory before retrying. Remaining uploads stopped.`)
-        break
-      }
-    }
-
-    setUploading(false)
-    setUploadFileName('')
     setUploadPercent(0)
-    setRevision(n => n + 1)
-    e.target.value = ''
+    for (const [index, file] of files.entries()) {
+      if (request.signal.aborted || !pathPart(file.name)) break
+      if (beforeWrite && !await beforeWrite(request.signal).catch(() => false)) break
+      if (request.signal.aborted) break
+      setUploadPercent(0)
+      update(index, 'Awaiting confirmation')
+      // Navigation stops the queue. An already sent file still needs its own receipt.
+      const ok = await uploadFile(
+        sanApi(`/api/volumes/${volumeId}/files/${encodeURIComponent(rows[index].path)}`), file,
+      ).catch(() => false)
+      if (!mounted.current) return
+      update(index, ok ? 'Confirmed' : 'Unconfirmed')
+      if (!ok) break
+    }
+    if (!mounted.current) return
+    batch.current = null
+    setUploading(false)
+    if (!request.signal.aborted) setRevision(n => n + 1)
   }
-
-  if (!open) return null
 
   const pathParts = currentPath.split('/').filter(Boolean)
 
   return (
-    <Dialog open={open} onClose={uploading ? () => {} : onClose} title={`Browse: ${volumeName}`} width="max-w-4xl">
+    <Dialog open={open} onClose={() => {
+      if (uploading) return
+      discardDelete()
+      discardFolder()
+      onClose()
+    }} title={`Browse: ${volumeName}`} width="max-w-4xl">
       <div className="space-y-3">
         <ClusterIdentity id={clusterId} />
         {/* Breadcrumb + Actions */}
@@ -178,39 +275,39 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
               </span>
             ))}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div ref={newFolder} className="flex flex-wrap items-center gap-2">
             {currentPath && (
-              <Button variant="ghost" size="sm" onClick={navigateUp} disabled={uploading}>
+              <Button variant="ghost" size="sm" onClick={navigateUp}>
                 <ArrowLeft size={13} /> Up
               </Button>
             )}
-            <Button variant="ghost" size="sm" onClick={() => { setMkdirOpen(true); setNewDirName('') }} disabled={uploading}>
+            <Button data-new-folder variant="ghost" size="sm" onClick={() => { setWriteError(''); setMkdirOpen(true) }} aria-disabled={uploading || !!target || mkdirOpen} disabled={uploading || !!target}>
               <FolderPlus size={13} /> New Folder
             </Button>
-            <label className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg
+            <label className={`inline-flex focus-within:ring-2 items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg
               text-white transition-colors ${uploading ? 'bg-vmm-accent/50 cursor-not-allowed' : 'bg-vmm-accent hover:bg-vmm-accent-hover cursor-pointer'}`}>
               <Upload size={13} /> {uploading ? 'Uploading...' : 'Upload'}
-              <input type="file" multiple className="hidden" onChange={handleUpload} disabled={uploading} />
+              <input type="file" multiple className="sr-only" onChange={handleUpload} disabled={uploading || !!target || mkdirOpen} />
             </label>
           </div>
         </div>
 
-        {/* Upload Progress */}
-        {uploading && (
-          <div className="space-y-2 p-3 bg-vmm-surface rounded-lg border border-vmm-border">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-vmm-text font-medium truncate max-w-[70%]">
-                {uploadFileTotal > 1 ? `(${uploadFileIdx}/${uploadFileTotal}) ` : ''}{uploadFileName}
-              </span>
-              <span className="text-vmm-text-muted">{uploadPercent}%</span>
-            </div>
-            <div className="w-full h-2 bg-vmm-bg rounded-full overflow-hidden">
-              <div
-                className="h-full bg-vmm-accent rounded-full transition-all duration-300"
-                style={{ width: `${uploadPercent}%` }}
-              />
-            </div>
-          </div>
+        {uploads.length > 0 && (
+          <section aria-label="Upload results" className="space-y-2 p-3 rounded-lg border border-vmm-border text-sm wrap-anywhere">
+            <h3 className="font-semibold">Upload to {volumeName}</h3>
+            <p role="status">{uploading
+              ? 'Changing folders stops the queue after any file already sent.'
+              : uploads.every(row => row.state === 'Confirmed') ? 'All files confirmed.'
+              : 'Upload stopped. Check unconfirmed files at their original paths before selecting files again. Nothing is retried automatically.'}</p>
+            <ul tabIndex={0} className="max-h-[28vh] overflow-y-auto divide-y divide-vmm-border">
+              {uploads.map((row, i) => <li key={i} className="py-1">
+                <span>/{row.path}</span>
+                <strong className="block">{row.state}</strong>
+                {row.state === 'Awaiting confirmation' &&
+                  <progress aria-label={`Bytes sent for ${row.path}`} value={uploadPercent} max={100} className="w-full" />}
+              </li>)}
+            </ul>
+          </section>
         )}
 
         {/* File List */}
@@ -257,8 +354,8 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
                       {entry.updated_at ? new Date(entry.updated_at).toLocaleString() : '—'}
                     </td>
                     <td className="py-2 px-1 max-sm:text-right max-sm:py-0">
-                      {!entry.is_dir && !uploading && (
-                        <button aria-label={`Delete ${entry.name}`} onClick={() => setDeleteEntry(entry)}
+                      {!entry.is_dir && !uploading && !mkdirOpen && (
+                        <button aria-label={`Delete ${entry.name}`} aria-disabled={phase !== 'ready'} onClick={event => confirmDelete(entry, event.currentTarget)}
                           className="p-1 rounded hover:bg-vmm-danger/10 text-vmm-text-muted hover:text-vmm-danger transition-colors cursor-pointer">
                           <Trash2 size={12} />
                         </button>
@@ -274,22 +371,39 @@ export default function VolumeBrowser({ clusterId, open, onClose, volumeId, volu
         {writeError && <p role="alert">{writeError}</p>}
         {/* Mkdir inline dialog */}
         {mkdirOpen && (
-          <div className="flex flex-wrap items-center gap-2 p-3 border border-vmm-accent/30 rounded-lg bg-vmm-accent/5">
-            <FolderPlus size={16} className="text-vmm-accent shrink-0" />
-            <TextInput value={newDirName} onChange={(e) => setNewDirName(e.target.value)}
-              placeholder="Folder name" aria-label="Folder name" className="flex-1 min-w-0 !py-1.5" />
-            <Button variant="primary" size="sm" onClick={handleMkdir} disabled={!newDirName.trim()}>Create</Button>
-            <Button variant="ghost" size="sm" onClick={() => setMkdirOpen(false)}>Cancel</Button>
-          </div>
+          <form ref={folderForm} className="flex flex-wrap items-center gap-2 p-3 border border-vmm-accent/30 rounded-lg bg-vmm-accent/5"
+            onSubmit={event => { event.preventDefault(); void handleMkdir() }}>
+            <p className="w-full text-sm wrap-anywhere">New folder in {volumeName}/{currentPath}. Changing folders discards this draft.</p>
+            <TextInput value={newDirName} onChange={(e) => setNewDirName(e.target.value)} readOnly={creating}
+              placeholder="Folder name" aria-label="Folder name" className="min-w-0 !py-1.5" />
+            {newDirName && !pathPart(newDirName) && <p role="alert">Enter a single folder name without slashes or surrounding spaces.</p>}
+            <Button type="submit" variant="primary" size="sm" disabled={!pathPart(newDirName)} aria-disabled={creating}>
+              {creating ? 'Creating…' : 'Create'}
+            </Button>
+            <Button type="button" variant="ghost" size="sm" onClick={() => {
+              discardFolder()
+              setWriteError('')
+              newFolder.current?.querySelector<HTMLButtonElement>('[data-new-folder]')?.focus()
+            }}>Cancel</Button>
+          </form>
         )}
 
         {/* Delete confirm */}
-        {deleteEntry && (
-          <div className="flex items-center justify-between p-3 border border-vmm-danger/30 rounded-lg bg-vmm-danger/5">
-            <span className="text-sm text-vmm-danger">Delete "{deleteEntry.name}"?</span>
-            <div className="flex gap-2">
-              <Button variant="danger" size="sm" onClick={handleDelete}>Delete</Button>
-              <Button variant="ghost" size="sm" onClick={() => setDeleteEntry(null)}>Cancel</Button>
+        {target && entries.includes(target.entry) && (
+          <div ref={confirmation} role="group" aria-label="Confirm file deletion" tabIndex={-1}
+            className="space-y-2 p-3 border border-vmm-danger/30 rounded-lg bg-vmm-danger/5 text-sm wrap-anywhere">
+            <p className="font-semibold">Permanently delete this file?</p>
+            <p>{clusterId ? `Cluster · ${clusterId}` : 'Standalone host'}</p>
+            <p>Volume · {volumeName} · {volumeId}</p>
+            <p className="font-mono">/{target.path}</p>
+            <p role="status">{phase === 'checking' ? 'Checking the original volume…'
+              : phase === 'sending' ? 'Deletion request sent. Waiting for confirmation…' : ''}</p>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="ghost" size="sm" disabled={phase === 'sending'} onClick={() => {
+                discardDelete()
+                target.trigger.focus()
+              }}>Cancel</Button>
+              <Button type="button" variant="danger" size="sm" aria-disabled={phase !== 'ready'} onClick={handleDelete}>Delete</Button>
             </div>
           </div>
         )}
