@@ -1,5 +1,5 @@
 import { BrowserRouter, Routes, Route, Navigate, Link } from 'react-router-dom'
-import { useEffect, useState } from 'react'
+import { lazy, useEffect, useRef, useState, type ComponentType } from 'react'
 import { useAuthStore } from './stores/authStore'
 import { useUiStore } from './stores/uiStore'
 import { useClusterStore } from './stores/clusterStore'
@@ -8,55 +8,75 @@ import Login from './pages/Login'
 import Dashboard from './pages/Dashboard'
 import Machines from './pages/Machines'
 import MachinesList from './pages/MachinesList'
-import ResourceGroups from './pages/ResourceGroups'
-import VmDetail from './pages/VmDetail'
-import VmCreate from './pages/VmCreate'
-import VmConsole from './pages/VmConsole'
 import Storage from './pages/Storage'
-import StorageOverview from './pages/StorageOverview'
-import StorageLocal from './pages/StorageLocal'
-import StorageShared from './pages/StorageShared'
-import StorageDisks from './pages/StorageDisks'
-import StorageQos from './pages/StorageQos'
-import StorageCoresan from './pages/StorageCoresan'
-import StorageObjectStorage from './pages/StorageObjectStorage'
-import StorageBlockStorage from './pages/StorageBlockStorage'
-import VolumeChunkMap from './components/coresan/VolumeChunkMap'
 import Networks from './pages/Networks'
-import NetworkOverview from './pages/NetworkOverview'
-import NetworkNat from './pages/NetworkNat'
-import NetworkHostOnly from './pages/NetworkHostOnly'
-import NetworkAdapters from './pages/NetworkAdapters'
-import NetworkVlans from './pages/NetworkVlans'
 import Settings from './pages/Settings'
-import SettingsUi from './pages/SettingsUi'
-import SettingsUsers from './pages/SettingsUsers'
-import SettingsGroups from './pages/SettingsGroups'
-import SettingsTime from './pages/SettingsTime'
-import SettingsServer from './pages/SettingsServer'
-import TerminalPage from './pages/TerminalPage'
 import ManagedModePage from './pages/ManagedModePage'
 // Cluster-mode pages
 import ClusterDashboard from './pages/ClusterDashboard'
-import ClusterSetup from './pages/ClusterSetup'
-import ClusterDetail from './pages/ClusterDetail'
-import HostsList from './pages/HostsList'
-import HostDetail from './pages/HostDetail'
-import AddHost from './pages/AddHost'
-import ClusterSettings from './pages/ClusterSettings'
-import DatastoresList from './pages/DatastoresList'
-import TasksList from './pages/TasksList'
-import EventsList from './pages/EventsList'
-import DrsPage from './pages/DrsPage'
-import AlarmsList from './pages/AlarmsList'
-import NotificationsPage from './pages/NotificationsPage'
-import SdnNetworks from './pages/SdnNetworks'
-import ViSwitches from './pages/ViSwitches'
-import ViSwitchDetail from './pages/ViSwitchDetail'
-import NetworkTopology from './pages/NetworkTopology'
-import StorageWizard from './pages/StorageWizard'
-import SdnNetworkDetail from './pages/SdnNetworkDetail'
-import LogsPage from './pages/LogsPage'
+
+function PageUnavailable() {
+  const reload = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (document.activeElement === document.body) reload.current?.focus()
+  }, [])
+  return <section className="space-y-3 wrap-anywhere">
+    <h1 className="text-xl font-semibold">Page unavailable</h1>
+    <p role="alert" id="page-load-error">The portal may have been updated or the connection interrupted.
+      Check your connection and reload this page to get the current version.</p>
+    <button ref={reload} aria-describedby="page-load-error" className="text-vmm-accent underline"
+      onClick={() => window.location.reload()}>Reload this page</button>
+  </section>
+}
+
+// Only handle a failed module import here. Page rendering and API errors have separate handling.
+function page(load: () => Promise<{ default: ComponentType }>) {
+  return lazy(() => load().catch(() => ({ default: PageUnavailable })))
+}
+
+const ResourceGroups = page(() => import('./pages/ResourceGroups'))
+const VmDetail = page(() => import('./pages/VmDetail'))
+const VmCreate = page(() => import('./pages/VmCreate'))
+const VmConsole = page(() => import('./pages/VmConsole'))
+const StorageOverview = page(() => import('./pages/StorageOverview'))
+const StorageLocal = page(() => import('./pages/StorageLocal'))
+const StorageShared = page(() => import('./pages/StorageShared'))
+const StorageDisks = page(() => import('./pages/StorageDisks'))
+const StorageQos = page(() => import('./pages/StorageQos'))
+const StorageCoresan = page(() => import('./pages/StorageCoresan'))
+const StorageObjectStorage = page(() => import('./pages/StorageObjectStorage'))
+const StorageBlockStorage = page(() => import('./pages/StorageBlockStorage'))
+const VolumeChunkMap = page(() => import('./components/coresan/VolumeChunkMap'))
+const NetworkOverview = page(() => import('./pages/NetworkOverview'))
+const NetworkNat = page(() => import('./pages/NetworkNat'))
+const NetworkHostOnly = page(() => import('./pages/NetworkHostOnly'))
+const NetworkAdapters = page(() => import('./pages/NetworkAdapters'))
+const NetworkVlans = page(() => import('./pages/NetworkVlans'))
+const SettingsUi = page(() => import('./pages/SettingsUi'))
+const SettingsUsers = page(() => import('./pages/SettingsUsers'))
+const SettingsGroups = page(() => import('./pages/SettingsGroups'))
+const SettingsTime = page(() => import('./pages/SettingsTime'))
+const SettingsServer = page(() => import('./pages/SettingsServer'))
+const TerminalPage = page(() => import('./pages/TerminalPage'))
+const ClusterSetup = page(() => import('./pages/ClusterSetup'))
+const ClusterDetail = page(() => import('./pages/ClusterDetail'))
+const HostsList = page(() => import('./pages/HostsList'))
+const HostDetail = page(() => import('./pages/HostDetail'))
+const AddHost = page(() => import('./pages/AddHost'))
+const ClusterSettings = page(() => import('./pages/ClusterSettings'))
+const DatastoresList = page(() => import('./pages/DatastoresList'))
+const TasksList = page(() => import('./pages/TasksList'))
+const EventsList = page(() => import('./pages/EventsList'))
+const DrsPage = page(() => import('./pages/DrsPage'))
+const AlarmsList = page(() => import('./pages/AlarmsList'))
+const NotificationsPage = page(() => import('./pages/NotificationsPage'))
+const SdnNetworks = page(() => import('./pages/SdnNetworks'))
+const ViSwitches = page(() => import('./pages/ViSwitches'))
+const ViSwitchDetail = page(() => import('./pages/ViSwitchDetail'))
+const NetworkTopology = page(() => import('./pages/NetworkTopology'))
+const StorageWizard = page(() => import('./pages/StorageWizard'))
+const SdnNetworkDetail = page(() => import('./pages/SdnNetworkDetail'))
+const LogsPage = page(() => import('./pages/LogsPage'))
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { isAuthenticated, user } = useAuthStore()

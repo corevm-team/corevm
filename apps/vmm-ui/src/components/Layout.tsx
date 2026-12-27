@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
 import { X } from 'lucide-react'
 import Sidebar from './Sidebar'
@@ -35,7 +35,9 @@ export default function Layout() {
           <Sidebar onNavigate={closeMenu} />
         </div>
         <main inert={mobileMenuOpen} key={pathname} className="min-w-0 flex-1 overflow-y-auto p-3 sm:p-4 lg:p-6">
-          <Outlet />
+          <Suspense fallback={<p role="status" className="text-vmm-text-dim">Loading page…</p>}>
+            <Outlet />
+          </Suspense>
         </main>
       </div>
       <StatusBar />

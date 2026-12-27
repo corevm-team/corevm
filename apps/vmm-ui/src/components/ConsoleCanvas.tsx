@@ -50,6 +50,35 @@ export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) 
   const [resolution, setResolution] = useState({ w: 0, h: 0 })
   const [focused, setFocused] = useState(false)
 
+  // Render JPEG frame to canvas
+  const renderFrame = useCallback((jpegBuffer: ArrayBuffer, w: number, h: number) => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    // Set canvas internal resolution to match VM framebuffer
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w
+      canvas.height = h
+    }
+
+    const blob = new Blob([jpegBuffer], { type: 'image/jpeg' })
+    createImageBitmap(blob).then((bmp) => {
+      ctx.drawImage(bmp, 0, 0)
+      bmp.close()
+    }).catch(() => {
+      // Fallback for browsers without createImageBitmap
+      const url = URL.createObjectURL(blob)
+      const img = new Image()
+      img.onload = () => {
+        ctx.drawImage(img, 0, 0)
+        URL.revokeObjectURL(url)
+      }
+      img.src = url
+    })
+  }, [])
+
   // Connect WebSocket — connects directly to backend port to bypass Vite proxy issues
   useEffect(() => {
     const token = localStorage.getItem('vmm_token')
@@ -65,7 +94,6 @@ export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) 
 
     const connect = () => {
       if (!aliveRef.current) return
-      console.log('[console] connecting to', url)
       const ws = new WebSocket(url)
       ws.binaryType = 'arraybuffer'
       wsRef.current = ws
@@ -113,43 +141,16 @@ export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) 
         wsRef.current = null
       }
     }
-  }, [vmId])
-
-  // Render JPEG frame to canvas
-  const renderFrame = useCallback((jpegBuffer: ArrayBuffer, w: number, h: number) => {
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-
-    // Set canvas internal resolution to match VM framebuffer
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w
-      canvas.height = h
-    }
-
-    const blob = new Blob([jpegBuffer], { type: 'image/jpeg' })
-    createImageBitmap(blob).then((bmp) => {
-      ctx.drawImage(bmp, 0, 0)
-      bmp.close()
-    }).catch(() => {
-      // Fallback for browsers without createImageBitmap
-      const url = URL.createObjectURL(blob)
-      const img = new Image()
-      img.onload = () => {
-        ctx.drawImage(img, 0, 0)
-        URL.revokeObjectURL(url)
-      }
-      img.src = url
-    })
-  }, [])
+  }, [vmId, renderFrame])
 
   // Keyboard input
   useEffect(() => {
     const shouldCapture = captureKeyboard || focused
 
     const onKey = (e: KeyboardEvent) => {
-      if (!shouldCapture) return
+      // Keep navigation and toolbar shortcuts local outside the guest canvas.
+      if (!shouldCapture || wsRef.current?.readyState !== WebSocket.OPEN) return
+      if (e.target !== canvasRef.current && (e.target !== document.body || e.key === 'Tab')) return
       e.preventDefault()
       e.stopPropagation()
       const code = SCANCODE_MAP[e.code]

@@ -31,7 +31,7 @@ export default function VmConsole() {
             Back
           </Button>
         </div>
-        <Button variant="ghost" size="icon" onClick={toggleFullscreen}>
+        <Button aria-label={fullscreen ? 'Exit fullscreen' : 'Enter fullscreen'} variant="ghost" size="icon" onClick={toggleFullscreen}>
           {fullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
         </Button>
       </div>

@@ -65,7 +65,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--vgpu-first-error', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--lazy-console', '--vgpu-first-error', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -149,6 +149,59 @@ async function exercise(page, mode) {
     return respond(datasets[key] || [])
   })
 
+  if (process.argv.includes('--lazy-console')) {
+    const main = page.locator('main')
+    const keys = []
+    const sockets = []
+    await page.routeWebSocket('**/*', socket => {
+      sockets.push(new URL(socket.url()).pathname)
+      socket.onMessage(message => keys.push(JSON.parse(message).type))
+    })
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    let requests = 0
+    const chunk = /\/assets\/VmConsole-[^/]+\.js$/
+    await page.route(chunk, async route => {
+      requests++
+      await gate
+      await route.fulfill({ status: 404, body: 'Old asset removed' })
+    })
+    await visit('/machines/list')
+    const consoleLink = main.getByRole('link', { name: 'Console for billing-db', exact: true })
+    await consoleLink.waitFor()
+    assert.equal(requests, 0)
+    await consoleLink.press('Enter')
+    await main.getByText('Loading page…').waitFor()
+    await page.waitForURL(origin + '/vms/vm0/console')
+    if (width < 1024) await navigationChecks(page, button)
+    else await page.locator('aside').waitFor()
+    await checkWidth(page)
+    release()
+    await main.getByRole('alert').filter({ hasText: /portal may have been updated/ }).waitFor()
+    assert(requests > 0)
+    assert.deepEqual(sockets, [])
+    await checkWidth(page)
+    await page.unroute(chunk)
+    await button('Reload this page').press('Enter')
+    await main.locator('canvas').waitFor()
+    assert.equal(page.url(), origin + '/vms/vm0/console')
+    await main.getByText('Disconnected', { exact: true }).waitFor({ state: 'hidden' })
+    assert.deepEqual(sockets, ['/ws/console/vm0'])
+    await button('Back').focus()
+    await page.keyboard.press('Tab')
+    await button('Enter fullscreen').and(page.locator(':focus')).waitFor()
+    await page.keyboard.press('Shift+Tab')
+    await button('Back').and(page.locator(':focus')).waitFor()
+    await page.keyboard.press('Enter')
+    await page.waitForURL(origin + '/vms/vm0')
+    await main.getByText('billing-db', { exact: true }).first().waitFor()
+    assert.deepEqual(keys, [])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    await checkWidth(page)
+    console.log(mode, width, 'lazy console, visible navigation, stale module, direct reload, keyboard and isolated socket')
+    return
+  }
   if (process.argv.includes('--close-history') || process.argv.includes('--close-refresh')) {
     const gap = { role: 'source', code: 'verify_coresan_flush_and_close', host_id: 'h0' }
     overrides.set('vms/vm0/ha', [{ ...policy, missing_evidence: [gap], ram_mirror: { ...policy.ram_mirror, missing_evidence: [gap] } }])
@@ -5125,7 +5178,7 @@ async function main() {
     const focused = ['--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {
