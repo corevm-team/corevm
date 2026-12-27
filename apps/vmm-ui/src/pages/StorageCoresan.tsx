@@ -1,3 +1,4 @@
+import useAccess from '../hooks/useAccess'
 import ClusterIdentity from '../components/coresan/ClusterIdentity'
 import VolumeScope from '../components/coresan/VolumeScope'
 import Dialog from '../components/Dialog'
@@ -33,10 +34,13 @@ function uniqueVolume(volumes: CoreSanVolume[], id: string | null, name: string 
 
 export default function StorageCoresan() {
   const [query] = useSearchParams()
-  return <VolumeScope>{clusterId => <VolumeInventory key={query.toString()} clusterId={clusterId} />}</VolumeScope>
+  const { operator } = useAccess()
+  // Discard pending dialogs and file selections when write access changes.
+  return <VolumeScope>{clusterId => <VolumeInventory key={JSON.stringify([query.toString(), operator])}
+    clusterId={clusterId} operator={operator} />}</VolumeScope>
 }
 
-function VolumeInventory({ clusterId }: { clusterId: string }) {
+function VolumeInventory({ clusterId, operator }: { clusterId: string, operator: boolean }) {
   const [query, setQuery] = useSearchParams()
   const navigate = useNavigate()
   const { backendMode, hosts, fetchHosts, fetchClusters } = useClusterStore()
@@ -224,7 +228,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
 
   // An open dialog can outlive a volume rename or replacement. Never retarget by name.
   async function verifySelection(cancel?: AbortSignal) {
-    if (!sel) return false
+    if (!operator || !sel) return false
     if (!isCluster) return true
     activeCheck.current?.abort()
     const check = new AbortController()
@@ -549,12 +553,12 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="ghost" aria-label="Refresh CoreSAN" onClick={reloadInventory}><RefreshCw size={14} /></Button>
-          <Button variant="outline" onClick={openAutoClaim} disabled={!sanAvailable}>
+          {operator && <Button variant="outline" onClick={openAutoClaim} disabled={!sanAvailable}>
             <Disc size={14} /> Auto-Claim
-          </Button>
-          <Button variant="primary" onClick={() => setCreateVolumeOpen(true)} disabled={!sanAvailable}>
+          </Button>}
+          {operator && <Button variant="primary" onClick={() => setCreateVolumeOpen(true)} disabled={!sanAvailable}>
             <Plus size={14} /> New Volume
-          </Button>
+          </Button>}
         </div>
       </div>
 
@@ -664,9 +668,9 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
 
       {/* Virtual Disk Creation */}
       <div className="flex justify-end">
-        <Button variant="outline" onClick={() => setCreateFileDiskOpen(true)} disabled={!sanAvailable}>
+        {operator && <Button variant="outline" onClick={() => setCreateFileDiskOpen(true)} disabled={!sanAvailable}>
           <Plus size={14} /> Create Virtual Disk
-        </Button>
+        </Button>}
       </div>
 
       {/* Physical Disks */}
@@ -746,19 +750,19 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
                       } />
                     </td>
                     <td className="py-2 px-2 text-right">
-                      {(d.status === 'available' || d.status === 'has_data') && volumes.length > 0 && (
+                      {operator && (d.status === 'available' || d.status === 'has_data') && volumes.length > 0 && (
                         <button onClick={() => { setClaimDisk(d); setClaimConfirm(d.status === 'available'); setClaimError('') }}
                           className="px-2 py-1 text-[10px] font-bold text-vmm-accent hover:bg-vmm-accent/10 rounded transition-colors cursor-pointer">
                           CLAIM
                         </button>
                       )}
-                      {d.status === 'has_data' && (
+                      {operator && d.status === 'has_data' && (
                         <button onClick={() => setResetDisk(d)}
                           className="px-2 py-1 text-[10px] font-bold text-vmm-warning hover:bg-vmm-warning/10 rounded transition-colors cursor-pointer ml-1">
                           RESET
                         </button>
                       )}
-                      {d.status === 'claimed' && (
+                      {operator && d.status === 'claimed' && (
                         <button onClick={() => handleReleaseDisk(d)}
                           className="px-2 py-1 text-[10px] font-bold text-vmm-danger hover:bg-vmm-danger/10 rounded transition-colors cursor-pointer">
                           RELEASE
@@ -777,7 +781,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
       <Card>
         <div className="flex items-center justify-between mb-3">
           <SectionLabel>Participating Nodes</SectionLabel>
-          {isCluster && availableHosts.length > 0 && (
+          {operator && isCluster && availableHosts.length > 0 && (
             <Button variant="primary" onClick={() => { setAddHostOpen(true); setAddHostId(availableHosts[0]?.id || '') }}>
               <Plus size={13} /> Add Host to CoreSAN
             </Button>
@@ -856,7 +860,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
         <Card>
           <div className="flex items-center justify-between mb-3">
             <SectionLabel>Network Performance</SectionLabel>
-            <Button variant="ghost" onClick={handleRunBenchmark}><Activity size={13} /> Run Benchmark</Button>
+            {operator && <Button variant="ghost" onClick={handleRunBenchmark}><Activity size={13} /> Run Benchmark</Button>}
           </div>
           <div className="grid grid-cols-3 gap-4">
             <SpecRow label="Avg Bandwidth" value={`${status.benchmark_summary.avg_bandwidth_mbps.toFixed(0)} Mbit/s`} />
@@ -931,15 +935,15 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
                 <div className="flex flex-wrap gap-2 items-center justify-between mb-4">
                   <div className="flex min-w-0 items-center gap-2">
                     <h2 id="volume-heading" tabIndex={-1} ref={detail} className="min-w-0 wrap-anywhere font-semibold">Volume · {sel.name}</h2>
-                    <button onClick={openEditVolume} className="p-1 rounded hover:bg-vmm-accent/10 text-vmm-text-muted hover:text-vmm-accent transition-colors cursor-pointer" title="Edit Volume">
+                    {operator && <button onClick={openEditVolume} className="p-1 rounded hover:bg-vmm-accent/10 text-vmm-text-muted hover:text-vmm-accent transition-colors cursor-pointer" title="Edit Volume">
                       <Pencil size={13} />
-                    </button>
+                    </button>}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <Button variant="outline" onClick={() => { loadVolumeHealth(sel.id) }}>
                       <Activity size={13} /> Health
                     </Button>
-                    {sel.status === 'degraded' && (
+                    {operator && sel.status === 'degraded' && (
                       <Button variant="outline" onClick={handleRepair} disabled={repairRunning}>
                         <RefreshCw size={13} className={repairRunning ? 'animate-spin' : ''} />
                         {repairRunning ? 'Repairing...' : 'Repair'}
@@ -951,9 +955,9 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
                     <Button variant="outline" onClick={() => setBrowseVolume(sel)}>
                       <FolderOpen size={13} /> Browse
                     </Button>
-                    <Button variant="danger" onClick={() => { setDeleteError(''); setDeleteVolume(sel) }}>
+                    {operator && <Button variant="danger" onClick={() => { setDeleteError(''); setDeleteVolume(sel) }}>
                       <Trash2 size={13} /> Delete
-                    </Button>
+                    </Button>}
                   </div>
                 </div>
                 {isCluster && <VolumeMachines clusterId={clusterId} volume={sel} live={volumes} />}
@@ -1074,9 +1078,9 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
                     {backends.length === 0 ? (
                       <div className="text-center py-4">
                         <p className="text-sm text-vmm-text-dim">No backends configured.</p>
-                        <p className="text-xs text-vmm-text-muted mt-1">
+                        {operator && <p className="text-xs text-vmm-text-muted mt-1">
                           {isCluster ? 'Add cluster hosts to contribute storage to this volume.' : 'Add a local mountpoint to provide storage.'}
-                        </p>
+                        </p>}
                       </div>
                     ) : (
                       <div className="space-y-3">
@@ -1090,7 +1094,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
                                 <Server size={12} className={isLocal || peer?.status === 'online' ? 'text-vmm-success' : 'text-vmm-danger'} />
                                 <span className="text-xs font-semibold text-vmm-text-muted uppercase tracking-wider">{nodeName}</span>
                                 {isLocal && <span className="text-[9px] text-vmm-text-muted">(local)</span>}
-                                {Object.keys(backendsByNode).length >= 2 && (
+                                {operator && Object.keys(backendsByNode).length >= 2 && (
                                   <button
                                     onClick={() => { if (confirm(`Remove host "${nodeName}" from this volume? Its backends will be drained.`)) handleRemoveHost(nodeId) }}
                                     className="p-0.5 rounded hover:bg-vmm-danger/10 text-vmm-text-muted hover:text-vmm-danger transition-colors cursor-pointer ml-auto"
@@ -1113,12 +1117,12 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
                                       <ProgressBar value={bPct} detail={`${formatBytes(bUsed)} / ${formatBytes(b.total_bytes)}`}
                                         color={bPct > 80 ? 'bg-vmm-danger' : 'bg-vmm-accent'} />
                                     </div>
-                                    <button
+                                    {operator && <button
                                       onClick={() => setDeleteBackend(b)}
                                       className="p-1.5 rounded hover:bg-vmm-danger/10 text-vmm-text-muted hover:text-vmm-danger transition-colors cursor-pointer shrink-0"
                                       title="Remove Backend">
                                       <Trash2 size={12} />
-                                    </button>
+                                    </button>}
                                   </div>
                                 )
                               })}
@@ -1127,7 +1131,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
                         })}
                       </div>
                     )}
-                    {isCluster && availableHosts.length > 0 && (
+                    {operator && isCluster && availableHosts.length > 0 && (
                       <div className="mt-3 pt-3 border-t border-vmm-border">
                         <Button variant="outline" size="sm" onClick={() => { setAddHostOpen(true); setAddHostId(availableHosts[0]?.id || '') }}>
                           <Plus size={13} /> Add Host
@@ -1141,7 +1145,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
           ) : (
             <Card>
               {checkError ? null : isCluster && requested ? <p role="alert">Volume selection changed or is unavailable. Verify the name and UUID before selecting a volume again.</p>
-                : <p className="text-sm text-vmm-text-dim text-center py-8">Select a volume to view its details, or create a new one.</p>}
+                : <p className="text-sm text-vmm-text-dim text-center py-8">Select a volume to view its details{operator ? ', or create a new one.' : '.'}</p>}
             </Card>
           )}
 
@@ -1154,7 +1158,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
         <Card>
           <div className="flex items-center justify-between mb-3">
             <SectionLabel>Network Performance Matrix</SectionLabel>
-            <Button variant="ghost" onClick={handleRunBenchmark}><Activity size={13} /> Retest</Button>
+            {operator && <Button variant="ghost" onClick={handleRunBenchmark}><Activity size={13} /> Retest</Button>}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
@@ -1277,6 +1281,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
 
       {browseVolume && browseVolume.id === selectedVolume && <VolumeBrowser clusterId={clusterId}
         open
+        canWrite={operator}
         beforeWrite={verifySelection}
         onClose={() => { activeCheck.current?.abort(); setBrowseVolume(null) }}
         volumeId={browseVolume?.id || ''}

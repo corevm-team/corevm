@@ -249,6 +249,63 @@ async function exercise(page, mode) {
       console.log(width, 'unreadable disk slots, retained match, incomplete empty result and valid unrelated paths')
       return
     }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--volume-race')) {
+      role = 'viewer'
+      const name = 'archive-' + 'production'.repeat(5)
+      const second = { ...volume, id: other.mount_source.slice('coresan://'.length), name }
+      const mount_path = '/vmm/san/' + name
+      overrides.set('clusters', [[datasets.clusters[0], { ...datasets.clusters[0], id: 'c2' }]])
+      overrides.set('hosts', [[hosts[0], { ...hosts[1], cluster_id: 'c2' }]])
+      overrides.set('san/status', [[{ running: true, volumes: [], node_id: 'n1', hostname: 'berlin-01', _host_id: 'h0' },
+        { running: true, volumes: [], node_id: 'n2', hostname: 'berlin-02', _host_id: 'h1' }]])
+      overrides.set('san/volumes:c1', [[{ ...volume, name }]])
+      overrides.set('san/volumes:c2', [[second]])
+      overrides.set('storage/datastores', [[{ ...current, mount_path }, { ...other, cluster_id: 'c2', mount_path }]])
+      const vm = { ...vms[1], cluster_id: 'c2' }
+      overrides.set('vms', [[vms[0], vm]])
+      overrides.set('vms/vm1', [{ vm, config: { ...vm, disk_images: [mount_path + '/' + image.path] } }])
+      overrides.set('storage/images', [[{ ...image, pool_id: current.id },
+        { ...image, id: 'second', pool_id: other.id, vm_id: 'vm1', vm_name: vms[1].name }]])
+      await visit('/storage/coresan?' + new URLSearchParams({ cluster_id: 'c1', volume: id, name }))
+      const old = section.getByRole('link', { name: 'billing-db · vm0', exact: true })
+      await old.waitFor()
+      // Hold the first cluster's fetch until the second cluster has rendered its own VM.
+      let release
+      overrides.set('san/volumes:c1', new Promise(resolve => { release = resolve }))
+      const firstCluster = req => {
+        const url = new URL(req.url())
+        return url.pathname === '/api/san/volumes' && url.searchParams.get('cluster_id') === 'c1'
+      }
+      const started = page.waitForRequest(firstCluster)
+      await button('Refresh CoreSAN').press('Enter')
+      await started
+      await page.getByLabel('CoreSAN cluster', { exact: true }).selectOption('c2')
+      const select = button('Select volume ' + name + ' ' + second.id)
+      await select.waitFor()
+      assert.equal(await old.count(), 0)
+      await select.press('Enter')
+      const currentLink = section.getByRole('link', { name: 'gateway · vm1', exact: true })
+      await currentLink.waitFor()
+      assert.equal(await links.count(), 1)
+      const response = page.waitForResponse(firstCluster)
+      release([[{ ...volume, name }]])
+      assert.deepEqual(await (await response).json(), [{ ...volume, name }])
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+      assert.equal(await select.getAttribute('aria-pressed'), 'true')
+      assert.equal(await old.count(), 0)
+      assert.equal(await links.count(), 1)
+      const href = '/vms/vm1?' + new URLSearchParams({ cluster_id: 'c2', volume: second.id, name })
+      assert.equal(await currentLink.getAttribute('href'), href)
+      await checkWidth(page)
+      await currentLink.press('Enter')
+      await page.waitForURL(origin + href)
+      await page.locator('#vm-disks:focus').waitFor()
+      await page.locator('main').getByText(mount_path + '/' + image.path, { exact: true }).waitFor()
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'late volume refresh cannot restore a VM from another cluster with the same volume name')
+      return
+    }
     if (process.argv.includes('--volume-return') && process.argv.includes('--viewer-volume')) {
       role = 'viewer'
       const name = 'archive-' + 'production'.repeat(5)
@@ -287,6 +344,41 @@ async function exercise(page, mode) {
       assert.deepEqual(writes, [])
       assert.deepEqual(errors, [])
       console.log(width, 'viewer keyboard return preserves the cluster and volume despite identical long names')
+      return
+    }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--volume-access')) {
+      const root = 'san/volumes/' + id
+      overrides.set('san/volumes:c1', [[{ ...volume, status: 'degraded', backend_count: 2 }]])
+      overrides.set(root + '/backends', [['node1', 'node2'].map(node_id => ({
+        node_id, volume_id: id, id: node_id, path: '/' + node_id, status: 'online', total_bytes: GiB, free_bytes: GiB,
+      }))])
+      overrides.set(root + '/browse', [[{ name: 'sample.raw', is_dir: false, size_bytes: GiB }]])
+      const main = page.locator('main')
+      for (role of ['viewer', 'admin']) {
+        const admin = role === 'admin'
+        await open()
+        await main.locator('#volume-heading:focus').waitFor()
+        await page.keyboard.press('Tab')
+        await button(admin ? 'Edit Volume' : 'Health').and(page.locator(':focus')).waitFor()
+        for (const action of ['Edit Volume', 'Delete', 'Repair', 'Auto-Claim', 'New Volume']) {
+          assert.equal(await button(action).count(), Number(admin), action)
+        }
+        await main.getByRole('button', { name: /Storage Backends.*2/i }).press('Enter')
+        await main.getByText('/node2', { exact: true }).waitFor()
+        for (const action of ['Remove Host', 'Remove Backend']) assert.equal(await main.getByTitle(action).count(), admin ? 2 : 0)
+        assert.equal(await button('Add Host').count(), Number(admin))
+        await button('Browse').press('Enter')
+        const dialog = page.getByRole('dialog')
+        await dialog.getByText('sample.raw', { exact: true }).waitFor()
+        assert.equal(await dialog.locator('input[type=file]').count(), Number(admin))
+        for (const action of ['New Folder', 'Delete sample.raw']) assert.equal(await button(action).count(), Number(admin))
+        await page.keyboard.press('Escape')
+        await dialog.waitFor({ state: 'hidden' })
+        await checkWidth(page)
+      }
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'viewer read-only volume and files, admin controls, keyboard access')
       return
     }
     if (process.argv.includes('--volume-return')) {

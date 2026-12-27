@@ -15,6 +15,7 @@ interface BrowseEntry {
 }
 
 interface Props {
+  canWrite: boolean
   clusterId?: string
   open: boolean
   onClose: () => void
@@ -52,7 +53,7 @@ export default function VolumeBrowser(props: Props) {
   return <VolumeSession key={scope} {...props} />
 }
 
-function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi, sanFetch, beforeWrite }: Props) {
+function VolumeSession({ canWrite, clusterId, open, onClose, volumeId, volumeName, sanApi, sanFetch, beforeWrite }: Props) {
   const [writeError, setWriteError] = useState('')
   const active = useRef<DeleteTarget | null>(null)
   const folderRequest = useRef<AbortController | null>(null)
@@ -342,14 +343,16 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
                 <ArrowLeft size={13} /> Up
               </Button>
             )}
-            <Button data-new-folder variant="ghost" size="sm" onClick={() => { setWriteError(''); setMkdirOpen(true) }} aria-disabled={uploading || !!target || mkdirOpen} disabled={uploading || !!target}>
-              <FolderPlus size={13} /> New Folder
-            </Button>
-            <label className={`inline-flex focus-within:ring-2 items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg
-              text-white transition-colors ${uploading ? 'bg-vmm-accent/50 cursor-not-allowed' : 'bg-vmm-accent hover:bg-vmm-accent-hover cursor-pointer'}`}>
-              <Upload size={13} /> {uploading ? 'Uploading...' : 'Upload'}
-              <input type="file" multiple className="sr-only" onChange={handleUpload} disabled={uploading || !!target || mkdirOpen} />
-            </label>
+            {canWrite && <>
+              <Button data-new-folder variant="ghost" size="sm" onClick={() => { setWriteError(''); setMkdirOpen(true) }} aria-disabled={uploading || !!target || mkdirOpen} disabled={uploading || !!target}>
+                <FolderPlus size={13} /> New Folder
+              </Button>
+              <label className={`inline-flex focus-within:ring-2 items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg
+                text-white transition-colors ${uploading ? 'bg-vmm-accent/50 cursor-not-allowed' : 'bg-vmm-accent hover:bg-vmm-accent-hover cursor-pointer'}`}>
+                <Upload size={13} /> {uploading ? 'Uploading...' : 'Upload'}
+                <input type="file" multiple className="sr-only" onChange={handleUpload} disabled={uploading || !!target || mkdirOpen} />
+              </label>
+            </>}
           </div>
         </div>
 
@@ -424,7 +427,7 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
                       {entry.updated_at ? new Date(entry.updated_at).toLocaleString() : '—'}
                     </td>
                     <td className="py-2 px-1 max-sm:text-right max-sm:py-0">
-                      {!entry.is_dir && !uploading && !mkdirOpen && (
+                      {canWrite && !entry.is_dir && !uploading && !mkdirOpen && (
                         <button aria-label={`Delete ${entry.name}`} aria-disabled={phase !== 'ready'} onClick={event => confirmDelete(entry, event.currentTarget)}
                           className="p-1 rounded hover:bg-vmm-danger/10 text-vmm-text-muted hover:text-vmm-danger transition-colors cursor-pointer">
                           <Trash2 size={12} />
