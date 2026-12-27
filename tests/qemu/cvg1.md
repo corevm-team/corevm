@@ -250,3 +250,30 @@ auf positive u64-Werte für beide Felder begrenzt. Diese Änderung ist
 offline getestet. Die zugehörigen Fixtures in `test_cvg1_worker.py`
 prüfen außerdem Modustrennung, beide Hashbindungen, Deskriptorwechsel,
 vorzeitigen Abbruch, Monitorstatus und Prozessbereinigung.
+
+### CPU-Testworker nach den PCI- und VirtIO-Änderungen
+
+Für die gemeinsame Prüfung von PCI-Konfiguration, BAR5 und MMIO-Synchronisierung
+ist ein zweites Paar fest hinterlegt. Der Hypervisor
+`dist/qa-0121-net/hv-verified` hat SHA256
+`2abeab083dd09b32dd0deb84836ec24a4246bf975e534bcf4a98f7ed5e2091fb`.
+Der Worker bleibt `dist/qa-0100/worker-verified` mit SHA256
+`df246f533e881d4132a4df9f683311c4ba991c00b718c4416476b53c063deed8`.
+Beide Paare erlauben ausschließlich `--cpu-worker` mit `QZTcii10-phase`.
+Der Helfer prüft für jeden Pfad den zugehörigen Hash. Die bisherige
+Abnahme von qa-0100 bleibt separat.
+
+Allgemein führt nach Sichtung unter der bestehenden Laborsperre einen
+einzelnen nativen KVM-Gast aus.
+
+```bash
+python3 -B tests/qemu/cvg1_native.py --authorized-kvm --cpu-worker dist/qa-0100/worker-verified --binary dist/qa-0121-net/hv-verified
+```
+
+Nur für qa-0121-net muss die gültige PCI-Aufnahme genau einmal
+`first_status=01` für das CVG1-Gerät enthalten. Der Helfer bestätigt
+VirtIO ACKNOWLEDGE mit `PCI_ACKNOWLEDGE_VERIFIED`. Der Monitor darf erst
+nach diesem Nachweis, Challenge, zwei exakten Gastframes, drei Zustellungen
+und vollständiger Budgetfreigabe auf `passed` wechseln. Der Test verwendet
+keinen GPU-Renderer. Die Offline-Fixtures prüfen beide Paare mit
+`python3 -B -m unittest discover -s tests/qemu -p 'test_cvg1_worker.py'`.

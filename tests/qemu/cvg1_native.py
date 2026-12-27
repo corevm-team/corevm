@@ -25,6 +25,8 @@ WORKER_BUDGET = {'PERCENT': '35', 'LIMIT_BYTES': '2147483648'}
 # Both path/digest pairs must be approved together. No CLI overrides.
 WORKER_HV = images.REPO / 'dist/qa-0100/hv-verified'
 WORKER_HV_SHA256 = '33ed8eda2cbc27e3c726add0678fe884a316b622ced683e0e367643841618a7d'
+NET_HV = images.REPO / 'dist/qa-0121-net/hv-verified'
+NET_HV_SHA256 = '2abeab083dd09b32dd0deb84836ec24a4246bf975e534bcf4a98f7ed5e2091fb'
 WORKER_CHILD = images.REPO / 'dist/qa-0100/worker-verified'
 WORKER_CHILD_SHA256 = 'df246f533e881d4132a4df9f683311c4ba991c00b718c4416476b53c063deed8'
 CPU_PROOF = b'CPU transport only: challenge, two exact guest frames, EOF'
@@ -146,13 +148,14 @@ def checked_binary(path, diagnostic):
     if not diagnostic:
         resolved = path.resolve(strict=True)
         protected = (PCI_BINARY, BAR_BINARY, STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY,
-                     PID1_BINARY, GSI16_BINARY, WORKER_HV, WORKER_CHILD)
+                     PID1_BINARY, GSI16_BINARY, WORKER_HV, NET_HV, WORKER_CHILD)
         if any(p.exists() and resolved.samefile(p) for p in protected):
             raise BinaryMismatch('PCI diagnostic variant required')
-        # Also refuse a renamed copy of either test-only executable.
+        # Also refuse a renamed copy of any test-only executable.
         if resolved.is_file():
             with resolved.open('rb') as stream:
-                if hashlib.file_digest(stream, 'sha256').hexdigest() in (WORKER_HV_SHA256, WORKER_CHILD_SHA256):
+                if hashlib.file_digest(stream, 'sha256').hexdigest() in (
+                        WORKER_HV_SHA256, NET_HV_SHA256, WORKER_CHILD_SHA256):
                     raise BinaryMismatch('CPU worker mode required')
         yield resolved
         return
@@ -208,9 +211,12 @@ def checked_pair(binary, diagnostic, worker):
         with checked_binary(binary, diagnostic) as executable:
             yield executable, None
         return
+    if diagnostic != images.PID1_DRIVER:
+        raise BinaryMismatch('CPU worker requires QZTcii10-phase only')
+    pinned, digest = (NET_HV, NET_HV_SHA256) if binary.absolute() == NET_HV else (WORKER_HV, WORKER_HV_SHA256)
     hv_markers = (CPU_WORKER.encode(), WORKER_PROOF, WORKER_TEST.encode(), b'CPU_WORKER',
                   b' first_status=', b' ahci_command=', b' ahci_bar5=', b' ahci_overlap=')
-    with (checked_file(binary, WORKER_HV, WORKER_HV_SHA256, hv_markers) as executable,
+    with (checked_file(binary, pinned, digest, hv_markers) as executable,
           checked_file(worker, WORKER_CHILD, WORKER_CHILD_SHA256, (WORKER_TEST.encode(),)) as child):
         if executable[1][:2] == child[1][:2]:
             raise BinaryMismatch('expected separate CPU worker')
@@ -386,7 +392,7 @@ def ahci_overlap(sample):
     return 'PCI_AHCI_OVERLAP_ACTIVE' if active else 'PCI_AHCI_OVERLAP_NONE'
 
 
-def pci_results(data, *, instrumented=False):
+def pci_results(data, *, instrumented=False, require_ack=False):
     if not data.endswith(b'\n'):
         return NO_SAMPLE
     lines = data[:-1].split(b'\n')
@@ -400,6 +406,8 @@ def pci_results(data, *, instrumented=False):
             return NO_SAMPLE
         if sample['first'] is not None:
             if not index or changed or sample['first'] == b'00':
+                return NO_SAMPLE
+            if require_ack and sample['first'] != b'01':
                 return NO_SAMPLE
             changed = True
         if not changed and sample['status'] != b'00':
@@ -417,7 +425,7 @@ def first_status(data, *, instrumented=False):
     return pci_results(data, instrumented=instrumented)[0]
 
 
-def cpu_results(root, executable):
+def cpu_results(root, executable, *, require_ack=False):
     try:
         with (root/'pci.log').open('rb') as stream:
             data = stream.read(16385)
@@ -428,8 +436,8 @@ def cpu_results(root, executable):
             fd, expected, pinned = executable
             if identity(os.fstat(fd)) != expected:
                 return NO_SAMPLE
-            instrumented = pinned in (STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY, PID1_BINARY, GSI16_BINARY, WORKER_HV)
-        return pci_results(data, instrumented=instrumented)
+            instrumented = pinned in (STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY, PID1_BINARY, GSI16_BINARY, WORKER_HV, NET_HV)
+        return pci_results(data, instrumented=instrumented, require_ack=require_ack)
     except OSError:
         return NO_SAMPLE
 
@@ -438,8 +446,12 @@ def cpu_status(root, executable):
     return cpu_results(root, executable)[0]
 
 
-def report_cpu(root, executable):
-    labels = cpu_results(root, executable)
+def report_cpu(root, executable, *, require_ack=False):
+    labels = cpu_results(root, executable, require_ack=require_ack)
+    if require_ack:
+        if labels[0] != 'PCI_FIRST_STATUS_CHANGED':
+            raise ValueError('PCI ACKNOWLEDGE missing or invalid')
+        labels += ('PCI_ACKNOWLEDGE_VERIFIED',)
     for label in labels:
         print(label, flush=True)
     return ' · '.join(labels)
@@ -469,6 +481,8 @@ def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None):
                 supervise(executable, env, cancelled, preview, cpu=cpu, worker=worker)
                 if cancelled():
                     raise RuntimeError('Cancelled')
+                if cpu:
+                    status = report_cpu(root, executable, require_ack=worker is not None and executable[2] == NET_HV)
             except BaseException:
                 code = None
                 try:
@@ -484,7 +498,6 @@ def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None):
                 preview.finish(False, message)
                 raise
             if cpu:
-                status = report_cpu(root, executable)
                 if worker is not None:
                     preview.finish(True, 'CPU-Testworker · Challenge, zwei Frames und Freigabe bestätigt · ' + status)
                     print('KVM CVG1 CPU worker only, 1 guest, 2 frames, 3 deliveries, worker released.')
