@@ -476,3 +476,42 @@ VM, Startgeneration, Prozent und Byte-Limit müssen mit dem Präfix übereinstim
 Erwartet werden generation=1, frames=3, delivered=3, discarded=0, reason=eof
 und beide Poolzähler auf null. Die native Abnahme erfordert zusätzlich den
 seriellen Gastnachweis. Ein reiner Sockettest deckt die PCI-Bindung nicht ab.
+
+## Zwei Clientbudgets mit measure.py vergleichen
+
+Die Offline-Tests ersetzen Worker, Socket und Zeitmessung durch synthetische
+Daten. Sie benötigen weder Build noch Adapter.
+
+```bash
+python3 -B apps/vmm-vgpu/test_measure.py -v
+```
+
+Der folgende Messlauf ist Allgemein nach Hardwarefreigabe vorbehalten.
+`ADAPTER` bezeichnet die freigegebene Karte und `WORKER` das geprüfte Programm.
+Der Aufruf zeigt die unveränderten Standardwerte. Alle Byteangaben sind ganzzahlig.
+
+```bash
+python3 apps/vmm-vgpu/measure.py --worker "$WORKER" --adapter "$ADAPTER" \
+  --frames 100 --pool-bytes 8589934592 \
+  --cap-percent 15 --cap-bytes 2147483648 \
+  --weighted-percent 65 --weighted-bytes 6442450944
+```
+
+Für einen vergleichbaren Lauf jeweils nur ein Argument ändern. Beispielsweise
+zuerst nur `--cap-percent 25` setzen und danach bei 25 Prozent nur
+`--cap-bytes 16777216`. VM 11 nutzt eine Zeitobergrenze, VM 23 ein relatives
+Gewicht. Die Anteile müssen positiv sein und dürfen zusammen höchstens
+100 Prozent ergeben. Jedes Budget muss mindestens 32800 Bytes für das feste
+CVG1-Nutzdatenformat enthalten. Beide Budgets zusammen dürfen den logischen
+Pool höchstens ausschöpfen. Die Ausgabe enthält die geprüften Clientwerte und
+die konfigurierte Poolgröße.
+
+`gpu_ns` summiert die Zeitstempel des Compute-Passes. `wall_ns` misst je
+Client vom ersten Versand nach Verbindungsannahme bis zur letzten geprüften
+Antwort, einschließlich Wartezeiten und Datentransfer. Die Messfenster
+können sich unterscheiden. `gpu_wall_percent` ist der jeweilige Quotient in
+Prozent. Nur bei VM 11 wird dessen Obergrenze geprüft. Die Werte lassen
+keinen Schluss auf garantierte Rechenleistung oder das Verhältnis der
+Durchsätze zu. Die feste Framegröße belastet ein größeres Speicherbudget
+nicht stärker. Die Messung belegt weder physische VRAM-Isolation noch die
+verfügbare Speichermenge der Karte.
