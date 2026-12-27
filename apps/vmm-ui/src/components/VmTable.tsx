@@ -21,7 +21,7 @@ interface Props {
 export default function VmTable({ items, inventory = items, filters, onDelete, hostState }: Props) {
   const { operator } = useAccess()
   const { startVm, stopVm, writerHolds, haHolds } = useVmStore()
-  const { backendMode, hosts } = useClusterStore()
+  const { backendMode, hosts, migrationHolds } = useClusterStore()
   const [error, setError] = useState('')
   const [failedStart, setFailedStart] = useState<string>()
   const [busy, setBusy] = useState('')
@@ -81,13 +81,15 @@ export default function VmTable({ items, inventory = items, filters, onDelete, h
         ['Memory', vm => vm.ram_mb > 0 ? formatRam(vm.ram_mb) : '—'],
         ['Actions', vm => {
           const stopped = backendMode === 'cluster' && vm.state === 'stopped'
+          const unconfirmed = backendMode === 'cluster' && migrationHolds.has(vm.id)
           const writer = stopped && writerHolds.has(vm.id)
           const ha = stopped && haHolds.has(vm.id)
           return <div className="flex flex-wrap gap-1">
             <Link title="Open console" aria-label={`Console for ${label(vm)}`} to={`/vms/${vm.id}/console`}><MonitorPlay size={16} /></Link>
             {operator && writer && !connection(vm) && <Link className="text-vmm-warning" to={`/vms/${vm.id}?tab=migration`}>Review writer handoff</Link>}
             {operator && ha && <Link className="text-vmm-warning" to={`/vms/${vm.id}?tab=ha`}>Review HA</Link>}
-            {operator && !writer && !ha && <>
+            {operator && unconfirmed && !connection(vm) && <Link className="text-vmm-warning" to={`/vms/${encodeURIComponent(vm.id)}?tab=migration`}>Review unconfirmed migration</Link>}
+            {operator && !unconfirmed && !writer && !ha && <>
               <button aria-label={`${vm.state === 'stopped' ? 'Power on' : 'Shut down'} ${label(vm)}`} title={vm.state === 'stopped' ? 'Power on' : 'Shut down'}
                 disabled={!!busy || !['stopped', 'paused', 'running'].includes(vm.state)} onClick={() => power(vm)}><Power size={16} /></button>
               {onDelete && vm.state === 'stopped' && <button title="Delete VM" aria-label={`Delete VM ${label(vm)}`}

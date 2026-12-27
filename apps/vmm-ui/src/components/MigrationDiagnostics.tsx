@@ -9,7 +9,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import api from '../api/client'
 import type { Task } from '../api/types'
-import { useClusterStore } from '../stores/clusterStore'
+import { useClusterStore, type MigrationHold } from '../stores/clusterStore'
 import Button from './Button'
 import Card from './Card'
 
@@ -292,17 +292,20 @@ function Warning() {
 
 // A healthy HA policy cannot release a separate writer hold. Only a fresh,
 // coherent migration report can retire this UI warning.
-function WriterGuard({ vm, blocked, settled, history }: { vm: string, blocked: boolean, settled: boolean, history: boolean }) {
+function WriterGuard({ vm, blocked, settled, history, hold }: { vm: string, hold?: MigrationHold, blocked: boolean, settled: boolean, history: boolean }) {
   useEffect(() => {
     if (history) useVmStore.getState().updateHaHolds(vm, { close: true })
   }, [vm, history])
   useEffect(() => {
     if (blocked || settled) useVmStore.getState().setWriterHold(vm, blocked)
   }, [vm, blocked, settled])
+  useEffect(() => {
+    if (hold && settled && !history) useClusterStore.getState().resolveMigration(vm, hold)
+  }, [vm, hold, settled, history])
   return null
 }
 
-function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: string }) {
+function Report({ data: s, vm, task, hold }: { data: Snapshot, hold?: MigrationHold, vm: string, task?: string }) {
   const history = closeHistory(s?.recovery)
   const open = ['pending', 'in_progress', 'needs_review'].includes(s?.status)
   if (history === null || !s || s.vm_id !== vm || s.migration_type !== 'cold' || !Number.isSafeInteger(s.migration_id) || s.migration_id < 1 ||
@@ -344,7 +347,10 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
     source.defined || source.runtime !== 'absent' || s.source.local_start !== 'undefined' || !target.defined
 
   return <div className="space-y-3">
-    <WriterGuard vm={vm} history={history} blocked={writerBlocked} settled={!uncertain && s.source.observation?.writer_handoff_pending === false &&
+    <WriterGuard vm={vm} history={history} blocked={writerBlocked}
+      hold={hold && hold.source === s.source.host_id && hold.target === s.target.host_id && steps && !steps.legacy &&
+        s.source.observation?.fence?.state === 'clear' && s.target.observation?.fence?.state === 'clear' ? hold : undefined}
+      settled={!uncertain && s.source.observation?.writer_handoff_pending === false &&
       s.target.observation?.writer_handoff_pending === false} />
     <p>Migration #{s.migration_id} · {s.status === 'needs_review' ? 'Manual review required' : s.status.replaceAll('_', ' ')}
       {!task && s.task && <> · <Link className="text-vmm-accent" to={'/operations/tasks?id=' + encodeURIComponent(s.task.task_id)}>View migration task</Link></>}
@@ -391,7 +397,7 @@ function Report({ data: s, vm, task }: { data: Snapshot, vm: string, task?: stri
   </div>
 }
 
-export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, haSource }: { vm: string, task?: string, taskStatus?: string, haTarget?: string | null, haSource?: string | null }) {
+export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, haSource, currentHost }: { vm: string, currentHost?: string | null, task?: string, taskStatus?: string, haTarget?: string | null, haSource?: string | null }) {
   const [revision, setRevision] = useState(0)
   const holds = useVmStore(state => state.haHolds.get(vm))
   return <Card className="space-y-3 text-sm wrap-anywhere">
@@ -407,14 +413,16 @@ export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, h
     {haTarget !== undefined && <p className="text-vmm-warning">HA firmware destination · {haTarget ? <HostName id={haTarget} /> : 'Host unknown'}.
       The latest migration may have a different destination. Verify the firmware state for the HA request separately.</p>}
     <p>Cold migration stops a running VM and leaves an already stopped VM stopped. Live memory is never transferred. Verify every disk and attached ISO through CoreSAN.</p>
-    <Diagnosis key={JSON.stringify([vm, task, taskStatus, revision])} vm={vm} task={task} taskStatus={taskStatus} />
+    <Diagnosis currentHost={currentHost} key={JSON.stringify([vm, task, taskStatus, revision])} vm={vm} task={task} taskStatus={taskStatus} />
   </Card>
 }
 
-function Diagnosis({ vm, task, taskStatus }: { vm: string, task?: string, taskStatus?: string }) {
-  const [result, setResult] = useState<{ data: Snapshot, time: string } | { message: string, empty: boolean } | null>(null)
+function Diagnosis({ vm, task, taskStatus, currentHost }: { vm: string, currentHost?: string | null, task?: string, taskStatus?: string }) {
+  const [result, setResult] = useState<{ data: Snapshot, time: string, hold?: MigrationHold } | { message: string, empty: boolean } | null>(null)
   useEffect(() => {
     const controller = new AbortController()
+    // A read started before the uncertain POST cannot settle it.
+    const hold = useClusterStore.getState().migrationHolds.get(vm)
     api.get<Snapshot>('/api/vms/' + encodeURIComponent(vm) + '/migration/status', { signal: controller.signal, timeout: 15000 })
       .then(async ({ data }) => {
         if (controller.signal.aborted) return
@@ -431,7 +439,7 @@ function Diagnosis({ vm, task, taskStatus }: { vm: string, task?: string, taskSt
           if (current?.id !== task || current.task_type !== 'vm.migrate' || current.target_type !== 'vm' ||
             current.target_id !== vm || current.status !== taskStatus) return setResult(changed)
         }
-        setResult({ data, time })
+        setResult({ data, time, hold })
       })
       .catch(error => {
         if (controller.signal.aborted) return
@@ -450,6 +458,6 @@ function Diagnosis({ vm, task, taskStatus }: { vm: string, task?: string, taskSt
   if ('message' in result) return <><p role="status">{result.message}</p>{(task || !result.empty) && <Warning />}</>
   return <>
     <p className="text-xs text-vmm-text-muted" role="status">Snapshot retrieved {result.time}. Refresh for current observations.</p>
-    <Report data={result.data} vm={vm} task={task} />
+    <Report hold={currentHost === result.hold?.target ? result.hold : undefined} data={result.data} vm={vm} task={task} />
   </>
 }

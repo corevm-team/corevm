@@ -9,7 +9,7 @@ import useAccess from '../hooks/useAccess'
 import ColdMigration from '../components/ColdMigration'
 import VmHaPolicy from '../components/VmHaPolicy'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigationType, useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { Power, RefreshCw, Square, Cpu, MemoryStick, HardDrive, Camera, Clock, FileText, Minimize2, Keyboard, Trash2, ArrowRightLeft } from 'lucide-react'
 import { useMobileLandscape } from '../hooks/useMobileLandscape'
@@ -54,7 +54,7 @@ export default function VmDetail() {
     ? '/storage/coresan?' + new URLSearchParams({ cluster_id: volumeCluster, volume, name }) : null
   const [activities, setActivities] = useState<AuditEntry[]>([])
   const { startVm, stopVm, forceStopVm, deleteVm, writerHolds, haHolds } = useVmStore()
-  const { backendMode, placementRevision } = useClusterStore()
+  const { backendMode, placementRevision, migrationHolds } = useClusterStore()
   const isCluster = backendMode === 'cluster'
   const requested = params.get('tab')
   const activeTab = requested && (tabs.some(tab => tab.id === requested) ||
@@ -86,7 +86,12 @@ export default function VmDetail() {
   const [switching, setSwitching] = useState(false)
   const writerHeld = !!id && isCluster && writerHolds.has(id)
   const haHold = id && isCluster ? haHolds.get(id) : undefined
-  const held = writerHeld || !!haHold
+  const migrationHold = id && isCluster ? migrationHolds.get(id) : undefined
+  const reviewLink = useRef<HTMLAnchorElement>(null)
+  useEffect(() => {
+    if (!showMigrateDialog && migrationHold) reviewLink.current?.focus()
+  }, [showMigrateDialog, migrationHold])
+  const held = writerHeld || !!haHold || !!migrationHold
   const diagnosis = activeTab === 'migration' || activeTab === 'ha'
   const showLandscapeConsole = !held && !diagnosis && isMobileLandscape && !landscapeExitOverride && !showMigrateDialog && !showDeleteConfirm
   const load = useCallback(async () => {
@@ -224,6 +229,12 @@ export default function VmDetail() {
           </div>
         </div>
 
+        {operator && migrationHold && !showMigrateDialog && <div role="alert" className="min-w-0 text-sm wrap-anywhere text-vmm-warning">
+          Migration request unconfirmed for VM {vm.id} from {migrationHold.source} to {migrationHold.target}.
+          {' '}Do not retry or start either copy. Verify both hosts and refresh the diagnosis.
+          {activeTab !== 'migration' && <Link ref={reviewLink} className="block underline text-vmm-accent"
+            to={'/vms/' + encodeURIComponent(vm.id) + '?tab=migration'}>Review unconfirmed migration</Link>}
+        </div>}
         {/* Power controls */}
         {operator && writerHeld && !diagnosis && <Button variant="outline" onClick={() => {
           setPowerError('')
@@ -383,7 +394,7 @@ export default function VmDetail() {
         </Card>
       )}
 
-      {operator && isCluster && activeTab === 'migration' && <MigrationDiagnostics vm={vm.id}
+      {operator && isCluster && activeTab === 'migration' && <MigrationDiagnostics vm={vm.id} currentHost={state === 'ready' ? vm.host_id : undefined}
         haTarget={haContext?.key === policyKey ? haContext.target : haContext?.target === undefined ? undefined : null}
         haSource={haContext?.key === policyKey ? haContext.source : haContext?.source === undefined ? undefined : null} />}
       {operator && isCluster && activeTab === 'ha' && (admin ? <VmHaPolicy

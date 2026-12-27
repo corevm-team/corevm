@@ -20,3 +20,19 @@ export function migrationTaskId(
   }
   return task
 }
+
+// A conflict status alone does not prove that the controller refused the POST.
+export function migrationRejection(
+  status: number | undefined, response: unknown, vmId: string, targetHostId: string,
+): string | undefined {
+  if (!status || ![400, 403, 409, 422].includes(status) ||
+      !response || typeof response !== 'object' || Array.isArray(response)) return
+  const data = response as Record<string, unknown>
+  if (typeof data.error !== 'string' || !data.error.trim() ||
+      'task_id' in data || 'action' in data ||
+      ('ok' in data && data.ok !== false) || ('success' in data && data.success !== false) ||
+      ('migration_type' in data && data.migration_type !== 'cold') ||
+      ('vm_id' in data && data.vm_id !== vmId) ||
+      ('target_host_id' in data && data.target_host_id !== targetHostId)) return
+  return data.error.trim()
+}

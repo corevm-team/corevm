@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigationType } from 'react-router-dom'
 import axios from 'axios'
 import api from '../api/client'
+import { migrationRejection } from '../api/migrationReceipt'
 import { drsCloseConflict } from '../api/stopEvidence'
 import { drsStatus } from '../api/haEvidence'
 import type { DrsRecommendation } from '../api/types'
@@ -52,7 +53,8 @@ function Recommendation({ rec, status, admin, operator }: {
   const writer = useVmStore(state => state.writerHolds.has(vm))
   const decision = useClusterStore(state => state.drsDecisions.get(vm))
   const refreshFailed = useClusterStore(state => !!state.drsRefreshFailedFor)
-  const busy = !!decision || refreshFailed
+  const hold = useClusterStore(state => state.migrationHolds.get(vm))
+  const busy = !!hold || !!decision || refreshFailed
   const [notice, setNotice] = useState('')
   const [historyBlocked, setHistoryBlocked] = useState(false)
   const warning = useRef<HTMLParagraphElement>(null)
@@ -88,16 +90,14 @@ function Recommendation({ rec, status, admin, operator }: {
     } catch (error) {
       if (!controller.signal.aborted) setUncertain(true)
       if (submitted && apply && axios.isAxiosError(error) && error.config?.method === 'post' &&
+        migrationRejection(error.response?.status, error.response?.data, vm, rec.target_host_id) &&
         drsCloseConflict(vm, error.response?.status, error.response?.data)) {
         useVmStore.getState().updateHaHolds(vm, { close: true })
         if (!controller.signal.aborted) setHistoryBlocked(true)
         return
       }
       if (controller.signal.aborted) return
-      setNotice(!submitted ? 'HA check failed. No migration was requested. Refresh recommendations.'
-        : axios.isAxiosError(error) && error.response?.status === 409
-          ? 'Controller rejected the request. Review the VM and refresh recommendations.'
-          : 'Outcome unknown. Check tasks and VM status before doing anything else.')
+      if (!submitted) setNotice('HA check failed. No migration was requested. Refresh recommendations.')
     } finally {
       pending.current = null
     }
@@ -120,13 +120,16 @@ function Recommendation({ rec, status, admin, operator }: {
       {review && <p role="alert" className="text-vmm-warning">HA review required. Write ownership or activation is uncertain. Verify both hosts before migration.</p>}
       {!historyBlocked && close && <p role="alert" className="text-vmm-warning">CoreSAN CLOSE unresolved. Verify the final FLUSH and CLOSE on every source disk and confirm fencing.</p>}
       {writer && <p role="alert" className="text-vmm-warning">CoreSAN writer handoff unverified. Review migration diagnosis.</p>}
+      {hold && <p role="alert" className="text-vmm-warning">
+        Outcome unknown for destination {hold.target}. Do not retry. Check migration diagnosis for VM {vm} before another move.
+      </p>}
       {notice && <p role="alert">{notice}</p>}
       {decision && !notice && !historyBlocked && <p role="status" className="text-vmm-warning">
         {decision.phase === 'requested' ? <>Cold migration requested for destination {decision.target}.{' '}
           <Link className="text-vmm-accent" to={'/operations/tasks?id=' + encodeURIComponent(decision.task!)}>Review migration task</Link>.
           {' '}Do not apply another proposal from this plan.</>
-          : decision.phase === 'unknown' ? 'Outcome unknown for destination ' + decision.target + '. Check tasks and VM status before doing anything else.'
-          : decision.phase === 'rejected' ? 'Controller rejected the request. Review the VM and refresh recommendations.'
+          : decision.phase === 'unknown' ? 'Dismissal unconfirmed. Check the current recommendations.'
+          : decision.phase === 'rejected' ? 'Controller rejected the request. ' + decision.reason + ' Review the VM and refresh recommendations.'
           : decision.phase === 'dismissed' ? 'Dismissal acknowledged. Waiting for the controller to remove this recommendation.'
           : 'Checking the decision for destination ' + decision.target + '. Other actions for this VM are paused.'}
       </p>}

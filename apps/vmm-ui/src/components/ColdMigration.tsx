@@ -3,7 +3,6 @@ import { cvgHelp } from '../api/haPlacement'
 import { coldBlocker } from '../api/coreSan'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import axios from 'axios'
 import type { VmDetail } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
@@ -53,7 +52,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   }, [])
 
   async function submit() {
-    if (!valid || busy || task || submitted.current) return
+    if (!valid || !source || busy || task || submitted.current) return
     if (!target) return setError('Select an eligible destination host.')
     if (!summary) {
       setError('')
@@ -66,18 +65,12 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
     setBusy(true)
     setError('')
     try {
-      const id = await migrateVm(request.vmId, request.destination)
-      if (id) setTask(`/operations/tasks?id=${encodeURIComponent(id)}`)
-      else setUncertain(request)
-    } catch (e) {
-      const response = axios.isAxiosError(e) ? e.response : undefined
-      const data = response?.data
-      if (response && [400, 403, 409, 422].includes(response.status) &&
-        typeof data?.error === 'string' && data.error.trim() && !data.task_id && !data.ok &&
-        data.action !== 'migration_started' && (data.vm_id === undefined || data.vm_id === request.vmId)) {
+      const { task, rejection, blocked } = await migrateVm(request.vmId, source.id, request.destination)
+      if (task) setTask(`/operations/tasks?id=${encodeURIComponent(task)}`)
+      else if (rejection || blocked) {
         submitted.current = false
         setApproval('')
-        setError(`Controller rejected the request. ${data.error}`)
+        setError(blocked ? 'Review the previous migration first. No new request was sent.' : `Controller rejected the request. ${rejection}`)
       } else setUncertain(request)
     } finally { setBusy(false) }
   }

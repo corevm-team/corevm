@@ -1,4 +1,4 @@
-import { migrationTaskId } from '../api/migrationReceipt'
+import { migrationRejection, migrationTaskId } from '../api/migrationReceipt'
 import { placementKey } from '../api/haPlacement'
 import { create } from 'zustand'
 import axios from 'axios'
@@ -9,7 +9,10 @@ import type {
   ClusterStats, ClusterEvent, DrsRecommendation, Alarm,
 } from '../api/types'
 
+export interface MigrationHold { source: string, target: string }
+
 interface DrsDecision {
+  reason?: string
   ids: number[]
   target: string
   phase: 'checking' | 'submitting' | 'requested' | 'dismissed' | 'unknown' | 'rejected'
@@ -32,6 +35,8 @@ interface ClusterState {
   events: ClusterEvent[]
   drsRecommendations: DrsRecommendation[]
   drsRefreshFailedFor: string | null
+  migrationHolds: ReadonlyMap<string, MigrationHold>
+  resolveMigration: (vm: string, hold: MigrationHold) => void
   drsDecisions: ReadonlyMap<string, DrsDecision>
   alarms: Alarm[]
 
@@ -53,7 +58,7 @@ interface ClusterState {
   setMaintenance: (hostId: string, enabled: boolean) => Promise<void>
   createCluster: (name: string, description: string) => Promise<string>
   deleteCluster: (id: string) => Promise<void>
-  migrateVm: (vmId: string, targetHostId: string) => Promise<string | undefined>
+  migrateVm: (vmId: string, source: string, target: string) => Promise<{ task?: string, rejection?: string, blocked?: boolean }>
   decideDrs: (rec: DrsRecommendation, apply: boolean, check: () => Promise<boolean>) => Promise<void>
   acknowledgeAlarm: (id: number) => Promise<void>
 }
@@ -62,6 +67,7 @@ let hostRequest = 0
 let publishedHosts = 0
 let datastoreRequest = 0
 let drsRequest = 0
+const manualRequests = new Set<string>()
 
 export const useClusterStore = create<ClusterState>((set, get) => ({
   backendMode: 'standalone',
@@ -75,6 +81,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   events: [],
   drsRecommendations: [],
   drsDecisions: new Map(),
+  migrationHolds: new Map(),
   drsRefreshFailedFor: null,
   alarms: [],
 
@@ -174,19 +181,48 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     await get().fetchClusters()
   },
 
-  migrateVm: async (vmId, targetHostId) => {
-    const { data } = await api.post(`/api/vms/${encodeURIComponent(vmId)}/migrate`, { target_host_id: targetHostId }, { timeout: 30000 })
-    return migrationTaskId(data, 'manual', vmId, targetHostId)
+  // Recommendation IDs can change or disappear without settling a handover.
+  resolveMigration: (vm, hold) => {
+    if (get().migrationHolds.get(vm) !== hold) return
+    const migrationHolds = new Map(get().migrationHolds)
+    migrationHolds.delete(vm)
+    set({ migrationHolds })
+  },
+
+  migrateVm: async (vm, source, target) => {
+    if (manualRequests.has(vm) || get().migrationHolds.has(vm) || ['submitting', 'checking'].includes(get().drsDecisions.get(vm)?.phase ?? '')) {
+      return { blocked: true }
+    }
+    manualRequests.add(vm)
+    try {
+      const { data } = await api.post(`/api/vms/${encodeURIComponent(vm)}/migrate`, { target_host_id: target }, { timeout: 30000 })
+      const task = migrationTaskId(data, 'manual', vm, target)
+      if (task) return { task }
+    } catch (error) {
+      const response = axios.isAxiosError(error) ? error.response : undefined
+      const rejection = migrationRejection(response?.status, response?.data, vm, target)
+      if (rejection) return { rejection }
+    } finally {
+      manualRequests.delete(vm)
+    }
+    set({ migrationHolds: new Map(get().migrationHolds).set(vm, { source, target }) })
+    return {}
   },
 
   decideDrs: async (rec, apply, check) => {
     const vm = rec.vm_id
-    const current = () => rec.status === 'pending' && get().drsRecommendations.includes(rec)
+    const current = () => !manualRequests.has(vm) && !get().migrationHolds.has(vm) && rec.status === 'pending' && get().drsRecommendations.includes(rec)
     if (!current() || get().drsDecisions.has(vm)) return
     const ids = get().drsRecommendations.filter(r => r.vm_id === vm && r.status === 'pending').map(r => r.id)
-    function mark(phase?: DrsDecision['phase'], task?: string) {
+    function mark(phase?: DrsDecision['phase'], task?: string, reason?: string) {
       const drsDecisions = new Map(get().drsDecisions)
-      if (phase) drsDecisions.set(vm, { ids: phase === 'dismissed' ? [rec.id] : ids, target: rec.target_host_id, phase, task })
+      if (apply && phase === 'unknown') {
+        drsDecisions.delete(vm)
+        const migrationHolds = new Map(get().migrationHolds).set(vm, { source: rec.source_host_id, target: rec.target_host_id })
+        set({ drsDecisions, migrationHolds })
+        return
+      }
+      if (phase) drsDecisions.set(vm, { ids: phase === 'dismissed' ? [rec.id] : ids, target: rec.target_host_id, phase, task, reason })
       else drsDecisions.delete(vm)
       set({ drsDecisions })
     }
@@ -203,7 +239,9 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
           else mark('unknown')
         } else mark(data?.ok === true ? 'dismissed' : 'unknown')
       } catch (error) {
-        mark(axios.isAxiosError(error) && error.response?.status === 409 ? 'rejected' : 'unknown')
+        const response = axios.isAxiosError(error) ? error.response : undefined
+        const reason = migrationRejection(response?.status, response?.data, vm, rec.target_host_id)
+        mark(reason ? 'rejected' : 'unknown', undefined, reason)
         throw error
       } finally {
         const reload = get().fetchDrsRecommendations()
