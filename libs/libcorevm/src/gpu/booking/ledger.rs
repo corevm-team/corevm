@@ -1,0 +1,660 @@
+//! Volatile accounting for one trusted host. Serialize access in the controller.
+//! Construct only after reconciling prior processes. Missing entries say nothing
+//! about physical availability. No timeout, restart or Drop releases a plan.
+use super::{
+    release::{Key, Reason, Release},
+    Binding, Booking, Event, Reader, Snapshot,
+};
+use crate::gpu::ffi::broker::{MAX_SESSIONS, REQUIRED_BYTES};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    InvalidBinding,
+    StaleInventory,
+    StaleProcess,
+    Occupied,
+    InvalidPlan,
+    Duplicate,
+    Overflow,
+    TimeExceeded,
+    VramExceeded,
+    Unconfirmed,
+}
+
+#[derive(Debug)]
+struct Plan {
+    binding: Binding,
+    total: Booking,
+    sessions: BTreeMap<(u64, u32), (Key, Booking)>,
+    acknowledgements: u64,
+    latest: BTreeMap<u64, u32>,
+    uncertain: bool,
+}
+
+impl Plan {
+    fn apply_ack(&mut self, ordinal: u64, key: Key, value: Booking) -> Result<Booking, Error> {
+        if self.acknowledgements.checked_add(1) != Some(ordinal)
+            || self
+                .latest
+                .get(&key.vm)
+                .is_some_and(|&g| key.generation < g)
+        {
+            return Err(Error::Unconfirmed);
+        }
+        let id = (key.vm, key.generation);
+        let &(expected, old) = self.sessions.get(&id).ok_or(Error::InvalidPlan)?;
+        if expected != key || !(1..=100).contains(&value.percent) || value.bytes < REQUIRED_BYTES {
+            return Err(Error::InvalidPlan);
+        }
+        // Replace a single VM's share. Only commit after checking both sums.
+        let percent = self
+            .total
+            .percent
+            .checked_sub(old.percent)
+            .and_then(|n| n.checked_add(value.percent))
+            .ok_or(Error::Overflow)?;
+        if percent > self.binding.limits.percent {
+            return Err(Error::TimeExceeded);
+        }
+        let bytes = self
+            .total
+            .bytes
+            .checked_sub(old.bytes)
+            .and_then(|n| n.checked_add(value.bytes))
+            .ok_or(Error::Overflow)?;
+        if bytes > self.binding.limits.bytes {
+            return Err(Error::VramExceeded);
+        }
+        // Worker Event::Open inherits the current policy on reconnect.
+        // Earlier connections retain their own terminal limits.
+        for (_, (_, budget)) in self.sessions.range_mut(id..=(key.vm, u32::MAX)) {
+            *budget = value;
+        }
+        self.latest.insert(key.vm, key.generation);
+        self.acknowledgements = ordinal;
+        self.total = Booking { percent, bytes };
+        Ok(self.total)
+    }
+
+    fn complete(&self, last: &Snapshot, reports: &[Release]) -> bool {
+        let Event::Finish {
+            vm,
+            vm_generation,
+            generation,
+        } = last.event
+        else {
+            return false;
+        };
+        if last.booked != self.total
+            // One start, one open/finish pair per connection and one update per OK.
+            || last.seq.checked_sub(1 + 2 * self.sessions.len() as u64) != Some(self.acknowledgements)
+            || reports.len() != self.sessions.len()
+            || !self
+                .sessions
+                .get(&(vm, generation))
+                .is_some_and(|(k, _)| k.vm_generation == vm_generation)
+        {
+            return false;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        // Reports are in authorization order. The last pool depletion may
+        // precede other writers finishing their deliveries.
+        reports.iter().all(|r| {
+            let id = (r.key.vm, r.key.generation);
+            let budget = Booking {
+                percent: r.percent,
+                bytes: r.limit_bytes,
+            };
+            seen.insert(id)
+                && self.sessions.get(&id) == Some(&(r.key, budget))
+                && r.reason == Reason::Eof
+                && r.frames > 0
+                && r.delivered == r.frames
+                && r.discarded == 0
+                && r.pool_used_bytes <= r.pool_reserved_bytes
+                && r.pool_reserved_bytes <= self.binding.limits.bytes
+        }) && reports.iter().any(|r| r.pool_reserved_bytes == 0)
+    }
+}
+
+#[derive(Debug)]
+pub struct Ledger {
+    host: String,
+    inventory: u64,
+    last_process: u64,
+    cards: BTreeMap<String, Plan>,
+}
+
+impl Ledger {
+    /// The controller supplies the last issued host-wide worker generation
+    /// (zero for a clean first start). This is not a recovery mechanism.
+    pub fn new(host: String, inventory: u64, last_process: u64) -> Result<Self, Error> {
+        if inventory == 0
+            || host.is_empty()
+            || host.trim() != host
+            || host.chars().any(char::is_control)
+        {
+            return Err(Error::InvalidBinding);
+        }
+        Ok(Self {
+            host,
+            inventory,
+            last_process,
+            cards: BTreeMap::new(),
+        })
+    }
+
+    /// Retain old claims until explicit external reconciliation.
+    pub fn advance_inventory(&mut self, generation: u64) -> Result<(), Error> {
+        if generation <= self.inventory {
+            return Err(Error::StaleInventory);
+        }
+        self.inventory = generation;
+        Ok(())
+    }
+
+    /// Includes unresolved and previous-inventory reservations.
+    pub fn held(&self, bdf: &str) -> Option<(&Binding, Booking)> {
+        self.cards.get(bdf).map(|p| (&p.binding, p.total))
+    }
+
+    fn check(&self, binding: &Binding) -> Result<(), Error> {
+        if binding.host != self.host || Reader::new(binding.clone()).is_err() {
+            return Err(Error::InvalidBinding);
+        }
+        if binding.inventory_generation != self.inventory {
+            return Err(Error::StaleInventory);
+        }
+        Ok(())
+    }
+
+    /// Reserve before launch in monotonically increasing host process order.
+    /// List each authorized connection once. Consecutive reconnects reuse
+    /// the same VM allocation and require separate final reports.
+    pub fn reserve(
+        &mut self,
+        binding: &Binding,
+        plan: &[(Key, Booking)],
+    ) -> Result<Booking, Error> {
+        self.check(binding)?;
+        if binding.process_generation <= self.last_process {
+            return Err(Error::StaleProcess);
+        }
+        if self.cards.contains_key(&binding.bdf) {
+            return Err(Error::Occupied);
+        }
+        if plan.is_empty() {
+            return Err(Error::InvalidPlan);
+        }
+        let mut sessions = BTreeMap::new();
+        let mut total = Booking {
+            percent: 0,
+            bytes: 0,
+        };
+        let mut slots = 0;
+        for &(key, b) in plan {
+            if key.check().is_err()
+                || key.process != binding.process_generation
+                || !(1..=100).contains(&b.percent)
+                || b.bytes < REQUIRED_BYTES
+            {
+                return Err(Error::InvalidPlan);
+            }
+            if sessions
+                .insert((key.vm, key.generation), (key, b))
+                .is_some()
+            {
+                return Err(Error::Duplicate);
+            }
+            if key.generation != 1 {
+                continue;
+            }
+            slots += 1;
+            if slots > MAX_SESSIONS {
+                return Err(Error::InvalidPlan);
+            }
+            let percent = u16::from(total.percent) + u16::from(b.percent);
+            if percent > u16::from(binding.limits.percent) {
+                return Err(Error::TimeExceeded);
+            }
+            total.percent = percent as u8;
+            total.bytes = total.bytes.checked_add(b.bytes).ok_or(Error::Overflow)?;
+            if total.bytes > binding.limits.bytes {
+                return Err(Error::VramExceeded);
+            }
+        }
+        for &(key, b) in sessions.values() {
+            if key.generation > 1 {
+                let previous = Key {
+                    generation: key.generation - 1,
+                    ..key
+                };
+                if sessions.get(&(key.vm, previous.generation)) != Some(&(previous, b)) {
+                    return Err(Error::InvalidPlan);
+                }
+            }
+        }
+        self.cards.insert(
+            binding.bdf.clone(),
+            Plan {
+                binding: binding.clone(),
+                total,
+                sessions,
+                acknowledgements: 0,
+                latest: BTreeMap::new(),
+                uncertain: false,
+            },
+        );
+        self.last_process = binding.process_generation;
+        Ok(total)
+    }
+
+    /// Record a verified CVB1 OK in serialized channel order. The controller
+    /// assigns ordinals 1.. per worker to positive replies only (not pipe seq).
+    /// Pass the exact key and absolute budget confirmed by the client. Never
+    /// call for a NACK. On lost replies use settle(binding, false, None, None).
+    /// Conflicting evidence for the owner quarantines the entire plan.
+    pub fn ack(
+        &mut self,
+        binding: &Binding,
+        ordinal: u64,
+        key: Key,
+        value: Booking,
+    ) -> Result<Booking, Error> {
+        self.check(binding)?;
+        let p = self
+            .cards
+            .get_mut(&binding.bdf)
+            .ok_or(Error::StaleProcess)?;
+        if p.binding != *binding {
+            return Err(Error::StaleProcess);
+        }
+        if p.uncertain {
+            return Err(Error::Unconfirmed);
+        }
+        let result = p.apply_ack(ordinal, key, value);
+        if result.is_err() {
+            p.uncertain = true;
+        }
+        result
+    }
+
+    /// Consume the supervisor's final validated evidence once. Pass None on
+    /// ambiguous termination. Never retry a failed settlement with edited data.
+    /// A binding mismatch cannot affect the current owner's plan.
+    pub fn settle(
+        &mut self,
+        binding: &Binding,
+        success: bool,
+        last: Option<&Snapshot>,
+        reports: Option<&[Release]>,
+    ) -> Result<Booking, Error> {
+        self.check(binding)?;
+        let p = self
+            .cards
+            .get_mut(&binding.bdf)
+            .ok_or(Error::StaleProcess)?;
+        if p.binding != *binding {
+            return Err(Error::StaleProcess);
+        }
+        if let Some(snapshot) = last {
+            if snapshot.binding != *binding {
+                self.check(&snapshot.binding)?;
+                return Err(Error::StaleProcess);
+            }
+        }
+        let complete = last.zip(reports).is_some_and(|(s, rs)| p.complete(s, rs));
+        if !success || p.uncertain || !complete {
+            p.uncertain = true;
+            return Err(Error::Unconfirmed);
+        }
+        let total = p.total;
+        self.cards.remove(&binding.bdf);
+        Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const GIB: u64 = 1 << 30;
+    fn budget(percent: u8, bytes: u64) -> Booking {
+        Booking { percent, bytes }
+    }
+    fn card(bdf: &str, process: u64) -> Binding {
+        Binding {
+            host: "alpha".into(),
+            bdf: bdf.into(),
+            inventory_generation: 5,
+            process_generation: process,
+            limits: budget(80, 6 * GIB),
+        }
+    }
+    fn key(vm: u64, process: u64) -> Key {
+        Key {
+            vm,
+            process,
+            vm_generation: vm + 40,
+            generation: 1,
+        }
+    }
+    fn report((key, b): (Key, Booking)) -> Release {
+        Release {
+            key,
+            percent: b.percent,
+            limit_bytes: b.bytes,
+            frames: 3,
+            delivered: 3,
+            discarded: 0,
+            gpu_ns: 30,
+            queue_peak: 1,
+            throttled: 0,
+            reason: Reason::Eof,
+            pool_used_bytes: 0,
+            pool_reserved_bytes: 0,
+        }
+    }
+    fn last(binding: &Binding, booked: Booking, key: Key, seq: u64) -> Snapshot {
+        Snapshot {
+            binding: binding.clone(),
+            booked,
+            seq,
+            event: Event::Finish {
+                vm: key.vm,
+                vm_generation: key.vm_generation,
+                generation: key.generation,
+            },
+        }
+    }
+    #[test]
+    fn independent_cards_and_process_fencing() {
+        let mut l = Ledger::new("alpha".into(), 5, 10).unwrap();
+        let a = card("0000:01:00.0", 11);
+        let mut b = card("0000:0a:00.0", 12);
+        b.limits = budget(100, 9 * GIB);
+        let one = (key(1, 11), budget(20, 4 * GIB));
+        let other = (key(1, 12), budget(95, 8 * GIB));
+        assert_eq!(l.reserve(&a, &[one]), Ok(one.1));
+        assert_eq!(l.reserve(&a, &[one]), Err(Error::StaleProcess));
+        assert_eq!(
+            l.reserve(&card(&b.bdf, 11), &[one]),
+            Err(Error::StaleProcess)
+        );
+        assert_eq!(l.reserve(&card(&a.bdf, 12), &[other]), Err(Error::Occupied));
+        assert_eq!(l.reserve(&b, &[other]), Ok(other.1));
+        let done = last(&a, one.1, one.0, 3);
+        assert_eq!(
+            l.settle(&a, true, Some(&done), Some(&[report(one)])),
+            Ok(one.1)
+        );
+        assert_eq!(l.held(&a.bdf), None);
+        assert_eq!(l.held(&b.bdf), Some((&b, other.1)));
+        assert_eq!(l.reserve(&a, &[one]), Err(Error::StaleProcess));
+        let next = card(&a.bdf, 13);
+        l.reserve(&next, &[(key(1, 13), one.1)]).unwrap();
+        assert_eq!(
+            l.settle(&a, true, Some(&done), Some(&[report(one)])),
+            Err(Error::StaleProcess)
+        );
+        assert_eq!(l.held(&a.bdf), Some((&next, one.1)));
+        assert_eq!(
+            l.settle(&next, true, Some(&done), Some(&[report(one)])),
+            Err(Error::StaleProcess)
+        );
+        let current = (key(1, 13), one.1);
+        assert_eq!(
+            l.settle(
+                &next,
+                true,
+                Some(&last(&next, one.1, current.0, 3)),
+                Some(&[report(current)])
+            ),
+            Ok(one.1)
+        );
+        l.advance_inventory(6).unwrap();
+        assert_eq!(
+            l.settle(
+                &b,
+                true,
+                Some(&last(&b, other.1, other.0, 3)),
+                Some(&[report(other)])
+            ),
+            Err(Error::StaleInventory)
+        );
+        assert_eq!(l.held(&b.bdf), Some((&b, other.1)));
+        assert_eq!(
+            l.reserve(
+                &Binding {
+                    inventory_generation: 6,
+                    ..card(&b.bdf, 14)
+                },
+                &[(key(1, 14), other.1)]
+            ),
+            Err(Error::Occupied)
+        );
+    }
+    #[test]
+    fn failed_plans_do_not_consume_generation() {
+        let mut l = Ledger::new("alpha".into(), 5, 0).unwrap();
+        let mut a = card("0000:0a:00.0", 1);
+        let one = (key(1, 1), budget(20, 4 * GIB));
+        for bad in [
+            Binding {
+                host: "beta".into(),
+                ..a.clone()
+            },
+            card("0000:0A:00.0", 1),
+        ] {
+            assert_eq!(l.reserve(&bad, &[one]), Err(Error::InvalidBinding));
+        }
+        assert_eq!(l.reserve(&a, &[one, one]), Err(Error::Duplicate));
+        for (b, e) in [
+            (budget(61, GIB), Error::TimeExceeded),
+            (budget(60, 2 * GIB + 1), Error::VramExceeded),
+            (budget(0, GIB), Error::InvalidPlan),
+            (budget(1, REQUIRED_BYTES - 1), Error::InvalidPlan),
+        ] {
+            assert_eq!(l.reserve(&a, &[one, (key(2, 1), b)]), Err(e));
+        }
+        a.limits.bytes = u64::MAX;
+        assert_eq!(
+            l.reserve(&a, &[one, (key(2, 1), budget(1, u64::MAX))]),
+            Err(Error::Overflow)
+        );
+        assert!(l.held(&a.bdf).is_none());
+        a.limits.bytes = 6 * GIB;
+        let two = (key(2, 1), budget(60, 2 * GIB));
+        let again = (
+            Key {
+                generation: 2,
+                ..one.0
+            },
+            one.1,
+        );
+        assert_eq!(l.reserve(&a, &[again, two]), Err(Error::InvalidPlan));
+        assert_eq!(l.reserve(&a, &[again, two, one]), Ok(a.limits));
+        let mut first = report(one);
+        first.pool_reserved_bytes = two.1.bytes;
+        assert_eq!(
+            l.settle(
+                &a,
+                true,
+                Some(&last(&a, a.limits, again.0, 7)),
+                Some(&[first, report(again), report(two)])
+            ),
+            Ok(a.limits)
+        );
+    }
+    #[test]
+    fn uncertain_exit_cannot_be_retried_or_replaced() {
+        let a = card("0000:01:00.0", 1);
+        let one = (key(1, 1), budget(20, 4 * GIB));
+        let two = (key(2, 1), budget(60, 2 * GIB));
+        let done = last(&a, a.limits, two.0, 5);
+        for case in 0..8 {
+            let mut l = Ledger::new("alpha".into(), 5, 0).unwrap();
+            l.reserve(&a, &[one, two]).unwrap();
+            let mut reports = vec![report(one), report(two)];
+            let mut s = done.clone();
+            match case {
+                0 => {
+                    reports.pop();
+                }
+                1 => reports[1] = reports[0],
+                2 => reports[1].key.vm_generation += 1,
+                3 => reports[1].limit_bytes -= 1,
+                4 => s.event = Event::Start,
+                5 => reports[0].reason = Reason::Truncated,
+                _ => (),
+            }
+            assert_eq!(
+                l.settle(&a, case != 6, Some(&s), (case != 7).then_some(&reports)),
+                Err(Error::Unconfirmed)
+            );
+            assert_eq!(
+                l.settle(&a, true, Some(&done), Some(&[report(one), report(two)])),
+                Err(Error::Unconfirmed)
+            );
+            assert_eq!(
+                l.reserve(&card(&a.bdf, 2), &[(key(1, 2), one.1)]),
+                Err(Error::Occupied)
+            );
+            assert_eq!(l.held(&a.bdf), Some((&a, a.limits)));
+        }
+    }
+
+    #[test]
+    fn confirmed_limits_follow_vm_once_and_preserve_earlier_releases() {
+        let a = card("0000:01:00.0", 17);
+        let mut l = Ledger::new("alpha".into(), 5, 16).unwrap();
+        let k = key(1, 17);
+        let next = Key { generation: 2, ..k };
+        let peer = key(2, 17);
+        let old = budget(20, 4 * GIB);
+        l.reserve(&a, &[(k, old), (next, old), (peer, budget(60, 2 * GIB))])
+            .unwrap();
+        let smaller = budget(20, 3 * GIB);
+        let faster = budget(30, 3 * GIB);
+        let other = budget(50, 2 * GIB);
+        assert_eq!(l.ack(&a, 1, k, smaller), Ok(budget(80, 5 * GIB)));
+        assert_eq!(l.ack(&a, 2, peer, other), Ok(budget(70, 5 * GIB)));
+        assert_eq!(l.ack(&a, 3, next, faster), Ok(budget(80, 5 * GIB)));
+        let final_budget = budget(30, 4 * GIB);
+        assert_eq!(l.ack(&a, 4, next, final_budget), Ok(a.limits));
+        assert_eq!(l.held(&a.bdf), Some((&a, a.limits)));
+        let reports = [
+            report((next, final_budget)),
+            report((k, smaller)),
+            report((peer, other)),
+        ];
+        assert_eq!(
+            l.settle(
+                &a,
+                true,
+                Some(&last(&a, a.limits, next, 11)),
+                Some(&reports)
+            ),
+            Ok(a.limits)
+        );
+        assert_eq!(l.held(&a.bdf), None);
+    }
+
+    #[test]
+    fn conflicting_ack_holds_last_confirmed_total_and_blocks_settlement() {
+        let a = card("0000:01:00.0", 17);
+        let k = key(1, 17);
+        let next = Key { generation: 2, ..k };
+        let peer = (key(2, 17), budget(60, 2 * GIB));
+        let old = budget(20, 4 * GIB);
+        let changed = budget(20, 3 * GIB);
+        let confirmed = budget(80, 5 * GIB);
+        for (n, id, b, err) in [
+            (1, next, old, Error::Unconfirmed),
+            (3, next, old, Error::Unconfirmed),
+            (2, k, old, Error::Unconfirmed),
+            (
+                2,
+                Key {
+                    process: 16,
+                    ..next
+                },
+                old,
+                Error::InvalidPlan,
+            ),
+            (
+                2,
+                Key {
+                    vm_generation: 99,
+                    ..next
+                },
+                old,
+                Error::InvalidPlan,
+            ),
+            (
+                2,
+                Key {
+                    generation: 3,
+                    ..next
+                },
+                old,
+                Error::InvalidPlan,
+            ),
+            (2, next, budget(21, 3 * GIB), Error::TimeExceeded),
+            (2, next, budget(20, 4 * GIB + 1), Error::VramExceeded),
+            (2, next, budget(20, u64::MAX), Error::Overflow),
+            (2, next, budget(0, GIB), Error::InvalidPlan),
+            (2, next, budget(20, REQUIRED_BYTES - 1), Error::InvalidPlan),
+        ] {
+            let mut l = Ledger::new("alpha".into(), 5, 16).unwrap();
+            l.reserve(&a, &[(k, old), (next, old), peer]).unwrap();
+            assert_eq!(l.ack(&a, 1, next, changed), Ok(confirmed));
+            assert_eq!(l.ack(&a, n, id, b), Err(err));
+            assert_eq!(l.ack(&a, 2, next, old), Err(Error::Unconfirmed));
+            assert_eq!(l.held(&a.bdf), Some((&a, confirmed)));
+            assert_eq!(
+                l.settle(
+                    &a,
+                    true,
+                    Some(&last(&a, confirmed, next, 8)),
+                    Some(&[report((k, old)), report((next, changed)), report(peer)])
+                ),
+                Err(Error::Unconfirmed)
+            );
+        }
+    }
+
+    #[test]
+    fn reconnect_inherits_ack_and_missing_or_wrong_evidence_never_credits() {
+        let a = card("0000:01:00.0", 17);
+        let k = key(1, 17);
+        let next = Key { generation: 2, ..k };
+        let old = budget(20, 4 * GIB);
+        let changed = budget(40, 2 * GIB);
+        for case in 0..5 {
+            let mut l = Ledger::new("alpha".into(), 5, 16).unwrap();
+            l.reserve(&a, &[(k, old), (next, old)]).unwrap();
+            assert_eq!(
+                l.ack(&card(&a.bdf, 16), 1, k, changed),
+                Err(Error::StaleProcess)
+            );
+            assert_eq!(l.ack(&a, 1, k, changed), Ok(changed));
+            let mut s = last(&a, changed, next, 6);
+            let mut rs = [report((k, changed)), report((next, changed))];
+            match case {
+                1 => s.seq += 1,
+                2 => rs[0] = report((k, old)),
+                3 => rs[1] = report((next, old)),
+                4 => s.booked = old,
+                _ => (),
+            }
+            let result = l.settle(&a, true, Some(&s), Some(&rs));
+            if case == 0 {
+                assert_eq!(result, Ok(changed));
+            } else {
+                assert_eq!(result, Err(Error::Unconfirmed));
+                assert_eq!(l.held(&a.bdf), Some((&a, changed)));
+            }
+        }
+    }
+}

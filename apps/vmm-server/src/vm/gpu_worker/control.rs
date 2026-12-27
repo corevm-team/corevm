@@ -60,7 +60,7 @@ impl Control {
 
 /// The broker binds a private listener before starting the child. Keep the
 /// connection alive until exit even if the caller has no more updates.
-pub(crate) fn supervise_controlled(
+pub(super) fn supervise_controlled(
     command: &mut Command,
     binding: Binding,
     keys: &[Key],

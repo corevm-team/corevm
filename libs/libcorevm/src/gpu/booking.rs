@@ -1,6 +1,7 @@
 //! Read-only consumer of a single authenticated worker stderr stream.
 //! Bind once at launch. Never relabel delayed lines with the current inventory.
 //! Totals describe reservations, never physical availability or release evidence.
+pub mod ledger;
 pub mod release;
 
 use super::{ffi::broker::REQUIRED_BYTES, valid_bdf};

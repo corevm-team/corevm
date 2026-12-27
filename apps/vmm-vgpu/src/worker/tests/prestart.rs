@@ -240,6 +240,31 @@ fn lost_control_before_rejected_reconnect_never_opens_unused_key() {
 
 #[test]
 fn native_cpu_child_with_real_challenge() {
+    native_exchange(Exchange::Complete);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Exchange {
+    Complete,
+    EarlyEof,
+    Reversed,
+    WrongAlpha,
+    Extra,
+}
+
+#[test]
+fn native_cpu_child_rejects_incomplete_or_wrong_guest_sequence() {
+    for case in [
+        Exchange::EarlyEof,
+        Exchange::Reversed,
+        Exchange::WrongAlpha,
+        Exchange::Extra,
+    ] {
+        native_exchange(case);
+    }
+}
+
+fn native_exchange(case: Exchange) {
     use std::{
         os::unix::{fs::DirBuilderExt, net::UnixListener},
         process::{Child, Command, Stdio},
@@ -256,7 +281,11 @@ fn native_cpu_child_with_real_challenge() {
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("native-{}", std::process::id()));
+    // Parallel libtest cases share a PID. Never share a broker pathname.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("native-{}-{id}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let mut lab = Lab(dir, None);
     let path = lab.0.join("worker");
@@ -296,7 +325,17 @@ fn native_cpu_child_with_real_challenge() {
     host.set_nonblocking(false).unwrap();
     host.set_read_timeout(Some(timeout)).unwrap();
     host.set_write_timeout(Some(timeout)).unwrap();
-    for n in 0..2 {
+    let frames = match case {
+        Exchange::EarlyEof => 0,
+        Exchange::Extra => 3,
+        _ => 2,
+    };
+    for index in 0..frames {
+        let n = if case == Exchange::Reversed {
+            1
+        } else {
+            index % 2
+        };
         let mut pixels = [0; PIXELS];
         for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
             p.copy_from_slice(&[
@@ -306,8 +345,14 @@ fn native_cpu_child_with_real_challenge() {
                 (17 * i + 11 * n) as u8,
             ]);
         }
+        if case == Exchange::WrongAlpha {
+            pixels[PIXELS - 1] ^= 1;
+        }
         host.write_all(b"CVG1").unwrap();
         host.write_all(&pixels).unwrap();
+        if index == 2 || matches!(case, Exchange::Reversed | Exchange::WrongAlpha) {
+            break;
+        }
         let mut reply = [0; PIXELS];
         host.read_exact(&mut reply).unwrap();
         assert!(pixels
@@ -324,12 +369,29 @@ fn native_cpu_child_with_real_challenge() {
     }
     let output = lab.1.take().unwrap().wait_with_output().unwrap();
     let log = String::from_utf8(output.stderr).unwrap();
+    eprintln!("native case={case:?} exit={:?}", output.status.code());
     eprint!("{log}");
-    assert!(output.status.success());
     let records: Vec<_> = log
         .split_inclusive('\n')
         .filter_map(|line| Release::parse(17, line).unwrap())
         .collect();
+    if case != Exchange::Complete {
+        assert_eq!(output.status.code(), Some(101), "{case:?}");
+        if case == Exchange::EarlyEof {
+            assert_eq!(records.len(), 1);
+            let r = &records[0];
+            assert_eq!((r.frames, r.delivered, r.reason), (1, 1, Reason::Eof));
+            assert_eq!((r.pool_used_bytes, r.pool_reserved_bytes), (0, 0));
+        } else {
+            assert!(
+                log.contains("unexpected CVG1 guest frame or order"),
+                "{case:?}"
+            );
+            assert!(records.is_empty(), "{case:?}");
+        }
+        return;
+    }
+    assert!(output.status.success());
     let [r] = records.as_slice() else {
         panic!("expected exactly one release")
     };

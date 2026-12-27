@@ -10,6 +10,7 @@ use std::io::{self, BufReader};
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 pub(crate) mod control;
+pub(crate) mod pool;
 
 #[derive(Debug)]
 pub(crate) struct ExitEvidence {
@@ -342,19 +343,93 @@ mod tests {
     }
 
     #[test]
+    fn card_reservation_precedes_spawn_and_survives_an_uncertain_launch() {
+        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16).unwrap();
+        let second = Key { vm: 2, ..FIRST };
+        let attempt = |owner: Binding, extra: Booking| {
+            let (_dir, socket) = Lab::listener();
+            let plan = [
+                (
+                    FIRST,
+                    Booking {
+                        percent: 35,
+                        bytes: 2 * GIB,
+                    },
+                ),
+                (second, extra),
+            ]
+            .map(|(key, budget)| {
+                (
+                    Key {
+                        process: owner.process_generation,
+                        ..key
+                    },
+                    budget,
+                )
+            });
+            pool.supervise(
+                &mut Command::new("/does/not/exist"),
+                owner,
+                &plan,
+                socket,
+                std::time::Duration::from_secs(2),
+                |_| unreachable!(),
+            )
+            .unwrap_err()
+            .kind()
+        };
+        for invalid in [
+            Booking {
+                percent: 66,
+                bytes: GIB,
+            },
+            Booking {
+                percent: 50,
+                bytes: 4 * GIB + 1,
+            },
+        ] {
+            assert_eq!(attempt(binding(), invalid), io::ErrorKind::InvalidInput);
+            assert!(pool.held(&binding().bdf).unwrap().is_none());
+        }
+        let rest = Booking {
+            percent: 65,
+            bytes: 4 * GIB,
+        };
+        assert_eq!(attempt(binding(), rest), io::ErrorKind::NotFound);
+        let successor = Binding {
+            process_generation: 18,
+            ..binding()
+        };
+        assert_eq!(attempt(successor, rest), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            pool.held(&binding().bdf).unwrap(),
+            Some((binding(), binding().limits))
+        );
+    }
+
+    #[test]
     fn other_process_cannot_supply_a_control_socket() {
         let (lab, socket) = Lab::listener();
         let _foreign = std::os::unix::net::UnixStream::connect(lab.0.join("ctl")).unwrap();
-        let error = control::supervise_controlled(
-            &mut Command::new("/bin/true"),
-            binding(),
-            &[FIRST],
-            socket,
-            std::time::Duration::from_secs(2),
-            |_| unreachable!(),
-        )
-        .unwrap_err();
+        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16).unwrap();
+        let error = pool
+            .supervise(
+                &mut Command::new("/bin/true"),
+                binding(),
+                &[(
+                    FIRST,
+                    Booking {
+                        percent: 35,
+                        bytes: 2 * GIB,
+                    },
+                )],
+                socket,
+                std::time::Duration::from_secs(2),
+                |_| unreachable!(),
+            )
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(pool.held(&binding().bdf).unwrap().is_some());
     }
 
     #[test]
@@ -376,51 +451,99 @@ mod tests {
             vm_generation: 42,
             ..FIRST
         };
-        let result = control::supervise_controlled(
-            &mut cmd,
-            binding(),
-            &[FIRST, second],
-            listener,
-            std::time::Duration::from_secs(5),
-            |control| {
-                let one = Booking {
+        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16).unwrap();
+        let initial = [
+            (
+                FIRST,
+                Booking {
                     percent: 20,
-                    bytes: 3 * GIB,
-                };
-                let two = Booking {
-                    percent: 80,
+                    bytes: 4 * GIB,
+                },
+            ),
+            (
+                second,
+                Booking {
+                    percent: 60,
                     bytes: 2 * GIB,
-                };
-                for key in [
-                    Key {
-                        process: 18,
-                        ..FIRST
-                    },
-                    Key {
-                        generation: 2,
-                        ..FIRST
-                    },
-                    Key {
-                        vm_generation: 40,
-                        ..FIRST
-                    },
-                ] {
-                    assert_eq!(control.update(key, one), Err(Error::InvalidInput));
-                }
-                for (percent, bytes, reject) in [
-                    (41, 4 * GIB, Rejection::WeightExceeded),
-                    (20, 4 * GIB + 1, Rejection::PoolExceeded),
-                ] {
+                },
+            ),
+        ];
+        let result = pool
+            .supervise(
+                &mut cmd,
+                binding(),
+                &initial,
+                listener,
+                std::time::Duration::from_secs(5),
+                |control| {
+                    let held = || pool.held(&binding().bdf).unwrap().unwrap().1;
                     assert_eq!(
-                        control.update(FIRST, Booking { percent, bytes }),
-                        Err(Error::Rejected(reject))
+                        held(),
+                        Booking {
+                            percent: 80,
+                            bytes: 6 * GIB
+                        }
                     );
-                }
-                assert_eq!(control.update(FIRST, one), Ok(()));
-                assert_eq!(control.update(second, two), Ok(()));
-            },
-        )
-        .unwrap();
+                    let one = Booking {
+                        percent: 20,
+                        bytes: 3 * GIB,
+                    };
+                    let two = Booking {
+                        percent: 80,
+                        bytes: 2 * GIB,
+                    };
+                    for key in [
+                        Key {
+                            process: 18,
+                            ..FIRST
+                        },
+                        Key {
+                            generation: 2,
+                            ..FIRST
+                        },
+                        Key {
+                            vm_generation: 40,
+                            ..FIRST
+                        },
+                    ] {
+                        assert_eq!(control.update(key, one), Err(Error::InvalidInput));
+                    }
+                    for (percent, bytes, reject) in [
+                        (41, 4 * GIB, Rejection::WeightExceeded),
+                        (20, 4 * GIB + 1, Rejection::PoolExceeded),
+                    ] {
+                        assert_eq!(
+                            control.update(FIRST, Booking { percent, bytes }),
+                            Err(Error::Rejected(reject))
+                        );
+                    }
+                    assert_eq!(
+                        held(),
+                        Booking {
+                            percent: 80,
+                            bytes: 6 * GIB
+                        }
+                    );
+                    assert_eq!(control.update(FIRST, one), Ok(()));
+                    assert_eq!(
+                        held(),
+                        Booking {
+                            percent: 80,
+                            bytes: 5 * GIB
+                        }
+                    );
+                    assert_eq!(control.update(second, two), Ok(()));
+                    assert_eq!(
+                        held(),
+                        Booking {
+                            percent: 100,
+                            bytes: 5 * GIB
+                        }
+                    );
+                },
+            )
+            .unwrap();
+        assert!(pool.held(&binding().bdf).unwrap().is_none());
         assert!(result.status.success());
         let last = result.last_booking.unwrap();
         assert_eq!(
