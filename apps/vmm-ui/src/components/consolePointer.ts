@@ -5,6 +5,8 @@ export function consolePointer(canvas: HTMLCanvasElement, socket: WebSocket) {
 
   function send(x: number, y: number, buttons: number) {
     if (socket.readyState !== socket.OPEN) return
+    x = Math.max(0, Math.min(canvas.width, x))
+    y = Math.max(0, Math.min(canvas.height, y))
     const dx = last ? x - last.x : 0
     const dy = last ? last.y - y : 0
     socket.send(JSON.stringify({ type: 'mouse_move', x, y, buttons }))

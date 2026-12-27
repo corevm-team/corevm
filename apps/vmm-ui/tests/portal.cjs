@@ -52,7 +52,9 @@ async function exercise(page, mode) {
   let empty = false
   page.on('pageerror', e => errors.push(e.message))
   page.setDefaultTimeout(10000)
-  await page.addInitScript(() => localStorage.setItem('vmm_token', 'local-test'))
+  await page.addInitScript(checkSignIn => {
+    if (!checkSignIn || location.pathname !== '/login') localStorage.setItem('vmm_token', 'local-test')
+  }, process.argv.includes('--console-auth'))
   await page.route('**/*', async route => {
     const req = route.request()
     const { pathname, hostname } = new URL(req.url())
@@ -65,7 +67,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -149,6 +151,146 @@ async function exercise(page, mode) {
     return respond(datasets[key] || [])
   })
 
+  if (process.argv.includes('--console-auth')) {
+    const sockets = []
+    const inputs = []
+    await page.routeWebSocket('**/*', socket => {
+      sockets.push(socket)
+      socket.onMessage(message => inputs.push(JSON.parse(message).type))
+    })
+    await page.addInitScript(() => {
+      // Observe the first render even when the intercepted socket opens immediately.
+      const observer = new MutationObserver(() => {
+        if (document.querySelector('main')?.textContent.includes('Connecting to console…')) {
+          window.sawConsoleConnecting = true
+          observer.disconnect()
+        }
+      })
+      observer.observe(document, { childList: true, subtree: true, characterData: true })
+    })
+    await visit('/vms/vm1/console')
+    const main = page.locator('main')
+    await page.waitForFunction(() => window.sawConsoleConnecting)
+    const ready = main.locator('button:enabled').filter({ hasText: 'Capture keyboard' })
+    await ready.waitFor()
+    await ready.press('Enter')
+    await main.locator('canvas:focus').waitFor()
+    const probes = []
+    await page.route('**/api/auth/me', route => {
+      const req = route.request()
+      probes.push([req.method(), req.headers().authorization === 'Bearer local-test'])
+      return route.fulfill({ status: probes.length === 1 ? 503 : 401, json: {} })
+    })
+    await sockets[0].close()
+    await main.getByText(/Console disconnected.*Trying to reconnect/).waitFor()
+    await ready.waitFor()
+    assert.equal(sockets.length, 2)
+    await main.getByRole('group', { name: 'Console keyboard' }).and(page.locator(':focus')).waitFor()
+    assert.equal(await main.locator('canvas:focus').count(), 0)
+    await sockets[1].close()
+    await main.getByRole('alert').filter({ hasText: /session is no longer valid.*retries stopped/ }).waitFor()
+    await button('Enter fullscreen').focus()
+    await page.keyboard.press('Tab')
+    await main.getByRole('link', { name: 'Sign in again' }).and(page.locator(':focus')).waitFor()
+    await checkWidth(page)
+    // Observe beyond the reconnect interval to rule out an automatic third socket.
+    await page.waitForTimeout(2300)
+    assert.equal(sockets.length, 2)
+    assert.deepEqual(probes, [['GET', true], ['GET', true]])
+    await page.keyboard.press('Enter')
+    await page.waitForURL(origin + '/login')
+    await button('Sign In').waitFor()
+    assert(await page.evaluate(() => localStorage.getItem('vmm_token') === null))
+    assert.deepEqual(inputs, [])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(mode, width, 'initial console, inconclusive disconnect, verified 401 and keyboard sign-in')
+    return
+  }
+  if (process.argv.includes('--console-fullscreen')) {
+    const inputs = []
+    await page.routeWebSocket('**/*', socket => socket.onMessage(message => inputs.push(JSON.parse(message).type)))
+    await page.addInitScript(() => {
+      let active = null
+      window.fullscreenTest = { requests: 0, exits: 0, deny: true }
+      const state = window.fullscreenTest
+      Object.defineProperties(document, {
+        fullscreenElement: { get: () => active },
+        fullscreenEnabled: { get: () => true },
+      })
+      state.change = element => {
+        active = element
+        document.dispatchEvent(new Event('fullscreenchange'))
+      }
+      Element.prototype.requestFullscreen = function () {
+        state.requests++
+        if (state.deny) return Promise.reject(new Error('Denied by fixture'))
+        return new Promise(resolve => {
+          state.accept = () => { state.change(this); resolve() }
+        })
+      }
+      document.exitFullscreen = async () => {
+        state.exits++
+        if (state.deny) throw Error('Cannot exit')
+        state.change(null)
+      }
+      window.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && !e.defaultPrevented && active) state.change(null)
+      })
+    })
+    await visit('/vms/vm1/console')
+    const enter = button('Enter fullscreen')
+    const exit = button('Exit fullscreen')
+    const focused = el => el.and(page.locator(':focus')).waitFor()
+    const alert = text => page.locator('main').getByRole('alert').filter({ hasText: text }).waitFor()
+    await button('Back').focus()
+    await page.keyboard.press('Tab')
+    await focused(enter)
+    await page.keyboard.press('Enter')
+    await alert(/Fullscreen request denied/)
+    await focused(enter)
+    await checkWidth(page)
+    await page.evaluate(() => { window.fullscreenTest.deny = false })
+    await page.keyboard.press('Enter')
+    await page.waitForFunction(() => !!window.fullscreenTest.accept)
+    await focused(enter)
+    await page.keyboard.press('Enter')
+    assert.equal(await page.evaluate(() => window.fullscreenTest.requests), 2)
+    await page.evaluate(() => window.fullscreenTest.accept())
+    await focused(exit)
+    await page.evaluate(() => { window.fullscreenTest.deny = true })
+    await page.keyboard.press('Enter')
+    await alert(/Could not exit fullscreen/)
+    await focused(exit)
+    await button('Back').focus()
+    await page.keyboard.press('Escape')
+    await focused(enter)
+    await page.evaluate(() => { window.fullscreenTest.deny = false })
+    await page.keyboard.press('Enter')
+    await page.evaluate(() => window.fullscreenTest.accept())
+    await focused(exit)
+    await page.keyboard.press('Enter')
+    await focused(enter)
+    await page.evaluate(() => window.fullscreenTest.change(document.body))
+    await page.keyboard.press('Enter')
+    await alert(/Exit the other fullscreen view/)
+    assert.equal(await page.evaluate(() => window.fullscreenTest.exits), 2)
+    await page.evaluate(() => {
+      window.fullscreenTest.change(null)
+      Element.prototype.requestFullscreen = undefined
+    })
+    await page.keyboard.press('Enter')
+    await alert(/Fullscreen is unavailable/)
+    await focused(enter)
+    await page.keyboard.press('Shift+Tab')
+    await focused(button('Back'))
+    await checkWidth(page)
+    assert.deepEqual(inputs, [])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(mode, width, 'fullscreen ownership, permission, Escape, toolbar focus and unavailable API')
+    return
+  }
   if (process.argv.includes('--console-session')) {
     const sockets = []
     await page.routeWebSocket('**/*', socket => {
@@ -5389,7 +5531,7 @@ async function main() {
     const focused = ['--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-session') || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-auth') || process.argv.includes('--console-fullscreen') || process.argv.includes('--console-session') || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

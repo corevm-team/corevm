@@ -50,10 +50,13 @@ export default function ConsoleCanvas({ vmId }: Props) {
 function ConsoleSession({ vmId }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const captureButton = useRef<HTMLButtonElement>(null)
+  const barRef = useRef<HTMLDivElement>(null)
   const hint = useId()
   const keyboard = useRef<ReturnType<typeof guestKeyboard> | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
-  const [connected, setConnected] = useState(false)
+  const [token] = useState(() => localStorage.getItem('vmm_token'))
+  const [connection, setConnection] = useState<'connecting' | 'connected' | 'retrying' | 'expired' | 'changed'>('connecting')
+  const connected = connection === 'connected'
   const [resolution, setResolution] = useState({ w: 0, h: 0 })
   const [captured, setCaptured] = useState(false)
 
@@ -90,9 +93,12 @@ function ConsoleSession({ vmId }: Props) {
   }
 
   useLayoutEffect(() => {
-    const token = localStorage.getItem('vmm_token')
     const canvas = canvasRef.current
-    if (!token || !vmId || !canvas) return
+    if (!vmId || !canvas) return
+    if (!token) {
+      setConnection('expired')
+      return
+    }
     let disposeSession: (() => void) | undefined
 
     // In dev mode Vite proxies /ws/* to the backend, so always use the current host
@@ -101,10 +107,45 @@ function ConsoleSession({ vmId }: Props) {
     const url = `${proto}://${wsHost}/ws/console/${vmId}?token=${token}`
 
     let reconnectTimer: ReturnType<typeof setTimeout>
-    const aliveRef = { current: true }
+    const lifetime = new AbortController()
+
+    // Both servers reject JWTs before the upgrade. A socket close alone has no HTTP status.
+    async function retry() {
+      if (lifetime.signal.aborted) return
+      setConnection('retrying')
+      if (localStorage.getItem('vmm_token') !== token) {
+        setConnection('changed')
+        return
+      }
+      const probe = new AbortController()
+      const cancel = () => probe.abort()
+      lifetime.signal.addEventListener('abort', cancel)
+      const timeout = setTimeout(cancel, 5000)
+      let unauthorized = false
+      try {
+        // Avoid the API interceptor's automatic redirect on 401.
+        const response = await fetch('/api/auth/me', {
+          headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', redirect: 'error', signal: probe.signal,
+        })
+        unauthorized = response.status === 401
+      } catch {
+        // Offline or inconclusive. Keep the existing reconnect delay.
+      } finally {
+        clearTimeout(timeout)
+        lifetime.signal.removeEventListener('abort', cancel)
+      }
+      if (lifetime.signal.aborted) return
+      if (localStorage.getItem('vmm_token') !== token) setConnection('changed')
+      else if (unauthorized) setConnection('expired')
+      else reconnectTimer = setTimeout(connect, 2000)
+    }
 
     const connect = () => {
-      if (!aliveRef.current) return
+      if (lifetime.signal.aborted) return
+      if (localStorage.getItem('vmm_token') !== token) {
+        setConnection('changed')
+        return
+      }
       const ws = new WebSocket(url)
       const frames = consoleFrames(canvas, setResolution)
       const detachPointer = consolePointer(canvas, ws)
@@ -116,24 +157,22 @@ function ConsoleSession({ vmId }: Props) {
       wsRef.current = ws
 
       ws.onopen = () => {
-        console.log('[console] connected')
-        setConnected(true)
+        setConnection('connected')
       }
 
-      ws.onclose = (ev) => {
-        console.log('[console] closed', ev.code, ev.reason)
+      ws.onclose = () => {
+        if (document.activeElement === canvas) barRef.current?.focus()
         release()
         disposeSession?.()
         disposeSession = undefined
         setResolution({ w: 0, h: 0 })
-        setConnected(false)
         wsRef.current = null
-        if (aliveRef.current) reconnectTimer = setTimeout(connect, 2000)
+        void retry()
       }
 
       ws.onerror = () => {
         // Suppress error on intentional close (React StrictMode double-mount)
-        if (aliveRef.current) ws.close()
+        if (!lifetime.signal.aborted) ws.close()
       }
 
       ws.onmessage = (ev) => {
@@ -154,7 +193,7 @@ function ConsoleSession({ vmId }: Props) {
     window.addEventListener('blur', release)
     return () => {
       window.removeEventListener('blur', release)
-      aliveRef.current = false
+      lifetime.abort()
       clearTimeout(reconnectTimer)
       disposeSession?.()
       keyboard.current?.release()
@@ -166,7 +205,7 @@ function ConsoleSession({ vmId }: Props) {
         wsRef.current = null
       }
     }
-  }, [vmId, release])
+  }, [vmId, token, release])
 
   const sendCtrlAltDel = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: 'ctrl_alt_del' }))
@@ -179,7 +218,7 @@ function ConsoleSession({ vmId }: Props) {
 
   return (
     <div className="relative min-w-0 w-full max-h-full bg-black rounded-lg overflow-auto">
-      <div role="group" aria-label="Console keyboard" data-vm-id={vmId} className="sticky top-0 z-10 flex flex-wrap items-center gap-2 p-2 text-xs text-white bg-vmm-sidebar">
+      <div ref={barRef} tabIndex={-1} role="group" aria-label="Console keyboard" data-vm-id={vmId} className="sticky top-0 z-10 flex flex-wrap items-center gap-2 p-2 text-xs text-white bg-vmm-sidebar">
         <button ref={captureButton} type="button" disabled={!connected} aria-describedby={hint}
           className="rounded px-2 py-2 bg-vmm-accent focus-visible:outline-2 disabled:opacity-50"
           onMouseDown={e => e.preventDefault()}
@@ -194,7 +233,16 @@ function ConsoleSession({ vmId }: Props) {
       {/* Status overlay */}
       {!connected && (
         <div className="absolute inset-0 flex items-center justify-center z-10 bg-vmm-console-bg/90">
-          <div className="text-sm text-vmm-text-muted animate-pulse">Connecting to console...</div>
+          {connection === 'expired' || connection === 'changed' ?
+            <div className="p-3 text-center text-sm text-vmm-text wrap-anywhere">
+              <p role="alert">{connection === 'expired' ? 'Your session is no longer valid.' : 'Your sign-in has changed.'} Console retries stopped.</p>
+              <a className="inline-block p-2 text-vmm-accent underline" href="/login" onClick={() => {
+                if (connection === 'expired' && localStorage.getItem('vmm_token') === token) localStorage.removeItem('vmm_token')
+              }}>Sign in again</a>
+            </div> :
+            <p role="status" className="p-3 text-center text-sm text-vmm-text-muted">
+              {connection === 'retrying' ? 'Console disconnected. Trying to reconnect…' : 'Connecting to console…'}
+            </p>}
         </div>
       )}
 
@@ -222,7 +270,7 @@ function ConsoleSession({ vmId }: Props) {
             {connected ? `${resolution.w}x${resolution.h}` : 'Disconnected'}
           </div>
           <div className="flex items-center gap-2">
-            <button onClick={sendCtrlAltDel}
+            <button disabled={!connected} onClick={sendCtrlAltDel}
               className="px-2 py-0.5 bg-vmm-surface/50 hover:bg-vmm-surface rounded text-[10px] text-vmm-text-muted hover:text-vmm-text cursor-pointer">
               Ctrl+Alt+Del
             </button>

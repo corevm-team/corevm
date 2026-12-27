@@ -91,3 +91,24 @@ test('pointer ignores closed sockets and releases an outside drag on its origina
   stop()
   assert.deepEqual(events, [{ type: 'mouse_move', x: 10, y: 20, buttons: 0 }])
 })
+
+test('guest coordinates include both edges and stay bounded across drag layout changes', () => {
+  globalThis.window = new EventTarget()
+  const rect = { left: 10, top: 20, width: 400, height: 300 }
+  const canvas = Object.assign(new EventTarget(), { width: 800, height: 600, getBoundingClientRect: () => rect })
+  const events = []
+  const stop = consolePointer(canvas, { readyState: 1, OPEN: 1, send: data => events.push(JSON.parse(data)) })
+  function emit(type, clientX, clientY) {
+    canvas.dispatchEvent(Object.assign(new Event(type), { clientX, clientY, button: 0, buttons: type === 'mouseup' ? 0 : 1 }))
+  }
+  emit('mousedown', 10, 20)
+  emit('mousemove', 410, 320)
+  Object.assign(rect, { left: 40, top: 60, width: 200, height: 150 })
+  emit('mousemove', 140, 135)
+  emit('mousemove', -10, 321)
+  emit('mouseup', 600, -10)
+  stop()
+  assert.deepEqual(events.filter(e => e.type === 'mouse_move').map(e => [e.x, e.y, e.buttons]), [
+    [0, 0, 1], [800, 600, 1], [400, 300, 1], [0, 600, 1], [800, 0, 0],
+  ])
+})
