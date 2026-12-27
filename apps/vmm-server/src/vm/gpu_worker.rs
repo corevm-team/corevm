@@ -4,7 +4,7 @@
 //! snapshot, EOF or process status alone as authorization to reuse a device.
 use libcorevm::gpu::booking::{
     release::{Key, Release, Session},
-    Binding, Event, Reader, Record, Snapshot,
+    Binding, Booking, Event, Reader, Record, SessionBudget, Snapshot,
 };
 use std::io::{self, BufReader};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -28,10 +28,27 @@ enum Phase {
     Reported,
 }
 
+// The initial plan belongs to the controller. Equal totals cannot rule out
+// two VMs exchanging their time shares or VRAM. A reconnect keeps its
+// VM's budget until the broker separately confirms a change.
+fn matches_initial(rows: &[SessionBudget], plan: &[(Key, Booking)]) -> bool {
+    !rows.is_empty()
+        && !plan.is_empty()
+        && plan.iter().all(|(key, budget)| {
+            rows.iter().any(|row| {
+                row.vm == key.vm
+                    && row.vm_generation == key.vm_generation
+                    && row.generation == 0
+                    && row.budget == *budget
+            })
+        })
+}
+
 fn read_sessions(
     reader: &mut Reader,
     pipe: &mut impl io::BufRead,
     sessions: &mut [Session],
+    initial: Option<&[(Key, Booking)]>,
 ) -> Option<Vec<Release>> {
     let mut phases = vec![Phase::Pending; sessions.len()];
     let position = |sessions: &[Session], vm, vm_generation, generation| {
@@ -43,7 +60,13 @@ fn read_sessions(
     loop {
         match reader.read_next(pipe, sessions).ok()? {
             Record::Booking(snapshot) => match snapshot.event {
-                Event::Start | Event::Update => {}
+                Event::Start => {
+                    let rows = reader.session_rows()?;
+                    if initial.is_some_and(|plan| !matches_initial(rows, plan)) {
+                        return None;
+                    }
+                }
+                Event::Update => {}
                 Event::Open {
                     vm,
                     vm_generation,
@@ -104,7 +127,7 @@ pub(crate) fn supervise(
     binding: Binding,
     keys: &[Key],
 ) -> io::Result<ExitEvidence> {
-    run(command, binding, keys, |_| Ok(None))
+    run(command, binding, keys, None, |_| Ok(None))
 }
 
 // Keep the PID reserved until the socket handshake has finished. Only the
@@ -124,6 +147,7 @@ fn run(
     command: &mut Command,
     binding: Binding,
     keys: &[Key],
+    initial: Option<&[(Key, Booking)]>,
     connect: impl FnOnce(u32) -> io::Result<Option<control::Control>>,
 ) -> io::Result<ExitEvidence> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid CVG1 launch binding");
@@ -143,7 +167,9 @@ fn run(
         .iter()
         .map(|&k| Session::new(k).map_err(|_| invalid()))
         .collect::<io::Result<Vec<_>>>()?;
-    let mut reader = Reader::new(binding).map_err(|_| invalid())?;
+    // Server-owned workers emit per-session rows. Never retry a damaged
+    // stream in the aggregate-only compatibility mode.
+    let mut reader = Reader::new_strict(binding).map_err(|_| invalid())?;
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -155,7 +181,7 @@ fn run(
         // Consume stderr concurrently with updates. Otherwise a full pipe can
         // block the same worker that must send the control acknowledgement.
         let observer = scope.spawn(move || {
-            let releases = read_sessions(&mut reader, &mut pipe, &mut sessions);
+            let releases = read_sessions(&mut reader, &mut pipe, &mut sessions, initial);
             if releases.is_none() {
                 let _ = io::copy(&mut pipe, &mut io::sink());
             }
@@ -180,7 +206,6 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libcorevm::gpu::booking::Booking;
     const GIB: u64 = 1 << 30;
     fn binding() -> Binding {
         Binding {
@@ -200,10 +225,18 @@ mod tests {
         vm_generation: 41,
         generation: 1,
     };
-    const START: &str =
-        "vgpu_booking booked_percent=35 booked_bytes=2147483648 seq=1 event=start\n";
-    const OPEN: &str = "vgpu_booking booked_percent=35 booked_bytes=2147483648 seq=2 event=open vm=1 vm_generation=41 generation=1\n";
-    const FINISH: &str = "vgpu_booking booked_percent=35 booked_bytes=2147483648 seq=3 event=finish vm=1 vm_generation=41 generation=1\n";
+    const START: &str = concat!(
+        "vgpu_session seq=1 index=1 count=1 vm=1 vm_generation=41 generation=0 percent=35 limit_bytes=2147483648\n",
+        "vgpu_booking booked_percent=35 booked_bytes=2147483648 seq=1 event=start\n"
+    );
+    const OPEN: &str = concat!(
+        "vgpu_session seq=2 index=1 count=1 vm=1 vm_generation=41 generation=1 percent=35 limit_bytes=2147483648\n",
+        "vgpu_booking booked_percent=35 booked_bytes=2147483648 seq=2 event=open vm=1 vm_generation=41 generation=1\n"
+    );
+    const FINISH: &str = concat!(
+        "vgpu_session seq=3 index=1 count=1 vm=1 vm_generation=41 generation=1 percent=35 limit_bytes=2147483648\n",
+        "vgpu_booking booked_percent=35 booked_bytes=2147483648 seq=3 event=finish vm=1 vm_generation=41 generation=1\n"
+    );
     const RELEASE: &str = concat!(
         "vgpu_release vm=1 generation=1 frames=1 gpu_ns=250 throttled=0 queue_peak=1 ",
         "discarded=0 reason=eof pool_used_bytes=0 pool_reserved_bytes=0 ",
@@ -220,6 +253,59 @@ mod tests {
             code,
         ]);
         supervise(&mut cmd, binding(), &[FIRST]).unwrap()
+    }
+
+    #[test]
+    fn aggregate_only_or_conflicting_worker_cannot_supply_release_evidence() {
+        let old = [START, OPEN, FINISH].map(|s| s.split_once('\n').unwrap().1);
+        assert!(emit(&[old[0], old[1], old[2], RELEASE], "0")
+            .releases
+            .is_none());
+        for change in [
+            OPEN.replace("percent=35 limit_bytes", "percent=34 limit_bytes"),
+            OPEN.replace("limit_bytes=2147483648", "limit_bytes=2147483647"),
+            OPEN.replace(
+                "vm_generation=41 generation=1 percent",
+                "vm_generation=42 generation=1 percent",
+            ),
+        ] {
+            assert!(emit(&[START, &change, FINISH, RELEASE], "0")
+                .releases
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn equal_totals_cannot_cover_up_swapped_session_reservations() {
+        let second = Key {
+            vm: 2,
+            vm_generation: 42,
+            ..FIRST
+        };
+        let a = Booking {
+            percent: 35,
+            bytes: 2 * GIB,
+        };
+        let b = Booking {
+            percent: 55,
+            bytes: 3 * GIB,
+        };
+        let plan = [(FIRST, a), (second, b)];
+        let rows = plan.map(|(key, budget)| SessionBudget {
+            vm: key.vm,
+            vm_generation: key.vm_generation,
+            generation: 0,
+            budget,
+        });
+        assert!(matches_initial(&rows, &plan));
+        let mut wrong = rows;
+        wrong[0].budget.percent = b.percent;
+        wrong[1].budget.percent = a.percent;
+        assert!(!matches_initial(&wrong, &plan));
+        let mut wrong = rows;
+        wrong[0].budget.bytes = b.bytes;
+        wrong[1].budget.bytes = a.bytes;
+        assert!(!matches_initial(&wrong, &plan));
     }
 
     #[test]

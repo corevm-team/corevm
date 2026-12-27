@@ -3,6 +3,8 @@
 //! Totals describe reservations, never physical availability or release evidence.
 pub mod ledger;
 pub mod release;
+mod strict;
+pub use strict::SessionBudget;
 
 use super::{ffi::broker::REQUIRED_BYTES, valid_bdf};
 use std::io::{self, BufRead, ErrorKind};
@@ -114,6 +116,7 @@ pub struct Reader {
     binding: Binding,
     last: Option<Snapshot>,
     closed: bool,
+    strict: Option<strict::State>,
 }
 
 fn number(value: &str) -> Result<u64, Error> {
@@ -140,6 +143,7 @@ impl Reader {
             binding,
             last: None,
             closed: false,
+            strict: None,
         })
     }
 
@@ -150,6 +154,18 @@ impl Reader {
         if self.closed {
             return Err(Error::Closed);
         }
+        // Strict observations require the whole group and authorized keys.
+        if self.strict.is_some() {
+            return Err(Error::Conflict);
+        }
+        let Some(snapshot) = self.parse_booking(line)? else {
+            return Ok(None);
+        };
+        self.last = Some(snapshot);
+        Ok(self.last.as_ref())
+    }
+
+    fn parse_booking(&self, line: &str) -> Result<Option<Snapshot>, Error> {
         if line.split_ascii_whitespace().next() != Some("vgpu_booking") {
             return Ok(None);
         }
@@ -224,6 +240,9 @@ impl Reader {
                 return Err(Error::Stale);
             }
             if seq == last.seq {
+                if self.strict.is_some() {
+                    return Err(Error::Conflict);
+                }
                 return if last.booked == booked && last.event == event {
                     Ok(None)
                 } else {
@@ -234,13 +253,12 @@ impl Reader {
         if self.last.as_ref().map_or(0, |s| s.seq).checked_add(1) != Some(seq) {
             return Err(Error::Gap);
         }
-        self.last = Some(Snapshot {
+        Ok(Some(Snapshot {
             binding: self.binding.clone(),
             seq,
             booked,
             event,
-        });
-        Ok(self.last.as_ref())
+        }))
     }
 }
 
@@ -278,12 +296,30 @@ impl Reader {
         if self.closed {
             return Err(ReadError::Booking(Error::Closed));
         }
+        let result = self.next_record(input, expected);
+        if self.strict.is_some() && result.is_err() {
+            self.closed = true;
+        }
+        result
+    }
+
+    fn next_record(
+        &mut self,
+        input: &mut impl BufRead,
+        expected: &mut [release::Session],
+    ) -> Result<Record, ReadError> {
+        let mut group = strict::Group::default();
         let mut buf = [0; RECORD_BYTES];
         loop {
             let line = match read_record(input, &mut buf) {
                 Ok(Some(line)) => line,
                 Ok(None) => {
                     self.closed = true;
+                    if self.strict.as_ref().is_some_and(|state| {
+                        self.last.is_none() || group.pending() || state.awaiting.is_some()
+                    }) {
+                        return Err(ReadError::Io(ErrorKind::UnexpectedEof));
+                    }
                     return Ok(Record::Eof {
                         last: self.last.clone(),
                     });
@@ -293,8 +329,17 @@ impl Reader {
                     return Err(ReadError::Io(e.kind()));
                 }
             };
-            if let Some(snapshot) = self.ingest(line).map_err(ReadError::Booking)? {
-                return Ok(Record::Booking(snapshot.clone()));
+            if self.strict.is_some() && group.consume(line).map_err(ReadError::Booking)? {
+                continue;
+            }
+            if let Some(snapshot) = self.parse_booking(line).map_err(ReadError::Booking)? {
+                if let Some(state) = &mut self.strict {
+                    state
+                        .commit(group, &snapshot, expected)
+                        .map_err(ReadError::Booking)?;
+                }
+                self.last = Some(snapshot.clone());
+                return Ok(Record::Booking(snapshot));
             }
             let Some(report) = release::Release::parse(self.binding.process_generation, line)
                 .map_err(ReadError::Release)?
@@ -306,8 +351,16 @@ impl Reader {
             if matching.next().is_some() {
                 return Err(ReadError::UnexpectedSession);
             }
+            if let Some(state) = &mut self.strict {
+                state.check_release(&report).map_err(ReadError::Booking)?;
+            }
             match session.finish(report).map_err(ReadError::Release)? {
-                release::Outcome::Applied => return Ok(Record::Released(report)),
+                release::Outcome::Applied => {
+                    if let Some(state) = &mut self.strict {
+                        state.awaiting = None;
+                    }
+                    return Ok(Record::Released(report));
+                }
                 release::Outcome::Duplicate => continue,
                 release::Outcome::Stale => return Err(ReadError::UnexpectedSession),
             }

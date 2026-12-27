@@ -117,12 +117,11 @@ impl HostWorkers {
             };
             io::Error::new(kind, format!("GPU reservation rejected ({reason:?})"))
         })?;
-        let keys: Vec<_> = plan.iter().map(|(key, _)| *key).collect();
         let mut synchronized = false;
         let result = control::supervise_controlled(
             command,
             binding.clone(),
-            &keys,
+            plan,
             listener,
             timeout,
             |connection| {

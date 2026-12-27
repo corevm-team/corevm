@@ -72,7 +72,7 @@ impl Control {
 pub(super) fn supervise_controlled(
     command: &mut Command,
     binding: Binding,
-    keys: &[Key],
+    plan: &[(Key, Booking)],
     listener: UnixListener,
     timeout: Duration,
     drive: impl FnOnce(&mut Control),
@@ -84,7 +84,9 @@ pub(super) fn supervise_controlled(
         .filter(|_| !timeout.is_zero())
         .ok_or(io::ErrorKind::InvalidInput)?;
     listener.set_nonblocking(true)?;
-    super::run(command, binding, keys, move |pid| {
+    let keys: Vec<_> = plan.iter().map(|(key, _)| *key).collect();
+    let keys = keys.as_slice();
+    super::run(command, binding, keys, Some(plan), move |pid| {
         let socket = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
