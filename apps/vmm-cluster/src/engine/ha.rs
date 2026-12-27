@@ -1,6 +1,7 @@
 //! Restart HA and checkpoint takeover have distinct admission and execution paths.
 //! Missing heartbeats indicate suspected failure. They are never a fencing receipt.
 
+mod close;
 mod diagnostics;
 pub(crate) mod fencing;
 mod inventory;
@@ -24,6 +25,18 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use vmm_core::cluster::{HostStatus, ProvisionVmRequest, ProvisionVmResponse};
+
+/// Additional veto for a VM reservation with a missing or inconsistent task.
+/// Keep the active task checks as well. A false result grants no authority.
+/// Both predicates borrow the caller's connection and transaction snapshot.
+pub(crate) fn orphaned_reservation(db: &Connection, vm: &str) -> rusqlite::Result<bool> {
+    fencing::orphaned_reservation(db, vm)
+}
+
+/// Includes unknown or damaged handoffs, even after a terminal migration row.
+pub(crate) fn unresolved_close(db: &Connection, vm: &str) -> rusqlite::Result<bool> {
+    close::hold(db, vm).map(|hold| hold.is_some())
+}
 
 pub async fn handle_host_failure(state: &Arc<ClusterState>, source: &str) {
     let mut vms = {
@@ -139,6 +152,12 @@ fn plan(
     let policy = Policy::load(db, &vm.id)
         .map_err(|e| e.to_string())?
         .ok_or("Missing VM")?;
+    if policy.recovery_needs_review {
+        return Err("Unresolved HA writer transition requires manual review".into());
+    }
+    if policy.close_hold.is_some() {
+        return Err(close::BLOCKER.into());
+    }
     if !policy.durable {
         return Err(policy::DURABILITY_REQUIRED.into());
     }

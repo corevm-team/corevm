@@ -61,6 +61,7 @@ pub(crate) struct Policy {
     pub cluster_enabled: bool,
     pub monitoring: bool,
     pub busy: bool,
+    pub(super) close_hold: Option<super::close::Hold>,
     pub recovery_needs_review: bool,
     pub config: Value,
     pub source_host: Option<String>,
@@ -71,6 +72,8 @@ pub(crate) struct Policy {
 impl Policy {
     pub(crate) fn load(db: &Connection, id: &str) -> rusqlite::Result<Option<Self>> {
         let durable = durable(db)?;
+        let close_hold = super::close::hold(db, id)?;
+        let orphaned = super::orphaned_reservation(db, id)?;
         db.query_row(
             "SELECT p.mode,p.updated_at,v.ha_protected,v.config_json,
                 c.ha_enabled IS 1,c.ha_host_monitoring IS 1,
@@ -119,8 +122,9 @@ impl Policy {
                     protected: protected == 1,
                     cluster_enabled: row.get(4)?,
                     monitoring: row.get(5)?,
-                    busy: row.get(6)?,
-                    recovery_needs_review: row.get(7)?,
+                    busy: orphaned || close_hold.is_some() || row.get(6)?,
+                    close_hold,
+                    recovery_needs_review: orphaned || row.get(7)?,
                     config,
                 })
             },
@@ -130,20 +134,28 @@ impl Policy {
 
     /// Missing provider evidence only. No path, token or raw task data is exposed.
     pub(crate) fn evidence_gaps(&self, mode: Option<Mode>) -> Vec<super::diagnostics::Gap<'_>> {
-        mode.map(|m| {
-            super::diagnostics::gaps(
-                m,
-                &self.config,
-                self.source_host.as_deref(),
-                self.target_host.as_deref(),
-                &self.source_inventory.blocked,
-            )
-        })
-        .unwrap_or_default()
+        let mut gaps = mode
+            .map(|m| {
+                super::diagnostics::gaps(
+                    m,
+                    &self.config,
+                    self.source_host.as_deref(),
+                    self.target_host.as_deref(),
+                    &self.source_inventory.blocked,
+                )
+            })
+            .unwrap_or_default();
+        if let Some(hold) = &self.close_hold {
+            gaps.push(super::diagnostics::close_gap(hold));
+        }
+        gaps
     }
 
     pub(crate) fn blockers(&self, mode: Mode) -> Vec<String> {
         let mut errors = Vec::new();
+        if self.close_hold.is_some() {
+            errors.push(super::close::BLOCKER.into());
+        }
         if !self.durable {
             errors.push(DURABILITY_REQUIRED.into());
         }

@@ -1,4 +1,6 @@
 use super::*;
+mod close_restart;
+mod journal;
 mod sequence;
 
 pub(crate) fn fixture() -> (ClusterState, ClusterVm) {

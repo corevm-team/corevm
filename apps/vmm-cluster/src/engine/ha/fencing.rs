@@ -5,6 +5,7 @@
 
 mod coresan;
 mod history;
+pub(super) use history::orphaned_reservation;
 pub(super) mod readback;
 mod votes;
 

@@ -4,6 +4,36 @@
 use super::{Checkpoint, Pending, Permit};
 use rusqlite::{params, Connection, Transaction};
 
+// A pruned or previously failed task must not turn a reserved writer
+// into an available VM. The VM row is written atomically with all domains.
+pub(in crate::engine::ha) fn orphaned_reservation(
+    db: &Connection,
+    vm: &str,
+) -> rusqlite::Result<bool> {
+    // The table is created on the first reservation. Cache statements,
+    // never results: the caller may still be inside a write transaction.
+    use rusqlite::OptionalExtension;
+    let table = db
+        .prepare_cached(
+            "SELECT type FROM main.sqlite_schema
+         WHERE name='ha_generation_history' COLLATE NOCASE AND type IN ('table','view')",
+        )?
+        .query_row([], |r| r.get::<_, String>(0))
+        .optional()?;
+    match table.as_deref() {
+        None => return Ok(false),
+        Some("table") => (),
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    }
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM main.ha_generation_history h
+         WHERE h.volume='' AND h.object_id=?1 AND NOT EXISTS(
+           SELECT 1 FROM main.tasks t WHERE t.id=h.operation AND t.target_id=?1 AND t.target_type='vm'
+           AND t.task_type IN ('vm.ha_restore','vm.ha_restart')
+           AND (t.status IN ('running','needs_review') OR (t.status='completed' AND t.progress_pct=100))))"
+    )?.query_row([vm], |row| row.get(0))
+}
+
 impl Permit<'_> {
     pub(in crate::engine::ha) fn reserve(&self, tx: &Transaction<'_>) -> Result<(), String> {
         let proof = &self.proof;

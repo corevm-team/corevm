@@ -45,6 +45,7 @@ pub(super) fn task_target(
 enum Code {
     Quorum,
     HostFence,
+    VerifyCoresanFlushAndClose,
     AtomicActivation,
     ConsistentCheckpoint,
     DiskInventory,
@@ -69,6 +70,18 @@ pub(crate) struct Gap<'a> {
     scope: Scope<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slot: Option<usize>,
+}
+
+pub(super) fn close_gap(hold: &super::close::Hold) -> Gap<'_> {
+    let host_id = match hold {
+        super::close::Hold::Source(host) => Some(host.as_str()),
+        super::close::Hold::Unknown => None,
+    };
+    Gap {
+        code: Code::VerifyCoresanFlushAndClose,
+        scope: Scope::Source { host_id },
+        slot: None,
+    }
 }
 
 pub(super) fn gaps<'a>(
