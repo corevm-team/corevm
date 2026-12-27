@@ -861,3 +861,150 @@ async fn shared_repair_ignored_recount() {
     )
     .await;
 }
+
+fn pending_local_copy(state: &CoreSanState, dir: &TempDir) -> Generation {
+    let g = seed(state, b"original");
+    let other = dir.0.join("old");
+    {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('m','local',?1)",
+            [other.to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TEMP TRIGGER skip BEFORE INSERT ON chunk_replicas
+            WHEN NEW.backend_id='m' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    }
+    assert!(g.install(state, "m", b"original").is_err());
+    g.verify(&fs::read(g.path(other.to_str().unwrap()).unwrap()).unwrap())
+        .unwrap();
+    g
+}
+
+#[test]
+fn resume_reused_id_rejects_replacement_root() {
+    // One blocked I/O thread makes the first filesystem await deterministic.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            for after_selection in [false, true] {
+                let (dir, state, _rx) = fixture();
+                let g = pending_local_copy(&state, &dir);
+                let old = dir.0.join("old");
+                let new = dir.0.join("replacement");
+                let path = g.path(new.to_str().unwrap()).unwrap();
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"unowned!").unwrap();
+                let switch = |s: &CoreSanState, root: &std::path::Path| {
+                    assert_eq!(
+                        s.db.write()
+                            .execute(
+                                "UPDATE backends SET path=?1 WHERE id='m'",
+                                [root.to_str().unwrap()]
+                            )
+                            .unwrap(),
+                        1
+                    );
+                };
+                if !after_selection {
+                    switch(&state, &new);
+                }
+                drop(state);
+                let next = restart_repair_state(&dir);
+                if after_selection {
+                    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+                    let (started, ready) = tokio::sync::oneshot::channel();
+                    let worker = tokio::task::spawn_blocking(move || {
+                        started.send(()).unwrap();
+                        let _ = wait.blocking_recv();
+                    });
+                    ready.await.unwrap();
+                    let recovery = crate::engine::verified::resume_repairs(&next);
+                    tokio::pin!(recovery);
+                    tokio::select! {
+                        biased;
+                        result = &mut recovery => panic!("expected pending read, got {result:?}"),
+                        _ = std::future::ready(()) => {}
+                    }
+                    switch(&next, &new);
+                    release.send(()).unwrap();
+                    worker.await.unwrap();
+                    let result = recovery.await.unwrap();
+                    assert_eq!(fs::read(&path).unwrap(), b"unowned!");
+                    assert_eq!(result, (0, 1));
+                } else {
+                    sanitize::run_startup_sanitize(&next).await;
+                }
+                assert_eq!(fs::read(&path).unwrap(), b"unowned!");
+                let counts: (i64, i64) = next
+                    .db
+                    .read()
+                    .query_row(
+                        "SELECT (SELECT COUNT(*) FROM chunk_replicas WHERE backend_id='m'),
+                 (SELECT COUNT(*) FROM repair_intents_v1 WHERE backend_id='m' AND root=?1)",
+                        [old.to_str().unwrap()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(counts, (0, 1));
+                switch(&next, &old);
+                assert_eq!(
+                    crate::engine::verified::resume_repairs(&next)
+                        .await
+                        .unwrap(),
+                    (1, 0)
+                );
+                assert_eq!(status(&next, g.id, "m"), "synced");
+            }
+        });
+}
+
+#[tokio::test]
+async fn resume_reused_id_new_generation_supersedes_failed_copy() {
+    let (dir, state, _rx) = fixture();
+    let old = pending_local_copy(&state, &dir);
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='offline' WHERE id='m'", [])
+        .unwrap();
+    let current = seed(&state, b"new data");
+    assert_ne!(current.version, old.version);
+    assert_eq!(
+        state
+            .db
+            .read()
+            .query_row("SELECT COUNT(*) FROM repair_intents_v1", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='online' WHERE id='m'", [])
+        .unwrap();
+    assert!(current.install(&state, "m", b"new data").is_err());
+    assert!(old.install(&state, "m", b"original").is_err());
+    drop(state);
+    let next = restart_repair_state(&dir);
+    sanitize::run_startup_sanitize(&next).await;
+    assert_eq!(status(&next, current.id, "m"), "synced");
+    current
+        .verify(&fs::read(current.path(dir.0.join("old").to_str().unwrap()).unwrap()).unwrap())
+        .unwrap();
+    assert_eq!(
+        next.db
+            .read()
+            .query_row("SELECT COUNT(*) FROM repair_intents_v1", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

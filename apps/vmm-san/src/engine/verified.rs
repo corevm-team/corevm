@@ -354,7 +354,26 @@ async fn resume_one(
 ) -> Result<(), String> {
     use crate::services::chunk::ChunkService;
     let g = Generation::load(&state.db.read(), id)?;
-    let mut roots = vec![root];
+    // Filesystem and peer reads yield after the startup snapshot. Recheck
+    // the exact pending target under the same writer lock as publication.
+    let publish = |bytes: &[u8], peer: Option<&Member>| -> Result<(), String> {
+        let db = state.db.write();
+        if let Some(member) = peer {
+            member.check(&db, &state.node_id)?;
+        }
+        db.query_row(
+            "SELECT 1 FROM repair_intents_v1 i JOIN backends b
+             ON b.id=i.backend_id AND b.node_id=i.node_id AND b.path=i.root
+             WHERE i.chunk_id=?1 AND i.backend_id=?2 AND i.node_id=?3 AND i.root=?4
+               AND i.file_id=?5 AND i.content_tag=?6 AND i.version=?7 AND i.sha256=?8
+               AND b.status='online'",
+            params![id, backend, state.node_id, root, g.file, g.tag, g.version, g.sha],
+            |_| Ok(()),
+        )
+        .map_err(|e| format!("pending repair target unavailable: {e}"))?;
+        g.publish(&db, state, backend, bytes, None, true)
+    };
+    let mut roots = vec![root.clone()];
     for (bid, path) in
         ChunkService::get_local_replicas(&state.db.read(), g.file, g.idx, &state.node_id)
     {
@@ -374,7 +393,7 @@ async fn resume_one(
             continue;
         };
         if g.verify(&data).is_ok() {
-            return g.publish(&state.db.write(), state, backend, &data, None, true);
+            return publish(&data, None);
         }
     }
     let peers = ChunkService::nodes_with_chunk(&state.db.read(), id);
@@ -382,7 +401,7 @@ async fn resume_one(
         let Ok(data) = g.fetch(client, state, &node).await else {
             continue;
         };
-        if data.install(state, &g, backend, true).is_ok() {
+        if publish(&data.bytes, Some(&data.member)).is_ok() {
             return Ok(());
         }
     }
