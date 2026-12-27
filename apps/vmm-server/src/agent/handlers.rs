@@ -254,10 +254,16 @@ pub async fn start_vm(
             .vms
             .get_mut(&id)
             .ok_or_else(|| conflict("VM not found"))?;
-        drop(db);
         ensure_stopped(&vm)?;
         crate::vm::manager::check_managed_images(&vm.config)
             .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
+        #[cfg(all(feature = "linux", target_os = "linux"))]
+        let gpu = crate::vm::allocation::reserve(&db, &id).map_err(|e| conflict(&e))?;
+        drop(db);
+        #[cfg(all(feature = "linux", target_os = "linux"))]
+        let running = crate::vm::allocation::start_assigned(&vm.config, &state.config.vms.bios_search_paths, gpu)
+            .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        #[cfg(not(all(feature = "linux", target_os = "linux")))]
         let running = crate::vm::manager::start_vm(&vm.config, &state.config.vms.bios_search_paths)
             .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         vm.state = VmState::Running;
@@ -518,7 +524,7 @@ fn ensure_stopped(vm: &crate::state::VmInstance) -> Result<(), AppError> {
 }
 
 // Local start interlock survives agent restarts. This is not a storage lease.
-fn check_unfenced(db: &rusqlite::Connection, id: &str) -> Result<(), AppError> {
+pub(crate) fn check_unfenced(db: &rusqlite::Connection, id: &str) -> Result<(), AppError> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS migration_fences(vm_id TEXT PRIMARY KEY, task TEXT NOT NULL)",
     )
@@ -782,6 +788,7 @@ pub async fn migration_status(
         .map(|m| (m.node_id.clone(), m.cluster_id.clone()))
         .ok_or_else(|| conflict("Missing managed node"))?;
     let db = state.db.lock().map_err(|_| conflict("DB lock"))?;
+    check_migration_gpu(&db, &id)?;
     let defined: bool = db
         .query_row("SELECT EXISTS(SELECT 1 FROM vms WHERE id=?1)", [&id], |r| {
             r.get(0)
@@ -845,6 +852,15 @@ pub async fn migration_status(
             fence,
         }),
     ))
+}
+
+// A saved policy binds the VM even without an active worker session.
+// No migration path currently reserves matching capacity on the target.
+fn check_migration_gpu(db: &rusqlite::Connection, id: &str) -> Result<(), AppError> {
+    if crate::vm::allocation::assigned(db, id)? {
+        return Err(conflict("Host-local vGPU assignment blocks migration"));
+    }
+    Ok(())
 }
 
 // These records are host-local and cascade on definition deletion. Check
@@ -951,6 +967,7 @@ fn commit_migration(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
+    check_migration_gpu(&tx, &cmd.vm)?;
     check_local_dependencies(&tx, &cmd.vm)?;
     receipt_schema(&tx)?;
     let binding =
@@ -1637,11 +1654,24 @@ mod migration_tests {
         assert!(apply_checked(state, &check).is_ok());
     }
 
-    fn test_source() -> Arc<AppState> {
+    fn db_fixture() -> rusqlite::Connection {
         let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE vms(id TEXT PRIMARY KEY,name,config_json,owner_id); CREATE TABLE snapshots(vm_id); CREATE TABLE port_forwards(vm_id)")
-            .unwrap();
-        state_with_db(db)
+        db.execute_batch(
+            "CREATE TABLE vms(id TEXT PRIMARY KEY,name,config_json,owner_id);
+             CREATE TABLE snapshots(vm_id);
+             CREATE TABLE port_forwards(vm_id);
+             CREATE TABLE gpu_allocations(
+                 bdf TEXT PRIMARY KEY,
+                 revision INTEGER NOT NULL CHECK (revision > 0),
+                 policy TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        db
+    }
+
+    fn test_source() -> Arc<AppState> {
+        state_with_db(db_fixture())
     }
 
     fn state_with_db(db: rusqlite::Connection) -> Arc<AppState> {
@@ -2236,6 +2266,137 @@ mod migration_tests {
             );
             assert_eq!(state.db.lock().unwrap().total_changes(), writes);
         }
+    }
+
+    #[tokio::test]
+    async fn local_gpu_allocation_vetoes_migration_and_readiness() {
+        use ColdAction::*;
+        for policy in [
+            Some(
+                r#"{"mode":"fixed","assignments":[{"vm_id":"vm","time_percent":25,"vram_bytes":2147483648}]}"#,
+            ),
+            Some(r#"{"mode":"vdrs","vm_ids":["vm"]}"#),
+            Some("invalid"),
+            None,
+        ] {
+            for action in [CheckSource, CheckTarget, Fence, Install, Retire] {
+                let state = test_source();
+                let mut cmd = command();
+                if matches!(action, CheckSource | Fence | Retire) {
+                    install_vm(&state, &cmd.vm, cmd.config.clone())
+                        .unwrap_or_else(|e| panic!("{}", e.1));
+                }
+                if matches!(action, Fence | Retire) {
+                    prepare_source(&state, &cmd);
+                }
+                if action == Retire {
+                    accepted(&state, &cmd);
+                }
+                if action == Install {
+                    cmd.action = CheckTarget;
+                    accepted(&state, &cmd);
+                }
+                cmd.action = action;
+                let writes = {
+                    let db = state.db.lock().unwrap();
+                    if let Some(raw) = policy {
+                        db.execute(
+                            "INSERT INTO gpu_allocations VALUES('0000:01:00.0',1,?1)",
+                            [raw],
+                        )
+                        .unwrap();
+                    } else {
+                        db.execute_batch("DROP TABLE gpu_allocations").unwrap();
+                    }
+                    db.execute_batch("PRAGMA query_only=ON").unwrap();
+                    db.total_changes()
+                };
+                let expected = match policy {
+                    None | Some("invalid") => {
+                        crate::vm::allocation::assigned(&state.db.lock().unwrap(), &cmd.vm)
+                            .expect_err("unreadable GPU allocation")
+                            .0
+                    }
+                    _ => StatusCode::CONFLICT,
+                };
+                for (extended, task) in
+                    [(false, None), (true, None), (true, Some(cmd.task.clone()))]
+                {
+                    let query = MigrationStatusQuery {
+                        task,
+                        receipt: extended.then(|| "v1".into()),
+                        slots: extended.then(|| "v1".into()),
+                    };
+                    let result = migration_status(
+                        State(state.clone()),
+                        AgentAuth,
+                        Path(cmd.vm.clone()),
+                        axum::extract::Query(query),
+                    )
+                    .await;
+                    assert_eq!(
+                        result.err().map(|e| e.0),
+                        Some(expected),
+                        "status before {action:?}"
+                    );
+                }
+                state
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute_batch("PRAGMA query_only=OFF")
+                    .unwrap();
+                assert_eq!(
+                    apply_checked(&state, &cmd).err().map(|e| e.0),
+                    Some(expected),
+                    "{action:?}"
+                );
+                let db = state.db.lock().unwrap();
+                assert_eq!(db.total_changes(), writes);
+                if action == Retire {
+                    assert!(
+                        matches!(local_fence(&db,&cmd.vm),Ok(ColdFence::Held{task}) if task==cmd.task)
+                    );
+                    assert!(state.vms.contains_key(&cmd.vm));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_gpu_policy_does_not_block_cold_check() {
+        let state = test_source();
+        let mut cmd = command();
+        cmd.action = ColdAction::CheckSource;
+        install_vm(&state, &cmd.vm, cmd.config.clone()).unwrap_or_else(|e| panic!("{}", e.1));
+        let mut other = cmd.config.clone();
+        other.disk_images = vec!["/vmm/san/demo/other".into()];
+        install_vm(&state, "other", other).unwrap_or_else(|e| panic!("{}", e.1));
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                r#"
+        INSERT INTO gpu_allocations VALUES('0000:01:00.0',1,'{"mode":"off"}');
+        INSERT INTO gpu_allocations VALUES('0000:02:00.0',1,'{"mode":"vdrs","vm_ids":["other"]}');
+    "#,
+            )
+            .unwrap();
+        let query = MigrationStatusQuery {
+            task: None,
+            receipt: Some("v1".into()),
+            slots: Some("v1".into()),
+        };
+        assert!(migration_status(
+            State(state.clone()),
+            AgentAuth,
+            Path(cmd.vm.clone()),
+            axum::extract::Query(query)
+        )
+        .await
+        .is_ok());
+        accepted(&state, &cmd);
     }
 
     #[tokio::test]

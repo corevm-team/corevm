@@ -57,13 +57,45 @@ fn open_san_image(slot: ColdImageSlot, path: &str) -> Result<libcorevm::san_disk
 
 // Own the handle from allocation through startup. A failed disk attachment
 // must also release previously opened CoreSAN sessions.
-struct VmOwner(u64);
+struct VmOwner {
+    handle: u64,
+    // Struct fields drop after VmOwner::drop, including on setup or spawn errors.
+    #[cfg(all(feature = "linux", target_os = "linux"))]
+    gpu: Option<super::allocation::Attachment>,
+    #[cfg(all(feature = "linux", target_os = "linux"))]
+    target: Option<libcorevm::gpu::ffi::Target>,
+}
 impl Drop for VmOwner {
-    fn drop(&mut self) { corevm_destroy(self.0); }
+    fn drop(&mut self) { corevm_destroy(self.handle); }
 }
 
 /// Start a VM from config. Returns RunningVm on success.
 pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<RunningVm, String> {
+    #[cfg(all(feature = "linux", target_os = "linux"))]
+    return start_vm_with_gpu(config, bios_paths, None);
+    #[cfg(not(all(feature = "linux", target_os = "linux")))]
+    start_vm_inner(config, bios_paths)
+}
+
+/// Start with an optional, host-authorized session on the shared worker.
+#[cfg(all(feature = "linux", target_os = "linux"))]
+pub(crate) fn start_vm_with_gpu(
+    config: &VmConfig,
+    bios_paths: &[std::path::PathBuf],
+    gpu: Option<super::allocation::Attachment>,
+) -> Result<RunningVm, String> {
+    start_vm_inner(config, bios_paths, gpu)
+}
+
+fn start_vm_inner(
+    config: &VmConfig,
+    bios_paths: &[std::path::PathBuf],
+    #[cfg(all(feature = "linux", target_os = "linux"))] gpu: Option<super::allocation::Attachment>,
+) -> Result<RunningVm, String> {
+    #[cfg(all(feature = "linux", target_os = "linux"))]
+    if gpu.is_some() && config.gpu_model != GpuModel::VirtioGpu {
+        return Err("A vGPU allocation requires VirtIO GPU".into());
+    }
     // Validate disk and ISO paths before allocating VM resources.
     // CoreSAN paths (/vmm/san/) are served via UDS, not the filesystem — skip exists() check.
     for (i, path) in config.disk_images.iter().enumerate() {
@@ -86,7 +118,20 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
             setup::get_last_error().unwrap_or_else(|| "Unknown error".into())));
     }
 
-    let owner = VmOwner(handle);
+    let mut owner = VmOwner {
+        handle,
+        #[cfg(all(feature = "linux", target_os = "linux"))]
+        gpu,
+        #[cfg(all(feature = "linux", target_os = "linux"))]
+        target: None,
+    };
+    #[cfg(all(feature = "linux", target_os = "linux"))]
+    if owner.gpu.is_some() {
+        // SAFETY: the freshly created handle is private to this owner.
+        // No other setup, runtime or teardown can access this VM.
+        owner.target = Some(unsafe { libcorevm::gpu::ffi::Target::capture(handle) }
+            .map_err(|e| format!("vGPU target capture failed: {e:?}"))?);
+    }
     let num_cpus = config.cpu_cores.max(1).min(32);
     corevm_set_cpu_count(handle, num_cpus);
 
@@ -198,7 +243,11 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
     let has_virtio_gpu = config.gpu_model == GpuModel::VirtioGpu;
     let has_intel_gpu = config.gpu_model == GpuModel::IntelHD;
     if has_virtio_gpu {
-        corevm_setup_virtio_gpu(handle, config.vram_mb.max(64));
+        let _setup = corevm_setup_virtio_gpu(handle, config.vram_mb.max(64));
+        #[cfg(all(feature = "linux", target_os = "linux"))]
+        if owner.gpu.is_some() && _setup != 0 {
+            return Err("VirtIO GPU setup failed".into());
+        }
         // VirtIO Input disabled — PS/2 keyboard/mouse works fine with VirtIO GPU.
         // Re-enable once VirtIO Input driver issues are resolved.
         // corevm_setup_virtio_input(handle);
@@ -288,6 +337,21 @@ pub fn start_vm(config: &VmConfig, bios_paths: &[std::path::PathBuf]) -> Result<
         ..Default::default()
     };
 
+    #[cfg(all(feature = "linux", target_os = "linux"))]
+    let mut rt_config = rt_config;
+    #[cfg(all(feature = "linux", target_os = "linux"))]
+    if let Some(attachment) = owner.gpu.as_mut() {
+        let target = owner.target.ok_or("Missing vGPU creation token")?;
+        let (stream, pid) = attachment.take_stream()?;
+        // No registry guard or VM borrow during worker I/O.
+        let verified = target.verify(stream, pid)
+            .map_err(|e| format!("vGPU worker verification failed: {e:?}"))?;
+        // SAFETY: same exclusion as capture. The VM is private, with no
+        // runtime threads, and all device setup calls have returned.
+        unsafe { verified.attach(&mut rt_config) }
+            .map_err(|e| format!("vGPU attachment failed: {e:?}"))?;
+    }
+
     let mut runtime = VmRuntime::new(rt_config, libcorevm::runtime::NullEventHandler);
     let control = runtime.control_handle();
 
@@ -313,13 +377,24 @@ fn launch_runtime(mut runtime: VmRuntime, owner: VmOwner) -> Result<JoinHandle<(
     let (ready, result) = std::sync::mpsc::sync_channel(0);
     let worker = thread::Builder::new()
         .spawn(move || {
+            #[cfg(all(feature = "linux", target_os = "linux"))]
+            let started = match owner.target {
+                Some(target) => runtime.start_for_generation(target.generation()),
+                None => runtime.try_start(),
+            };
+            #[cfg(all(feature = "linux", not(target_os = "linux")))]
+            let started = runtime.try_start();
             #[cfg(feature = "linux")]
-            if let Err(error) = runtime.try_start() {
+            if let Err(error) = started {
                 let _ = ready.send(Err(format!("VM start rejected: {error:?}")));
                 return;
             }
             #[cfg(not(feature = "linux"))]
             runtime.start();
+            #[cfg(all(feature = "linux", target_os = "linux"))]
+            if runtime.is_running() {
+                if let Some(attachment) = &owner.gpu { attachment.running(); }
+            }
             if !runtime.is_running() {
                 let reason = runtime.exit_reason();
                 let _ = ready.send(Err(format!("VM failed to start: {reason}")));
@@ -327,7 +402,7 @@ fn launch_runtime(mut runtime: VmRuntime, owner: VmOwner) -> Result<JoinHandle<(
                 runtime.request_stop();
             }
             runtime.wait();
-            corevm_ahci_flush_caches(owner.0);
+            corevm_ahci_flush_caches(owner.handle);
             drop(owner);
         })
         .map_err(|e| format!("Failed to spawn VM thread: {e}"))?;
@@ -387,7 +462,14 @@ mod tests {
             VmRuntimeConfig { handle: 0, ..Default::default() },
             libcorevm::runtime::NullEventHandler,
         );
-        let error = launch_runtime(runtime, VmOwner(0)).unwrap_err();
+        let owner = VmOwner {
+            handle: 0,
+            #[cfg(target_os = "linux")]
+            gpu: None,
+            #[cfg(target_os = "linux")]
+            target: None,
+        };
+        let error = launch_runtime(runtime, owner).unwrap_err();
         assert!(error.contains("VM start rejected"), "{error}");
     }
 

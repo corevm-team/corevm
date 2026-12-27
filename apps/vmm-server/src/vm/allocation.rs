@@ -5,6 +5,11 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use std::collections::{BTreeMap, HashSet};
 use vmm_core::gpu::{Allocation, AllocationRequest, Policy, Runtime, VmChoice};
 
+#[cfg(all(feature = "linux", target_os = "linux"))]
+mod broker;
+#[cfg(all(feature = "linux", target_os = "linux"))]
+pub(crate) use broker::{reserve, Attachment};
+
 pub(crate) fn unavailable() -> AppError {
     AppError(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -16,6 +21,10 @@ fn conflict(reason: &str) -> AppError {
 }
 fn invalid(reason: &str) -> AppError {
     AppError(StatusCode::UNPROCESSABLE_ENTITY, reason.into())
+}
+
+pub(crate) fn assigned(db: &Connection, id: &str) -> Result<bool, AppError> {
+    Ok(policies(db)?.values().any(|(_, p)| p.ids().contains(&id)))
 }
 
 fn policies(db: &Connection) -> Result<BTreeMap<String, (u64, Policy)>, AppError> {
@@ -123,6 +132,10 @@ pub(crate) fn access(
             .map_err(|_| unavailable())?
     };
     if let Some(req) = request {
+        #[cfg(all(feature = "linux", target_os = "linux"))]
+        if broker::busy(bdf) {
+            return Err(conflict("PoolInUse"));
+        }
         if req.revision != revision {
             return Err(conflict("StaleRevision"));
         }
@@ -136,6 +149,10 @@ pub(crate) fn access(
             .any(|(_, other)| other.ids().iter().any(|id| ids.contains(id)))
         {
             return Err(conflict("VmAlreadyAssigned"));
+        }
+        // Serialize policy writes with the migration fence transaction.
+        for id in ids {
+            crate::agent::handlers::check_unfenced(&tx, id)?;
         }
         policy = req.policy;
         revision = revision.checked_add(1).ok_or_else(unavailable)?;
@@ -160,6 +177,8 @@ pub(crate) fn access(
     } else {
         Runtime::Pending { sessions: [] }
     };
+    #[cfg(all(feature = "linux", target_os = "linux"))]
+    let runtime = broker::live(bdf, revision).unwrap_or(runtime);
     Ok(Allocation {
         bdf: bdf.into(),
         revision,
@@ -283,4 +302,36 @@ mod tests {
         assert!(access(&mut db, A, change(0, dynamic()), Some(16 << 20)).is_err());
         assert!(policies(&db).ok().unwrap().is_empty());
     }
+}
+
+// Resolve the saved assignment at every standalone start, including guest reboots.
+// The stored display configuration is preserved when a policy is disabled.
+pub(crate) fn start_local(
+    state: &crate::state::AppState,
+    id: &str,
+    config: &vmm_core::config::VmConfig,
+) -> Result<super::manager::RunningVm, String> {
+    #[cfg(all(feature = "linux", target_os = "linux"))]
+    {
+        let gpu = {
+            let db = state.db.lock().map_err(|_| "VM database unavailable")?;
+            reserve(&db, id)?
+        };
+        start_assigned(config, &state.config.vms.bios_search_paths, gpu)
+    }
+    #[cfg(not(all(feature = "linux", target_os = "linux")))]
+    super::manager::start_vm(config, &state.config.vms.bios_search_paths)
+}
+#[cfg(all(feature = "linux", target_os = "linux"))]
+pub(crate) fn start_assigned(
+    config: &vmm_core::config::VmConfig,
+    bios: &[std::path::PathBuf],
+    gpu: Option<Attachment>,
+) -> Result<super::manager::RunningVm, String> {
+    if gpu.is_none() {
+        return super::manager::start_vm(config, bios);
+    }
+    let mut launch = config.clone();
+    launch.gpu_model = vmm_core::config::GpuModel::VirtioGpu;
+    super::manager::start_vm_with_gpu(&launch, bios, gpu)
 }

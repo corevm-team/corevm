@@ -89,6 +89,19 @@ CREATE TABLE IF NOT EXISTS gpu_allocations (
     policy TEXT NOT NULL
 );
 
+-- A re-created VM may never inherit a previous VM's GPU membership.
+CREATE TRIGGER IF NOT EXISTS guard_gpu_member_delete BEFORE DELETE ON vms
+WHEN EXISTS (
+    SELECT 1 FROM gpu_allocations a,json_each(a.policy,'$.vm_ids') m
+    WHERE m.value = OLD.id
+    UNION ALL
+    SELECT 1 FROM gpu_allocations a,json_each(a.policy,'$.assignments') m
+    WHERE json_extract(m.value,'$.vm_id') = OLD.id
+)
+BEGIN
+    SELECT RAISE(ABORT,'Remove the VM from its vGPU allocation before deletion');
+END;
+
 CREATE TABLE IF NOT EXISTS storage_pools (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL,

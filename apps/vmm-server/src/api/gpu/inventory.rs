@@ -28,7 +28,7 @@ fn nvidia_bytes(csv: &str, address: &str) -> Option<u64> {
     matched
 }
 
-pub(super) async fn discover() -> Result<Inventory, AppError> {
+pub(crate) async fn discover() -> Result<Inventory, AppError> {
     let mut host = tokio::task::spawn_blocking(gpu::discover)
         .await
         .map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "GPU probe failed".into()))?

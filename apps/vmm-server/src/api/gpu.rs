@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use vmm_core::gpu::GpuCheck;
 
 pub(crate) mod allocation;
-mod inventory;
+pub(crate) mod inventory;
 #[cfg(all(feature = "linux", target_os = "linux"))]
 mod plan;
 
