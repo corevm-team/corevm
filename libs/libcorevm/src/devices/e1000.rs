@@ -559,7 +559,7 @@ impl E1000 {
 
     fn notify_io(&self) {
         if let Some(cb) = self.io_activity_cb {
-            cb(self.io_activity_ctx);
+            super::notifications::Notification::Net(cb, self.io_activity_ctx).send();
         }
     }
 

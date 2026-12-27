@@ -42,7 +42,8 @@
 
 use alloc::vec::Vec;
 use crate::error::Result;
-use crate::io::IoHandler;
+mod access;
+pub use access::PciBus;
 use crate::memory::mmio::MmioHandler;
 
 /// A single PCI device with a 256-byte configuration space (header type 0).
@@ -306,47 +307,20 @@ impl PciDevice {
     }
 }
 
-/// PCI system bus holding registered devices.
-pub struct PciBus {
-    /// Per-vCPU config address latches for port 0xCF8.
-    /// Each vCPU has its own latch so concurrent PCI config accesses
-    /// from different vCPUs don't interfere (0xCF8 write on vCPU A
-    /// won't corrupt the subsequent 0xCFC read on vCPU B).
+/// Shared by the per-VM port frontend, ECAM and router snapshots.
+struct PciConfig {
     config_address: [u32; 32],
-    /// Registered PCI devices.
-    pub devices: Vec<PciDevice>,
-    /// Current MMCONFIG base address (updated when PCIEXBAR is written).
-    pub mmconfig_base: u64,
-    /// Previous MMCONFIG base (to detect changes).
-    pub mmconfig_prev: u64,
-    /// Memory subsystem pointer for updating MMIO regions on PCIEXBAR relocation.
-    pub memory_ptr: *const crate::memory::GuestMemory,
+    devices: Vec<PciDevice>,
+    pciexbar: u64,
 }
 
-impl PciBus {
-    /// Create a new empty PCI bus with no devices.
-    pub fn new() -> Self {
-        PciBus {
+impl PciConfig {
+    fn new() -> Self {
+        Self {
             config_address: [0; 32],
             devices: Vec::new(),
-            mmconfig_base: 0xB000_0000,
-            mmconfig_prev: 0xB000_0000,
-            memory_ptr: core::ptr::null(),
+            pciexbar: 0xb000_0001,
         }
-    }
-
-    /// Get the config address latch for the current vCPU.
-    #[inline]
-    fn latch(&self) -> u32 {
-        let cpu = crate::ffi::current_io_vcpu() as usize;
-        self.config_address[cpu.min(31)]
-    }
-
-    /// Set the config address latch for the current vCPU.
-    #[inline]
-    fn set_latch(&mut self, val: u32) {
-        let cpu = crate::ffi::current_io_vcpu() as usize;
-        self.config_address[cpu.min(31)] = val;
     }
 
     /// Register a PCI device on this bus.
@@ -355,7 +329,9 @@ impl PciBus {
     /// before calling this method and must not collide with an existing
     /// device.
     pub fn add_device(&mut self, pci_device: PciDevice) {
+        let host = pci_device.bus == 0 && pci_device.device == 0 && pci_device.function == 0;
         self.devices.push(pci_device);
+        if host { self.update_pciexbar(); }
     }
 
     /// Remove a PCI device by slot (device number).
@@ -493,7 +469,7 @@ impl PciBus {
         }
 
         // Check if PCIEXBAR was written on MCH (device 0, bus 0)
-        if bus == 0 && device == 0 && (register == 0x60 || register == 0x64) {
+        if bus == 0 && device == 0 && function == 0 && (0x60..0x68).contains(&register) {
             self.update_pciexbar();
         }
     }
@@ -508,8 +484,8 @@ impl PciBus {
 
     /// Read a dword from PCI configuration space for the currently
     /// addressed device.
-    fn config_read(&mut self) -> u32 {
-        let addr = self.latch();
+    fn config_read(&mut self, cpu: usize) -> u32 {
+        let addr = self.config_address[cpu.min(31)];
         if addr & 0x80000000 == 0 {
             // Enable bit not set — return all-ones (no device).
             return 0xFFFFFFFF;
@@ -530,27 +506,13 @@ impl PciBus {
             0xFFFFFFFF
         };
 
-        #[cfg(feature = "std")]
-        {
-            // Always log Intel GPU (dev=1) PCI config reads
-            if device == 1 {
-                eprintln!("[pci-rd-igpu] reg=0x{:02X} → 0x{:08X}", register, result);
-            } else {
-                static PCI_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let n = PCI_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n < 200 {
-                    eprintln!("[pci-rd] bus={} dev={} fn={} reg=0x{:02X} → 0x{:08X}", bus, device, function, register, result);
-                }
-            }
-        }
-
         result
     }
 
     /// Write a dword to PCI configuration space for the currently
     /// addressed device.
-    fn config_write(&mut self, val: u32) {
-        let addr = self.latch();
+    fn config_write(&mut self, cpu: usize, val: u32) {
+        let addr = self.config_address[cpu.min(31)];
         if addr & 0x80000000 == 0 {
             return;
         }
@@ -559,55 +521,30 @@ impl PciBus {
         let function = ((addr >> 8) & 0x07) as u8;
         let register = (addr & 0xFC) as usize;
 
-        #[cfg(feature = "std")]
-        eprintln!("[pci-wr] bus={} dev={} fn={} reg=0x{:02X} val=0x{:08X}", bus, device_num, function, register, val);
-
         // CF8/CFC subword writes have already been merged into the dword.
         // Apply the same read-only masks and PCIEXBAR updates as ECAM.
         self.mmcfg_write(bus, device_num, function, register, 4, u64::from(val));
     }
 
-    /// Check if PCIEXBAR changed and update the MMCONFIG MMIO region accordingly.
+    // The Q35 MCH owns PCIEXBAR. i440FX has unrelated registers here.
     fn update_pciexbar(&mut self) {
-        #[cfg(feature = "std")]
-        eprintln!("[pci] update_pciexbar called, devices={}", self.devices.len());
         if let Some(mch) = self.find_device(0, 0, 0) {
-            let lo = config_read_u32(&mch.config_space, 0x60) as u64;
-            let hi = config_read_u32(&mch.config_space, 0x64) as u64;
-            let enabled = (lo & 1) != 0;
-            let base = ((hi << 32) | lo) & 0xFFFF_FFFF_F000_0000;
-
-            #[cfg(feature = "std")]
-            eprintln!("[pci] PCIEXBAR check: lo=0x{:X} hi=0x{:X} enabled={} base=0x{:X} current=0x{:X}",
-                lo, hi, enabled, base, self.mmconfig_base);
-
-            if enabled && base != 0 && base != self.mmconfig_base {
-                let old = self.mmconfig_base;
-                #[cfg(feature = "std")]
-                eprintln!("[pci] PCIEXBAR relocated: 0x{:X} → 0x{:X}", old, base);
-
-                if !self.memory_ptr.is_null() {
-                    let mem = unsafe { &*self.memory_ptr };
-                    mem.update_mmio_base(old, base);
-                }
-                self.mmconfig_prev = old;
-                self.mmconfig_base = base;
+            if config_read_u32(&mch.config_space, 0) == 0x29c0_8086 {
+                self.pciexbar = u64::from_le_bytes(mch.config_space[0x60..0x68].try_into().unwrap());
             }
         }
     }
-}
 
-impl IoHandler for PciBus {
     /// Read from PCI bus I/O ports.
     ///
     /// - 0xCF8-0xCFB: returns bytes/words/dword of the config address latch
     /// - 0xCFC-0xCFF: reads from PCI configuration data, supports
     ///   byte and word sub-accesses
-    fn read(&mut self, port: u16, size: u8) -> Result<u32> {
+    fn port_read(&mut self, cpu: usize, port: u16, size: u8) -> Result<u32> {
         let val = match port {
             0xCF8..=0xCFB => {
                 let byte_offset = (port - 0xCF8) as u32;
-                let shifted = self.latch() >> (byte_offset * 8);
+                let shifted = self.config_address[cpu.min(31)] >> (byte_offset * 8);
                 match size {
                     1 => shifted & 0xFF,
                     2 => shifted & 0xFFFF,
@@ -615,7 +552,7 @@ impl IoHandler for PciBus {
                 }
             }
             0xCFC..=0xCFF => {
-                let dword = self.config_read();
+                let dword = self.config_read(cpu);
                 let byte_offset = (port - 0xCFC) as u32;
                 let shifted = dword >> (byte_offset * 8);
                 match size {
@@ -634,7 +571,7 @@ impl IoHandler for PciBus {
     /// - 0xCF8-0xCFB: stores the configuration address latch
     /// - 0xCFC-0xCFF: writes to PCI configuration data, supports
     ///   byte and word sub-accesses
-    fn write(&mut self, port: u16, size: u8, val: u32) -> Result<()> {
+    fn port_write(&mut self, cpu: usize, port: u16, size: u8, val: u32) -> Result<()> {
         match port {
             0xCF8..=0xCFB => {
                 // Mechanism #1 config-address latch supports byte/word accesses
@@ -650,15 +587,15 @@ impl IoHandler for PciBus {
                     };
                     let shifted_mask = mask << (byte_offset * 8);
                     let shifted_val = (val & mask) << (byte_offset * 8);
-                    (self.latch() & !shifted_mask) | shifted_val
+                    (self.config_address[cpu.min(31)] & !shifted_mask) | shifted_val
                 };
 
                 // Bits 1:0 are reserved and read as zero in config-address.
-                self.set_latch(new_addr & !0x3);
+                self.config_address[cpu.min(31)] = new_addr & !0x3;
             }
             0xCFC..=0xCFF => {
                 // Read-modify-write for sub-dword accesses.
-                let current = self.config_read();
+                let current = self.config_read(cpu);
                 let byte_offset = (port - 0xCFC) as u32;
                 let mask = match size {
                     1 => 0xFFu32,
@@ -668,7 +605,7 @@ impl IoHandler for PciBus {
                 let shifted_mask = mask << (byte_offset * 8);
                 let shifted_val = (val & mask) << (byte_offset * 8);
                 let new_val = (current & !shifted_mask) | shifted_val;
-                self.config_write(new_val);
+                self.config_write(cpu, new_val);
             }
             _ => {}
         }
@@ -719,14 +656,13 @@ fn config_write_u16(data: &mut [u8], offset: usize, val: u16) {
 /// this region, then uses MMIO reads instead of CF8/CFC port I/O for
 /// all PCI config space accesses.
 pub struct PciMmcfgHandler {
-    /// Raw pointer to the PCI bus (valid for the lifetime of the VM).
-    bus_ptr: *mut PciBus,
+    bus: PciBus,
 }
 
 impl PciMmcfgHandler {
     /// Create a new MMCONFIG handler pointing to the given PCI bus.
-    pub fn new(bus_ptr: *mut PciBus) -> Self {
-        PciMmcfgHandler { bus_ptr }
+    pub fn new(bus: &PciBus) -> Self {
+        PciMmcfgHandler { bus: bus.clone() }
     }
 
     /// Decode an MMCONFIG offset into (bus, device, function, register).
@@ -748,7 +684,7 @@ impl MmioHandler for PciMmcfgHandler {
     /// exists at the addressed BDF.
     fn read(&mut self, offset: u64, size: u8) -> Result<u64> {
         let (bus, device, function, register) = Self::decode_offset(offset);
-        let pci_bus = unsafe { &mut *self.bus_ptr };
+        let pci_bus = &self.bus;
         let val = pci_bus.mmcfg_read(bus, device, function, register, size);
         #[cfg(feature = "std")]
         {
@@ -773,7 +709,7 @@ impl MmioHandler for PciMmcfgHandler {
                 eprintln!("[mmcfg-wr] bus={} dev={} fn={} reg=0x{:03X} size={} val=0x{:X}", bus, device, function, register, size, val);
             }
         }
-        let pci_bus = unsafe { &mut *self.bus_ptr };
+        let pci_bus = &self.bus;
         pci_bus.mmcfg_write(bus, device, function, register, size, val);
         Ok(())
     }

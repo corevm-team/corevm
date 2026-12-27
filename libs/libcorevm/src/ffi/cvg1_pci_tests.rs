@@ -54,6 +54,7 @@ fn linux_bar_relocation_reset_features_and_probe_before_driver_ok() {
     bus.add_device(virtio_gpu_pci_device(&Q35_CONFIG));
     let mut gpu = VirtioGpu::new(16);
     let mut router = PciMmioRouter {
+        deferred: None,
         chipset: &Q35_CONFIG,
         pci_bus: &mut bus,
         virtio_gpu: &mut gpu,
@@ -224,9 +225,10 @@ fn linux_relocated_capabilities_route_from_pci_config_to_device() {
     config(&mut bus, 4);
     bus.write(0xcfc, 2, 0x0103).unwrap();
     let ptr = &mut *bus as *mut PciBus;
-    let mut ecam = PciMmcfgHandler::new(ptr);
+    let mut ecam = PciMmcfgHandler::new(&bus);
     let bdf = 6 << 15;
     let mut router = PciMmioRouter {
+        deferred: None,
         chipset: &Q35_CONFIG,
         pci_bus: ptr,
         virtio_gpu: &mut gpu,

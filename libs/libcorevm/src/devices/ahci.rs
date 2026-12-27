@@ -832,7 +832,7 @@ impl Ahci {
         }
 
         self.diag_completions += 1;
-        if let Some(cb) = self.io_activity_cb { cb(self.io_activity_ctx, io.port_idx as u8); }
+        if let Some(cb) = self.io_activity_cb { super::notifications::Notification::Disk(cb, self.io_activity_ctx, io.port_idx as u8).send(); }
     }
 
 
@@ -1009,7 +1009,7 @@ impl Ahci {
                     dma.write_u32(cmd_hdr_addr + 4, total as u32);
                     port.tfd = TFD_STS_DRDY | TFD_STS_DSC;
                     port.is |= PORT_IS_DHRS;
-                    if let Some(cb) = self.io_activity_cb { cb(self.io_activity_ctx, port_idx as u8); }
+                    if let Some(cb) = self.io_activity_cb { super::notifications::Notification::Disk(cb, self.io_activity_ctx, port_idx as u8).send(); }
                 }
                 ATA_CMD_WRITE_DMA | ATA_CMD_WRITE_DMA_EXT
                 | ATA_CMD_WRITE_SECTORS | ATA_CMD_WRITE_SECTORS_EXT => {
@@ -1038,7 +1038,7 @@ impl Ahci {
                     dma.write_u32(cmd_hdr_addr + 4, total as u32);
                     port.tfd = TFD_STS_DRDY | TFD_STS_DSC;
                     port.is |= PORT_IS_DHRS;
-                    if let Some(cb) = self.io_activity_cb { cb(self.io_activity_ctx, port_idx as u8); }
+                    if let Some(cb) = self.io_activity_cb { super::notifications::Notification::Disk(cb, self.io_activity_ctx, port_idx as u8).send(); }
                 }
                 ATA_CMD_FLUSH | ATA_CMD_FLUSH_EXT => {
                     if port.drive.has_deferred_io() {
@@ -1107,7 +1107,7 @@ impl Ahci {
                             self.pending_io.push(dio);
                             continue;
                         }
-                        if let Some(cb) = self.io_activity_cb { cb(self.io_activity_ctx, port_idx as u8); }
+                        if let Some(cb) = self.io_activity_cb { super::notifications::Notification::Disk(cb, self.io_activity_ctx, port_idx as u8).send(); }
                     } else {
                         port.tfd = TFD_STS_DRDY | TFD_STS_DSC | 1;
                         port.is |= PORT_IS_DHRS;

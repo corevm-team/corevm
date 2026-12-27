@@ -21,6 +21,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::error::Result;
+use crate::devices::bus::PciBus;
 
 // ── ROM region ──
 
@@ -150,6 +151,9 @@ pub struct GuestMemory {
     ram: FlatMemory,
     /// MMIO region dispatcher (interior mutability for `&self` read path).
     mmio: UnsafeCell<MmioDispatch>,
+    // Stable handle for the PCI router. PCIEXBAR changes the aperture
+    // inside the bus, never the active MMIO dispatch vector.
+    ecam: Option<Box<PciBus>>,
     /// Read-only ROM regions (BIOS, VGA BIOS, option ROMs) mapped at
     /// arbitrary physical addresses outside (or overlapping) flat RAM.
     /// Checked after MMIO, before flat RAM on reads. Writes are ignored.
@@ -162,6 +166,7 @@ impl GuestMemory {
         GuestMemory {
             ram: FlatMemory::new(ram_size),
             mmio: UnsafeCell::new(MmioDispatch::new()),
+            ecam: None,
             rom_regions: Vec::new(),
         }
     }
@@ -208,15 +213,23 @@ impl GuestMemory {
         &mut self.ram
     }
 
+    pub(crate) fn install_ecam(&mut self, bus: Box<PciBus>) -> *mut PciBus {
+        self.ecam.insert(bus).as_mut()
+    }
+
     /// Return the number of registered MMIO regions (diagnostic).
     pub fn mmio_region_count(&self) -> usize {
         // Safety: single-threaded, non-re-entrant.
-        unsafe { &*self.mmio.get() }.region_count()
+        unsafe { &*self.mmio.get() }.region_count() + usize::from(self.ecam.is_some())
     }
 
     /// Return the MMIO fast-reject bounds (diagnostic).
     pub fn mmio_bounds(&self) -> (u64, u64) {
-        unsafe { &*self.mmio.get() }.bounds()
+        let (lo, hi) = unsafe { &*self.mmio.get() }.bounds();
+        match self.ecam.as_deref().and_then(PciBus::ecam_window) {
+            Some((base, size)) => (lo.min(base), hi.max(base.saturating_add(size))),
+            None => (lo, hi),
+        }
     }
 
     /// Update the base address of an existing MMIO region.
@@ -232,13 +245,7 @@ impl GuestMemory {
     /// Returns the value read, or `None` if no handler covers `addr`.
     /// Used by the VM exit dispatcher for hypervisor MMIO exits.
     pub fn dispatch_mmio_read(&self, addr: u64, size: u8) -> Option<u64> {
-        let mmio = self.mmio_mut();
-        if let Some(region) = mmio.find(addr) {
-            let offset = addr - region.base;
-            region.handler.read(offset, size).ok()
-        } else {
-            None
-        }
+        try_mmio_read(self, addr, size)?.ok()
     }
 
     /// Dispatch an MMIO write to the registered handler.
@@ -246,14 +253,7 @@ impl GuestMemory {
     /// Returns `true` if a handler was found and the write was dispatched.
     /// Used by the VM exit dispatcher for hypervisor MMIO exits.
     pub fn dispatch_mmio_write(&self, addr: u64, size: u8, val: u64) -> bool {
-        let mmio = self.mmio_mut();
-        if let Some(region) = mmio.find(addr) {
-            let offset = addr - region.base;
-            let _ = region.handler.write(offset, size, val);
-            true
-        } else {
-            false
-        }
+        try_mmio_write(self, addr, size, val).is_some()
     }
 
     /// Total RAM size in bytes.
@@ -277,7 +277,7 @@ impl GuestMemory {
     /// Check if an address could be in an MMIO region (fast reject).
     #[inline(always)]
     fn is_possible_mmio(&self, addr: u64) -> bool {
-        let (min_base, max_end) = unsafe { &*self.mmio.get() }.bounds();
+        let (min_base, max_end) = self.mmio_bounds();
         addr >= min_base && addr < max_end
     }
 
@@ -392,8 +392,11 @@ impl GuestMemory {
 /// Helper: dispatch an MMIO read or fall through to RAM.
 ///
 /// Returns `Some(value)` if the address hit an MMIO region, `None` otherwise.
-fn try_mmio_read(mmio: &mut MmioDispatch, addr: u64, size: u8) -> Option<Result<u64>> {
-    if let Some(region) = mmio.find(addr) {
+fn try_mmio_read(memory: &GuestMemory, addr: u64, size: u8) -> Option<Result<u64>> {
+    if let Some(value) = memory.ecam.as_ref().and_then(|bus| bus.ecam(addr, size, None)) {
+        return Some(Ok(value));
+    }
+    if let Some(region) = memory.mmio_mut().find(addr) {
         let offset = addr - region.base;
         Some(region.handler.read(offset, size))
     } else {
@@ -405,12 +408,15 @@ fn try_mmio_read(mmio: &mut MmioDispatch, addr: u64, size: u8) -> Option<Result<
 ///
 /// Returns `Some(result)` if the address hit an MMIO region, `None` otherwise.
 fn try_mmio_write(
-    mmio: &mut MmioDispatch,
+    memory: &GuestMemory,
     addr: u64,
     size: u8,
     val: u64,
 ) -> Option<Result<()>> {
-    if let Some(region) = mmio.find(addr) {
+    if memory.ecam.as_ref().and_then(|bus| bus.ecam(addr, size, Some(val))).is_some() {
+        return Some(Ok(()));
+    }
+    if let Some(region) = memory.mmio_mut().find(addr) {
         let offset = addr - region.base;
         Some(region.handler.write(offset, size, val))
     } else {
@@ -421,7 +427,7 @@ fn try_mmio_write(
 impl MemoryBus for GuestMemory {
     fn read_u8(&self, addr: u64) -> Result<u8> {
         // 1. MMIO
-        if let Some(res) = try_mmio_read(self.mmio_mut(), addr, 1) {
+        if let Some(res) = try_mmio_read(self, addr, 1) {
             return Ok(res? as u8);
         }
         // 2. ROM regions
@@ -434,7 +440,7 @@ impl MemoryBus for GuestMemory {
 
     fn read_u16(&self, addr: u64) -> Result<u16> {
         // 1. MMIO
-        if let Some(res) = try_mmio_read(self.mmio_mut(), addr, 2) {
+        if let Some(res) = try_mmio_read(self, addr, 2) {
             return Ok(res? as u16);
         }
         // 2. ROM regions
@@ -459,7 +465,7 @@ impl MemoryBus for GuestMemory {
 
     fn read_u32(&self, addr: u64) -> Result<u32> {
         // 1. MMIO
-        if let Some(res) = try_mmio_read(self.mmio_mut(), addr, 4) {
+        if let Some(res) = try_mmio_read(self, addr, 4) {
             return Ok(res? as u32);
         }
         // 2. ROM regions
@@ -487,7 +493,7 @@ impl MemoryBus for GuestMemory {
 
     fn read_u64(&self, addr: u64) -> Result<u64> {
         // 1. MMIO
-        if let Some(res) = try_mmio_read(self.mmio_mut(), addr, 8) {
+        if let Some(res) = try_mmio_read(self, addr, 8) {
             return res;
         }
         // 2. ROM regions
@@ -507,7 +513,7 @@ impl MemoryBus for GuestMemory {
     }
 
     fn write_u8(&mut self, addr: u64, val: u8) -> Result<()> {
-        if let Some(res) = try_mmio_write(self.mmio_mut(), addr, 1, val as u64) {
+        if let Some(res) = try_mmio_write(self, addr, 1, val as u64) {
             return res;
         }
         // Writes to ROM are silently ignored.
@@ -522,7 +528,7 @@ impl MemoryBus for GuestMemory {
     }
 
     fn write_u16(&mut self, addr: u64, val: u16) -> Result<()> {
-        if let Some(res) = try_mmio_write(self.mmio_mut(), addr, 2, val as u64) {
+        if let Some(res) = try_mmio_write(self, addr, 2, val as u64) {
             return res;
         }
         if self.is_rom_addr(addr) {
@@ -536,7 +542,7 @@ impl MemoryBus for GuestMemory {
     }
 
     fn write_u32(&mut self, addr: u64, val: u32) -> Result<()> {
-        if let Some(res) = try_mmio_write(self.mmio_mut(), addr, 4, val as u64) {
+        if let Some(res) = try_mmio_write(self, addr, 4, val as u64) {
             return res;
         }
         if self.is_rom_addr(addr) {
@@ -550,7 +556,7 @@ impl MemoryBus for GuestMemory {
     }
 
     fn write_u64(&mut self, addr: u64, val: u64) -> Result<()> {
-        if let Some(res) = try_mmio_write(self.mmio_mut(), addr, 8, val) {
+        if let Some(res) = try_mmio_write(self, addr, 8, val) {
             return res;
         }
         if self.is_rom_addr(addr) {

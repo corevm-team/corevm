@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::vm::Vm;
+use crate::devices::notifications::{Batch, Notification};
 use crate::backend::types::*;
 #[cfg(feature = "linux")]
 use crate::backend::VmBackend;
@@ -126,13 +127,10 @@ fn ahci_try_lock() -> bool {
 
 // ── MMIO device lock ───────────────────────────────────────────────────────
 //
-// Serialises MMIO access to non-AHCI devices (VGA/SVGA, E1000, VirtIO).
-// AHCI has its own AHCI_LOCK and is excluded. Without this lock, multiple
-// vCPU threads can race on device state (VBE registers, framebuffer Vec,
-// E1000 ring descriptors) causing segfaults and data corruption.
-//
-// This lock is NOT held for AHCI MMIO — AHCI uses deferred I/O with
-// AHCI_LOCK to avoid blocking other vCPUs during disk I/O.
+// MMIO serializes device dispatch and BSP VirtIO queue access. The router
+// may briefly acquire AHCI_LOCK, then the PCI leaf lock for config reads.
+// Neither PCI nor AHCI nor MMIO is held for deferred disk I/O. Backend
+// polling and notifications run after releasing the guard.
 static MMIO_LOCK: AtomicBool = AtomicBool::new(false);
 
 #[inline]
@@ -166,6 +164,17 @@ fn mmio_lock_slow() {
 #[inline]
 fn mmio_unlock() {
     MMIO_LOCK.store(false, Ordering::Release);
+}
+
+fn with_mmio<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) { mmio_unlock(); }
+    }
+    let _notifications = Batch::begin();
+    mmio_lock();
+    let _guard = Guard;
+    f()
 }
 
 // ── Per-vCPU I/O context ────────────────────────────────────────────────────
@@ -841,9 +850,14 @@ pub extern "C" fn corevm_poll_irqs(handle: u64) -> u32 {
 
                 #[cfg(feature = "linux")]
                 {
-                    if ahci.msi_enabled {
+                    // A CFC write can precede the next MMIO poll. Sample PCI
+                    // directly without modifying the irqfd routing cache.
+                    let msi = unsafe { vm.pci_bus_ptr.as_ref() }.and_then(|bus| {
+                        bus.msi(vm.chipset.slots.ahci, crate::devices::ahci::AHCI_MSI_CAP_OFFSET)
+                    });
+                    if let Some((address, data)) = msi {
                         if want_asserted {
-                            let _ = vm.backend.signal_msi(ahci.msi_address, ahci.msi_data);
+                            let _ = vm.backend.signal_msi(u64::from(address), data);
                             ahci.clear_irq();
                             injected += 1;
                         }
@@ -884,20 +898,16 @@ pub extern "C" fn corevm_poll_irqs(handle: u64) -> u32 {
             // Under no_std: single-core, raw pointer access.
             #[cfg(feature = "std")]
             if let Some(e1000_arc) = vm.e1000.as_ref() {
+                let _notifications = Batch::begin();
                 let mut e1000 = e1000_arc.lock().unwrap();
 
                 // Check if guest enabled MSI (read MSI control from PCI config)
-                if !vm.pci_bus_ptr.is_null() {
-                    let bus = unsafe { &mut *vm.pci_bus_ptr };
-                    let e1000_slot = vm.chipset.slots.e1000;
-                    let mcr = bus.mmcfg_read(0, e1000_slot, 0, 0xD0 + 2, 2) as u16;
-                    e1000.msi_enabled = (mcr & 0x01) != 0;
-                    if e1000.msi_enabled {
-                        let addr = bus.mmcfg_read(0, e1000_slot, 0, 0xD0 + 4, 4) as u64;
-                        let data = bus.mmcfg_read(0, e1000_slot, 0, 0xD0 + 8, 2) as u32;
-                        e1000.msi_address = addr;
-                        e1000.msi_data = data;
-                    }
+                let msi = unsafe { vm.pci_bus_ptr.as_ref() }
+                    .and_then(|bus| bus.msi(vm.chipset.slots.e1000, 0xd0));
+                e1000.msi_enabled = msi.is_some();
+                if let Some((addr, data)) = msi {
+                    e1000.msi_address = u64::from(addr);
+                    e1000.msi_data = data;
                 }
 
                 // Deliver any pending RX packets to guest via DMA.
@@ -937,17 +947,12 @@ pub extern "C" fn corevm_poll_irqs(handle: u64) -> u32 {
             if !vm.e1000_ptr.is_null() {
                 let e1000 = unsafe { &mut *vm.e1000_ptr };
 
-                if !vm.pci_bus_ptr.is_null() {
-                    let bus = unsafe { &mut *vm.pci_bus_ptr };
-                    let e1000_slot = vm.chipset.slots.e1000;
-                    let mcr = bus.mmcfg_read(0, e1000_slot, 0, 0xD0 + 2, 2) as u16;
-                    e1000.msi_enabled = (mcr & 0x01) != 0;
-                    if e1000.msi_enabled {
-                        let addr = bus.mmcfg_read(0, e1000_slot, 0, 0xD0 + 4, 4) as u64;
-                        let data = bus.mmcfg_read(0, e1000_slot, 0, 0xD0 + 8, 2) as u32;
-                        e1000.msi_address = addr;
-                        e1000.msi_data = data;
-                    }
+                let msi = unsafe { vm.pci_bus_ptr.as_ref() }
+                    .and_then(|bus| bus.msi(vm.chipset.slots.e1000, 0xd0));
+                e1000.msi_enabled = msi.is_some();
+                if let Some((addr, data)) = msi {
+                    e1000.msi_address = u64::from(addr);
+                    e1000.msi_data = data;
                 }
 
                 if !e1000.rx_buffer.is_empty() {
@@ -1006,19 +1011,17 @@ pub extern "C" fn corevm_poll_irqs(handle: u64) -> u32 {
                 }
             }
 
-            // Sample the ISR and PCI command together. Port I/O uses IO_LOCK,
-            // ECAM and the device registers use MMIO_LOCK. Masking INTx
+            // MMIO_LOCK protects the ISR. The PCI bus snapshots the command
+            // and route without nesting IO_LOCK. Masking INTx
             // lowers the line but leaves the ISR pending until the guest reads it.
             if !vm.virtio_gpu_ptr.is_null() {
-                io_lock();
                 mmio_lock();
                 let pending = unsafe { (*vm.virtio_gpu_ptr).isr_status != 0 };
                 let fallback = vm.chipset.irqs.virtio_gpu;
-                let (gpu_irq, want_asserted) = match unsafe { vm.pci_bus_ptr.as_mut() } {
+                let (gpu_irq, want_asserted) = match unsafe { vm.pci_bus_ptr.as_ref() } {
                     Some(bus) => bus.intx_level(vm.chipset.slots.virtio_gpu, fallback, pending),
                     None => (u32::from(fallback), pending),
                 };
-                io_unlock();
                 #[cfg(feature = "linux")]
                 {
                     let gpu = unsafe { &mut *vm.virtio_gpu_ptr };
@@ -1169,19 +1172,13 @@ pub extern "C" fn corevm_ahci_poll_irq(handle: u64) {
         }
     }
 
-    // Sync MSI state from PCI config space and set up irqfd if needed.
-    // AHCI is PCI device 00:02.0, MSI cap at offset 0x80.
-    if !vm.pci_bus_ptr.is_null() {
-        let bus = unsafe { &mut *vm.pci_bus_ptr };
-        let msi_cap = crate::devices::ahci::AHCI_MSI_CAP_OFFSET;
-        let ahci_slot = vm.chipset.slots.ahci;
-        let mcr = bus.mmcfg_read(0, ahci_slot, 0, msi_cap + 2, 2) as u16;
+    // Copy all three MSI fields together before touching the backend.
+    if let Some(bus) = unsafe { vm.pci_bus_ptr.as_ref() } {
+        let msi = bus.msi(vm.chipset.slots.ahci, crate::devices::ahci::AHCI_MSI_CAP_OFFSET);
         let ahci = unsafe { &mut *vm.ahci_ptr };
         let was_enabled = ahci.msi_enabled;
-        ahci.msi_enabled = (mcr & 0x01) != 0;
-        if ahci.msi_enabled {
-            let addr_lo = bus.mmcfg_read(0, ahci_slot, 0, msi_cap + 4, 4) as u32;
-            let data = bus.mmcfg_read(0, ahci_slot, 0, msi_cap + 8, 2) as u32;
+        ahci.msi_enabled = msi.is_some();
+        if let Some((addr_lo, data)) = msi {
             let addr_changed = ahci.msi_address != addr_lo as u64 || ahci.msi_data != data;
             ahci.msi_address = addr_lo as u64;
             ahci.msi_data = data;
@@ -1563,21 +1560,20 @@ pub extern "C" fn corevm_complete_string_io(
     0
 }
 
-/// Check if a physical address falls in the AHCI BAR5 MMIO region.
-/// Used to skip MMIO_LOCK for AHCI accesses (AHCI has its own AHCI_LOCK).
-///
-/// # Safety
-/// Uses `&mut *pci_bus_ptr` because `mmcfg_read` takes `&mut self` (even
-/// though it only reads). This is safe here because we are only reading
-/// the PCI config space BAR value — no mutation occurs.
-#[inline]
-fn is_ahci_mmio(vm: &Vm, addr: u64) -> bool {
-    if vm.ahci_ptr.is_null() || vm.pci_bus_ptr.is_null() {
-        return false;
+// Disk backends may block or call back into the VM. No PCI, MMIO or AHCI
+// lock is held during execute. Only completion mutates controller state.
+fn finish_ahci_io(controller: *mut crate::devices::ahci::Ahci, mut requests: Vec<crate::devices::ahci::DeferredIo>) {
+    if requests.is_empty() { return; }
+    for request in &mut requests {
+        request.execute();
     }
-    let bus = unsafe { &mut *vm.pci_bus_ptr };
-    let ahci_bar5 = bus.mmcfg_read(0, vm.chipset.slots.ahci, 0, 0x24, 4) & 0xFFFFFFF0;
-    ahci_bar5 != 0 && addr >= ahci_bar5 && addr < ahci_bar5 + 0x1000
+    let _notifications = Batch::begin();
+    ahci_lock();
+    let ahci = unsafe { &mut *controller };
+    for request in &requests {
+        ahci.complete_io(request);
+    }
+    ahci_unlock();
 }
 
 /// Dispatch an MMIO exit to the registered device handler.
@@ -1591,20 +1587,23 @@ pub extern "C" fn corevm_handle_mmio_exit(
     handle: u64, vcpu_id: u32, addr: u64, is_write: u8, size: u8, data: *mut u8,
     dest_reg: u8, instr_len: u8,
 ) -> i32 {
-    // SMP MMIO locking: MMIO_LOCK serialises non-AHCI device access.
-    // AHCI uses its own AHCI_LOCK with deferred I/O inside PciMmioRouter.
     let mut access = get_vm(handle);
     let vm = match access.as_deref_mut() { Some(v) => v, None => { return -1 } };
-    if data.is_null() { return -1; }
+    if data.is_null() || !matches!(size, 1 | 2 | 4 | 8) { return -1; }
 
-    let is_ahci = is_ahci_mmio(vm, addr);
-    if !is_ahci {
-        mmio_lock();
-    }
+    // Route exactly once. A preliminary BAR5 lookup could disagree with the
+    // router after a concurrent CFC write and bypass the wrong device lock.
     let buf = unsafe { core::slice::from_raw_parts_mut(data, size as usize) };
-    vm.handle_mmio(addr, is_write != 0, size, buf);
-    if !is_ahci {
-        mmio_unlock();
+    let pending = with_mmio(|| {
+        let router = vm.pci_mmio_router_ptr;
+        if is_write != 0 && !router.is_null() {
+            unsafe { (*router).deferred = Some(Vec::new()); }
+        }
+        vm.handle_mmio(addr, is_write != 0, size, buf);
+        unsafe { router.as_mut() }.and_then(|r| r.deferred.take())
+    });
+    if let Some(requests) = pending {
+        finish_ahci_io(vm.ahci_ptr, requests);
     }
 
     // For MMIO reads, write response back to backend.
@@ -2099,7 +2098,7 @@ pub extern "C" fn corevm_setup_e1000(handle: u64, mac: *const u8) -> i32 {
 
     // Register E1000 as a PCI device so the guest can discover it via PCI scan.
     if !vm.pci_bus_ptr.is_null() {
-        let pci_bus = unsafe { &mut *vm.pci_bus_ptr };
+        let pci_bus = unsafe { &*vm.pci_bus_ptr };
         // Intel 82540EM: vendor 8086, device 100E, class 02 (Network), subclass 00 (Ethernet)
         let mut pci_dev = crate::devices::bus::PciDevice::new(0x8086, 0x100E, 0x02, 0x00, 0x00);
         pci_dev.device = vm.chipset.slots.e1000;
@@ -2129,6 +2128,9 @@ const PCI_MMIO_CATCHALL_SIZE: u64 = 0xEC0_0000; // up to 0xFEBFFFFF
 /// PCI BAR addresses.  Registered over a wide catch-all range; dynamically
 /// reads BAR values from PCI config space to route each access.
 pub struct PciMmioRouter {
+    // Some only during a serialized MMIO write exit. Direct MemoryBus
+    // accesses outside that path still complete their own requests.
+    deferred: Option<Vec<crate::devices::ahci::DeferredIo>>,
     pub ahci: *mut crate::devices::ahci::Ahci,
     #[cfg(feature = "std")]
     pub e1000: Option<alloc::sync::Arc<std::sync::Mutex<crate::devices::e1000::E1000>>>,
@@ -2151,16 +2153,15 @@ impl PciMmioRouter {
     /// Read a BAR value from PCI config space for a device at the given slot.
     fn read_bar(&self, slot: u8, bar_offset: usize, align_mask: u64) -> u64 {
         if self.pci_bus.is_null() { return 0; }
-        let bus = unsafe { &mut *self.pci_bus };
-        if bar_offset == 4 {
-            return bus.mmcfg_read(0, slot, 0, 4, 4) & align_mask;
-        }
+        let bus = unsafe { &*self.pci_bus };
         bus.mmio_bar32(slot, bar_offset).unwrap_or(0) & align_mask
     }
 
     fn ahci_bar5(&self) -> u64 {
         if self.ahci.is_null() { return 0; }
-        self.read_bar(self.chipset.slots.ahci, 0x24, 0xFFFFFFF0)
+        unsafe { self.pci_bus.as_ref() }
+            .and_then(|bus| bus.enabled_bar(self.chipset.slots.ahci, 0x24))
+            .unwrap_or(0)
     }
     fn e1000_bar0(&self) -> u64 {
         #[cfg(feature = "std")]
@@ -2203,10 +2204,10 @@ impl PciMmioRouter {
         }
         let slot = self.chipset.slots.virtio_gpu;
         let span = u64::from(VIRTIO_GPU_BAR0_SIZE);
-        let base = self.read_bar(slot, 0x10, !(span - 1));
+        let base = unsafe { self.pci_bus.as_ref() }?.enabled_bar(slot, 0x10)? & !(span - 1);
         let offset = addr.checked_sub(base)?;
         if base < mmio.pci_mmio_start || base + span - 1 > mmio.pci_mmio_end
-            || offset + u64::from(size) > span || self.read_bar(slot, 4, 2) == 0
+            || offset + u64::from(size) > span
         {
             return None;
         }
@@ -2263,15 +2264,11 @@ impl crate::memory::mmio::MmioHandler for PciMmioRouter {
         }
 
         // Check AHCI BAR5 (4KB region).
-        // Reads don't need AHCI_LOCK: port registers (is, ci, tfd, etc.)
-        // are plain u32 values, which are atomic on x86_64. Even during
-        // concurrent writes, reads get a consistent (old or new) value.
-        // This eliminates the worst SMP bottleneck: status polling from
-        // other vCPUs no longer blocks on multi-ms disk I/O.
         let ahci_base = self.ahci_bar5();
         if ahci_base != 0 && abs_addr >= ahci_base && abs_addr < ahci_base + 0x1000 {
-            let ahci = unsafe { &mut *self.ahci };
-            let result = ahci.read(abs_addr - ahci_base, size);
+            ahci_lock();
+            let result = unsafe { &mut *self.ahci }.read(abs_addr - ahci_base, size);
+            ahci_unlock();
             return result;
         }
 
@@ -2413,21 +2410,13 @@ impl crate::memory::mmio::MmioHandler for PciMmioRouter {
             ahci_lock();
             let ahci = unsafe { &mut *self.ahci };
             let result = ahci.write(abs_addr - ahci_base, size, val);
-            let mut pending = ahci.take_pending_io();
+            let pending = ahci.take_pending_io();
             ahci_unlock();
 
-            if !pending.is_empty() {
-                // Disk I/O without AHCI_LOCK — the critical optimization.
-                for req in &mut pending {
-                    req.execute();
-                }
-                // Apply completions (brief lock — only state updates)
-                ahci_lock();
-                let ahci = unsafe { &mut *self.ahci };
-                for req in &pending {
-                    ahci.complete_io(req);
-                }
-                ahci_unlock();
+            if let Some(out) = &mut self.deferred {
+                *out = pending;
+            } else {
+                finish_ahci_io(self.ahci, pending);
             }
             return result;
         }
@@ -2574,6 +2563,7 @@ pub extern "C" fn corevm_setup_ahci(handle: u64, num_ports: u8) -> i32 {
     // The router dynamically reads BAR values from PCI config to route accesses
     // to the correct device (AHCI, E1000, etc.).
     let router = Box::new(PciMmioRouter {
+        deferred: None,
         ahci: vm.ahci_ptr,
         #[cfg(feature = "std")]
         e1000: vm.e1000.clone(),
@@ -2601,7 +2591,7 @@ pub extern "C" fn corevm_setup_ahci(handle: u64, num_ports: u8) -> i32 {
 
     // Register AHCI as a PCI device so SeaBIOS can discover it
     if !vm.pci_bus_ptr.is_null() {
-        let pci_bus = unsafe { &mut *vm.pci_bus_ptr };
+        let pci_bus = unsafe { &*vm.pci_bus_ptr };
         let mut pci_dev = crate::devices::ahci::create_ahci_pci_device(PCI_MMIO_CATCHALL_BASE as u32);
         pci_dev.device = vm.chipset.slots.ahci;
         pci_bus.add_device(pci_dev);
@@ -3299,7 +3289,7 @@ pub extern "C" fn corevm_setup_ac97(handle: u64) -> i32 {
 
     // Register as PCI device
     if !vm.pci_bus_ptr.is_null() {
-        let pci_bus = unsafe { &mut *vm.pci_bus_ptr };
+        let pci_bus = unsafe { &*vm.pci_bus_ptr };
         // Intel 82801AA AC97 Audio: vendor 8086, device 2415, class 04 (Multimedia), subclass 01 (Audio)
         let mut pci_dev = crate::devices::bus::PciDevice::new(0x8086, 0x2415, 0x04, 0x01, 0x00);
         pci_dev.device = vm.chipset.slots.ac97;
@@ -3376,7 +3366,7 @@ impl PciIoRouter {
     /// Read UHCI BAR4 (device 00:06.0, config offset 0x20) from PCI config.
     fn read_io_bar(&self, slot: u8, bar_offset: usize, align_mask: u16) -> u16 {
         if self.pci_bus.is_null() { return 0; }
-        let bus = unsafe { &mut *self.pci_bus };
+        let bus = unsafe { &*self.pci_bus };
         (bus.mmcfg_read(0, slot, 0, bar_offset, 4) as u16) & align_mask
     }
 
@@ -3570,7 +3560,7 @@ pub extern "C" fn corevm_setup_uhci(handle: u64) -> i32 {
 
     // Register as PCI device
     if !vm.pci_bus_ptr.is_null() {
-        let pci_bus = unsafe { &mut *vm.pci_bus_ptr };
+        let pci_bus = unsafe { &*vm.pci_bus_ptr };
         let mut pci_dev = crate::devices::bus::PciDevice::new(0x8086, 0x7020, 0x0C, 0x03, 0x00);
         pci_dev.device = vm.chipset.slots.uhci;
         pci_dev.set_bar(4, UHCI_IO_BASE as u32, 32, false);
@@ -3662,9 +3652,9 @@ pub extern "C" fn corevm_setup_virtio_gpu(handle: u64, vram_mb: u32) -> i32 {
     // Remove VGA PCI device from the bus so the guest only sees VirtIO GPU.
     // The VGA I/O ports and SVGA device remain active for BIOS text-mode boot.
     if !vm.pci_bus_ptr.is_null() {
-        let pci_bus = unsafe { &mut *vm.pci_bus_ptr };
+        let pci_bus = unsafe { &*vm.pci_bus_ptr };
         let vga_slot = vm.chipset.slots.vga;
-        pci_bus.devices.retain(|d| d.device != vga_slot);
+        pci_bus.remove_device(vga_slot);
     }
 
     vm.setup_virtio_gpu(vram_mb);
@@ -3776,9 +3766,9 @@ pub extern "C" fn corevm_setup_intel_gpu(handle: u64, vram_mb: u32) -> i32 {
 
     // Remove standard VGA PCI device
     if !vm.pci_bus_ptr.is_null() {
-        let pci_bus = unsafe { &mut *vm.pci_bus_ptr };
+        let pci_bus = unsafe { &*vm.pci_bus_ptr };
         let vga_slot = vm.chipset.slots.vga;
-        pci_bus.devices.retain(|d| d.device != vga_slot);
+        pci_bus.remove_device(vga_slot);
     }
 
     vm.setup_intel_gpu(vram_mb);

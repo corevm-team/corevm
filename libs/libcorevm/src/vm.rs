@@ -263,7 +263,7 @@ impl Vm {
         use crate::devices::acpi::AcpiPm;
         use crate::devices::apm::ApmControl;
         use crate::devices::fw_cfg::FwCfg;
-        use crate::devices::bus::{PciBus, PciDevice, PciMmcfgHandler};
+        use crate::devices::bus::{PciBus, PciDevice};
         use crate::devices::ioapic::IoApic;
         use crate::devices::lapic::Lapic;
         use crate::devices::port61::Port61;
@@ -466,14 +466,9 @@ impl Vm {
             pci_bus.add_device(vga);
         }
 
-        // Set memory pointer so PCIEXBAR writes can relocate MMCONFIG MMIO
-        pci_bus.memory_ptr = &self.memory as *const crate::memory::GuestMemory;
-        let pci_bus_ptr = &*pci_bus as *const PciBus as *mut PciBus;
-        self.pci_bus_ptr = pci_bus_ptr;
-        self.io.register(0xCF8, 8, pci_bus);
-
-        // PCI MMCONFIG MMIO (0xB0000000, 256MB)
-        self.memory.add_mmio(0xB000_0000, 0x1000_0000, Box::new(PciMmcfgHandler::new(pci_bus_ptr)));
+        // The two frontends share configuration, never a mutable handler.
+        self.io.register(0xCF8, 8, Box::new((*pci_bus).clone()));
+        self.pci_bus_ptr = self.memory.install_ecam(pci_bus);
 
         // ICH9 RCRB (Root Complex Register Block) at 0xFED1C000 (16KB)
         // OVMF reads this via RCBA in LPC config space. Return zeros for unimplemented registers.
@@ -819,22 +814,9 @@ impl Vm {
     fn vga_bar2_offset(&self, addr: u64) -> Option<u64> {
         if self.pci_bus_ptr.is_null() { return None; }
         let pci_bus = unsafe { &*self.pci_bus_ptr };
-        let vga_slot = self.chipset.slots.vga;
-        if let Some(vga_dev) = pci_bus.devices.iter().find(|d| d.device == vga_slot && d.function == 0) {
-            let bar2 = u32::from_le_bytes([
-                vga_dev.config_space[0x18],
-                vga_dev.config_space[0x19],
-                vga_dev.config_space[0x1A],
-                vga_dev.config_space[0x1B],
-            ]) & 0xFFFFF000; // Mask out type bits
-            if bar2 != 0 {
-                let bar2_base = bar2 as u64;
-                if addr >= bar2_base && addr < bar2_base + 0x1000 {
-                    return Some(addr - bar2_base);
-                }
-            }
-        }
-        None
+        let base = pci_bus.mmio_bar32(self.chipset.slots.vga, 0x18)? & !0xfff;
+        let offset = addr.checked_sub(base)?;
+        (base != 0 && offset < 0x1000).then_some(offset)
     }
 
     /// Read from VBE DISPI MMIO registers via the SVGA device.
@@ -1083,7 +1065,7 @@ impl Vm {
 
         // Remove standard VGA PCI device and add Intel HD Graphics
         if !self.pci_bus_ptr.is_null() {
-            let pci_bus = unsafe { &mut *self.pci_bus_ptr };
+            let pci_bus = unsafe { &*self.pci_bus_ptr };
             pci_bus.remove_device(self.chipset.slots.vga);
 
             let mut pci_dev = PciDevice::new(
@@ -1239,7 +1221,7 @@ impl Vm {
         // but removing the PCI device prevents Linux from loading bochs-drm
         // which would compete with the virtio-gpu driver.
         if !self.pci_bus_ptr.is_null() {
-            let pci_bus = unsafe { &mut *self.pci_bus_ptr };
+            let pci_bus = unsafe { &*self.pci_bus_ptr };
             pci_bus.remove_device(self.chipset.slots.vga);
             pci_bus.add_device(virtio_gpu_pci_device(self.chipset));
         }
@@ -1294,7 +1276,7 @@ impl Vm {
 
         // Register PCI device at slot 8 (00:08.0).
         if !self.pci_bus_ptr.is_null() {
-            let pci_bus = unsafe { &mut *self.pci_bus_ptr };
+            let pci_bus = unsafe { &*self.pci_bus_ptr };
             let mut pci_dev = PciDevice::new(
                 0x1AF4, // VirtIO vendor
                 0x1041, // VirtIO Net (non-transitional)
@@ -1357,7 +1339,7 @@ impl Vm {
         self.memory.add_mmio(kbd_bar0, VIRTIO_INPUT_BAR0_SIZE as u64, kbd);
 
         if !self.pci_bus_ptr.is_null() {
-            let pci_bus = unsafe { &mut *self.pci_bus_ptr };
+            let pci_bus = unsafe { &*self.pci_bus_ptr };
             let mut pci_dev = PciDevice::new(0x1AF4, 0x1052, 0x09, 0x00, 0x00);
             pci_dev.device = self.chipset.slots.virtio_kbd;
             pci_dev.config_space[0x2C] = 0xF4; pci_dev.config_space[0x2D] = 0x1A;
@@ -1378,7 +1360,7 @@ impl Vm {
         self.memory.add_mmio(tablet_bar0, VIRTIO_INPUT_BAR0_SIZE as u64, tablet);
 
         if !self.pci_bus_ptr.is_null() {
-            let pci_bus = unsafe { &mut *self.pci_bus_ptr };
+            let pci_bus = unsafe { &*self.pci_bus_ptr };
             let mut pci_dev = PciDevice::new(0x1AF4, 0x1052, 0x09, 0x00, 0x00);
             pci_dev.device = self.chipset.slots.virtio_tablet;
             pci_dev.config_space[0x2C] = 0xF4; pci_dev.config_space[0x2D] = 0x1A;
