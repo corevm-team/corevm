@@ -6,28 +6,51 @@
 use crate::peer::client::PeerClient;
 use crate::state::CoreSanState;
 use std::sync::Arc;
-use tokio::time::{interval, Duration};
+use tokio::time::{interval, Duration, Instant, Interval};
+
+const RETRY_GAP: Duration = Duration::from_secs(1);
+
+async fn wait_for_page(
+    tick: &mut Interval,
+    sender: &super::push_replicator::WriteSender,
+    earliest: Instant,
+) {
+    // Prefer a pending overflow when the periodic tick is also ready.
+    tokio::select! {
+        biased;
+        _ = sender.overflowed() => tick.reset(),
+        _ = tick.tick() => {}
+    }
+    // Reuse the same timer. Further Full events cannot extend this deadline
+    // or spin the worker while it is cooling down.
+    if Instant::now() < earliest {
+        tick.reset_at(earliest);
+        tick.tick().await;
+    }
+}
 
 /// Spawn the replication engine as a background task.
 pub fn spawn(state: Arc<CoreSanState>) {
-    tokio::spawn(async move {
-        let mut tick = interval(Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut cursor = 0;
-        let client = PeerClient::new(&state.config.peer.secret);
+    tokio::spawn(run(state, interval(Duration::from_secs(5))));
+}
 
-        loop {
-            tick.tick().await;
-            let quorum = *state.quorum_status.read().unwrap();
-            if quorum == crate::state::QuorumStatus::Fenced
-                || quorum == crate::state::QuorumStatus::Sanitizing
-            {
-                tracing::trace!("Node fenced, skipping replication cycle");
-                continue;
-            }
+pub(super) async fn run(state: Arc<CoreSanState>, mut tick: Interval) {
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cursor = 0;
+    let client = PeerClient::new(&state.config.peer.secret);
+    let mut earliest = Instant::now();
+    loop {
+        wait_for_page(&mut tick, &state.write_tx, earliest).await;
+        let quorum = *state.quorum_status.read().unwrap();
+        if quorum == crate::state::QuorumStatus::Fenced
+            || quorum == crate::state::QuorumStatus::Sanitizing
+        {
+            tracing::trace!("Node fenced, skipping replication cycle");
+        } else {
             cursor = retry_page(&state, &client, cursor).await;
         }
-    });
+        earliest = Instant::now() + RETRY_GAP;
+    }
 }
 
 /// Stale chunk replica: a chunk on some node/backend that needs re-syncing.
@@ -159,4 +182,44 @@ async fn sync_local_chunk(state: &CoreSanState, client: &PeerClient, replica: &S
             return;
         }
     }
+}
+
+#[tokio::test]
+async fn overflow_coalesces_and_spaces_retry_pages() {
+    use super::push_replicator::{channel, WriteEvent};
+    use tokio::time::timeout;
+
+    let (sender, rx) = channel();
+    let event = WriteEvent {
+        volume_id: "v".into(),
+        rel_path: "disk".into(),
+        file_id: 1,
+        version: 1,
+        writer_node_id: "source".into(),
+    };
+    for _ in 0..rx.max_capacity() {
+        sender.send(event.clone()).unwrap();
+    }
+    let mut tick = interval(Duration::from_secs(5));
+    tick.tick().await;
+    let burst = || {
+        for _ in 0..32 {
+            sender.clone().send(event.clone()).unwrap();
+        }
+    };
+    timeout(Duration::from_secs(3), async {
+        burst();
+        wait_for_page(&mut tick, &sender, Instant::now()).await;
+        let earliest = Instant::now() + RETRY_GAP;
+        assert!(timeout(Duration::from_millis(20), sender.overflowed())
+            .await
+            .is_err());
+        burst();
+        wait_for_page(&mut tick, &sender, earliest).await;
+        assert!(Instant::now() >= earliest);
+    })
+    .await
+    .unwrap();
+    drop(rx);
+    assert!(sender.send(event).is_err());
 }

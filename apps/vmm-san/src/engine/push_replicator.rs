@@ -1,8 +1,7 @@
 //! Push-based replication — immediately distributes chunks to all peers.
 //!
-//! Instead of waiting for the 5-second stale-replica poll, the push replicator
-//! reads chunk data from local backends and pushes individual chunks to peers.
-//! This is the "massively fast" replication path.
+//! A full channel or per-peer queue signals the existing repair worker.
+//! The durable replica rows remain the source of truth for missed notifications.
 //!
 //! ## Architecture:
 //! - A tokio channel (mpsc) receives write events from FUSE/API write paths
@@ -29,17 +28,30 @@ pub struct WriteEvent {
 // holding the database writer on a consumer that itself needs that lock.
 const QUEUE_LIMIT: usize = 64;
 #[derive(Clone)]
-pub struct WriteSender(mpsc::Sender<WriteEvent>);
+pub struct WriteSender {
+    tx: mpsc::Sender<WriteEvent>,
+    overflow: Arc<tokio::sync::Notify>,
+}
 
 pub fn channel() -> (WriteSender, mpsc::Receiver<WriteEvent>) {
     let (tx, rx) = mpsc::channel(QUEUE_LIMIT);
-    (WriteSender(tx), rx)
+    let overflow = Arc::new(tokio::sync::Notify::new());
+    (WriteSender { tx, overflow }, rx)
 }
 
 impl WriteSender {
+    pub(super) async fn overflowed(&self) {
+        self.overflow.notified().await;
+    }
+
     pub fn send(&self, event: WriteEvent) -> Result<(), WriteEvent> {
-        match self.0.try_send(event) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+        match self.tx.try_send(event) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // One stored permit per pool, even before the retry task starts.
+                self.overflow.notify_one();
+                Ok(())
+            }
             Err(mpsc::error::TrySendError::Closed(event)) => Err(event),
         }
     }
@@ -115,10 +127,7 @@ pub(super) async fn run_push_replicator(
                                 pending.len()-1
                             });
                         let files = &mut pending[index].1;
-                        for event in &batch {
-                            if files.len() == QUEUE_LIMIT {break;}
-                            if event.writer_node_id != p.node_id {files.insert(event.file_id);}
-                        }
+                        state.write_tx.queue_for_peer(files, &batch, &p.node_id);
                     }
                 }
                 batch.clear();
@@ -126,6 +135,70 @@ pub(super) async fn run_push_replicator(
         }
     }
     tracing::warn!("Push replicator channel closed");
+}
+
+impl WriteSender {
+    fn queue_for_peer(
+        &self,
+        files: &mut std::collections::BTreeSet<i64>,
+        batch: &[WriteEvent],
+        peer: &str,
+    ) {
+        for event in batch {
+            if event.writer_node_id == peer {
+                continue;
+            }
+            if files.len() == QUEUE_LIMIT {
+                // A duplicate is already scheduled. Only wake repair for a
+                // distinct file that the bounded set could not accept.
+                if files.contains(&event.file_id) {
+                    continue;
+                }
+                self.overflow.notify_one();
+                break;
+            }
+            files.insert(event.file_id);
+        }
+    }
+}
+
+#[tokio::test]
+async fn busy_peer_pending_set_wakes_repair_without_channel_overflow() {
+    use tokio::time::{timeout, Duration};
+    let (sender, _rx) = channel();
+    // Model the pending set while the peer's current job is still running.
+    let mut files = std::collections::BTreeSet::new();
+    let event = |file_id, volume: &str| WriteEvent {
+        volume_id: volume.into(),
+        file_id,
+        rel_path: format!("disk-{file_id}"),
+        version: 1,
+        writer_node_id: "source".into(),
+    };
+    let first: Vec<_> = (1..=QUEUE_LIMIT as i64).map(|id| event(id, "a")).collect();
+    sender.queue_for_peer(&mut files, &first, "target");
+    assert_eq!(files.len(), QUEUE_LIMIT);
+
+    // Already dequeued separately. No mpsc send or Full in this test.
+    let second = event(QUEUE_LIMIT as i64 + 1, "b");
+    let before = files.clone();
+    let mut local = second.clone();
+    local.writer_node_id = "target".into();
+    sender.queue_for_peer(&mut files, &[first[0].clone(), local], "target");
+    assert!(timeout(Duration::from_millis(20), sender.overflowed())
+        .await
+        .is_err());
+    sender.queue_for_peer(&mut files, &[first[0].clone(), second.clone()], "target");
+    timeout(Duration::from_secs(1), sender.overflowed())
+        .await
+        .unwrap();
+    assert_eq!(files, before);
+    assert!(!files.contains(&second.file_id));
+
+    files.pop_first();
+    assert!(!files.contains(&second.file_id));
+    sender.queue_for_peer(&mut files, std::slice::from_ref(&second), "target");
+    assert!(files.contains(&second.file_id));
 }
 
 fn can_replicate(state: &CoreSanState) -> bool {

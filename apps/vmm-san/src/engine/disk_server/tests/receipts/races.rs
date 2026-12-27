@@ -221,3 +221,48 @@ fn same_version_metadata_cannot_redirect_confirmed_repair() {
         assert!(result.is_ok());
     })
 }
+
+#[tokio::test]
+async fn quorum_change_after_fetch_blocks_normal_repair_publication() {
+    let mut p = Pair::new().await;
+    p.disk.write(&p.src, 0, b"original").unwrap();
+    p.disk.flush(&p.src).unwrap();
+    assert_eq!(p.transfer(None).await, 1);
+    let id = chunk::deterministic_chunk_id(p.disk.file_id, 0);
+    let g = Generation::load(&p.dst.db.read(), id).unwrap();
+    let path = p.path(0);
+    fs::write(&path, b"damaged!").unwrap();
+    assert_eq!(p.dst.db.write().execute(
+        "UPDATE chunk_replicas SET state='error' WHERE chunk_id=?1 AND backend_id='b' AND node_id='target'",
+        [id]).unwrap(),1);
+    let client = PeerClient::new(SECRET);
+    for mode in [QuorumStatus::Fenced, QuorumStatus::Sanitizing] {
+        let copy = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            g.fetch(&client, &p.dst, "source"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let before = p.dst.db.write().total_changes();
+        *p.dst.quorum_status.write().unwrap() = mode;
+        assert_eq!(
+            copy.install(&p.dst, &g, "b", false).unwrap_err(),
+            "repair fenced"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"damaged!");
+        let db = p.dst.db.write();
+        assert_eq!(db.total_changes(), before);
+        let (status, intents): (String, i64) = db
+            .query_row(
+                "SELECT state,(SELECT COUNT(*) FROM repair_intents_v1) FROM chunk_replicas
+            WHERE chunk_id=?1 AND backend_id='b' AND node_id='target'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "error");
+        assert_eq!(intents, 0);
+        *p.dst.quorum_status.write().unwrap() = QuorumStatus::Active;
+    }
+}

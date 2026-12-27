@@ -1129,3 +1129,105 @@ async fn removed_peer_cannot_rewrite_confirmed_disk() {
     assert_eq!(p.target.post("verify", &receipt).await.unwrap(), receipt);
     assert_eq!(fs::read(p.path(0)).unwrap(), b"abcdefgh");
 }
+
+#[tokio::test]
+async fn offline_target_retry_restores_receipt_without_second_flush() {
+    use crate::engine::replication::retry_page;
+    let mut p = Pair::new().await;
+    let client = PeerClient::new(SECRET);
+    let status = |value: &str| {
+        assert_eq!(
+            p.dst
+                .db
+                .write()
+                .execute(
+                    "UPDATE backends SET status=?1 WHERE id='b' AND node_id='target'",
+                    [value],
+                )
+                .unwrap(),
+            1
+        );
+    };
+    status("offline");
+    p.disk.write(&p.src, 0, b"restored").unwrap();
+    p.disk.flush(&p.src).unwrap();
+    let point = || (*p.src.disk_writers.get(&p.disk.file_id).unwrap()).unwrap();
+    let original = point();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let cursor = retry_page(&p.src, &client, 0).await;
+        assert!(!p.path(0).exists());
+        assert!(p.source.post("confirm", &p.query).await.is_err());
+        assert_eq!(p.count(), 0);
+        let remote: String = p
+            .src
+            .db
+            .read()
+            .query_row(
+                "SELECT state FROM chunk_replicas WHERE chunk_id=?1 AND node_id='target'",
+                [chunk::deterministic_chunk_id(p.disk.file_id, 0)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remote, "stale");
+
+        status("online");
+        retry_page(&p.src, &client, cursor).await;
+        assert_eq!(fs::read(p.path(0)).unwrap(), b"restored");
+        let receipt = p.source.post("confirm", &p.query).await.unwrap();
+        assert_eq!(p.target.post("verify", &receipt).await.unwrap(), receipt);
+        assert_eq!(point(), original);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn overflow_recovers_flushed_bytes_before_the_next_poll() {
+    use tokio::time::{interval_at, sleep, timeout, Duration, Instant};
+    let mut p = Pair::new().await;
+    // Leave the push queue full. Only durable repair can deliver this flush.
+    for i in 0..p._events[0].max_capacity() {
+        p.src
+            .write_tx
+            .send(WriteEvent {
+                volume_id: "busy".into(),
+                file_id: i as i64,
+                rel_path: format!("pending-{i}"),
+                version: 1,
+                writer_node_id: p.src.node_id.clone(),
+            })
+            .unwrap();
+    }
+    p.disk.write(&p.src, 0, b"overflow").unwrap();
+    p.disk.flush(&p.src).unwrap();
+    assert!(!p.path(0).exists());
+    let delayed = Duration::from_secs(60);
+    let tick = interval_at(Instant::now() + delayed, delayed);
+    let worker = crate::engine::replication::run(p.src.clone(), tick);
+    let delivered = async {
+        loop {
+            let synced: bool = p
+                .src
+                .db
+                .read()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM chunk_replicas
+                 WHERE chunk_id=?1 AND node_id='target' AND state='synced')",
+                    [chunk::deterministic_chunk_id(p.disk.file_id, 0)],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if synced {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = worker => panic!("repair exited"),
+        result = timeout(Duration::from_secs(5), delivered) => result.unwrap(),
+    }
+    assert_eq!(fs::read(p.path(0)).unwrap(), b"overflow");
+    let receipt = p.source.post("confirm", &p.query).await.unwrap();
+    assert_eq!(p.target.post("verify", &receipt).await.unwrap(), receipt);
+}
