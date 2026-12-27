@@ -51,6 +51,21 @@ export function assignmentRows(rows: PlanRow[]) {
   })
 }
 
+// Highlight the first crossing of each ceiling in input order. A valid but
+// overbooked proposal remains eligible for the controller's planning check.
+export function budgetCrossings(parsed: ReturnType<typeof assignmentRows>, capacity: number | null) {
+  let time = 100
+  let memory = capacity && capacity > 0 && Number.isSafeInteger(capacity) ? capacity : NaN
+  const first = { time: -1, memory: -1 }
+  parsed.forEach(({ assignment, errors }, index) => {
+    time -= errors.time ? NaN : assignment.time_percent
+    memory -= errors.memory ? NaN : assignment.vram_bytes
+    if (time < 0 && first.time < 0) first.time = index
+    if (memory < 0 && first.memory < 0) first.memory = index
+  })
+  return first
+}
+
 export function planRequest(bdf: string, rows: PlanRow[]) {
   if (!rows.length || rows.length > maxAssignments) return
   const parsed = assignmentRows(rows)

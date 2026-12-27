@@ -1,3 +1,4 @@
+import { checkMigration } from '../api/migrationCheck'
 import { CpuProfile } from './CpuProfile'
 import { cvgHelp } from '../api/haPlacement'
 import { coldBlocker } from '../api/coreSan'
@@ -23,15 +24,18 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   const confirmed = approval === fingerprint
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [risk, setRisk] = useState('')
+  const [checking, setChecking] = useState(false)
+  const check = useRef<AbortController | null>(null)
   const [task, setTask] = useState('')
   const [uncertain, setUncertain] = useState<{ vmId: string, destination: string }>()
   const submitted = useRef(false)
   const diagnosis = useRef<HTMLAnchorElement>(null)
   const rejection = useRef<HTMLParagraphElement>(null)
   useEffect(() => {
-    if (uncertain) diagnosis.current?.focus()
+    if (uncertain || risk) diagnosis.current?.focus()
     else if (error && !busy) rejection.current?.focus()
-  }, [uncertain, error, busy])
+  }, [uncertain, risk, error, busy])
   const source = hosts.find(host => host.id === vm.host_id)
   const candidates = hosts.filter(h => h.id !== vm.host_id && h.cluster_id === vm.cluster_id &&
     h.status === 'online' && !h.maintenance_mode && h.free_ram_mb >= vm.config.ram_mb && h.cpu_cores >= vm.config.cpu_cores)
@@ -42,6 +46,8 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   // Expire approval even if a later poll restores the exact earlier values.
   if (approval && (!confirmed || !valid || !target)) setApproval(null)
   const summary = review || expert
+  // Invalidate a pending read when approval, eligibility or the route changes.
+  useLayoutEffect(() => () => check.current?.abort(), [confirmed, valid, fingerprint, target?.id])
 
   // Close while the dialog is still connected so native focus restoration
   // runs before React removes it and before a destination page takes focus.
@@ -65,6 +71,22 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
     setBusy(true)
     setError('')
     try {
+      const controller = new AbortController()
+      check.current = controller
+      setChecking(true)
+      const reason = await checkMigration(vm.id, source.id, controller.signal)
+      check.current = null
+      setChecking(false)
+      if (controller.signal.aborted) {
+        submitted.current = false
+        setApproval('')
+        setError('Selection changed during verification. No migration was requested.')
+        return
+      }
+      if (reason) {
+        setRisk(reason)
+        return
+      }
       const { task, rejection, blocked } = await migrateVm(request.vmId, source.id, request.destination)
       if (task) setTask(`/operations/tasks?id=${encodeURIComponent(task)}`)
       else if (rejection || blocked) {
@@ -81,11 +103,18 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   }} className="m-auto w-lg max-w-[94vw] max-h-[92dvh] rounded-xl bg-vmm-surface text-vmm-text border border-vmm-border p-5 space-y-4 backdrop:bg-black/65">
     <div className="flex items-center justify-between flex-wrap gap-2">
       <h2 id="migration-title" className="text-lg font-semibold">Cold migration</h2>
-      {!task && !uncertain && <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
+      {!task && !uncertain && !risk && <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
         setExpert(!expert); setReview(false); setApproval(''); setError('')
       }}>{expert ? 'Guided setup' : 'Expert mode'}</Button>}
     </div>
-    {uncertain ? <div className="space-y-3 wrap-anywhere">
+    {risk ? <div className="space-y-3 wrap-anywhere">
+      <p role="alert" id="migration-risk" className="text-vmm-warning">
+        {risk} No migration was requested. Review VM {vm.id} before trying again.
+      </p>
+      <Link ref={diagnosis} aria-describedby="migration-risk" className="block text-vmm-accent underline"
+        to={'/vms/' + encodeURIComponent(vm.id) + '?tab=migration'} onClick={onClose}>Migration diagnosis</Link>
+      <Button variant="outline" onClick={onClose}>Close</Button>
+    </div> : uncertain ? <div className="space-y-3 wrap-anywhere">
       <p role="alert" id="migration-unknown" className="text-vmm-warning">
         Migration request unconfirmed. The controller may have accepted it. Do not retry or start either copy until you verify the handover.
       </p>
@@ -146,7 +175,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
         <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
         {review && <Button variant="outline" disabled={busy} onClick={() => { setReview(false); setApproval(''); setError('') }}>Back</Button>}
         <Button disabled={busy || !valid || !candidates.length || (summary && (!confirmed || !target))} onClick={submit}>
-          {busy ? 'Starting…' : summary ? 'Start cold migration' : 'Next'}
+          {checking ? 'Checking migration…' : busy ? 'Starting…' : summary ? 'Start cold migration' : 'Next'}
         </Button>
       </div>
     </>}

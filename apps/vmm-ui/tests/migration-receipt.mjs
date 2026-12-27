@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = readFileSync(new URL('../src/api/migrationReceipt.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { migrationTaskId, migrationRejection } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { migrationTaskId, migrationRejection, migrationRisk } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const receipt = { ok: true, action: 'migration_started', migration_type: 'cold', task_id: '87f83f0d-e8f8-4972-9add-52dac807f936' }
 for (const mode of ['manual', 'drs']) {
@@ -55,4 +55,25 @@ test('manual and DRS require a clear refusal for the requested VM and destinatio
     { target_host_id: 'h10' }, { target_host_id: null }, { migration_type: 'live' }])
     assert.equal(refusal({ error, ...extra }), undefined)
   assert.equal(refusal({ error }, 502), undefined)
+})
+
+test('fresh migration check distinguishes an empty journal from failed reads and open handovers', () => {
+  const read = (data, status = 200) => migrationRisk(status, data, 'vm1', 'h1')
+  assert.equal(read({ error: 'No cold migration for VM' }, 404), undefined)
+  for (const status of [undefined, 403, 404, 409, 502]) assert.ok(migrationRisk(status, {}, 'vm1', 'h1'))
+  const side = id => ({ host_id: id, error: null, observation: { node: id, vm: 'vm1', writer_handoff_pending: false } })
+  const settled = {
+    vm_id: 'vm1', migration_type: 'cold', migration_blocked: false, vm_operation_active: false,
+    status: 'completed', owner_host_id: 'h1', source: side('h0'), target: side('h1'),
+    recovery: { cluster_start_blocked: false, ha_blocked: false, next_checks: [{ code: 'verify_coresan_uds_binding', host_id: 'h1', slot: { disk: 0 } }] },
+  }
+  assert.equal(read(settled), undefined)
+  assert.equal(read({ ...settled, status: 'failed', source: side('h1'), target: side('h0') }), undefined)
+  assert.ok(read({ error: 'No cold migration for VM', vm_id: 'other' }, 404))
+  for (const change of [{ vm_id: 'vm2' }, { owner_host_id: 'h0' }, { migration_blocked: true },
+    { vm_operation_active: true }, { status: 'needs_review' }, { status: 'in_progress' }, { status: 'pending' },
+    { source: null }, { source: side('h1') }, { target: side('h2') },
+    { target: { ...side('h1'), observation: { ...side('h1').observation, writer_handoff_pending: true } } },
+    { recovery: { ...settled.recovery, next_checks: [{ code: 'inspect_coresan_close_history' }] } },
+    { recovery: { ...settled.recovery, cluster_start_blocked: true } }]) assert.ok(read({ ...settled, ...change }))
 })

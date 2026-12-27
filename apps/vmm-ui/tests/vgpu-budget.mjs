@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = readFileSync(new URL('../src/api/vgpuBudget.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { assignmentRows, changeMemoryUnit, planRequest, planBalance, checkedPlan, GiB } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { assignmentRows, budgetCrossings, changeMemoryUnit, planRequest, planBalance, checkedPlan, GiB } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const bdf = '0000:01:00.0'
 const a = { key: 0, vm: 'a', time: '35', memory: '2', unit: 'GiB' }
@@ -101,4 +101,15 @@ test('duplicate IDs and simultaneous field errors stay tied to their own rows', 
   assert.deepEqual(third.errors, { vm: '', time: '', memory: '' })
   const remaining = planRequest(bdf, [values[0], values[2]])
   assert.deepEqual(remaining.assignments, [first.assignment, third.assignment])
+})
+
+test('first budget crossings follow the device and each independent VM input', () => {
+  const end = { ...b, vm: 'end', time: '65', memory: '1024' }
+  const rows = [a, end, b]
+  assert.deepEqual(budgetCrossings(assignmentRows(rows), 3 * GiB), { time: 2, memory: 2 })
+  assert.deepEqual(budgetCrossings(assignmentRows(rows), 2 * GiB), { time: 2, memory: 1 })
+  assert.deepEqual(budgetCrossings(assignmentRows(rows), null), { time: 2, memory: -1 })
+  assert.deepEqual(budgetCrossings(assignmentRows([a, end]), 3 * GiB), { time: -1, memory: -1 })
+  assert.deepEqual(budgetCrossings(assignmentRows([{ ...a, time: '' }, end, b]), 2 * GiB), { time: -1, memory: 1 })
+  assert.equal(planRequest(bdf, rows).assignments[1].vram_bytes, GiB)
 })

@@ -1,3 +1,4 @@
+import { emptyMigrationHistory } from '../api/migrationReceipt'
 import { canonicalUuid } from '../api/coreSan'
 import { missingWriter, pendingWriter, targetStartStatus, writerScope, writerState } from '../api/writerEvidence'
 import { useVmStore } from '../stores/vmStore'
@@ -443,14 +444,15 @@ function Diagnosis({ vm, task, taskStatus, currentHost }: { vm: string, currentH
       })
       .catch(error => {
         if (controller.signal.aborted) return
-        const status = axios.isAxiosError(error) ? error.response?.status : null
+        const status = axios.isAxiosError(error) ? error.response?.status : undefined
+        const empty = axios.isAxiosError(error) && emptyMigrationHistory(status, error.response?.data)
         const message = status === 404 && task && axios.isAxiosError(error) && error.config?.url?.startsWith('/api/tasks/')
           ? 'Task no longer available. Return to recent tasks.'
-          : status === 404 ? 'No cold migration found for this VM.'
+          : empty ? 'No cold migration found for this VM.'
           : status === 409 ? 'Migration records changed or are ambiguous. Refresh the diagnosis.'
           : status === 403 ? 'Operator access is required.'
           : 'Cannot load migration diagnosis. Check the controller connection and refresh.'
-        setResult({ message, empty: status === 404 })
+        setResult({ message, empty })
       })
     return () => controller.abort()
   }, [vm, task, taskStatus])

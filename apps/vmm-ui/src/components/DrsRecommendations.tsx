@@ -1,3 +1,4 @@
+import { checkMigration } from '../api/migrationCheck'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigationType } from 'react-router-dom'
 import axios from 'axios'
@@ -57,6 +58,9 @@ function Recommendation({ rec, status, admin, operator }: {
   const busy = !!hold || !!decision || refreshFailed
   const [notice, setNotice] = useState('')
   const [historyBlocked, setHistoryBlocked] = useState(false)
+  const [risk, setRisk] = useState('')
+  const diagnosis = useRef<HTMLAnchorElement>(null)
+  useEffect(() => { if (risk) diagnosis.current?.focus() }, [risk])
   const warning = useRef<HTMLParagraphElement>(null)
   useEffect(() => { if (historyBlocked) warning.current?.focus() }, [historyBlocked])
   const [uncertain, setUncertain] = useState(false)
@@ -81,6 +85,13 @@ function Recommendation({ rec, status, admin, operator }: {
         const state = useVmStore.getState()
         if (!fresh.complete || fresh.close || fresh.review || state.haHolds.has(vm) || state.writerHolds.has(vm)) {
           setNotice('The HA check changed or is incomplete. No migration was requested. Refresh recommendations.')
+          setUncertain(true)
+          return false
+        }
+        const reason = await checkMigration(vm, rec.source_host_id, controller.signal)
+        if (controller.signal.aborted) return false
+        if (reason) {
+          setRisk(reason)
           setUncertain(true)
           return false
         }
@@ -123,6 +134,9 @@ function Recommendation({ rec, status, admin, operator }: {
       {hold && <p role="alert" className="text-vmm-warning">
         Outcome unknown for destination {hold.target}. Do not retry. Check migration diagnosis for VM {vm} before another move.
       </p>}
+      {risk && <p role="alert" className="text-vmm-warning">
+        {risk} No migration was requested. Review VM {vm} and refresh recommendations.
+      </p>}
       {notice && <p role="alert">{notice}</p>}
       {decision && !notice && !historyBlocked && <p role="status" className="text-vmm-warning">
         {decision.phase === 'requested' ? <>Cold migration requested for destination {decision.target}.{' '}
@@ -135,7 +149,7 @@ function Recommendation({ rec, status, admin, operator }: {
       </p>}
       {operator && <div className="flex flex-wrap gap-x-4 gap-y-2 text-vmm-accent">
         <Link onClick={remember} to={href + '?tab=ha'}>{admin ? 'Review HA' : 'HA information'}</Link>
-        {!historyBlocked && <Link onClick={remember} to={href + '?tab=migration'}>Migration diagnosis</Link>}
+        {!historyBlocked && <Link ref={diagnosis} onClick={remember} to={href + '?tab=migration'}>Migration diagnosis</Link>}
       </div>}
       {admin && <div className="flex flex-wrap gap-2">
         <Button size="sm" aria-describedby={'destination-' + rec.id} disabled={busy || disabled} onClick={() => act(true)}>Apply</Button>

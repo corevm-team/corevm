@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import axios from 'axios'
 import api from '../api/client'
-import { assignmentRows, changeMemoryUnit, checkedPlan, GiB, maxAssignments, planBalance, planRequest, type PlanRow, type PlanResult } from '../api/vgpuBudget'
+import { assignmentRows, budgetCrossings, changeMemoryUnit, checkedPlan, GiB, maxAssignments, planBalance, planRequest, type PlanRow, type PlanResult } from '../api/vgpuBudget'
 import Button from './Button'
 import { StepHeading } from './Guide'
 
@@ -98,6 +98,7 @@ function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
     if (review) form.current?.querySelector<HTMLInputElement>('input[aria-invalid="true"]')?.focus()
   }, [review])
   const parsed = assignmentRows(rows)
+  const crossing = budgetCrossings(parsed, gpu.vram_bytes)
   const body = planRequest(bdf, rows)
   const busy = result === 'loading'
   const atLimit = rows.length >= maxAssignments
@@ -171,8 +172,10 @@ function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
     </section>}
     {editing && rows.map((row, index) => {
       const number = index + 1
-      const { errors } = parsed[index]
+      const errors = { ...parsed[index].errors }
       const unitLocked = !!row.memory && !!errors.memory
+      if (crossing.time === index) errors.time = 'This row takes the plan above 100%. Reduce this or an earlier time limit.'
+      if (crossing.memory === index) errors.memory = 'This row exceeds the remaining VRAM. Reduce this or an earlier amount, or choose another GPU.'
       function fieldProps(name: typeof inputs[number]) {
         const input = id + '-' + name + '-' + row.key
         const invalid = !!errors[name] && (review > 0 || !!row[name])
@@ -230,7 +233,7 @@ function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
       {editing && <Button type="button" variant="outline" size="sm" disabled={atLimit}
         aria-describedby={atLimit ? id + '-limit' : undefined}
         onClick={() => { const row = empty(nextKey.current++); change([...rows, row], row.key) }}>Add VM to plan</Button>}
-      {editing && !body && <Button type="button" variant="outline" size="sm" onClick={() => setReview(n => n + 1)}>Go to first error</Button>}
+      {editing && (!body || crossing.time >= 0 || crossing.memory >= 0) && <Button type="button" variant="outline" size="sm" onClick={() => setReview(n => n + 1)}>Go to first error</Button>}
       {step === 0 && <Button type="button" size="sm" onClick={() => setStep(1)}>Next</Button>}
       {step === 1 && <Button type="button" size="sm" disabled={!body} onClick={() => setStep(2)}>Review plan</Button>}
       {showCheck && <Button size="sm" type="submit" disabled={!body} aria-disabled={busy || !body}>Check CoreVM budget</Button>}

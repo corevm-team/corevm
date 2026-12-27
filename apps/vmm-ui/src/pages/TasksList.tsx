@@ -1,3 +1,4 @@
+import CloseNotice from '../components/CloseNotice'
 import { useVmStore } from '../stores/vmStore'
 import CurrentHaTarget from '../components/CurrentHaTarget'
 import CopyLink from '../components/CopyLink'
@@ -162,8 +163,10 @@ function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, orig
               {!id && operator && backendMode === 'cluster' && !haHolds.get(t.target_id)?.review &&
                 ['vm.ha_restart', 'vm.ha_restore'].includes(t.task_type) &&
                 <Link className="block text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}?tab=ha`}>Review HA</Link>}
-              {!id && operator && backendMode === 'cluster' && t.task_type === 'vm.migrate' &&
-                <Link className="block text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}?tab=migration`}>Migration diagnosis</Link>}
+              {operator && backendMode === 'cluster' && t.task_type === 'vm.migrate' &&
+                (t.status === 'completed' && haHolds.get(t.target_id)?.close
+                  ? <CloseNotice vm={t.target_id} task />
+                  : !id && <Link className="block text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}?tab=migration`}>Migration diagnosis</Link>)}
             </div>
             : <span>{t.target_type} · {t.target_id || '—'}</span>],
           ['Progress', t => t.status === 'running' && Number.isFinite(t.progress_pct) && t.progress_pct >= 0 && t.progress_pct <= 100 ? <div>{t.progress_pct}%

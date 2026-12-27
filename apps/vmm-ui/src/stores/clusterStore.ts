@@ -67,7 +67,16 @@ let hostRequest = 0
 let publishedHosts = 0
 let datastoreRequest = 0
 let drsRequest = 0
-const manualRequests = new Set<string>()
+let manualRequests = new Set<string>()
+
+export function resetMigrationSession() {
+  // A late response from the previous account must not populate the new session.
+  manualRequests = new Set()
+  ++drsRequest
+  useClusterStore.setState({
+    migrationHolds: new Map(), drsDecisions: new Map(), drsRecommendations: [], drsRefreshFailedFor: null,
+  })
+}
 
 export const useClusterStore = create<ClusterState>((set, get) => ({
   backendMode: 'standalone',
@@ -193,7 +202,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     if (manualRequests.has(vm) || get().migrationHolds.has(vm) || ['submitting', 'checking'].includes(get().drsDecisions.get(vm)?.phase ?? '')) {
       return { blocked: true }
     }
-    manualRequests.add(vm)
+    const session = manualRequests
+    session.add(vm)
     try {
       const { data } = await api.post(`/api/vms/${encodeURIComponent(vm)}/migrate`, { target_host_id: target }, { timeout: 30000 })
       const task = migrationTaskId(data, 'manual', vm, target)
@@ -203,18 +213,21 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       const rejection = migrationRejection(response?.status, response?.data, vm, target)
       if (rejection) return { rejection }
     } finally {
-      manualRequests.delete(vm)
+      session.delete(vm)
     }
+    if (session !== manualRequests) return {}
     set({ migrationHolds: new Map(get().migrationHolds).set(vm, { source, target }) })
     return {}
   },
 
   decideDrs: async (rec, apply, check) => {
     const vm = rec.vm_id
-    const current = () => !manualRequests.has(vm) && !get().migrationHolds.has(vm) && rec.status === 'pending' && get().drsRecommendations.includes(rec)
+    const session = manualRequests
+    const current = () => session === manualRequests && !session.has(vm) && !get().migrationHolds.has(vm) && rec.status === 'pending' && get().drsRecommendations.includes(rec)
     if (!current() || get().drsDecisions.has(vm)) return
     const ids = get().drsRecommendations.filter(r => r.vm_id === vm && r.status === 'pending').map(r => r.id)
     function mark(phase?: DrsDecision['phase'], task?: string, reason?: string) {
+      if (session !== manualRequests) return
       const drsDecisions = new Map(get().drsDecisions)
       if (apply && phase === 'unknown') {
         drsDecisions.delete(vm)
@@ -239,17 +252,20 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
           else mark('unknown')
         } else mark(data?.ok === true ? 'dismissed' : 'unknown')
       } catch (error) {
+        if (session !== manualRequests) return
         const response = axios.isAxiosError(error) ? error.response : undefined
         const reason = migrationRejection(response?.status, response?.data, vm, rec.target_host_id)
         mark(reason ? 'rejected' : 'unknown', undefined, reason)
         throw error
       } finally {
-        const reload = get().fetchDrsRecommendations()
-        const request = drsRequest
-        void reload.catch(() => {
-          // A delayed failure must not invalidate a newer plan.
-          if (request === drsRequest) set({ drsRefreshFailedFor: vm })
-        })
+        if (session === manualRequests) {
+          const reload = get().fetchDrsRecommendations()
+          const request = drsRequest
+          void reload.catch(() => {
+            // A delayed failure must not invalidate a newer plan.
+            if (request === drsRequest) set({ drsRefreshFailedFor: vm })
+          })
+        }
       }
     } finally {
       if (get().drsDecisions.get(vm)?.phase === 'checking') mark()

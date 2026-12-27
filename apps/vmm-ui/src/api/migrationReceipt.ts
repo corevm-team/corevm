@@ -36,3 +36,40 @@ export function migrationRejection(
       ('target_host_id' in data && data.target_host_id !== targetHostId)) return
   return data.error.trim()
 }
+
+export function emptyMigrationHistory(status: number | undefined, data: unknown) {
+  return status === 404 && !!data && typeof data === 'object' && 'error' in data &&
+    data.error === 'No cold migration for VM' && Object.keys(data).length === 1
+}
+
+export function migrationRisk(status: number | undefined, data: unknown, vm: string, source: string): string | undefined {
+  const unknown = 'Cannot verify the previous migration. Check controller access and refresh the diagnosis.'
+  if (status === 409) return 'Migration records changed or are ambiguous. Refresh the diagnosis.'
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return unknown
+  const record = data as Record<string, unknown>
+  if (emptyMigrationHistory(status, data)) return
+  if (status !== 200 || record.vm_id !== vm || record.migration_type !== 'cold' || 'error' in record) return unknown
+  if (record.vm_operation_active === true) return 'A controller operation is still active for this VM.'
+  if (record.migration_blocked === true || ['pending', 'in_progress', 'needs_review'].some(s => s === record.status))
+    return 'An earlier migration or CoreSAN CLOSE still needs review.'
+  if (record.vm_operation_active !== false || record.migration_blocked !== false ||
+      (record.status !== 'completed' && record.status !== 'failed') || record.owner_host_id !== source) return unknown
+  const recovery = record.recovery as Record<string, unknown> | null
+  if (!recovery || !Array.isArray(recovery.next_checks)) return unknown
+  if (recovery.cluster_start_blocked !== false || recovery.ha_blocked !== false || recovery.target_start != null ||
+      recovery.close_blocker != null || recovery.storage_blocker != null || recovery.firmware_blocker != null ||
+      // The controller lists UDS binding checks for every CoreSAN slot, even on settled records.
+      recovery.next_checks.some(check => check?.code !== 'verify_coresan_uds_binding'))
+    return 'Review recovery and CoreSAN write ownership before another migration.'
+  function observedHost(side: unknown) {
+    const host = side as { host_id?: string, error?: unknown, observation?: { vm?: string, node?: string, writer_handoff_pending?: boolean } }
+    if (typeof host?.host_id !== 'string' || !host.host_id.trim() || host.error !== null ||
+        host.observation?.vm !== vm || host.observation.node !== host.host_id ||
+        host.observation.writer_handoff_pending !== false) return
+    return host.host_id
+  }
+  const previous = observedHost(record.source)
+  const destination = observedHost(record.target)
+  if (!previous || !destination || previous === destination ||
+      (record.status === 'completed' ? destination !== source : previous !== source)) return unknown
+}

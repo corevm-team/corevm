@@ -1,3 +1,5 @@
+import CloseNotice from '../components/CloseNotice'
+import { useVmStore } from '../stores/vmStore'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Server, Monitor, HardDrive, Activity, AlertTriangle, Circle } from 'lucide-react'
@@ -10,7 +12,8 @@ import SectionLabel from '../components/SectionLabel'
 import { formatBytes, formatRam } from '../utils/format'
 
 export default function ClusterDashboard() {
-  const { admin } = useAccess()
+  const { admin, operator } = useAccess()
+  const holds = useVmStore(state => state.haHolds)
   const [unavailable, setUnavailable] = useState(false)
   const navigate = useNavigate()
   const { dashboardRefreshSecs } = useUiStore()
@@ -44,8 +47,13 @@ export default function ClusterDashboard() {
   const runningVms = s?.running_vms || 0
   const totalVms = s?.total_vms || 0
   const triggeredAlarms = alarms.filter(a => a.triggered && !a.acknowledged)
-  const pendingDrs = drsRecommendations.length
+  const pending = drsRecommendations.filter(rec => rec?.status === 'pending')
+  const pendingDrs = pending.length
   const recentEvents = events.slice(0, 8)
+  const affected = new Set([
+    ...pending.map(rec => rec.vm_id),
+    ...recentEvents.filter(event => event.target_type === 'vm').map(event => event.target_id),
+  ].filter((vm): vm is string => !!vm && !!holds.get(vm)?.close))
 
   return (
     <div className="space-y-5">
@@ -96,6 +104,10 @@ export default function ClusterDashboard() {
         <p>Without a profile report, compatibility is unknown.</p>
       </details>
 
+      {operator && affected.size > 0 && <section aria-label="CoreSAN holds" className="space-y-2">
+        {Array.from(affected, vm => <CloseNotice key={vm} vm={vm} />)}
+      </section>}
+
       {/* Warnings / Alerts */}
       {(triggeredAlarms.length > 0 || pendingDrs > 0) && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -114,13 +126,13 @@ export default function ClusterDashboard() {
           )}
           {pendingDrs > 0 && (
             <Card padding={false}>
-              <div onClick={() => navigate('/cluster/drs')} className="p-4 cursor-pointer hover:bg-vmm-surface-hover rounded-lg">
+              <Link to="/cluster/drs" className="block p-4 cursor-pointer hover:bg-vmm-surface-hover rounded-lg">
                 <div className="flex items-center gap-2 text-vmm-accent mb-2">
                   <Activity size={16} />
                   <span className="text-sm font-semibold">{pendingDrs} DRS Recommendations</span>
                 </div>
-                <div className="text-xs text-vmm-text-muted">Resource rebalancing suggestions available</div>
-              </div>
+                <div className="text-xs text-vmm-text-muted">Proposed moves only. Check VM holds before applying.</div>
+              </Link>
             </Card>
           )}
         </div>
