@@ -526,3 +526,134 @@ async fn thin_sparse_max_index_requires_verified_tail() {
     fs::write(&path, b"e").unwrap();
     assert!(read(offset - 1, 2).is_err());
 }
+
+#[tokio::test]
+async fn thin_overflow_after_commit_keeps_fenced_work_for_separate_reconciliation() {
+    use tokio::time::{interval_at, sleep, timeout, Duration, Instant};
+    let mut p = Pair::new().await;
+    p.src
+        .db
+        .write()
+        .execute(
+            "UPDATE backends SET claimed_disk_id='fixture',free_bytes=4294967296",
+            [],
+        )
+        .unwrap();
+
+    // Leave an independent stale chunk and fill the remaining slots exactly.
+    p.disk.write(&p.src, 0, b"preserve").unwrap();
+    p.disk.flush(&p.src).unwrap();
+    for i in p._events[0].len()..p._events[0].max_capacity() {
+        p.src
+            .write_tx
+            .send(WriteEvent {
+                volume_id: "v".into(),
+                rel_path: format!("pending-{i}"),
+                file_id: i as i64,
+                version: 1,
+                writer_node_id: p.src.node_id.clone(),
+            })
+            .unwrap();
+    }
+
+    // Fail at COMMIT, after both file_map and thin_allocations_v1 were inserted.
+    p.src.db.write().execute_batch(
+        "CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE deferred_fk(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TEMP TRIGGER fail_commit AFTER INSERT ON main.thin_allocations_v1
+         BEGIN INSERT INTO deferred_fk VALUES(1); END;"
+    ).unwrap();
+    let error = crate::api::files::allocate_disk(
+        State(p.src.clone()),
+        Path("v".into()),
+        Json(serde_json::from_value(json!({"path":"thin.raw","size_gb":1})).unwrap()),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.1.contains("FOREIGN KEY"), "{error:?}");
+    assert!(
+        timeout(Duration::from_millis(20), p.src.write_tx.overflowed())
+            .await
+            .is_err()
+    );
+    p.src
+        .db
+        .write()
+        .execute_batch("DROP TRIGGER fail_commit")
+        .unwrap();
+
+    let id = create(&p.src, "thin.raw").await;
+    let original = identity_of(&p.src, id);
+    assert_eq!(layout(&p.src, id), (0, 0, 0));
+    assert!(!delivered(&p.src, id));
+    let chunk_id = chunk::deterministic_chunk_id(p.disk.file_id, 0);
+    let status = || {
+        p.src
+            .db
+            .read()
+            .query_row(
+                "SELECT state FROM chunk_replicas WHERE chunk_id=?1 AND node_id='target'",
+                [chunk_id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+
+    // A listener without a handler also catches attempts that never write data.
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let route = |url: &str| {
+        p.src
+            .db
+            .write()
+            .execute("UPDATE peers SET address=?1 WHERE node_id='target'", [url])
+            .unwrap();
+        p.src.peers.get_mut("target").unwrap().address = url.to_owned();
+    };
+    route(&format!("http://{}", probe.local_addr().unwrap()));
+
+    // Only the overflow can reset the initial 60s tick to the short period.
+    *p.src.quorum_status.write().unwrap() = QuorumStatus::Fenced;
+    let tick = interval_at(
+        Instant::now() + Duration::from_secs(60),
+        Duration::from_secs(1),
+    );
+    let worker = crate::engine::replication::run(p.src.clone(), tick);
+    let check = async {
+        assert!(timeout(Duration::from_millis(50), probe.accept())
+            .await
+            .is_err());
+        route(&p.target.url);
+        assert_eq!(status(), "stale");
+        assert!(!p.path(0).exists());
+        *p.src.quorum_status.write().unwrap() = QuorumStatus::Active;
+        while status() != "synced" {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fs::read(p.path(0)).unwrap(), b"preserve");
+        assert!(!delivered(&p.src, id));
+        let present: bool = p
+            .dst
+            .db
+            .read()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM file_map WHERE id=?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!present);
+        reconcile_allocations(&p.src, &PeerClient::new(SECRET))
+            .await
+            .unwrap();
+        assert!(delivered(&p.src, id));
+        let received = identity_of(&p.dst, id);
+        assert_eq!(received.0, original.0);
+        assert_eq!(received.2, SIZE);
+        assert_eq!(layout(&p.dst, id), (0, 0, 0));
+    };
+    tokio::select! {
+        biased;
+        _ = worker => panic!("retry worker exited"),
+        result = timeout(Duration::from_secs(5),check) => result.unwrap(),
+    }
+}
