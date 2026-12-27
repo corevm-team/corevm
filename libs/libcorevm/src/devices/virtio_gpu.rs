@@ -1644,13 +1644,9 @@ fn generate_edid(width: u32, height: u32) -> Vec<u8> {
     edid[6] = 0xFF;
     edid[7] = 0x00;
 
-    // Manufacturer ID: "CVM" (CoreVM) — encoded as 3x5-bit chars.
-    // C=3, V=22, M=13 → 00011 10110 01101 = 0x0ED5
-    // Wait, EDID encodes as big-endian: byte[8] = high, byte[9] = low
-    // C=3 (00011), V=22 (10110), M=13 (01101)
-    // bits: 0_00011_10110_01101 = 0x0ED5
-    edid[8] = 0x0E;
-    edid[9] = 0xD5;
+    // EISA manufacturer CVM, three 5-bit letters in big-endian order.
+    let manufacturer: u16 = (3 << 10) | (22 << 5) | 13;
+    edid[8..10].copy_from_slice(&manufacturer.to_be_bytes());
 
     // Product code.
     edid[10] = 0x01;
@@ -1711,37 +1707,36 @@ fn generate_edid(width: u32, height: u32) -> Vec<u8> {
     }
 
     // Detailed Timing Descriptor #1 (18 bytes at offset 54).
-    // Use a simple timing for the native resolution.
-    let pixel_clock_khz: u32 = if width == 1920 && height == 1080 {
-        148500 // Standard 1080p @ 60Hz
-    } else if width == 1280 && height == 720 {
-        74250
-    } else {
-        // Approximate: width * height * 60 * 1.3 (blanking overhead) / 1000
-        ((width as u64 * height as u64 * 78) / 1000) as u32
-    };
+    // Pixel clock in kHz, horizontal/vertical blanking, then front
+    // porch and sync width in pixels (H) and lines (V).
+    let (pixel_clock_khz, h_blank, v_blank, h_front, h_sync, v_front, v_sync) =
+        match (width, height) {
+            (1920, 1080) => (148_500, 280, 45, 88, 44, 4, 5), // 2200 x 1125 at 60 Hz
+            (1280, 720) => (74_250, 370, 30, 110, 40, 5, 5), // 1650 x 750 at 60 Hz
+            _ => {
+                let clock = ((width as u64 * height as u64 * 78) / 1000) as u32;
+                (clock, 160, 45, 44, 88, 5, 4)
+            }
+        };
     let pc_10khz = (pixel_clock_khz / 10) as u16;
     edid[54] = (pc_10khz & 0xFF) as u8;
     edid[55] = ((pc_10khz >> 8) & 0xFF) as u8;
 
     // Horizontal addressable pixels (lower 8 bits).
     let h_active = width as u16;
-    let h_blank: u16 = 160; // Simplified blanking.
     edid[56] = (h_active & 0xFF) as u8;
     edid[57] = (h_blank & 0xFF) as u8;
     edid[58] = (((h_active >> 8) & 0x0F) << 4 | ((h_blank >> 8) & 0x0F)) as u8;
 
     // Vertical addressable lines.
     let v_active = height as u16;
-    let v_blank: u16 = 45; // Simplified blanking.
     edid[59] = (v_active & 0xFF) as u8;
     edid[60] = (v_blank & 0xFF) as u8;
     edid[61] = (((v_active >> 8) & 0x0F) << 4 | ((v_blank >> 8) & 0x0F)) as u8;
 
-    // Sync (simplified).
-    edid[62] = 44; // H front porch
-    edid[63] = 88; // H sync pulse
-    edid[64] = 0x54; // V front porch + V sync (4 lines front, 5 lines sync)
+    edid[62] = h_front;
+    edid[63] = h_sync;
+    edid[64] = (v_front << 4) | v_sync;
     edid[65] = 0x00;
 
     // Image size in mm.
@@ -1787,4 +1782,45 @@ fn generate_edid(width: u32, height: u32) -> Vec<u8> {
     edid[127] = 0u8.wrapping_sub(sum);
 
     edid
+}
+
+#[cfg(test)]
+mod edid_tests {
+    use super::generate_edid;
+
+    #[test]
+    fn preferred_modes_are_progressive_60_hz() {
+        for (width, height, clock, totals, sync) in [
+            (1920, 1080, 148_500_000, (2200, 1125), (88, 44, 4, 5)),
+            (1280, 720, 74_250_000, (1650, 750), (110, 40, 5, 5)),
+        ] {
+            let block = generate_edid(width, height);
+            let d = &block[54..72];
+            let active_x = u32::from(d[2]) | (u32::from(d[4] >> 4) << 8);
+            let active_y = u32::from(d[5]) | (u32::from(d[7] >> 4) << 8);
+            let total_x = active_x + u32::from(d[3]) + (u32::from(d[4] & 15) << 8);
+            let total_y = active_y + u32::from(d[6]) + (u32::from(d[7] & 15) << 8);
+            let hz = u32::from(u16::from_le_bytes([d[0], d[1]])) * 10_000;
+            assert_eq!((active_x, active_y), (width, height));
+            assert_eq!(hz, clock);
+            assert_eq!(hz, 60 * total_x * total_y, "{width}x{height}");
+            assert_eq!((total_x, total_y), totals);
+            assert_eq!((d[8], d[9], d[10] >> 4, d[10] & 15), sync);
+            assert_eq!(d[11], 0);
+            assert_eq!(d[17], 0x1e);
+        }
+    }
+
+    #[test]
+    fn cvm_manufacturer_and_checksum() {
+        for (width, height) in [(1920, 1080), (1280, 720), (1024, 768)] {
+            let block = generate_edid(width, height);
+            assert_eq!(block.len(), 128);
+            assert_eq!(block.iter().copied().fold(0u8, u8::wrapping_add), 0);
+            let id = u16::from_be_bytes([block[8], block[9]]);
+            assert_eq!(id >> 15, 0);
+            let name = [10, 5, 0].map(|shift| b'@' + ((id >> shift) & 31u16) as u8);
+            assert_eq!(name, *b"CVM");
+        }
+    }
 }
