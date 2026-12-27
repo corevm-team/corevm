@@ -1272,6 +1272,57 @@ mod tests {
         assert!(VmOperation::acquire(&state, "v").is_ok());
     }
 
+    #[tokio::test]
+    async fn drs_apply_missing_coresan_proof_identifies_rejected_vm_and_target() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode},
+            routing::post,
+            Router,
+        };
+        use tower::ServiceExt;
+        let mut fixture = fixture();
+        fixture.jwt_secret = "drs-test-only".into();
+        let state = Arc::new(fixture);
+        let app = Router::new()
+            .route("/api/drs/{id}/apply", post(crate::api::drs::apply))
+            .with_state(state.clone());
+        let token =
+            crate::auth::jwt::create_access_token(1, "admin", "admin", &state.jwt_secret, 1)
+                .unwrap();
+        let response = app
+            .oneshot(
+                Request::post("/api/drs/1/apply")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "error":super::super::placement::MISSING_PROOF,
+                "vm_id":"v","target_host_id":"b"
+            })
+        );
+        let db = state.db.lock().unwrap();
+        let unchanged: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM drs_recommendations WHERE id=1 AND status='pending')
+             AND EXISTS(SELECT 1 FROM vms WHERE id='v' AND host_id='a')
+             AND NOT EXISTS(SELECT 1 FROM migrations) AND NOT EXISTS(SELECT 1 FROM tasks)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(unchanged);
+    }
+
     #[test]
     fn production_never_accepts_mounts_or_client_evidence_for_any_entry_point() {
         for mode in ["manual", "drs", "maintenance"] {

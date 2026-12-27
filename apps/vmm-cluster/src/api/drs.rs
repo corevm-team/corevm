@@ -26,7 +26,7 @@ pub async fn apply(
     State(state): State<Arc<ClusterState>>,
     user: AuthUser,
     Path(id): Path<i64>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<serde_json::Value>, axum::response::ErrorResponse> {
     require_admin(&user)?;
 
     let (vm_id, target_host_id) = {
@@ -51,7 +51,15 @@ pub async fn apply(
         Some(user.id),
         Some(id),
     )
-    .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
+    .map_err(|error| {
+        // Bind the rejection to the same recommendation snapshot used for admission.
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": error, "vm_id": vm_id, "target_host_id": target_host_id
+            })),
+        )
+    })?;
     let task = job.task.clone();
     if let Ok(db) = state.db.lock() {
         AuditService::log(
