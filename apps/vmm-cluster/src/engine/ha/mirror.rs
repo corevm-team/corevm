@@ -219,7 +219,7 @@ pub(super) async fn takeover(
     recheck(&pending)?;
     permit.check_live(Instant::now())?;
     *sent = true;
-    let receipt = resume_once(permit, restore).await?;
+    let receipt = pending.until_expiry(resume_once(permit, restore)).await?;
     pending.confirm_activation(receipt, &target).await
 }
 

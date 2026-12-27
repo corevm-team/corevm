@@ -294,6 +294,9 @@ impl fencing::readback::Authority for &MockAgent<'_> {
 
 impl RestartAgent for &MockAgent<'_> {
     async fn get_status(&self) -> Result<HostStatus, String> {
+        if self.phase.get() == 2 && self.fault == "stalled_running" {
+            return std::future::pending().await;
+        }
         assert!(self.state.active_vms.contains("vm"));
         let mut vms = vec![];
         let phase = self.phase.get();
@@ -371,7 +374,11 @@ impl RestartAgent for &MockAgent<'_> {
         if self.fault == "replay" {
             original.operation = "another-task"
         }
-        let proof = fencing::fixture(&original, std::time::Instant::now());
+        let mut issued = std::time::Instant::now();
+        if matches!(self.fault, "stalled_start" | "stalled_running") {
+            issued -= std::time::Duration::from_millis(4500);
+        }
+        let proof = fencing::fixture(&original, issued);
         Ok(
             if matches!(self.fault, "fresh" | "fresh_lost_after_start") {
                 fencing::after_new_fence(proof)
@@ -391,7 +398,7 @@ impl RestartAgent for &MockAgent<'_> {
         if self.fault == "late_reconnect" {
             self.state.nodes.get_mut("a").unwrap().status = NodeStatus::Online;
         }
-        if self.fault == "crash" {
+        if matches!(self.fault, "crash" | "stalled_start") {
             std::future::pending::<()>().await;
         }
         let sql = match self.fault {
@@ -482,6 +489,36 @@ async fn cancelled_fence_observation_invalidates_all_acks_of_that_attempt() {
         let fresh = fencing::authorize(&next, fencing::fixture(&next, now), now).unwrap();
         fresh.pending().revalidate(&agent).await.unwrap();
         fresh.check_live(Instant::now()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stalled_activation_never_releases_the_review_hold() {
+    for fault in ["stalled_start", "stalled_running"] {
+        let (state, vm) = fixture();
+        let agent = MockAgent {
+            state: &state,
+            phase: 0.into(),
+            fault,
+        };
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            recover_with(&state, &vm, "a", |_| Ok(&agent)),
+        )
+        .await
+        .expect("activation outlived its writer lease")
+        .unwrap_err();
+        assert!(error.contains("expired"), "{fault}: {error}");
+        assert_eq!(agent.phase.get(), 2);
+        assert!(state.active_vms.is_empty());
+        assert!(recover_with(&state, &vm, "a", |_| Ok(&agent))
+            .await
+            .is_err());
+        let db = state.db.lock().unwrap();
+        let tasks = TaskService::list(&db, 10).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, "needs_review");
+        assert_eq!(VmService::get(&db, "vm").unwrap().host_id.as_deref(), Some("a"));
     }
 }
 

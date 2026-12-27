@@ -157,6 +157,15 @@ pub(super) struct Pending {
 pub(super) struct Confirmed(Pending);
 
 impl Pending {
+    // Activation consumes the permit. Keep the same absolute deadline for
+    // the reply and the running-state readback through its pending handle.
+    pub(super) async fn until_expiry<T>(
+        &self,
+        io: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        self.validity.until_expiry(io).await
+    }
+
     pub(super) async fn confirm_activation(
         self,
         receipt: Receipt,

@@ -120,7 +120,7 @@ The [RAM mirror](../libs/libcorevm/src/checkpoint.rs) accepts a complete baselin
 
 For component tests, distinguish a frame accepted into local RAM from a verified register import and from a durable replica acknowledgement. Read the registers back on every parked vCPU for the same frame and target instance. Discard the local observation after a stop, replacement or change of pause. If a quorum check fails or is interrupted, invalidate pending acknowledgements for that attempt. Recheck authority before activating a newly reserved attempt.
 
-The [HA verifier](../apps/vmm-cluster/src/engine/ha/fencing.rs) uses one absolute deadline for the entire attempt. The first writer lease or fence to expire sets that deadline. Each CoreSAN replica read and the quorum readback consume the remaining time. A stalled request is cancelled at expiry. A reply received at or after the deadline cannot validate a disk, and the same permit cannot be reused for another disk or an activation.
+The [HA verifier](../apps/vmm-cluster/src/engine/ha/fencing.rs) uses one absolute deadline for the entire attempt. The first writer lease or fence to expire sets that deadline. CoreSAN replica checks, quorum readback, provisioning, the activation reply and host status reads all consume the remaining time. At expiry the controller stops waiting. The target may still have acted on an earlier request. If activation was dispatched, preserve the review hold and inspect the target before taking any further action. A reply received at or after the deadline cannot validate a disk, and the same permit cannot be reused for another disk or an activation.
 
 ## Diagnosing a blocked move
 

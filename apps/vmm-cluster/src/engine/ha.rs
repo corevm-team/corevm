@@ -447,23 +447,23 @@ async fn restart(
     let permit = fencing::authorize(request, proof, std::time::Instant::now())?;
     reserve(&permit)?;
     let pending = permit.pending();
-    let initial = client.get_status().await?;
+    let initial = pending.until_expiry(client.get_status()).await?;
     verify_target(p, request.vm, &initial, None)?;
     pending.revalidate(&client).await?;
     recheck(&pending)?;
     permit.check_live(std::time::Instant::now())?;
-    let reply = client
-        .provision_vm(&ProvisionVmRequest {
+    let reply = pending
+        .until_expiry(client.provision_vm(&ProvisionVmRequest {
             vm_id: request.vm.to_owned(),
             config: p.config.clone(),
-        })
+        }))
         .await?;
     if !reply.success || reply.vm_id != request.vm || reply.error.is_some() {
         return Err(reply
             .error
             .unwrap_or_else(|| "Provision not confirmed".into()));
     }
-    let installed = client.get_status().await?;
+    let installed = pending.until_expiry(client.get_status()).await?;
     verify_target(p, request.vm, &installed, Some("stopped"))?;
     if installed.uptime_secs < initial.uptime_secs {
         return Err("Target agent restarted or returned an older status".into());
@@ -473,8 +473,10 @@ async fn restart(
     permit.check_live(std::time::Instant::now())?;
     let start_time = std::time::Instant::now();
     *sent = true;
-    let receipt = client.start_once(permit).await?;
-    let running = client.get_status().await?;
+    // Expiry after dispatch leaves activation uncertain. Never retry a
+    // dropped start request or infer that the remote guest stopped.
+    let receipt = pending.until_expiry(client.start_once(permit)).await?;
+    let running = pending.until_expiry(client.get_status()).await?;
     verify_target(p, request.vm, &running, Some("running"))?;
     // Uptime can disprove a reply, but cannot prove an operation identity.
     if running.uptime_secs < installed.uptime_secs
