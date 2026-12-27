@@ -193,8 +193,9 @@ function nextChecks(s: Snapshot) {
   return r
 }
 
-function Checks({ recovery, bothActive }: { bothActive: boolean, recovery: ReturnType<typeof nextChecks> }) {
+function Checks({ recovery, bothActive, vm }: { vm?: string, bothActive: boolean, recovery: ReturnType<typeof nextChecks> }) {
   if (!recovery) return <p className="text-vmm-warning">Controller checks unavailable or inconsistent. Start permission is unknown.</p>
+  const de = navigator.language.startsWith('de')
   const checks = recovery.next_checks.filter(check => !bothActive || check.code !== 'investigate_dual_writer_risk')
   return <section className="space-y-1">
     <h4 className="font-semibold">Next checks</h4>
@@ -203,6 +204,14 @@ function Checks({ recovery, bothActive }: { bothActive: boolean, recovery: Retur
     {recovery.close_blocker && <p role="alert" className="text-vmm-warning">CoreSAN CLOSE history · {recovery.close_blocker}</p>}
     {recovery.firmware_blocker && <p role="alert">Firmware blocker · {recovery.firmware_blocker}</p>}
     {recovery.storage_blocker && <p role="alert">Storage blocker · {recovery.storage_blocker}</p>}
+    {vm && recovery.storage_blocker === 'Disk inventory: assigned disk missing from the VM slots' &&
+      <p lang={de ? 'de' : 'en'}>
+        {de ? 'Ein zugewiesener CoreSAN-Datenträger fehlt in der VM-Konfiguration. Vergleichen Sie die vollständigen Pfade.'
+          : 'An assigned CoreSAN disk is missing from the VM configuration. Compare the full paths.'}
+        {' '}<Link className="text-vmm-accent underline" to={'/vms/' + encodeURIComponent(vm) + '?tab=storage'}>
+          {de ? 'Datenträger schreibgeschützt prüfen' : 'Review disks in read-only view'}
+        </Link>
+      </p>}
     {!!checks.length && <ul className="list-disc pl-5 text-vmm-text-dim space-y-1">
       {checks.map(({ code, host_id, slot }, index) => <li key={index}
         className={code === 'investigate_dual_writer_risk' ? 'text-vmm-danger font-semibold' : undefined}>
@@ -430,7 +439,7 @@ function Report({ data: s, vm, task, hold }: { data: Snapshot, hold?: MigrationH
       <HostObservation label="Destination" side={s.target} info={target}
         targetStart={open || s.recovery?.target_start != null ? targetStart : undefined} />
     </div>
-    <Checks recovery={recovery} bothActive={!!bothActive} />
+    <Checks vm={task ? undefined : vm} recovery={recovery} bothActive={!!bothActive} />
     <p className="text-vmm-text-muted">Agent receipts and host observations do not replace controller confirmations. Neither registration nor local locks prove exclusive storage access.</p>
   </div>
 }

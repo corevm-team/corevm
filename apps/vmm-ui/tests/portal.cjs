@@ -105,7 +105,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--ha-task-links', '--migration-task-changed', '--migration-task-return', '--dual-active', '--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = (process.argv.includes('--migration') && process.argv.includes('--disk-link')) || ['--ha-task-links', '--migration-task-changed', '--migration-task-return', '--dual-active', '--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -3501,8 +3501,21 @@ async function exercise(page, mode) {
       const storage = '/vms/vm0?tab=storage'
       const heading = main.locator('#vm-disks:focus')
       const warning = main.locator('#disk-warning')
+      const empty = de ? 'Keine Datenträger angeschlossen' : 'No disks attached'
+      async function diskStatus(text) {
+        await heading.waitFor()
+        assert.equal(await heading.getAttribute('aria-describedby'), 'disk-status')
+        const status = main.locator('#disk-status')
+        assert.equal(await status.innerText(), text)
+        assert.equal(await status.getAttribute('lang'), de ? 'de' : 'en')
+        assert.equal(await warning.count(), 0)
+        await checkWidth(page)
+      }
       const sparse = ['', paths[0], '', paths[1]]
       const usage = paths.map(path => ({ path, size_bytes: GiB, used_bytes: 0 }))
+      const extra = '/vmm/san/archive/other/billing.raw'
+      const rowFor = path => main.getByText(path, { exact: true }).locator('..')
+      const onlyConfig = de ? 'Nur konfiguriert · Keine Nutzungsdaten' : 'Configuration only · No usage data'
       detail(sparse, [usage[1], usage[0]])
       await visit('/vms/vm0?tab=ha')
       await (await readerDisks(page, de)).press('Enter')
@@ -3516,27 +3529,61 @@ async function exercise(page, mode) {
       }
       assert.equal(await warning.count(), 0)
       await checkWidth(page)
+      for (const [index, path] of paths.entries()) {
+        await rowFor(path).getByText(index ? 'Disk(3)' : 'Disk(1)', { exact: true }).waitFor()
+      }
+      assert.equal(await main.getByText(onlyConfig).count(), 0)
+      const repeated = ['', paths[1], '', paths[1]]
+      const conflicting = [usage[1], { ...usage[1], size_bytes: 8 * GiB, used_bytes: GiB }]
       for (const [images, disks] of [[undefined], [['', null, paths[1]]],
-        [sparse, [usage[1]]], [sparse, []], [sparse, [usage[1], { ...usage[0], path: '/vmm/san/archive/other/billing.raw' }]],
+        [repeated, conflicting],
+        [['', paths[1], '', paths[1]], [usage[1]]],
+        [sparse, [usage[1]]], [sparse, []], [sparse, [usage[1], { ...usage[0], path: extra }]],
         [paths, [null, { path: paths[1], size_bytes: 0, used_bytes: 0 }]]]) {
         detail(images, disks)
         await visit(storage)
         await heading.waitFor()
         assert.equal(await heading.getAttribute('aria-describedby'), 'disk-warning')
         assert.match(await warning.innerText(), de ? /Datenträgerangaben unvollständig.*keine CoreSAN-Schreibrechte/ : /Disk details are incomplete.*does not confirm CoreSAN write access/)
-        if (images) await main.getByText(paths[1], { exact: false }).waitFor()
-        assert.equal(await main.getByText('No disks attached').count(), 0)
+        if (images) {
+          await main.getByText(de ? 'Schreibgeschützte Ansicht' : 'Read-only view', { exact: true }).waitFor()
+          for (const path of new Set(images.filter(Boolean))) {
+            assert.equal(await main.getByText(path, { exact: true }).count(), 1)
+            const label = images.flatMap((p, i) => p === path ? [`Disk(${i})`] : []).join(', ')
+            const row = rowFor(path)
+            await row.getByText(label, { exact: true }).waitFor()
+            const missing = !disks?.some(disk => disk?.path === path)
+            assert.equal(await row.getByText(onlyConfig).count(), Number(missing))
+            if (disks === conflicting) {
+              await row.getByText(de ? 'Nutzung nicht eindeutig zuordenbar' : 'Usage cannot be assigned unambiguously', { exact: true }).waitFor()
+              assert.equal(await row.getByText(/GB|%/).count(), 0)
+            }
+            if (missing || label.includes(',')) assert.equal(await row.getByText('Used', { exact: true }).count(), 0)
+          }
+          if (disks?.some(disk => disk?.path === extra)) {
+            const row = rowFor(extra)
+            await row.getByText(de ? 'Zusatzmeldung ohne konfigurierten Slot' : 'Additional report without a configured slot').waitFor()
+            assert.equal(await row.getByText(/Disk\(/).count(), 0)
+          }
+        }
+        assert.equal(await main.getByText(empty, { exact: true }).count(), 0)
         await checkWidth(page)
       }
       if (width !== 640) {
-        detail(sparse, [usage[1]])
-        await visit('/vms/vm0')
-        await main.getByText('Disk usage unavailable', { exact: true }).waitFor()
+        for (const [images, disks] of [[sparse, [usage[1]]], [repeated, conflicting]]) {
+          detail(images, disks)
+          await visit('/vms/vm0')
+          await main.getByText(de ? 'Datenträgerbelegung nicht verfügbar' : 'Disk usage unavailable', { exact: true }).waitFor()
+          assert.equal(await main.getByText('Disk Usage', { exact: true }).count(), 0)
+        }
       }
+      detail(sparse)
+      await visit(storage)
+      await diskStatus(de ? 'Datenträgergrößen nicht verfügbar' : 'Disk sizes unavailable')
+      for (const path of paths) await main.getByText(path, { exact: true }).waitFor()
       detail([])
       await visit(storage)
-      await main.getByText('No disks attached').waitFor()
-      assert.equal(await warning.count(), 0)
+      await diskStatus(empty)
       assert.deepEqual(protectionRequests, [])
       assert.deepEqual(writes, [])
       assert.deepEqual(errors, [])
@@ -3921,6 +3968,14 @@ async function exercise(page, mode) {
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
     if (process.argv.includes('--disk-fields') || process.argv.includes('--disk-conflict')) return
+  }
+  if (cluster && process.argv.includes('--migration') && process.argv.includes('--disk-link')) {
+    role = 'operator'
+    await migrationChecks(page, visit, button, overrides)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'direct migration diagnosis to read-only disk list')
+    return
   }
   if (cluster && process.argv.includes('--close')) {
     await closeChecks(page, visit, button, overrides)
@@ -6747,6 +6802,26 @@ async function migrationChecks(page, visit, button, overrides) {
     task: { task_id: 'older-task', task_status: 'failed', progress_pct: 45 },
     source, target, last_confirmed_step: 'source_fenced', pending_step: 'install',
     ack_journal: journal(steps.slice(0, 13)),
+  }
+  if (process.argv.includes('--migration') && process.argv.includes('--disk-link')) {
+    const de = page.viewportSize().width === 320
+    await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+    overrides.set(key, [{ ...data, recovery: { cluster_start_blocked: true, ha_blocked: false,
+      storage_blocker: 'Disk inventory: assigned disk missing from the VM slots',
+      next_checks: [{ code: 'preserve_legacy_storage_and_review_ownership', host_id: null }] } }])
+    await visit('/vms/vm0?tab=migration')
+    const main = page.locator('main')
+    const link = main.getByRole('link', { name: de ? 'Datenträger schreibgeschützt prüfen' : 'Review disks in read-only view' })
+    await link.waitFor()
+    assert.equal(await main.locator('a[href$="?tab=storage"]').count(), 1)
+    await main.getByText(de ? /Vergleichen Sie die vollständigen Pfade/ : /Compare the full paths/).waitFor()
+    await checkWidth(page)
+    await link.press('Enter')
+    await page.waitForURL(new URL('/vms/vm0?tab=storage', page.url()).href)
+    await main.locator('#vm-disks:focus').waitFor()
+    await main.getByText('/vmm/san/archive/billing.raw', { exact: true }).waitFor()
+    await checkWidth(page)
+    return
   }
   const refresh = button('Refresh diagnosis')
   async function show(payload, message, code = 200) {

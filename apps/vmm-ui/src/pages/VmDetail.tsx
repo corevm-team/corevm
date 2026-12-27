@@ -172,15 +172,27 @@ export default function VmDetail() {
   const hasPath = (path: unknown): path is string => typeof path === 'string' && !!path.trim()
   const hasUsage = (disk: VmDetailType['disks'][number]) =>
     Number.isFinite(disk?.size_bytes) && disk.size_bytes > 0 && Number.isFinite(disk.used_bytes) && disk.used_bytes >= 0
-  // Cluster responses may omit usage entirely. When provided, compare full paths
-  // including multiplicity, without depending on slot gaps or response order.
-  const configured = paths.filter(hasPath).sort()
-  const reported = disks.map(disk => disk?.path).filter(hasPath).sort()
+  // The response order is not a slot number. Group exact paths once, retaining
+  // all configured slots so a partial report cannot be assigned arbitrarily.
+  const byPath = new Map<string, { slots: number[], reports: VmDetailType['disks'] }>()
+  function entry(path: string) {
+    const row = byPath.get(path) ?? { slots: [], reports: [] }
+    byPath.set(path, row)
+    return row
+  }
+  paths.forEach((path, slot) => {
+    if (hasPath(path)) entry(path).slots.push(slot)
+  })
+  disks.forEach(disk => {
+    if (hasPath(disk?.path)) entry(disk.path).reports.push(disk)
+  })
+  const rows = [...byPath]
+  const missingPath = disks.some(disk => !hasPath(disk?.path))
   const incomplete = !Array.isArray(vm.disks) || !Array.isArray(vm.config.disk_images) ||
-    paths.some(path => path !== '' && !hasPath(path)) ||
-    disks.some(disk => !hasPath(disk?.path) || !hasUsage(disk)) ||
-    (vm.inventoryProvided && (configured.length !== reported.length ||
-      configured.some((path, i) => path !== reported[i])))
+    paths.some(path => path !== '' && !hasPath(path)) || missingPath ||
+    disks.some(disk => !hasUsage(disk)) ||
+    // Matching counts cannot distinguish two measurements of the same path.
+    (vm.inventoryProvided && rows.some(([, row]) => row.reports.length > 1 || row.slots.length !== row.reports.length))
 
   // Never present a partial inventory as the VM's total capacity.
   const totalDiskBytes = incomplete ? 0 : disks.reduce((sum, d) => sum + d.size_bytes, 0)
@@ -368,7 +380,9 @@ export default function VmDetail() {
                   label="Disk Usage"
                   detail={`${formatBytes(usedDiskBytes)} / ${formatBytes(totalDiskBytes)}`}
                   value={diskPercent}
-                /> : <p className="text-sm text-vmm-text-muted">Disk usage unavailable</p>}
+                /> : <p className="text-sm text-vmm-text-muted" lang={holdLanguage}>
+                  {holdLanguage === 'de' ? 'Datenträgerbelegung nicht verfügbar' : 'Disk usage unavailable'}
+                </p>}
               </div>
             </Card>
 
@@ -380,35 +394,52 @@ export default function VmDetail() {
       {activeTab === 'storage' && (
         <div className="space-y-4">
           <Card>
-            <h3 id="vm-disks" tabIndex={-1} aria-describedby={incomplete ? 'disk-warning' : undefined}
+            <h3 id="vm-disks" tabIndex={-1} aria-describedby={incomplete ? 'disk-warning' : !disks.length ? 'disk-status' : undefined}
               className="mb-4 text-sm font-semibold">Attached Disks</h3>
             {incomplete && <p id="disk-warning" lang={holdLanguage} className="mb-3 text-sm text-vmm-warning">
               {holdLanguage === 'de'
                 ? 'Datenträgerangaben unvollständig. Lassen Sie fehlende Pfade oder Größen prüfen. Die Liste bestätigt keine CoreSAN-Schreibrechte.'
                 : 'Disk details are incomplete. Ask an administrator to check missing paths or sizes. This list does not confirm CoreSAN write access.'}
             </p>}
-            {disks.length === 0 ? (
-              paths.some(hasPath) ? <div className="space-y-2 text-sm wrap-anywhere">
-                {paths.map((path, i) => hasPath(path) && <p key={i}>
-                  <span className="text-vmm-text-muted">Disk({i}) · </span><span>{path}</span>
-                </p>)}
-                {!incomplete && <p className="text-vmm-text-muted">Disk sizes unavailable</p>}
-              </div> : !incomplete && <div className="text-vmm-text-muted text-sm">No disks attached</div>
-            ) : (
-              <div className="space-y-3">
-                {disks.map((disk, i) => {
-                  if (!hasPath(disk?.path) || !hasUsage(disk)) return (
-                    <p key={i} className="text-sm wrap-anywhere" lang={holdLanguage}>
-                      Disk {i} · {hasPath(disk?.path) ? disk.path : holdLanguage === 'de' ? 'Pfad fehlt' : 'Missing path'}
-                    </p>
+            {missingPath && <p className="text-sm" lang={holdLanguage}>
+              {holdLanguage === 'de' ? 'Meldung ohne Pfad' : 'Report without a path'}
+            </p>}
+            {!incomplete && !disks.length && (
+              <p id="disk-status" className="text-vmm-text-muted text-sm" lang={holdLanguage}>
+                {rows.length
+                  ? (holdLanguage === 'de' ? 'Datenträgergrößen nicht verfügbar' : 'Disk sizes unavailable')
+                  : (holdLanguage === 'de' ? 'Keine Datenträger angeschlossen' : 'No disks attached')}
+              </p>
+            )}
+            {rows.length > 0 && (
+              <div className="space-y-3 text-sm wrap-anywhere" lang={holdLanguage}>
+                <p className="text-vmm-text-muted">
+                  {holdLanguage === 'de' ? 'Schreibgeschützte Ansicht' : 'Read-only view'}
+                </p>
+                {rows.map(([path, { slots, reports }]) => {
+                  const de = holdLanguage === 'de'
+                  const label = slots.length ? slots.map(slot => `Disk(${slot})`).join(', ')
+                    : de ? 'Zusatzmeldung ohne konfigurierten Slot' : 'Additional report without a configured slot'
+                  const disk = reports[0]
+                  if (reports.length !== 1 || slots.length > 1 || !hasUsage(disk)) return (
+                    <div key={path} className="space-y-1">
+                      <p>{label}</p>
+                      <p className="font-mono text-xs whitespace-pre-wrap">{path}</p>
+                      {(incomplete || disks.length > 0) && <p className="text-vmm-text-muted">
+                        {!reports.length ? (de ? 'Nur konfiguriert · Keine Nutzungsdaten' : 'Configuration only · No usage data')
+                          : reports.length > 1 || slots.length > 1
+                            ? (de ? 'Nutzung nicht eindeutig zuordenbar' : 'Usage cannot be assigned unambiguously')
+                            : (de ? 'Nutzungsdaten fehlen' : 'Usage unavailable')}
+                      </p>}
+                    </div>
                   )
                   const pct = Math.round((disk.used_bytes / disk.size_bytes) * 100)
                   return (
-                    <div key={i} className="bg-vmm-bg-alt rounded-lg p-4">
+                    <div key={path} className="bg-vmm-bg-alt rounded-lg p-4">
                       <div className="flex flex-wrap items-center justify-between gap-1 mb-2">
                         <div className="flex min-w-0 flex-wrap items-center gap-2 wrap-anywhere">
                           <HardDrive size={16} className="text-vmm-text-muted" />
-                          <span className="text-sm font-semibold text-vmm-text">Disk {i}</span>
+                          <span className="text-sm font-semibold text-vmm-text">{label}</span>
                           <span className="text-xs text-vmm-text-muted font-mono">({disk.path.split('/').pop()})</span>
                         </div>
                         <span className="text-xs text-vmm-text-muted">{formatBytes(disk.size_bytes)}</span>
