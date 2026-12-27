@@ -75,7 +75,7 @@ pub async fn status(
                         "_host_id": host_id,
                         "_host_name": hostname,
                         "running": false,
-                        "error": e,
+                        "error": "CoreSAN status unavailable",
                     }))
                 }
             }
@@ -721,18 +721,42 @@ pub async fn volume_repair(
     Ok(Json(resp))
 }
 
-/// POST /api/san/volumes/{id}/remove-host — forward to a SAN host.
+/// POST /api/san/volumes/{id}/remove-host — remove replica assignments for one volume.
 pub async fn volume_remove_host(
     State(state): State<Arc<ClusterState>>,
     user: AuthUser,
     Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, AppError> {
+    Json(body): Json<vmm_core::san_volume::RemoveHostRequest>,
+) -> Result<axum::response::Response, AppError> {
+    use crate::san_client::HostRemoval;
+    use axum::response::IntoResponse;
+
     require_operator(&user)?;
+    let hosts = scope.hosts(&state, Some(&id))?;
+    if body.node_id.trim().is_empty() || !hosts.iter().any(|h| h.node == body.node_id) {
+        return Err(AppError(
+            StatusCode::CONFLICT,
+            "Select a current CoreSAN node in this cluster.".into(),
+        ));
+    }
     let (client, _) = scope.client(&state, Some(&id), None).await?;
-    let resp = client.raw_post_json(&format!("/api/volumes/{}/remove-host", id), &body).await.map_err(san_err)?;
-    Ok(Json(resp))
+    if !scope.backend_coverage(&state, &id, &hosts)? {
+        return Err(AppError(
+            StatusCode::CONFLICT,
+            "Refresh the incomplete CoreSAN inventory.".into(),
+        ));
+    }
+    match client
+        .remove_volume_host(&id, &body)
+        .await
+        .map_err(|why| san_err(why.into()))?
+    {
+        HostRemoval::Confirmed(reply) => Ok(Json(reply).into_response()),
+        HostRemoval::Rejected(conflict) => {
+            Ok((StatusCode::CONFLICT, Json(conflict)).into_response())
+        }
+    }
 }
 
 // ── S3 Credentials ────────────────────────────────────────────

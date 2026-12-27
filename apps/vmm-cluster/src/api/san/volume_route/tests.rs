@@ -355,3 +355,177 @@ async fn backend_inventory_checks_node_ids_duplicates_and_changed_routes() {
         .unwrap();
     assert!(route.backend_coverage(&state, ID, &before).is_err());
 }
+
+async fn removal_service(
+    state: &Arc<ClusterState>,
+    status: StatusCode,
+    reply: Value,
+    live: bool,
+) -> Arc<Mutex<Vec<Value>>> {
+    use axum::response::IntoResponse;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE hosts SET san_address=?1 WHERE id='b'", [addr])
+        .unwrap();
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let log = posts.clone();
+    let service = Router::new()
+        .route(
+            "/api/status",
+            get(move || async move {
+                if live {
+                    Json(report("c", ID)).into_response()
+                } else {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "internal data").into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/volumes/{id}/remove-host",
+            post(
+                move |Path(volume): Path<String>, Json(body): Json<Value>| async move {
+                    log.lock().unwrap().push(json!([volume, body]));
+                    (status, Json(reply))
+                },
+            ),
+        );
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    posts
+}
+
+async fn remove(state: &Arc<ClusterState>, node: &str) -> (StatusCode, Value) {
+    use axum::response::IntoResponse;
+    let response = san::volume_remove_host(
+        State(state.clone()),
+        user(),
+        Query(scope()),
+        Path(ID.into()),
+        Json(vmm_core::san_volume::RemoveHostRequest {
+            node_id: node.into(),
+        }),
+    )
+    .await
+    .into_response();
+    let code = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    (code, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn removal_confirms_only_matching_nonempty_results_and_never_retries() {
+    let (state, _) = fixture(report("c", ID), false).await;
+    let good = json!({"volume_id":ID,"node_id":"c","success":true,"replicas_removed":2,"message":"internal data"});
+    let conflict =
+        json!({"volume_id":ID,"node_id":"c","code":"coresan_no_replicas","error":"internal data"});
+    for (status, reply, expected) in [
+        (200, good.clone(), 200),
+        (409, conflict.clone(), 409),
+        (
+            200,
+            {
+                let mut r = good.clone();
+                r["error"] = json!("failed");
+                r
+            },
+            502,
+        ),
+        (
+            409,
+            {
+                let mut r = conflict.clone();
+                r["success"] = json!(true);
+                r
+            },
+            502,
+        ),
+        (409, json!({"error":"legacy message"}), 502),
+        (500, json!({"error":"internal data"}), 502),
+        (200, json!({"success":true,"replicas_removed":1}), 502),
+        (
+            200,
+            {
+                let mut r = good.clone();
+                r["replicas_removed"] = json!(0);
+                r
+            },
+            502,
+        ),
+        (
+            200,
+            {
+                let mut r = good.clone();
+                r["success"] = json!(false);
+                r
+            },
+            502,
+        ),
+        (
+            200,
+            {
+                let mut r = good.clone();
+                r["volume_id"] = json!(OTHER);
+                r
+            },
+            502,
+        ),
+        (
+            409,
+            {
+                let mut r = conflict.clone();
+                r["node_id"] = json!("d");
+                r
+            },
+            502,
+        ),
+        (
+            409,
+            {
+                let mut r = conflict.clone();
+                r["code"] = json!("unknown");
+                r
+            },
+            502,
+        ),
+    ] {
+        let log = removal_service(&state, StatusCode::from_u16(status).unwrap(), reply, true).await;
+        let (code, body) = remove(&state, "c").await;
+        assert_eq!(code.as_u16(), expected);
+        assert_eq!(*log.lock().unwrap(), [json!([ID,{"node_id":"c"}])]);
+        assert!(!body.to_string().contains("internal data"));
+        if expected == 409 {
+            assert_eq!(body["code"], "coresan_no_replicas");
+        }
+        if expected == 200 {
+            assert_eq!(body["replicas_removed"], 2);
+        }
+        if expected != 502 {
+            assert_eq!(body["volume_id"], ID);
+            assert_eq!(body["node_id"], "c");
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_status_or_foreign_node_prevents_removal() {
+    let (state, _) = fixture(report("c", ID), false).await;
+    let log = removal_service(&state, StatusCode::OK, json!({}), false).await;
+    assert_eq!(remove(&state, "d").await.0, StatusCode::CONFLICT);
+    assert_eq!(remove(&state, "c").await.0, StatusCode::BAD_GATEWAY);
+    assert!(log.lock().unwrap().is_empty());
+    let Json(all) = san::status(State(state), user()).await.ok().unwrap();
+    let failed = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["_host_id"] == "b")
+        .unwrap();
+    assert_eq!(failed["running"], false);
+    assert!(failed.get("storage_total_bytes").is_none());
+    assert_eq!(failed["error"], "CoreSAN status unavailable");
+}

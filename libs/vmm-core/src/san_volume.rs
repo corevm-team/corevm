@@ -7,6 +7,7 @@ pub struct RemoveHostRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoveHostResponse {
     pub volume_id: String,
     pub node_id: String,
@@ -28,6 +29,7 @@ pub enum RemovalCode {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemovalConflict {
     pub code: RemovalCode,
     pub node_id: String,

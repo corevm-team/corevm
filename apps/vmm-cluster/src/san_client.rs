@@ -8,6 +8,13 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::time::Duration;
 
+use vmm_core::san_volume::{RemovalConflict, RemoveHostRequest, RemoveHostResponse};
+
+pub enum HostRemoval {
+    Confirmed(RemoveHostResponse),
+    Rejected(RemovalConflict),
+}
+
 /// Client for a single vmm-san instance.
 pub struct SanClient {
     http: Client,
@@ -47,10 +54,6 @@ impl SanClient {
         self.post(path, body).await
     }
 
-    pub async fn raw_post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
-        self.post(path, body).await
-    }
-
     // ── Status ────────────────────────────────────────────────────
 
     pub async fn get_status(&self) -> Result<Value, String> {
@@ -73,6 +76,53 @@ impl SanClient {
 
     pub async fn list_volumes(&self) -> Result<Value, String> {
         self.get("/api/volumes").await
+    }
+
+    /// One dispatch only. Unknown or mismatched replies cannot confirm a mutation.
+    pub async fn remove_volume_host(
+        &self,
+        volume: &str,
+        request: &RemoveHostRequest,
+    ) -> Result<HostRemoval, &'static str> {
+        const UNKNOWN: &str = "CoreSAN host removal unconfirmed. Check replicas before retrying.";
+        let reply = self
+            .http
+            .post(format!(
+                "{}/api/volumes/{volume}/remove-host",
+                self.base_url
+            ))
+            .json(request)
+            .send()
+            .await
+            .map_err(|_| UNKNOWN)?;
+        let node = request.node_id.as_str();
+        match reply.status() {
+            reqwest::StatusCode::OK => {
+                let body: RemoveHostResponse = reply.json().await.map_err(|_| UNKNOWN)?;
+                if body.volume_id != volume
+                    || body.node_id != node
+                    || !body.success
+                    || body.replicas_removed == 0
+                {
+                    return Err(UNKNOWN);
+                }
+                Ok(HostRemoval::Confirmed(RemoveHostResponse::confirmed(
+                    volume,
+                    node,
+                    body.replicas_removed,
+                )))
+            }
+            reqwest::StatusCode::CONFLICT => {
+                let body: RemovalConflict = reply.json().await.map_err(|_| UNKNOWN)?;
+                if body.volume_id != volume || body.node_id != node {
+                    return Err(UNKNOWN);
+                }
+                Ok(HostRemoval::Rejected(RemovalConflict::new(
+                    body.code, volume, node,
+                )))
+            }
+            _ => Err(UNKNOWN),
+        }
     }
 
     pub async fn create_volume(&self, body: &Value) -> Result<Value, String> {
