@@ -554,7 +554,7 @@ fn local_fence(db: &rusqlite::Connection, id: &str) -> Result<ColdFence, AppErro
     if exists("migration_receipts")? {
         let receipt = db
             .query_row(
-                "SELECT task FROM main.migration_receipts WHERE vm_id=?1 AND phase='fenced'",
+                "SELECT task FROM main.migration_receipts WHERE vm_id=?1 AND phase IN ('fenced','close_intent','closed')",
                 [id],
                 |r| r.get::<_, String>(0),
             )
@@ -573,6 +573,7 @@ fn local_fence(db: &rusqlite::Connection, id: &str) -> Result<ColdFence, AppErro
 
 #[derive(serde::Deserialize)]
 pub struct MigrationStatusQuery {
+    slots: Option<String>,
     receipt: Option<String>,
     task: Option<String>,
 }
@@ -612,8 +613,9 @@ fn local_receipt(
         return Err(conflict("Migration receipt registration mismatch"));
     }
     let cold_v1 = match phase.as_str() {
-        "source_checked" | "target_checked" => return Ok(None),
-        "installed" => ColdAction::Install,
+        "source_checked" | "live_checked" | "source_pending" | "close_intent" | "closed"
+        | "target_pending" | "target_bound" | "target_checked" | "target_start_intent" => return Ok(None),
+        "installed" | "installed_bound" => ColdAction::Install,
         "retired" => ColdAction::Retire,
         "fenced" => ColdAction::Fence,
         _ => return Err(conflict("Invalid migration phase")),
@@ -624,6 +626,141 @@ fn local_receipt(
         vm: id.to_owned(),
         node: node.to_owned(),
     }))
+}
+
+fn checkpoint_pending(db: &rusqlite::Connection, id: &str) -> Result<bool, AppError> {
+    let exists = |name: &str| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(db_error)
+    };
+    if !exists("migration_receipts")? {
+        return Ok(false);
+    }
+    let pending = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM migration_receipts WHERE vm_id=?1
+         AND phase IN ('source_pending','target_pending','target_bound','installed_bound','target_start_intent'))",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(db_error)?;
+    let legacy = exists("migration_stop_bindings")? && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM migration_receipts r JOIN migration_stop_bindings b ON b.task=r.task
+         WHERE r.vm_id=?1 AND r.phase='installed')",
+        [id], |r| r.get::<_,bool>(0)).map_err(db_error)?;
+    Ok(pending || legacy)
+}
+
+// Only an observed journal can report an explicit negative. Older agents
+// and incomplete slot evidence must not appear clear to a reader.
+fn observed_handoff(
+    db: &rusqlite::Connection,
+    id: &str,
+    incomplete: bool,
+) -> Result<Option<bool>, AppError> {
+    if checkpoint_pending(db, id)? {
+        return Ok(Some(true));
+    }
+    let complete: bool = db
+        .query_row(
+            "SELECT count(*)=2 FROM main.sqlite_schema WHERE type='table'
+             AND name IN ('migration_receipts','migration_stop_bindings')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if !complete || incomplete {
+        return Ok(None);
+    }
+    // Neither an intent nor a local CLOSE confirms source fencing. Even
+    // with an intact schema a lost lock row cannot establish a clear writer.
+    let closing: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.migration_receipts
+             WHERE vm_id=?1 AND phase IN ('close_intent','closed'))",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    Ok(Some(closing))
+}
+
+// A receipt survives restart, but by itself does not prove that the loaded
+// definition and the durable stop checkpoint still describe the same disks.
+fn observed_slots(
+    state: &AppState,
+    db: &rusqlite::Connection,
+    ack: &ColdAck,
+) -> Result<ColdSlotBinding, AppError> {
+    let invalid = || conflict("CoreSAN checkpoint or disk slot order requires review");
+    let (phase, raw): (String, String) = db
+        .query_row(
+            "SELECT phase,binding FROM migration_receipts WHERE task=?1 AND vm_id=?2",
+            [&ack.task, &ack.vm],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| invalid())?;
+    let fields: serde_json::Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    let grant = &fields[5];
+    let role = if ack.cold_v1 == ColdAction::Install {
+        "target"
+    } else {
+        "source"
+    };
+    if fields.as_array().is_none_or(|v| v.len() != 6) || grant[role] != ack.node {
+        return Err(invalid());
+    }
+    let slots = ColdSlotBinding::from_journal_for(&fields[3], grant, &ack.task, &ack.vm)
+        .ok_or_else(invalid)?;
+    let cmd: ColdCommand = serde_json::from_value(serde_json::json!({
+        "vm": ack.vm, "task": ack.task, "node": ack.node, "action": ack.cold_v1,
+        "config": fields[3], "roots": fields[4]
+    }))
+    .map_err(|_| invalid())?;
+    let images = cmd.storage_inventory().map_err(|_| invalid())?;
+    if images
+        .iter()
+        .enumerate()
+        .any(|(i, image)| grant["slots"][i]["pinned"]["volume_id"] != image.volume_id)
+    {
+        return Err(invalid());
+    }
+    if ack.cold_v1 != ColdAction::Retire {
+        verify_local_definition(state, db, &cmd, false)?;
+        check_local_dependencies(db, &cmd.vm)?;
+    }
+    let has_bindings: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='migration_stop_bindings')",
+        [], |r| r.get(0)).map_err(db_error)?;
+    if !has_bindings {
+        return if phase == "installed_bound" {
+            Err(invalid())
+        } else {
+            Ok(slots)
+        };
+    }
+    let bound: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM migration_stop_bindings WHERE task=?1)",
+            [&ack.task],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if bound || phase == "installed_bound" {
+        let matches:bool=db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM migration_stop_bindings WHERE task=?1 AND checkpoint=?2
+             AND final_binding=?3 AND json_extract(intent,'$.checkpoint')=?2
+             AND json_extract(intent,'$.task')=?1 AND json_extract(intent,'$.vm')=?4)",
+             rusqlite::params![ack.task,slots.checkpoint_id,raw,ack.vm],|r|r.get(0)).map_err(db_error)?;
+        if !matches {
+            return Err(invalid());
+        }
+    }
+    Ok(slots)
 }
 
 /// GET /agent/vms/{id}/migration/status. Do not call check_unfenced here:
@@ -662,8 +799,24 @@ pub async fn migration_status(
             _ => ColdRuntime::Unknown,
         },
     };
-    let receipt = if query.receipt.as_deref() == Some("v1") {
+    let want_slots = query.slots.as_deref() == Some("v1");
+    let want_receipt = query.receipt.as_deref() == Some("v1");
+    let receipt = if want_receipt || (want_slots && query.task.is_none()) {
         local_receipt(&db, &cluster, &node, &id)?
+    } else {
+        None
+    };
+    let slot_binding = if want_slots || query.task.is_some() {
+        match receipt
+            .as_ref()
+            .map(|ack| observed_slots(&state, &db, ack))
+            .transpose()
+        {
+            Ok(binding) => binding,
+            Err(e) if query.task.is_some() => return Err(e),
+            // Preserve the historical observation for read-only diagnosis.
+            Err(_) => None,
+        }
     } else {
         None
     };
@@ -677,7 +830,14 @@ pub async fn migration_status(
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(ColdStatus {
-            receipt,
+            writer_handoff_pending: if want_slots {
+                observed_handoff(&db, &id, receipt.is_some() && slot_binding.is_none())?
+            } else {
+                None
+            },
+            checkpoint_formats: None,
+            slot_binding: if want_slots { slot_binding } else { None },
+            receipt: if want_receipt { receipt } else { None },
             node,
             vm: id,
             defined,
@@ -1412,6 +1572,7 @@ mod migration_tests {
                 disk_images: vec!["/vmm/san/demo/system".into()],
                 ..Default::default()
             },
+            firmware: None,
             roots: vec![root()],
         }
     }
@@ -1985,6 +2146,98 @@ mod migration_tests {
         assert!(state.vms.contains_key("vm"));
     }
 
+    #[test]
+    fn closing_source_never_reports_a_clear_writer_even_after_lock_loss() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE migration_receipts(task,vm_id,phase);
+             CREATE TABLE migration_fences(task,vm_id);
+             CREATE TABLE migration_stop_bindings(task);
+             INSERT INTO migration_receipts VALUES('move','vm','close_intent');",
+        )
+        .unwrap();
+        for phase in ["close_intent", "closed"] {
+            db.execute("UPDATE migration_receipts SET phase=?1", [phase])
+                .unwrap();
+            assert!(matches!(observed_handoff(&db, "vm", false), Ok(Some(true))));
+            assert!(matches!(local_fence(&db, "vm"), Ok(ColdFence::Unknown)));
+            assert!(matches!(observed_handoff(&db, "other", false), Ok(Some(false))));
+            assert!(matches!(observed_handoff(&db, "other", true), Ok(None)));
+        }
+    }
+
+    #[tokio::test]
+    async fn taskless_diagnosis_hides_slots_for_foreign_task_or_vm() {
+        use axum::response::IntoResponse;
+        let disk = AgentDb::new();
+        let state = disk.reopen();
+        let mut cmd = command();
+        cmd.action = ColdAction::CheckTarget;
+        accepted(&state, &cmd);
+        cmd.action = ColdAction::Install;
+        accepted(&state, &cmd);
+        drop(state);
+        let state = disk.reopen();
+        // Keep the outer receipt, VM definition and all disk proofs intact.
+        // An unbound installation has no final_binding comparison to mask the error.
+        let original: String = state
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT binding FROM migration_receipts WHERE task=?1 AND phase='installed'",
+                [&cmd.task],
+                |row| row.get(0),
+            )
+            .unwrap();
+        for field in [None, Some("task"), Some("vm")] {
+            if let Some(key) = field {
+                let mut binding: serde_json::Value = serde_json::from_str(&original).unwrap();
+                binding[5][key] = "foreign".into();
+                assert_eq!(
+                    state
+                        .db
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE migration_receipts SET binding=?1 WHERE task=?2",
+                            rusqlite::params![binding.to_string(), cmd.task],
+                        )
+                        .unwrap(),
+                    1
+                );
+            }
+            let writes = state.db.lock().unwrap().total_changes();
+            let response = migration_status(
+                State(state.clone()),
+                AgentAuth,
+                Path(cmd.vm.clone()),
+                axum::extract::Query(MigrationStatusQuery {
+                    task: None,
+                    receipt: Some("v1".into()),
+                    slots: Some("v1".into()),
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.1))
+            .into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap();
+            let observed: ColdStatus = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(observed.receipt, Some(cmd.acknowledgement()));
+            if field.is_some() {
+                assert_eq!(observed.writer_handoff_pending, None);
+            }
+            assert_eq!(
+                observed.slot_binding,
+                field.is_none().then(|| test_grant(&cmd).slot_binding()),
+                "{field:?}"
+            );
+            assert_eq!(state.db.lock().unwrap().total_changes(), writes);
+        }
+    }
+
     #[tokio::test]
     async fn migration_status_is_authenticated_and_never_creates_or_removes_fences() {
         use axum::{
@@ -2060,6 +2313,21 @@ mod migration_tests {
             );
             assert_eq!(result.fence, expected);
             assert_eq!(result.receipt, (stage == 2).then(|| cmd.acknowledgement()));
+            assert_eq!(result.writer_handoff_pending, None);
+            assert_eq!(result.slot_binding, None);
+            let request = Request::get(format!("{path}?receipt=v1&slots=v1"))
+                .header("X-Agent-Token", "private-token")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            let extended: ColdStatus = serde_json::from_slice(&body).unwrap();
+            assert_eq!(extended.receipt, result.receipt);
+            assert_eq!(extended.slot_binding.is_some(), stage == 2);
+            if stage == 0 {
+                assert_eq!(extended.writer_handoff_pending, None);
+            }
             for task in ["task", "stale"] {
                 let request = Request::get(format!("{path}?receipt=v1&task={task}"))
                     .header("X-Agent-Token", "private-token")

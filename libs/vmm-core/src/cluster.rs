@@ -976,6 +976,17 @@ pub struct ColdRequest<C = crate::config::VmConfig> {
     pub cold_v1: ColdCommand<C>,
 }
 
+/// Correlation only. The local provider must independently associate the
+/// verified VARS receipt with this VM start and the immutable OVMF code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColdFirmwareGeneration {
+    pub config_uuid: String,
+    pub vm_start_id: String,
+    pub ovmf_code_sha256: String,
+    pub vars: ColdSanReceipt,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ColdCommand<C = crate::config::VmConfig> {
     pub action: ColdAction,
@@ -984,11 +995,84 @@ pub struct ColdCommand<C = crate::config::VmConfig> {
     pub vm: String,
     pub config: C,
     pub roots: Vec<ColdMount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware: Option<ColdFirmwareGeneration>,
 }
 
 impl<C: Serialize> ColdCommand<C> {
+    /// Even a matching wire claim cannot authorize restore. The provider
+    /// must attest the boot ID and the target must support persistent VARS.
+    pub fn check_firmware_binding(
+        &self,
+        verified: Option<(&ColdSanGrant, &ColdFirmwareGeneration)>,
+    ) -> Result<(), &'static str> {
+        let config =
+            serde_json::to_value(&self.config).map_err(|_| "Invalid cold_v1 configuration")?;
+        let bios = config
+            .get("bios_type")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| "Invalid VM firmware type")?;
+        if bios != Some(crate::config::BiosType::Uefi) {
+            return if self.firmware.is_some() {
+                Err("Unexpected UEFI NVRAM receipt for a non-UEFI profile")
+            } else {
+                Ok(())
+            };
+        }
+        let uuid = config["uuid"].as_str().unwrap_or_default();
+        let Some(claim) = &self.firmware else {
+            return check_cold_firmware(&crate::config::BiosType::Uefi, uuid);
+        };
+        if uuid.is_empty() || claim.config_uuid != uuid {
+            return Err("UEFI NVRAM: configuration UUID mismatch");
+        }
+        let (grant, current) = verified
+            .ok_or("UEFI NVRAM: no independently verified VM start and target VARS receipt")?;
+        if !uuid::Uuid::parse_str(&claim.vm_start_id)
+            .is_ok_and(|id| !id.is_nil() && id.to_string() == claim.vm_start_id)
+            || claim.vm_start_id != current.vm_start_id
+        {
+            return Err("UEFI NVRAM: receipt does not belong to the current VM start");
+        }
+        let request = &claim.vars.manifest.request;
+        if grant.task != self.task
+            || grant.vm != self.vm
+            || request.checkpoint_id != grant.checkpoint_id
+            || request.source_node != grant.san_nodes.0
+            || request.target_node != grant.san_nodes.1
+            || claim.config_uuid != current.config_uuid
+            || claim.vars != current.vars
+            || grant.slots.iter().any(|slot| {
+                slot.pinned.volume_id == request.volume_id
+                    && (slot.pinned.file_id == request.file_id
+                        || slot.pinned.rel_path == request.rel_path)
+            })
+        {
+            return Err("UEFI NVRAM: firmware profile or CoreSAN VARS generation mismatch");
+        }
+        // A matching VARS receipt and identical flash layout cannot identify CODE.
+        for digest in [&claim.ovmf_code_sha256, &current.ovmf_code_sha256] {
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err("UEFI OVMF CODE: invalid SHA-256 digest");
+            }
+        }
+        if claim.ovmf_code_sha256 != current.ovmf_code_sha256 {
+            return Err("UEFI OVMF CODE: firmware revision mismatch (SHA-256 differs)");
+        }
+        Err("UEFI NVRAM: native persistent VARS restore is unavailable")
+    }
+
     pub fn storage_inventory(&self) -> Result<Vec<ColdSanImage>, String> {
         self.validate_identity()?;
+        if self.firmware.is_some() {
+            self.check_firmware_binding(None)?;
+        }
         let config =
             serde_json::to_value(&self.config).map_err(|_| "Invalid cold_v1 configuration")?;
         cold_inventory(&config, &self.roots)
@@ -1047,6 +1131,20 @@ impl<C> ColdCommand<C> {
         }
         Ok(())
     }
+}
+
+/// Component codecs exported by the native checkpoint implementation.
+/// These versions are not the effective per-vCPU CPUID or TSC profile.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ColdCheckpointFormats {
+    pub ram: u64,
+    pub registers: u32,
+    pub serial: u32,
+    pub ps2: u32,
+    pub inputs: u32,
+    pub rtc: u32,
+    pub ahci_binding: u32,
 }
 
 /// Correlates the ordered disk and ISO receipts, never authorizes I/O.
@@ -1166,6 +1264,13 @@ pub struct ColdStatus {
     /// Optional local history requested with receipt=v1. Never a controller ACK.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<ColdAck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_binding: Option<ColdSlotBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_formats: Option<ColdCheckpointFormats>,
+    /// Separate from the source fence. A target install is not a writer grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_handoff_pending: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1827,6 +1932,7 @@ mod cold_v1_tests {
                     disk_images: vec!["/vmm/san/demo/system".into()],
                     ..Default::default()
                 },
+                firmware: None,
                 roots: vec![(
                     "/vmm/san/demo".into(),
                     "coresan://11223344-1122-4334-8112-123456789012".into(),
@@ -1834,6 +1940,79 @@ mod cold_v1_tests {
                 )],
             },
         }
+    }
+
+    #[test]
+    fn cold_v1_detects_code_only_change_before_restore_on_both_sides() {
+        // Debian Bookworm and the repository image have 3,653,632 CODE bytes
+        // and the same 540,672-byte VARS template. These are test vectors only.
+        const DEBIAN: &str = "b157d97b1f69729514feb7f201d2cbe4957f23ab77920e361fe9f822ba49ca4c";
+        const REPOSITORY: &str = "75c62e7229b94ac1bbc26d516c9dfcb424407276b9678c11dbd0a1c041942ded";
+        let uuid = || uuid::Uuid::new_v4().to_string();
+        let mut cmd = request().cold_v1;
+        cmd.action = ColdAction::CheckTarget;
+        cmd.config.bios_type = crate::config::BiosType::Uefi;
+        cmd.config.uuid = uuid();
+        let grant = ColdSanGrant {
+            checkpoint_id: uuid(),
+            task: cmd.task.clone(),
+            vm: cmd.vm.clone(),
+            source: "source".into(),
+            target: cmd.node.clone(),
+            san_nodes: ("a".into(), "b".into()),
+            // Isolate firmware correlation. No disk grant is authorized here.
+            slots: vec![],
+        };
+        let current = ColdFirmwareGeneration {
+            config_uuid: cmd.config.uuid.clone(),
+            vm_start_id: uuid(),
+            ovmf_code_sha256: DEBIAN.into(),
+            vars: from_value(json!({
+                "manifest":{"format":1,"request":{"checkpoint_id":grant.checkpoint_id,
+                    "source_node":"a","target_node":"b","volume_id":uuid(),
+                    "rel_path":"firmware/vars","file_id":456},
+                    "version":3,"writer_epoch":4,"flush_id":uuid(),"size_bytes":544768,
+                    "chunk_size":1048576,"chunk_count":1,"manifest_sha256":"ab".repeat(32)},
+                "receipt_id":uuid(),"target_epoch":1,"target_tick":0
+            }))
+            .unwrap(),
+        };
+        let verified = Some((&grant, &current));
+        assert!(to_value(&cmd).unwrap().get("firmware").is_none());
+        let mut stale = current.clone();
+        stale.vm_start_id = uuid();
+        cmd.firmware = Some(stale);
+        assert!(cmd
+            .check_firmware_binding(verified)
+            .unwrap_err()
+            .contains("current VM start"));
+        let mut other = current.clone();
+        other.vars.manifest.request.checkpoint_id = uuid();
+        cmd.firmware = Some(other);
+        assert!(cmd
+            .check_firmware_binding(verified)
+            .unwrap_err()
+            .contains("VARS generation mismatch"));
+        cmd.firmware = Some(current.clone());
+        assert!(cmd
+            .check_firmware_binding(verified)
+            .unwrap_err()
+            .contains("restore is unavailable"));
+        cmd.firmware.as_mut().unwrap().ovmf_code_sha256 = REPOSITORY.into();
+        let controller: ColdCommand<Value> = from_value(to_value(&cmd).unwrap()).unwrap();
+        let agent: ColdCommand = from_value(to_value(&controller).unwrap()).unwrap();
+        let error = "UEFI OVMF CODE: firmware revision mismatch (SHA-256 differs)";
+        assert_eq!(controller.check_firmware_binding(verified), Err(error));
+        assert_eq!(agent.check_firmware_binding(verified), Err(error));
+        assert!(agent
+            .storage_inventory()
+            .unwrap_err()
+            .contains("independently verified"));
+        cmd.firmware.as_mut().unwrap().ovmf_code_sha256.truncate(8);
+        assert_eq!(
+            cmd.check_firmware_binding(verified),
+            Err("UEFI OVMF CODE: invalid SHA-256 digest")
+        );
     }
 
     #[test]
@@ -1917,6 +2096,51 @@ mod cold_v1_tests {
             incoming.cold_v1.config.uuid,
             wire["cold_v1"]["config"]["uuid"]
         );
+    }
+
+    #[test]
+    fn cold_status_writer_is_unknown_on_legacy_or_null_response() {
+        let mut wire = json!({
+            "node":"a","vm":"v","defined":true,"runtime":"stopped","fence":{"state":"clear"}
+        });
+        let old: ColdStatus = from_value(wire.clone()).unwrap();
+        assert_eq!(old.writer_handoff_pending, None);
+        assert_eq!(to_value(old).unwrap(), wire);
+        for pending in [None, Some(true), Some(false)] {
+            wire["writer_handoff_pending"] = json!(pending);
+            let status: ColdStatus = from_value(wire.clone()).unwrap();
+            assert_eq!(status.writer_handoff_pending, pending);
+        }
+        wire["writer_handoff_pending"] = json!("false");
+        assert!(from_value::<ColdStatus>(wire).is_err());
+    }
+
+    #[test]
+    fn cold_status_legacy_cpu_metadata_never_supplies_a_paused_profile() {
+        let mut wire = json!({
+            "node":"a","vm":"v","defined":true,"runtime":"paused",
+            "fence":{"state":"clear"}
+        });
+        let missing: ColdStatus = from_value(wire.clone()).unwrap();
+        assert!(missing.checkpoint_formats.is_none());
+        assert!(to_value(missing)
+            .unwrap()
+            .get("checkpoint_formats")
+            .is_none());
+
+        // Older agents can identify a codec. This does not carry a registered
+        // pause or the authenticated register frame required by CpuProfile.
+        wire["checkpoint_formats"] = json!({
+            "ram":1,"registers":1,"serial":1,"ps2":1,"inputs":1,"rtc":1,"ahci_binding":1
+        });
+        let old: ColdStatus = from_value(wire.clone()).unwrap();
+        assert_eq!(to_value(&old).unwrap(), wire);
+        assert!(old.receipt.is_none() && old.slot_binding.is_none());
+        wire["checkpoint_formats"]
+            .as_object_mut()
+            .unwrap()
+            .remove("registers");
+        assert!(from_value::<ColdStatus>(wire).is_err());
     }
 
     #[test]

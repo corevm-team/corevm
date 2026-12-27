@@ -658,7 +658,9 @@ impl Migration {
                 || !status.defined
                 || status.runtime != runtime
                 || status.fence != fence
-                || status.receipt.as_ref().is_some_and(|r| {
+                || status.writer_handoff_pending != Some(false)
+                || status.slot_binding.as_ref() != Some(&self.grant.slot_binding())
+                || status.receipt.as_ref().is_none_or(|r| {
                     r.task != self.task
                         || r.cold_v1 != action
                         || r.node != node.node_id
@@ -816,6 +818,7 @@ impl Agent for Remote {
                         node: self.node_id.clone(),
                         vm: job.vm.clone(),
                         config: &job.config,
+                        firmware: None,
                         roots: job.roots.clone(),
                     },
                 },
@@ -1040,11 +1043,14 @@ mod tests {
             }
             let runtime = match next {
                 "running" => ColdRuntime::Running,
-                "fenced" | "stopped" | "stale" => ColdRuntime::Stopped,
+                "fenced" | "stopped" | "stale" | "swapped" | "missing" | "pending"
+                | "unreported" => ColdRuntime::Stopped,
                 "unknown" => return Err("Lost status".into()),
                 other => panic!("Unexpected inspection: {other}"),
             };
             Ok(ColdStatus {
+                writer_handoff_pending: (next != "unreported").then_some(next == "pending"),
+                checkpoint_formats: None,
                 node: node.node_id.clone(),
                 vm: job.vm.clone(),
                 defined: true,
@@ -1056,7 +1062,14 @@ mod tests {
                 } else {
                     ColdFence::Clear
                 },
-                receipt: Some(receipt),
+                receipt: (next != "missing").then_some(receipt),
+                slot_binding: Some({
+                    let mut binding = job.grant.slot_binding();
+                    if next == "swapped" {
+                        binding.receipt_ids.swap(0, 1);
+                    }
+                    binding
+                }),
             })
         }
 
@@ -1161,6 +1174,10 @@ mod tests {
             ("absent check_target check_source running stop stopped fence install fenced stopped start fenced running retire","completed","b"),
             ("absent check_target check_source stopped fence install stopped stopped","needs_review","a"),
             ("absent check_target check_source stopped fence install fenced stale","needs_review","a"),
+            ("absent check_target check_source stopped fence install fenced unreported","needs_review","a"),
+            ("absent check_target check_source stopped fence install fenced pending","needs_review","a"),
+            ("absent check_target check_source stopped fence install fenced missing","needs_review","a"),
+            ("absent check_target check_source stopped fence install fenced swapped","needs_review","a"),
             ("absent check_target check_source running stop stopped fence install fenced stopped start stopped running","needs_review","b"),
             ("absent check_target check_source stopped fence install fenced stopped fenced running","needs_review","b"),
             ("running","needs_review","a"),

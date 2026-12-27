@@ -326,7 +326,11 @@ fn local_start(obs: &Observation) -> &'static str {
         (ColdFence::Held { .. }, _, _) => "fenced",
         (_, false, ColdRuntime::Absent) => "undefined",
         (_, true, ColdRuntime::Running | ColdRuntime::Paused | ColdRuntime::Stopping) => "active",
-        (ColdFence::Clear, true, ColdRuntime::Stopped) => "possible",
+        (ColdFence::Clear, true, ColdRuntime::Stopped) => match o.writer_handoff_pending {
+            Some(true) => "blocked",
+            Some(false) => "possible",
+            None => "unknown",
+        },
         _ => "unknown",
     }
 }
@@ -341,6 +345,10 @@ fn side(host: &str, task: Option<&Checkpoint>, result: &Observation) -> serde_js
         .and_then(|o| o.receipt.as_ref())
         .zip(task)
         .map(|(r, t)| r.task == t.task_id);
+    let mut observation = observation.cloned();
+    if let Some(obs) = &mut observation {
+        obs.slot_binding = None;
+    }
     serde_json::json!({"host_id":host,"observation":observation,"error":result.as_ref().err(),
         "fence_matches_task":matches,"receipt_matches_task":receipt_matches,"local_start":local_start(result)})
 }
@@ -402,7 +410,16 @@ fn recovery(record: &Snapshot, source: &Observation, target: &Observation) -> se
             continue;
         };
         let active = matches!(o.runtime, Running | Paused | Stopping);
-        let possible = local_start(result) == "possible";
+        match o.writer_handoff_pending {
+            Some(true) => check("verify_coresan_writer_handoff", host),
+            None => check("missing_writer_handoff_status", host),
+            Some(false) => {}
+        }
+        // An unknown interlock on a stopped VM still poses a writer risk.
+        let possible = o.defined
+            && o.runtime == Stopped
+            && o.fence == ColdFence::Clear
+            && o.writer_handoff_pending != Some(true);
         if active || possible {
             writers += 1;
             if host != record.owner.as_deref() {
@@ -817,6 +834,9 @@ pub(crate) mod diagnosis_tests {
             (ColdFence::Clear, Value::Null),
         ] {
             let observation = ColdStatus {
+                slot_binding: None,
+                checkpoint_formats: None,
+                writer_handoff_pending: None,
                 node: "a".into(),
                 vm: "v".into(),
                 defined: true,
@@ -829,6 +849,45 @@ pub(crate) mod diagnosis_tests {
             assert_eq!(source["observation"]["runtime"], "stopped");
         }
     }
+    #[test]
+    fn taskless_writer_status_keeps_missing_distinct_from_clear() {
+        let state = fixture();
+        let record = snapshot(&state, "v").unwrap_or_else(|e| panic!("{}", e.1));
+        for (writer, expected) in [
+            (None, "unknown"),
+            (Some(true), "blocked"),
+            (Some(false), "possible"),
+        ] {
+            let mut observed: ColdStatus = serde_json::from_value(serde_json::json!({
+                "node":"b","vm":"v","defined":true,"runtime":"stopped","fence":{"state":"clear"}
+            }))
+            .unwrap();
+            observed.writer_handoff_pending = writer;
+            observed.slot_binding = Some(vmm_core::cluster::ColdSlotBinding {
+                checkpoint_id: "private".into(),
+                receipt_ids: vec!["private".into()],
+            });
+            let result = Ok(observed);
+            let view = side("b", None, &result);
+            assert_eq!(view["local_start"], expected);
+            let wire = &view["observation"];
+            assert!(wire.get("slot_binding").is_none());
+            assert_eq!(
+                wire.get("writer_handoff_pending"),
+                writer.map(serde_json::Value::Bool).as_ref()
+            );
+            let recovery = recovery(&record, &Err("not_connected"), &result);
+            assert_eq!(
+                recovery["next_checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["code"] == "missing_writer_handoff_status"),
+                writer.is_none()
+            );
+        }
+    }
+
     #[test]
     fn lost_receipt_observations_never_advance_the_journal_or_authorize_start() {
         use vmm_core::cluster::ColdAck;
@@ -853,6 +912,9 @@ pub(crate) mod diagnosis_tests {
             defined: true,
             runtime: ColdRuntime::Stopped,
             fence,
+            writer_handoff_pending: Some(false),
+            checkpoint_formats: None,
+            slot_binding: None,
             receipt: Some(ColdAck {
                 node: node.into(),
                 vm: "v".into(),

@@ -140,7 +140,9 @@ impl NodeClient {
             .map_err(|_| "invalid_endpoint")?
             .pop_if_empty()
             .extend(["agent", "vms", vm, "migration", "status"]);
-        url.query_pairs_mut().append_pair("receipt", "v1");
+        url.query_pairs_mut()
+            .append_pair("receipt", "v1")
+            .append_pair("slots", "v1");
         if let Some(id) = task {
             url.query_pairs_mut().append_pair("task", id);
         }
@@ -426,6 +428,7 @@ mod cold_v1_tests {
             node: "n".into(),
             vm: "v".into(),
             config: (),
+            firmware: None,
             roots: vec![],
         };
         let response = |status: u16, body: &'static str| {
