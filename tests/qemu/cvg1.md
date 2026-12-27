@@ -263,8 +263,8 @@ Beide Paare erlauben ausschließlich `--cpu-worker` mit `QZTcii10-phase`.
 Der Helfer prüft für jeden Pfad den zugehörigen Hash. Die bisherige
 Abnahme von qa-0100 bleibt separat.
 
-Allgemein führt nach Sichtung unter der bestehenden Laborsperre einen
-einzelnen nativen KVM-Gast aus.
+Allgemein hat den Lauf mit Stand `5863fc2` unter der Laborsperre mit einem
+nativen KVM-Gast abgeschlossen. Der Aufruf dient der Reproduktion.
 
 ```bash
 python3 -B tests/qemu/cvg1_native.py --authorized-kvm --cpu-worker dist/qa-0100/worker-verified --binary dist/qa-0121-net/hv-verified
@@ -272,8 +272,17 @@ python3 -B tests/qemu/cvg1_native.py --authorized-kvm --cpu-worker dist/qa-0100/
 
 Nur für qa-0121-net muss die gültige PCI-Aufnahme genau einmal
 `first_status=01` für das CVG1-Gerät enthalten. Der Helfer bestätigt
-VirtIO ACKNOWLEDGE mit `PCI_ACKNOWLEDGE_VERIFIED`. Der Monitor darf erst
-nach diesem Nachweis, Challenge, zwei exakten Gastframes, drei Zustellungen
+VirtIO ACKNOWLEDGE mit `PCI_ACKNOWLEDGE_VERIFIED`. Unabhängig davon muss
+die letzte Zeile eine gültige `serial`-Aufnahme mit `status=0f` einschließlich
+DRIVER_OK und `controlq=true` sein. Beide Geräte müssen Memory Decode
+aktiviert haben. BAR0 und BAR5 müssen gültig und überschneidungsfrei sein,
+die Angabe `ahci_overlap=none` muss zur berechneten Lage passen. Erst dann
+folgt `PCI_FINAL_SERIAL_VERIFIED`. Ältere Diagnosevarianten werten weiterhin
+auch deaktivierte und kollidierende Bereiche aus.
+
+Die strengere Endprüfung wurde offline am vorhandenen Beleg
+`dist/qemu-lab/QEMU/cpu-pwdwh7bj` bestätigt. Der Monitor darf erst
+nach beiden Nachweisen, Challenge, zwei exakten Gastframes, drei Zustellungen
 und vollständiger Budgetfreigabe auf `passed` wechseln. Der Test verwendet
 keinen GPU-Renderer. Die Offline-Fixtures prüfen beide Paare mit
 `python3 -B -m unittest discover -s tests/qemu -p 'test_cvg1_worker.py'`.

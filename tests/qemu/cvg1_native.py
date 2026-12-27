@@ -367,7 +367,7 @@ def verify(out, err, env, *, cpu=False, worker=False):
 PCI_SAMPLE = re.compile(
     rb'(?P<phase>prepare|attached|serial) slot=06 id=10501af4 command=(?P<command>[0-9a-f]{4}) pci_status=[0-9a-f]{4} '
     rb'cap=[0-9a-f]{2} bar=(?P<bar>[0-9a-f]{8}) status=(?P<status>[0-9a-f]{2}) offered=[0-9a-f]{16} '
-    rb'accepted=[0-9a-f]{16} controlq=(?:true|false) feature_pages=[0-9a-f]+ '
+    rb'accepted=[0-9a-f]{16} controlq=(?P<controlq>true|false) feature_pages=[0-9a-f]+ '
     rb'status_writes=[0-9a-f]{16} probe_reads=[0-9a-f]{8}'
     rb'(?: ahci_command=(?P<ahci_command>[0-9a-f]{4}) ahci_bar5=(?P<bar5>[0-9a-f]{8})'
     rb' ahci_overlap=(?P<overlap>active|none|unknown))?(?: first_status=(?P<first>[0-9a-f]{2}))?')
@@ -390,6 +390,24 @@ def ahci_overlap(sample):
     if sample['overlap'] != (b'active' if active else b'none'):
         return AHCI_UNKNOWN
     return 'PCI_AHCI_OVERLAP_ACTIVE' if active else 'PCI_AHCI_OVERLAP_NONE'
+
+
+class FinalSnapshotError(ValueError):
+    """Fixed diagnostic codes for the qa-0121-net acceptance check."""
+
+
+def verify_final_snapshot(sample, overlap):
+    if sample['phase'] != b'serial':
+        raise FinalSnapshotError('PCI_FINAL_SERIAL_MISSING')
+    # ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK, no reset/failure bits.
+    if sample['status'] != b'0f':
+        raise FinalSnapshotError('PCI_FINAL_DRIVER_NOT_READY')
+    if sample['controlq'] != b'true':
+        raise FinalSnapshotError('PCI_FINAL_CONTROLQ_INACTIVE')
+    # Disabled decode alone can hide a physical overlap in diagnostic mode.
+    if (overlap != 'PCI_AHCI_OVERLAP_NONE'
+            or not (int(sample['command'], 16) & int(sample['ahci_command'], 16) & 2)):
+        raise FinalSnapshotError('PCI_FINAL_BAR5_UNVERIFIED')
 
 
 def pci_results(data, *, instrumented=False, require_ack=False):
@@ -418,7 +436,10 @@ def pci_results(data, *, instrumented=False, require_ack=False):
     elif instrumented and len(lines) >= 3:
         status = 'PCI_FIRST_STATUS_UNCHANGED_ZERO'
     # first_status persists across samples. BARs refer only to the last snapshot.
-    return status, ahci_overlap(sample)
+    overlap = ahci_overlap(sample)
+    if require_ack and changed:
+        verify_final_snapshot(sample, overlap)
+    return status, overlap
 
 
 def first_status(data, *, instrumented=False):
@@ -451,7 +472,7 @@ def report_cpu(root, executable, *, require_ack=False):
     if require_ack:
         if labels[0] != 'PCI_FIRST_STATUS_CHANGED':
             raise ValueError('PCI ACKNOWLEDGE missing or invalid')
-        labels += ('PCI_ACKNOWLEDGE_VERIFIED',)
+        labels += ('PCI_ACKNOWLEDGE_VERIFIED', 'PCI_FINAL_SERIAL_VERIFIED')
     for label in labels:
         print(label, flush=True)
     return ' · '.join(labels)
@@ -483,6 +504,11 @@ def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None):
                     raise RuntimeError('Cancelled')
                 if cpu:
                     status = report_cpu(root, executable, require_ack=worker is not None and executable[2] == NET_HV)
+            except FinalSnapshotError as exc:
+                print('PCI_ACKNOWLEDGE_VERIFIED', flush=True)
+                print(str(exc), flush=True)
+                preview.finish(False, 'CVG1 · PCI_ACKNOWLEDGE_VERIFIED · ' + str(exc))
+                raise
             except BaseException:
                 code = None
                 try:

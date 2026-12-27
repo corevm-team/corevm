@@ -154,6 +154,7 @@ print({n.WORKER_PROOF.decode()!r}, file=sys.stderr)
         n.run(self.net, lambda: False, cpu_worker=self.child)
         step = self.check_card('passed')
         self.assertIn('PCI_ACKNOWLEDGE_VERIFIED', step)
+        self.assertIn('PCI_FINAL_SERIAL_VERIFIED', step)
         self.assertIn('Freigabe bestätigt', step)
 
     def test_net_requires_ack_even_with_valid_worker_release(self):
@@ -167,6 +168,37 @@ print({n.WORKER_PROOF.decode()!r}, file=sys.stderr)
             (self.base/'pci.log').write_bytes(bad)
             with self.assertRaisesRegex(ValueError, 'ACKNOWLEDGE'):
                 n.report_cpu(self.base, self.net, require_ack=True)
+
+    def test_net_final_snapshot_separate_from_ack(self):
+        good = self.pci_trace()
+        prepare, attached, serial = good.splitlines(keepends=True)
+        ack = prepare + attached.replace(b'\n', b' first_status=01\n')
+        final = serial.replace(b' first_status=01', b'')
+        self.assertEqual(n.pci_results(ack + final, require_ack=True), n.pci_results(good))
+        with self.assertRaisesRegex(n.FinalSnapshotError, 'PCI_FINAL_SERIAL_MISSING'):
+            n.pci_results(ack, require_ack=True)
+        # A previous good observation must never mask a later failure.
+        for value in (b'00', b'07', b'04', b'4f', b'8f', b'ff'):
+            with self.subTest(status=value), self.assertRaisesRegex(n.FinalSnapshotError, 'DRIVER_NOT_READY'):
+                n.pci_results(good + final.replace(b' status=0f', b' status='+value), require_ack=True)
+        collision = final.replace(b'febfc000', b'feb01000')
+        for bad in (collision, collision.replace(b'overlap=none', b'overlap=active'),
+                    collision.replace(b'ahci_command=0107', b'ahci_command=0105'),
+                    final.replace(b'overlap=none', b'overlap=unknown'),
+                    final.replace(b'febfc000', b'febfc001'),
+                    final.split(b' ahci_command=')[0]+b'\n'):
+            self.assertEqual(n.first_status(good + bad), 'PCI_FIRST_STATUS_CHANGED')
+            with self.assertRaisesRegex(n.FinalSnapshotError, 'BAR5_UNVERIFIED'):
+                n.pci_results(good + bad, require_ack=True)
+
+    def test_net_inactive_final_queue_fails_monitor_despite_ack_and_release(self):
+        self.net_fixture(self.pci_trace().replace(b'controlq=true', b'controlq=false'))
+        with self.assertRaisesRegex(n.FinalSnapshotError, 'CONTROLQ_INACTIVE'):
+            n.run(self.net, lambda: False, cpu_worker=self.child)
+        step = self.check_card('failed')
+        self.assertIn('PCI_ACKNOWLEDGE_VERIFIED', step)
+        self.assertIn('PCI_FINAL_CONTROLQ_INACTIVE', step)
+        self.assertNotIn('PCI_FINAL_SERIAL_VERIFIED', step)
 
     def test_net_swaps_and_unapproved_combinations(self):
         self.net_fixture(self.pci_trace())
