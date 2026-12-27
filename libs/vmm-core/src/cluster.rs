@@ -1879,6 +1879,40 @@ mod cold_v1_tests {
     }
 
     #[test]
+    fn cold_multislot_rejects_confirmed_receipt_after_second_source_flush() {
+        let (mut grant, images) = two_slot_grant(0);
+        let verify = |g: &ColdSanGrant| g.verify("task", "vm", "src", "dst", &images);
+        assert_eq!(images[0].volume_id, images[1].volume_id);
+        verify(&grant).unwrap();
+
+        // The target still returns the exact pinned receipt. Only the second
+        // source FLUSH changes, even its file version and writer epoch stay put.
+        let second = &mut grant.slots[1];
+        let pinned = second.source_open.clone();
+        let reply = serde_json::to_vec(&second.verified).unwrap();
+        second.source_open.flush_id = uuid::Uuid::new_v4().to_string();
+        second.verified = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(second.verified, second.confirmed);
+        second
+            .verified
+            .check_target(
+                &second.target,
+                &grant.san_nodes.0,
+                &grant.san_nodes.1,
+                &grant.checkpoint_id,
+            )
+            .unwrap();
+        pinned.after_drain(&second.source_open).unwrap();
+        assert!(pinned.recheck(&second.source_open).is_err());
+
+        let reason = verify(&grant).unwrap_err();
+        assert!(
+            reason.contains("Disk(1)") && reason.contains("source FLUSH"),
+            "{reason}"
+        );
+    }
+
+    #[test]
     fn cold_multislot_drain_rejects_old_uuid_on_another_slot() {
         let (prior, images) = two_slot_grant(0);
         let (drained, _) = two_slot_grant(1);
