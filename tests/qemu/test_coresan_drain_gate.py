@@ -22,7 +22,7 @@ class DrainGate(TestCase):
                        for _ in range(2)]
 
     def shell(self, command, timeout=15):
-        if 'test -S sock/' in command:
+        if 'test -S /run/vmm-san/' in command:
             return ''  # No actual UDS in the fixture.
         self.assertEqual(timeout, 15)
         # Keep the actual gate, polling loop and return status. Count successful
@@ -56,7 +56,7 @@ class DrainGate(TestCase):
         for action in (validate, confirm, finish, b.restart, b.api, b.io, check):
             action.assert_not_called()
         b.run.assert_called_once()
-        self.assertIn('test -S sock/', b.run.call_args.args[0])
+        self.assertIn('test -S /run/vmm-san/', b.run.call_args.args[0])
         self.assertFalse((self.root/'release').exists())
         requests = self.root/'requests'
         self.assertEqual(requests.read_text().splitlines() if requests.exists() else [], ['gate']*gates)

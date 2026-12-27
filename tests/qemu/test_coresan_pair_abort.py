@@ -85,7 +85,7 @@ class PairAbort(TestCase):
         check.assert_not_called()
         for guest in (source, target):
             guest.io.assert_not_called()
-            self.assertIn('test -S sock/', guest.run.call_args_list[0].args[0])
+            self.assertIn('test -S /run/vmm-san/', guest.run.call_args_list[0].args[0])
         target.run.assert_called_once()
         self.assertEqual(source.run.call_count, 2)
         self.assertIn('mkdir drain.go', source.run.call_args.args[0])

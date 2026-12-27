@@ -29,6 +29,12 @@ def drain_once(source, endpoints, disks, observations):
     return pins, latest
 
 
+def wait_pair_socket(guest, volume):
+    path = f'{san.PAIR_DIR}/{san.identifier(volume)}.sock'
+    guest.run(f'for n in {{1..50}}; do {san.PAIR_DIR_OK} && test ! -L {path} || exit 1; '
+              f'test -S {path} && exit 0; test ! -e {path} || exit 1; sleep .1; done; exit 1')
+
+
 def replicate_pair(guests, volume, hashes):
     source, target = guests
     paths = ('probe.raw', 'second.raw')
@@ -41,8 +47,7 @@ def replicate_pair(guests, volume, hashes):
         source.api('file-meta/sync', dict(volume_id=volume, rel_path=paths[1], size_bytes=0,
                                          version=0, chunk_count=0, chunk_size_bytes=san.CHUNK))
         for guest in guests:
-            guest.run(f'for n in {{1..50}}; do test -S sock/{san.identifier(volume)}.sock && '
-                      'exit 0; sleep .1; done; exit 1')
+            wait_pair_socket(guest, volume)
     source.vm.preview.step('CoreSAN · zwei Datenträger aus demselben Prozess schreiben')
     with phase('uds_source', source.name):
         observations = slots.start_source(source, hashes, document)
@@ -97,6 +102,7 @@ def replicate_pair(guests, volume, hashes):
     target.vm.preview.step('CoreSAN · Zieldienst neu starten und beide Belege prüfen')
     target.restart()
     with phase('restart_quorum', target.name):
+        wait_pair_socket(target, volume)
         san.quorum(guests)
     with phase('reject_superseded', target.name):
         for receipt in old:
@@ -112,9 +118,10 @@ def replicate_pair(guests, volume, hashes):
         manifests = [receipt['manifest']['manifest_sha256'] for receipt in confirmed]
         pair_digests(payloads, manifests)
     with phase('uds_target', target.name):
-        target.vm.preview.step('CoreSAN · beide Belege vor OPEN prüfen und beide Inhalte lesen')
-        slots.check_target(target, hashes, target_input)
-        agent_input(digest(target_input), 'AGENT_PAIR_TARGET_OK slots=2')
+        target.vm.preview.step('CoreSAN · lokale Zielidentitäten und Belege vor OPEN prüfen')
+        wait_pair_socket(target, volume)
+        marker = slots.check_target(target, hashes, target_input)
+        agent_input(digest(target_input), marker)
         pair_digests(payloads, manifests)
         evidence(digest(bytes.fromhex(''.join(payloads))), digest(bytes.fromhex(''.join(manifests))))
     print('CoreSAN pair verified on Disk(0) and Disk(2)', flush=True)

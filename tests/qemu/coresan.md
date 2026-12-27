@@ -73,7 +73,7 @@ done
 run="dist/qemu-lab/QEMU/pair-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 python3 -B tests/qemu/lab.py --accel kvm --coresan "${CARGO_TARGET_DIR:-target}/debug/vmm-san" \
   --restart-target --coresan-agent "$agent" --coresan-pair --metrics "$run"
-python3 -B tests/qemu/iso_metrics.py --require-accel kvm --require-scenario restart_target_drain "$run"
+python3 -B tests/qemu/iso_metrics.py --require-accel kvm --require-scenario restart_target_local_identity "$run"
 ```
 
 One source agent writes distinct data across a 4 KiB boundary on `Disk(0)` and `Disk(2)` in the same volume. The lab checks both OPEN sessions and collects two baseline receipts for one preflight checkpoint. It signals the writer through `drain.go` to flush both disks again. The writer and the lab independently read the updated OPENs. Both sessions must stay the same and all four FLUSH IDs must be distinct, even for unchanged data.
@@ -82,7 +82,9 @@ The lab then signals the writer once through `confirm.go`. The process checks bo
 
 The `agent_confirm` phase records the two ordered receipt digests. The same digests must recur in `new_checkpoint` and `restart_verify`. The four HTTP responses in `new_checkpoint` cover two target VERIFYs and two source OPEN checks. The lab then requires a confirmed CLOSE on each connection. After the target service restarts and regains quorum, both superseded receipts must yield HTTP 409. The target agent verifies the complete current set before opening either file and compares both contents. Older `restart_target_pair` logs only prove confirmation through the lab harness.
 
-Require both `AGENT_PAIR_SOURCE_OK slots=2` and `AGENT_PAIR_TARGET_OK slots=2`, the ordered per-slot digests, both service stops and successful cleanup. This scenario checks replication and the agent's read path. It leaves the source writer's authority unchanged. VM migration and RAM takeover remain blocked.
+Each guest creates a private directory at `/run/vmm-san`. The target agent reads the new and previous service PIDs from the local supervisor files. Before and after VERIFY, it checks the peer credentials and retrieves both file identities and logical sizes with one local Inspect request per observation. Both observations must agree with the reserved disks before the first OPEN. The earlier `restart_target_drain` scenario only checked the supplied bindings and receipts.
+
+Require both `AGENT_PAIR_SOURCE_OK slots=2` and `AGENT_PAIR_TARGET_LOCAL_IDENTITY_V1_OK slots=2`, the ordered per-slot digests, both service stops and successful cleanup. This scenario checks replication and the agent's read path. It leaves the source writer's authority unchanged. VM migration and RAM takeover remain blocked.
 
 ## AHCI reset during a CoreSAN read
 

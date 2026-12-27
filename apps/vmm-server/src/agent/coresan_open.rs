@@ -7,6 +7,8 @@ use vmm_core::cluster::{ColdSanIdentity, ColdSanOpen, ColdSanReceipt};
 const DEADLINE: Duration = Duration::from_secs(2);
 const MAX_BODY: usize = 32 * 1024;
 
+mod inspect;
+
 /// Supplied only by the trusted local provider, never decoded from a command
 /// or receipt. The socket path comes from local backend resolution.
 #[derive(Clone, Copy)]

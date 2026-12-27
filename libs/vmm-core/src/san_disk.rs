@@ -24,6 +24,39 @@ pub fn socket_path(volume_id: &str) -> String {
     format!("{}/{}.sock", socket_dir(), volume_id)
 }
 
+/// A one-shot local inventory probe on an unused connection. The first
+/// volume selects the listener. File IDs and sizes come only from CoreSAN.
+pub const INSPECT_LIMIT: usize = 32 * 1024;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InspectRequest {
+    pub disks: Vec<InspectPath>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InspectPath {
+    pub volume_id: String,
+    pub rel_path: String,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InspectReply {
+    pub node_id: String,
+    pub disks: Vec<InspectedDisk>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InspectedDisk {
+    pub volume_id: String,
+    pub rel_path: String,
+    pub file_id: i64,
+    pub size_bytes: u64,
+}
+
 /// Request commands
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,6 +73,8 @@ pub enum SanCommand {
     Close = 4,
     /// Get file size. No payload. Response: size as u64 in data.
     GetSize = 5,
+    /// Read-only metadata batch, never grants a disk lease.
+    Inspect = 6,
 }
 
 impl SanCommand {
@@ -51,6 +86,7 @@ impl SanCommand {
             3 => Some(Self::Flush),
             4 => Some(Self::Close),
             5 => Some(Self::GetSize),
+            6 => Some(Self::Inspect),
             _ => None,
         }
     }

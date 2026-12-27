@@ -397,6 +397,16 @@ async fn guest_coresan_pair_source() {
 #[tokio::test]
 #[ignore = "requires the isolated CoreSAN pair lab on node2 after restart"]
 async fn guest_coresan_pair_target() {
+    fn service_pid(name: &str) -> i32 {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(name).unwrap();
+        assert!(meta.is_file() && meta.nlink() == 1 && meta.uid() == 0 && meta.len() <= 11);
+        let text = fs::read_to_string(name).unwrap();
+        let pid = text.strip_suffix('\n').unwrap().parse::<i32>().unwrap();
+        assert!(pid > 0 && text == format!("{pid}\n"));
+        pid
+    }
+
     let (input, reader) = pair_lab(true);
     let expected = input.slots.expect("Missing target receipts");
     let slots = [0, 1].map(|i| {
@@ -407,6 +417,19 @@ async fn guest_coresan_pair_target() {
         assert_eq!(entry.size_bytes, PAIR_SIZE);
         pair_identity(&input.volume, i, entry.file_id)
     });
+    let pid = service_pid("pid");
+    assert_ne!(pid, service_pid("previous.pid"));
+    let images = slots
+        .each_ref()
+        .map(|slot| vmm_core::cluster::ColdSanImage {
+            slot: slot.slot,
+            path: format!("/vmm/san/demo/{}", slot.rel_path),
+            volume_id: slot.volume_id.clone(),
+        });
+    let slots = reader
+        .inspect_target(&input.target, pid, &images, &slots)
+        .await
+        .unwrap();
     let pinned = expected.map(|entry| entry.receipt);
     let verified = reader
         .verify_slots(&input.source, &input.checkpoint, &slots, &pinned)
@@ -414,6 +437,12 @@ async fn guest_coresan_pair_target() {
         .unwrap();
     assert!(verified == pinned);
 
+    // A restart or changed mapping during VERIFY must prevent the first OPEN.
+    let rechecked = reader
+        .inspect_target(&input.target, pid, &images, &slots)
+        .await
+        .unwrap();
+    assert_eq!(rechecked, slots);
     // OPEN acquires a local lease. Verify the entire pair before either OPEN.
     for (slot, payload) in slots.iter().zip(&input.data) {
         let mut disk = SanDiskConnection::open(&slot.volume_id, &slot.rel_path).unwrap();
@@ -428,5 +457,5 @@ async fn guest_coresan_pair_target() {
         assert!(&bytes[1..] == payload.as_bytes());
         disk.close_confirmed().unwrap();
     }
-    println!("\nAGENT_PAIR_TARGET_OK slots=2");
+    println!("\nAGENT_PAIR_TARGET_LOCAL_IDENTITY_V1_OK slots=2");
 }

@@ -161,32 +161,55 @@ use crate::state::QuorumStatus;
 use crate::storage::chunk;
 use rusqlite::params;
 
+mod inspect;
+
 async fn handle_connection(
     state: Arc<CoreSanState>,
     volume_id: String,
-    stream: tokio::net::UnixStream,
+    mut stream: tokio::net::UnixStream,
 ) -> Result<(), String> {
+    // Only the first command on a real Unix socket may inspect metadata.
+    let mut header = [0; SanRequestHeader::SIZE];
+    if stream.read_exact(&mut header[..8]).await.is_err() {
+        return Ok(());
+    }
+    let prefix = SanRequestHeader::from_bytes(&header);
+    if prefix.magic == REQUEST_MAGIC && prefix.cmd == SanCommand::Inspect as u32 {
+        inspect::serve(state, &volume_id, &mut stream, header).await;
+        return Ok(());
+    }
+    if stream.read_exact(&mut header[8..]).await.is_err() {
+        return Ok(());
+    }
     let pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
-    handle_stream(state, volume_id, pid, stream).await
+    handle_stream(
+        state,
+        volume_id,
+        Some((SanRequestHeader::from_bytes(&header), pid)),
+        stream,
+    )
+    .await
 }
 
 async fn handle_stream(
     state: Arc<CoreSanState>,
     volume_id: String,
-    client_pid: Option<i32>,
+    mut first: Option<(SanRequestHeader, Option<i32>)>,
     mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 ) -> Result<(), String> {
     let mut session: Option<DiskSession> = None;
     let mut req_buf = [0u8; SanRequestHeader::SIZE];
 
+    let client_pid = first.as_ref().and_then(|(_, pid)| *pid);
     loop {
-        // Read request header
-        if stream.read_exact(&mut req_buf).await.is_err() {
-            // Connection closed
-            break;
-        }
-
-        let req = SanRequestHeader::from_bytes(&req_buf);
+        let req = if let Some((header, _)) = first.take() {
+            header
+        } else {
+            if stream.read_exact(&mut req_buf).await.is_err() {
+                break;
+            }
+            SanRequestHeader::from_bytes(&req_buf)
+        };
         if req.magic != REQUEST_MAGIC {
             send_response(
                 &mut stream,
@@ -220,6 +243,15 @@ async fn handle_stream(
             break;
         }
         match cmd {
+            SanCommand::Inspect => {
+                send_response(
+                    &mut stream,
+                    SanResponseHeader::err(SanStatus::ErrProtocol),
+                    &[],
+                )
+                .await;
+                break;
+            }
             SanCommand::Open => {
                 // Read rel_path from payload
                 let mut path_buf = vec![0u8; req.size as usize];

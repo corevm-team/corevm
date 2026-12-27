@@ -26,6 +26,8 @@ DISK = 'probe.raw'
 CHUNK = 4096
 OFFSET = 4093
 API = 'replication/v1/'
+PAIR_DIR = '/run/vmm-san'
+PAIR_DIR_OK = f'test ! -L /run && test ! -L {PAIR_DIR} && test -d {PAIR_DIR}'
 
 
 def require(condition, reason):
@@ -98,6 +100,7 @@ class Guest:
         self.name, self.ip = NODES[index], IPS[index]
         self.shell = lambda script, timeout: shell(console, script, timeout)
         self.root = self.node = None
+        self.pair = False
 
     def run(self, script, timeout=15):
         try:
@@ -124,17 +127,22 @@ class Guest:
                   '[benchmark]\nenabled=false\n[dedup]\nenabled=false\n')
         # Backslash escapes, not literal newlines, on the interactive serial console.
         escaped = shlex.quote(config.replace('\n', r'\n'))
-        self.run(f"umask 077; mkdir data sock chunks mounts && printf %b {escaped} >san.toml && "
+        dirs = 'data chunks mounts' if pair else 'data sock chunks mounts'
+        self.run(f"umask 077; mkdir {dirs} && printf %b {escaped} >san.toml && "
                  f"printf 'X-CoreSAN-Secret: %s' {key} >header")
+        self.pair = pair
         if pair:
-            # Use the normal agent UDS path inside this disposable guest only.
-            self.run('test ! -e /run/vmm-san && ln -s "$PWD/sock" /run/vmm-san')
+            # Create once per disposable guest. Restart must reuse this real directory.
+            self.run(f'umask 077; test ! -L /run && test -d /run && test ! -L {PAIR_DIR} && '
+                     f'test ! -e {PAIR_DIR} && mkdir -m 700 {PAIR_DIR} && {PAIR_DIR_OK}')
         self.running = False
         cleanup.callback(self.stop)
         self.launch()
 
     def launch(self):
-        self.run('export VMM_SAN_SOCK_DIR="$PWD/sock"; '
+        setup = (f'{PAIR_DIR_OK} || exit 1; export VMM_SAN_SOCK_DIR={PAIR_DIR}; '
+                 if self.pair else 'export VMM_SAN_SOCK_DIR="$PWD/sock"; ')
+        self.run(setup +
                  '( /lab/ld-linux-x86-64.so.2 --library-path /lab /lab/vmm-san --config san.toml & '
                  'pid=$!; echo "$pid" >pid; wait "$pid"; echo $? >exit ) </dev/null >service.log 2>&1 & '
                  'for i in {1..50}; do test -s pid && exit 0; sleep .1; done; exit 1')

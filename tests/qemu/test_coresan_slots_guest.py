@@ -32,12 +32,14 @@ case "$2" in
     mv ready.tmp ready.json
     for i in {1..100}; do test ! -f release || break; sleep .05; done
     test -f release ;;
-  agent::open_guest::guest_coresan_pair_target) role=TARGET ;;
+  agent::open_guest::guest_coresan_pair_target) role=TARGET_LOCAL_IDENTITY_V1 ;;
   *) exit 99 ;;
 esac
 printf '\nrunning 1 test\ntest %s ... \n' "$2"
 marker="AGENT_PAIR_${role}_OK slots=2"
 case "$(cat mode)" in
+  old) marker='AGENT_PAIR_TARGET_OK slots=2' ;;
+  mixed) echo 'AGENT_PAIR_TARGET_OK slots=2' ;;
   duplicate) echo "$marker" ;;
   stderr) echo "$marker" >&2 ;;
   truncated) marker="${marker%?}" ;;
@@ -174,7 +176,7 @@ class PairGuest(unittest.TestCase):
         self.assertEqual((guest.path/'pair.json').read_bytes(), self.target.ljust(32768))
 
     def test_both_roles_require_exact_marker_and_status(self):
-        for mode in ('duplicate', 'truncated', 'missing', 'stderr', 'failed'):
+        for mode in ('old', 'mixed', 'duplicate', 'truncated', 'missing', 'stderr', 'failed'):
             with self.subTest(mode=mode):
                 a, b = self.guest(0, mode), self.guest(1, mode)
                 pair.start_source(a, a.hashes, self.source)

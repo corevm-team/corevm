@@ -75,6 +75,16 @@ class PairEvidence(unittest.TestCase):
         rows[4]['receipt_digests'] = pair
         with self.assertRaises(ValueError):
             verify(rows)
+        result['scenario'] = 'restart_target_local_identity'
+        with self.assertRaises(ValueError):
+            verify(rows)  # Relabelling an old run cannot prove a local measurement.
+        rows[5]['agent_marker'] = 'AGENT_PAIR_TARGET_LOCAL_IDENTITY_V1_OK slots=2'
+        verify(rows)
+        result['scenario'] = 'restart_target_drain'
+        with self.assertRaises(ValueError):
+            verify(rows)
+        rows[5]['agent_marker'] = 'AGENT_PAIR_TARGET_OK slots=2'
+        verify(rows)
         result['scenario'] = 'restart_target_confirm'
         verify(rows)
         for index in (1, 2, 4):

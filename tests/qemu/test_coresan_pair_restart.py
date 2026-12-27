@@ -34,7 +34,12 @@ class PairRestart(TestCase):
             return current
 
         def run(command, timeout=15):
-            if 'test -S sock/' in command:
+            if 'test -S /run/vmm-san/' in command:
+                if 'restart' in events:
+                    label = 'pre_open' if 'quorum' in events else 'socket'
+                    events.append(label)
+                    if label == fault:
+                        raise RuntimeError('Invalid pair socket')
                 return ''
             self.assertIn('/api/replication/v1/verify', command)
             receipt, = [r for r in old + current if r['receipt_id'] in command]
@@ -64,13 +69,14 @@ class PairRestart(TestCase):
                 redirect_stdout(output), self.assertRaisesRegex(RuntimeError, error):
             pair.replicate_pair([source, target], volume, ('a'*64, 'b'*64))
 
-        order = ['close', 'restart', 'quorum', 'old0', 'old2', 'current0', 'current2']
+        order = ['close', 'restart', 'socket', 'quorum', 'old0', 'old2', 'current0', 'current2', 'pre_open']
         self.assertEqual(events, order[:order.index(fault)+1])
         check.assert_not_called()
         target.io.assert_not_called()
-        self.assertEqual(inputs.call_count, 2)
-        self.assertEqual(inputs.call_args_list[0].args[1:], ())
-        self.assertEqual(inputs.call_args.args[1:], ('AGENT_PAIR_SOURCE_OK slots=2',))
+        markers = [(), ('AGENT_PAIR_SOURCE_OK slots=2',)]
+        if fault == 'pre_open':
+            markers.append(())  # target input hash only, never a success marker
+        self.assertEqual([c.args[1:] for c in inputs.call_args_list], markers)
         success.assert_not_called()
         self.assertEqual(output.getvalue(), '')
 
@@ -82,3 +88,9 @@ class PairRestart(TestCase):
 
     def test_second_current_receipt_empty_despite_http_success(self):
         self.exercise('current2', 'Changed CoreSAN verification', empty=True)
+
+    def test_bad_socket_after_restart(self):
+        self.exercise('socket', 'Invalid pair socket')
+
+    def test_bad_socket_before_target_agent(self):
+        self.exercise('pre_open', 'Invalid pair socket')

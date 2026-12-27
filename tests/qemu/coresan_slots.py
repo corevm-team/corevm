@@ -162,12 +162,14 @@ def _command(role):
 
 
 def _check(guest, role, prefix, timeout):
-    marker = f'AGENT_PAIR_{role.upper()}_OK slots=2'
+    marker = {'source': 'AGENT_PAIR_SOURCE_OK slots=2',
+              'target': 'AGENT_PAIR_TARGET_LOCAL_IDENTITY_V1_OK slots=2'}[role]
     check = (agent.CHECK.replace(agent.TEST, f'agent::open_guest::guest_coresan_pair_{role}')
              .replace(agent.MARKER, marker).replace('agent.out', 'pair.out'))
     result = guest.run(prefix + ' && test -f pair.err && { grep -q AGENT_ pair.err; test "$?" = 1; }'
                        ' && ' + check, timeout)
     san.require(result == marker, 'Missing CoreSAN pair marker')
+    return result
 
 
 def _opens(raw, obj):
@@ -234,5 +236,5 @@ def finish_source(guest):
 
 def check_target(guest, hashes, document):
     _prepare(guest, hashes, document, 1)
-    _check(guest, 'target', f'umask 077; {_UNSET}; timeout -k 2 30 {_command("target")} '
+    return _check(guest, 'target', f'umask 077; {_UNSET}; timeout -k 2 30 {_command("target")} '
            '>pair.out 2>pair.err', 38)

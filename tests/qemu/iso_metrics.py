@@ -102,7 +102,7 @@ class Run:
                              interrupt_link=args.interrupt_link, migration='blocked', ha='blocked',
                              replication='unverified')
             if getattr(args, 'coresan_pair', False):
-                self.meta['scenario'] = 'restart_target_drain'
+                self.meta['scenario'] = 'restart_target_local_identity'
             elif getattr(args, 'generations', False):
                 self.meta['scenario'] = 'generations'
             elif getattr(args, 'interrupt_before_put', False):
@@ -289,7 +289,7 @@ def verify_pair(rows, require):
     target = require('uds_target', 'node2')
     result = rows[-1]
     bound = ()
-    if result.get('scenario') in ('restart_target_confirm', 'restart_target_drain'):
+    if result.get('scenario') in ('restart_target_confirm', 'restart_target_drain', 'restart_target_local_identity'):
         sent = require('agent_confirm', 'node1', 'node2')
         checked = require('new_checkpoint', 'node1', 'node2')
         bound = (sent, checked, receipts)
@@ -308,7 +308,8 @@ def verify_pair(rows, require):
         for key in ('slots', 'slot_payloads', 'slot_manifests'):
             if (key in row) != (row in (receipts, target)):
                 raise ValueError('Wrong pair evidence phase')
-    for start, end, name in ((source, close, 'SOURCE'), (receipts, target, 'TARGET')):
+    target_role = 'TARGET_LOCAL_IDENTITY_V1' if result.get('scenario') == 'restart_target_local_identity' else 'TARGET'
+    for start, end, name in ((source, close, 'SOURCE'), (receipts, target, target_role)):
         digest = start['agent_input_sha256']
         if (not re.fullmatch('[a-f0-9]{64}', digest) or end['agent_input_sha256'] != digest
                 or end['agent_marker'] != f'AGENT_PAIR_{name}_OK slots=2'):
@@ -641,7 +642,7 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
         expected.append(require('coresan_join'))
         expected.extend(require('coresan_volume', node) for node in (a, b))
         scenario = result.get('scenario', 'baseline')
-        drain = scenario == 'restart_target_drain'
+        drain = scenario in ('restart_target_drain', 'restart_target_local_identity')
         confirm = drain or scenario == 'restart_target_confirm'
         pair = confirm or scenario == 'restart_target_pair'
         if (not pair and scenario not in ('baseline', 'before_put', 'restart_target', 'restart_target_agent', 'generations')
@@ -1060,7 +1061,7 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description='Verify one ISO or CoreSAN JSONL file or one lab log with ISO_METRIC lines.')
     parser.add_argument('log', type=Path)
-    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'restart_target_agent', 'restart_target_pair', 'restart_target_confirm', 'restart_target_drain', 'generations', 'iso', 'iso_serial', 'iso_reboot'))
+    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'restart_target_agent', 'restart_target_pair', 'restart_target_confirm', 'restart_target_drain', 'restart_target_local_identity', 'generations', 'iso', 'iso_serial', 'iso_reboot'))
     parser.add_argument('--require-iso-sha256', action='store_true', help='Require verified builder checksum')
     parser.add_argument('--check-guest-ovmf', action='store_true', help='Require installed Bookworm firmware files')
     parser.add_argument('--check-san-inventory', action='store_true', help='Require read-only inventory comparison')
