@@ -1,3 +1,4 @@
+import { diskAssignmentHelp } from '../api/coreSan'
 import ActivationNotice from './ActivationNotice'
 import RestartNotice from './RestartNotice'
 import { Link } from 'react-router-dom'
@@ -103,6 +104,14 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
   const activation = activationPending(policy)
   const blockers = policy && messages(policy.blockers) ? policy.blockers.filter(reason =>
     !activationReason(reason) && (!restart || reason !== restartBlocker)) : []
+  const ramBlockers = messages(policy?.ram_mirror?.blockers) ? policy.ram_mirror.blockers : []
+  const diskReasons = new Map<string, string>()
+  for (const reason of [...blockers, ...ramBlockers]) {
+    const help = diskAssignmentHelp(reason)
+    if (help) diskReasons.set(reason, help)
+  }
+  const otherBlockers = blockers.filter(reason => !diskReasons.has(reason))
+  const otherRam = ramBlockers.filter(reason => !diskReasons.has(reason))
   const cvg = cvgSource(hostId, ...lists)
   const cvgHosts = cvg ? hosts.filter(h => h.id === cvg && h.cluster_id === vm.cluster_id) : []
   const reported = firmwareTarget(hostId, ...lists)
@@ -186,8 +195,18 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
       </section>}
       {specialized && <Button size="sm" variant="outline" onClick={() => onDiagnosis(firmware, cvg)}>Open migration diagnosis</Button>}
       {!remembered && !hold && !editable(policy, vm) && <p role="alert">Incomplete policy or conflicting recovery status. Changes are disabled. Check current operations and refresh HA.</p>}
-      {!!blockers.length &&
-        <ul className="list-disc pl-5 text-vmm-warning">{blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
+      {diskReasons.size > 0 && <section aria-label="CoreSAN disk assignments" className="space-y-2 border-l-2 border-vmm-warning pl-3">
+        <h3 className="font-semibold">Check CoreSAN disk assignments</h3>
+        <ul className="list-disc pl-5">{[...diskReasons].map(([reason, help]) => <li key={reason}>
+          <span className="font-semibold">{policy.mode === 'ram_mirror' || !blockers.includes(reason)
+            ? 'RAM mirroring'
+            : policy.mode !== 'restart' ? 'HA'
+            : ramBlockers.includes(reason) ? 'Restart and RAM mirroring' : 'Restart'}</span> · {help}
+        </li>)}</ul>
+        <Link className="inline-block text-vmm-accent underline" to={'/vms/' + encodeURIComponent(id) + '?tab=storage'}>Review attached disks</Link>
+      </section>}
+      {!!otherBlockers.length &&
+        <ul className="list-disc pl-5 text-vmm-warning">{otherBlockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
       {policy.mode !== 'off' && showEvidence(policy.missing_evidence) &&
         <Evidence vm={vm} gaps={remaining(policy.missing_evidence)} />}
       {!hold && !restart && <>
@@ -215,7 +234,8 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
           <li>Confirmation pending · The latest frame has no matching acknowledgement. Verify the remote record for the same VM start and stream.</li>
         </ul>
         <p className="my-2">A missing checkpoint alone does not identify which step failed or prove recovery readiness.</p>
-        {messages(policy.ram_mirror?.blockers) && <ul className="list-disc pl-5">{policy.ram_mirror.blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
+        {ramBlockers.length > otherRam.length && <p>RAM mirroring also requires the disk checks listed above.</p>}
+        {!!otherRam.length && <ul className="list-disc pl-5">{otherRam.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
         {showEvidence(policy.ram_mirror?.missing_evidence) &&
           <Evidence vm={vm} gaps={remaining(policy.ram_mirror?.missing_evidence)} />}
       </details>

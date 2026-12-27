@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 // Use the project's TypeScript compiler even on Node builds without native TS support.
 const source = readFileSync(new URL('../src/api/coreSan.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { adminVolumeUrl, volumeQuery, matchRegisteredVolumes, coldBlocker } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { adminVolumeUrl, volumeQuery, matchRegisteredVolumes, coldBlocker, diskAssignmentHelp, volumeReferences, indexedMachines } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const cluster = 'West + & #1/ß'
 const name = 'media + ? & = #'
@@ -65,4 +65,56 @@ test('same name requires an exact UUID, cluster and registered host', () => {
   assert.deepEqual(matchRegisteredVolumes([b], stores, 'c1', 'h0'), [])
   assert.deepEqual(matchRegisteredVolumes([a, b], stores, 'c1'), [])
   assert.deepEqual(matchRegisteredVolumes([{ ...a, name: 'renamed' }], stores, 'c0'), [])
+})
+
+const selected = { id: uuid, name: 'archive' }
+const current = { id: 'a', cluster_id: cluster, store_type: 'coresan', mount_source: 'coresan://' + uuid, mount_path: '/vmm/san/archive' }
+const former = { ...current, id: 'b', mount_source: 'coresan://' + uuid.toUpperCase(), mount_path: '/vmm/san/old', status: 'offline' }
+const other = { ...former, id: 'c', mount_source: 'coresan://d3961f91-b279-4ee9-aaae-c3743cb2ffc9' }
+const image = { path: 'dir/disk.raw', vm_id: 'm', vm_name: 'example', pool_id: 'b' }
+const candidates = new Map([['m', 'example']])
+
+test('volume references include offline aliases and deduplicate relative disk rows by VM ID', () => {
+  const refs = volumeReferences(selected, cluster, [current, former], [selected])
+  assert.deepEqual([...refs.roots], [current.mount_path, former.mount_path])
+  assert.equal(refs.incomplete, false)
+  const rows = [image, { ...image, pool_id: 'a' }, { ...image, vm_id: null, vm_name: null }]
+  assert.deepEqual(indexedMachines(refs.pools, rows, candidates), { machines: candidates, incomplete: false })
+  const oldOnly = volumeReferences(selected, cluster, [former], [selected])
+  assert(oldOnly.incomplete)
+  assert(oldOnly.pools.has('b'))
+})
+
+test('volume references isolate empty, foreign, malformed and unassigned inventory', () => {
+  const refs = volumeReferences(selected, cluster, [current, { ...former, cluster_id: 'foreign' }, other], [selected])
+  assert.deepEqual([...refs.pools], ['a'])
+  for (const rows of [[], [image], [{ ...image, pool_id: 'c' }], [{ ...image, pool_id: null }]]) {
+    assert.deepEqual(indexedMachines(refs.pools, rows, candidates), { machines: new Map(), incomplete: false })
+  }
+  for (const fields of [{ vm_id: 'foreign' }, { path: '' }, { path: '../file' }, { path: '/vmm/san/archive/file' }]) {
+    assert.deepEqual(indexedMachines(refs.pools, [{ ...image, pool_id: 'a', ...fields }], candidates),
+      { machines: new Map(), incomplete: true })
+  }
+  assert(volumeReferences(selected, cluster, [], [selected]).incomplete)
+})
+
+test('volume references reject a reused name, conflicting root or duplicate datastore ID', () => {
+  for (const refs of [
+    volumeReferences(selected, cluster, [current, former, other], [selected]),
+    volumeReferences(selected, cluster, [current, former], [selected, { id: other.mount_source.slice(10), name: 'old' }]),
+    volumeReferences(selected, cluster, [current, former, { ...other, id: 'b', mount_path: '/vmm/san/else' }], [selected]),
+  ]) {
+    assert(refs.incomplete)
+    assert.deepEqual([...refs.roots], [current.mount_path])
+    assert.deepEqual([...refs.pools], ['a'])
+  }
+})
+
+test('HA disk assignment guidance preserves the reported slot and leaves other reasons intact', () => {
+  for (const slot of ['Disk(0)', 'Disk(2)', 'Iso']) {
+    assert(diskAssignmentHelp(slot + ': disk assigned to another VM').startsWith(slot + ' ·'))
+    assert.match(diskAssignmentHelp(slot + ': only raw CoreSAN images have a verified direct UDS backend'), /Raw image required/)
+  }
+  assert.match(diskAssignmentHelp('Disk inventory: assigned disk missing from the VM slots'), /Compare the registered disk paths/)
+  assert.equal(diskAssignmentHelp('Disk(1): unrecognized reason'), undefined)
 })

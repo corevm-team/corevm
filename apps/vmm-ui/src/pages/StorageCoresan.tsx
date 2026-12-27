@@ -956,7 +956,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
                     </Button>
                   </div>
                 </div>
-                {isCluster && <VolumeMachines clusterId={clusterId} volume={sel} />}
+                {isCluster && <VolumeMachines clusterId={clusterId} volume={sel} live={volumes} />}
                 {sel.ftt > 0 && totalNodes < (sel.ftt + 1) && (
                   <div className="flex items-center gap-2 p-3 mb-4 rounded-lg bg-vmm-warning/10 border border-vmm-warning/30 text-sm text-vmm-warning">
                     <AlertTriangle size={16} />

@@ -68,3 +68,67 @@ export function matchRegisteredVolumes(volumes: CoreSanVolume[], stores: Datasto
       (!hostId || store.host_mounts.some(m => m.host_id === hostId))
   })
 }
+
+// Read-only inventory. Offline registrations retain disk references across renames.
+// Never use these aliases to select a datastore for a new disk.
+export function volumeReferences(volume: CoreSanVolume, cluster: string, stores: Datastore[], live: CoreSanVolume[]) {
+  const id = volume.id.toLowerCase()
+  if (!cluster || !canonicalUuid(id) || !pathPart(volume.name)) throw Error('Invalid volume identity')
+  const local = stores.filter(s => s.cluster_id === cluster)
+  const aliases = local.filter(s => s.store_type === 'coresan' &&
+    s.mount_source?.toLowerCase() === 'coresan://' + id)
+  const roots = new Set<string>()
+  const pools = new Set<string>()
+  let incomplete = false
+  for (const store of aliases) {
+    const root = store.mount_path
+    if (!store.id?.trim() || stores.some(s => s !== store && s.id === store.id) ||
+        !root || volumeRoot(root + '/disk') !== root ||
+        local.some(s => s.mount_path === root && !aliases.includes(s)) ||
+        live.some(v => '/vmm/san/' + v.name === root && v.id.toLowerCase() !== id)) {
+      incomplete = true
+      continue
+    }
+    roots.add(root)
+    pools.add(store.id)
+  }
+  return { roots, pools, incomplete: incomplete || !roots.has('/vmm/san/' + volume.name) }
+}
+
+// GET /api/storage/images uses datastore-relative paths and nullable LEFT JOIN fields.
+export type ClusterImageRef = { pool_id: string | null, vm_id: string | null, vm_name: string | null, path: string }
+
+export function indexedMachines(pools: Set<string>, images: ClusterImageRef[], candidates: Map<string, string>) {
+  const machines = new Map<string, string>()
+  let incomplete = false
+  for (const image of images) {
+    if (!image.pool_id || !pools.has(image.pool_id) || image.vm_id === null) continue
+    const name = candidates.get(image.vm_id)
+    if (!name || typeof image.path !== 'string' || !image.path.split('/').every(pathPart)) {
+      incomplete = true
+      continue
+    }
+    machines.set(image.vm_id, name)
+  }
+  return { machines, incomplete }
+}
+
+export function diskAssignmentHelp(reason: string) {
+  if (reason === 'Disk inventory: assigned disk missing from the VM slots')
+    return 'An assigned disk is missing from the VM slots. Compare the registered disk paths with all attached disks.'
+  const match = /^(Disk\(\d+\)|Iso): (.+)$/.exec(reason)
+  if (!match) return
+  const [, slot, problem] = match
+  switch (problem) {
+    case 'disk assigned to another VM':
+      return slot + ' · Disk assigned to another VM. Check which VM owns this file, including earlier names of the CoreSAN volume.'
+    case 'only raw CoreSAN images have a verified direct UDS backend':
+      return slot + ' · Raw image required. Check the registered image format and the direct CoreSAN connection for this slot.'
+    case 'assigned disk is outside the cluster CoreSAN inventory':
+      return slot + ' · Check that the assigned disk belongs to a CoreSAN volume registered in this cluster.'
+    case 'image registered as a writable VM disk':
+      return slot + ' · Check the ISO path against the registered writable VM disks.'
+    case 'ambiguous disk inventory':
+      return slot + ' · Multiple disk records match. Compare the registered paths and VM owners.'
+  }
+}

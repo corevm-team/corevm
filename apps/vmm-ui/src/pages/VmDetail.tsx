@@ -72,7 +72,7 @@ export default function VmDetail() {
   useEffect(() => {
     if (!vm?.id || (navigation !== 'POP' && location.state?.manual)) return
     const heading = activeTab === 'migration' ? 'migration-diagnosis' : activeTab === 'ha' ? 'ha-heading'
-      : activeTab === 'logs' ? 'vm-activity' : null
+      : activeTab === 'logs' ? 'vm-activity' : activeTab === 'storage' ? 'vm-disks' : null
     if (heading) document.getElementById(heading)?.focus()
   }, [activeTab, location.key, location.state, navigation, vm?.id])
   const isMobileLandscape = useMobileLandscape()
@@ -333,10 +333,12 @@ export default function VmDetail() {
       {activeTab === 'storage' && (
         <div className="space-y-4">
           <Card>
-            <SectionLabel className="mb-4">Attached Disks</SectionLabel>
+            <h3 id="vm-disks" tabIndex={-1} className="mb-4 text-sm font-semibold">Attached Disks</h3>
             {vm.disks.length === 0 ? (
               vm.config.disk_images?.length ? <div className="space-y-2 text-sm wrap-anywhere">
-                {vm.config.disk_images.map((path, i) => <p key={i}>{path}</p>)}
+                {vm.config.disk_images.map((path, i) => path && <p key={i}>
+                  <span className="text-vmm-text-muted">Disk({i}) · </span><span>{path}</span>
+                </p>)}
                 <p className="text-vmm-text-muted">Disk sizes unavailable</p>
               </div> : <div className="text-vmm-text-muted text-sm">No disks attached</div>
             ) : (
