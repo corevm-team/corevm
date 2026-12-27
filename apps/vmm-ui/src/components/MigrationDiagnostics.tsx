@@ -211,7 +211,9 @@ function Checks({ recovery }: { recovery: ReturnType<typeof nextChecks> }) {
           ? <strong>Firmware destination · {host_id ? <HostName id={host_id} /> : 'Host unknown'} · </strong>
           : host_id && <strong><HostName id={host_id} /> · </strong>}
         {code === 'verify_coresan_uds_binding' && <strong>{slot === 'iso' ? 'ISO' : 'Disk slot ' + slot?.disk} · </strong>}
-        {Object.hasOwn(checkLabels, code) ? checkLabels[code] : 'Ask the cluster administrator to review code ' + code}
+        {code === 'inspect_task_and_journal' && navigator.language.startsWith('de')
+          ? <span lang="de">Vergleichen Sie die Aufgaben-ID mit dem Eintrag im Migrationsprotokoll.</span>
+          : Object.hasOwn(checkLabels, code) ? checkLabels[code] : 'Ask the cluster administrator to review code ' + code}
       </li>)}
     </ul>}
   </section>
@@ -295,6 +297,26 @@ function HostObservation({ label, side, info, targetStart }: {
   </div>
 }
 
+function JournalWarning() {
+  const de = navigator.language.startsWith('de')
+  return <div role="alert" lang={de ? 'de' : 'en'} className="space-y-1 text-vmm-warning">
+    <p className="font-semibold">{de
+      ? 'Das Migrationsprotokoll fehlt oder ist widersprüchlich. Die Übergabe ist ungeklärt.'
+      : 'Migration journal unavailable or inconsistent. Handover is unverified.'}</p>
+    <p>{de
+      ? 'Keine Kopie starten, die Migration nicht wiederholen und keine Sperren aufheben.'
+      : 'Do not start either copy, retry migration or clear locks.'}</p>
+    <ol className="list-decimal pl-5">
+      <li>{de
+        ? 'Prüfen Sie mit der VM-ID aus der Aufgabe auf Quell- und Zielhost, wo die VM läuft.'
+        : 'Use the VM ID from the task to check both the source and destination hosts for a running copy.'}</li>
+      <li>{de
+        ? 'Lassen Sie einen Administrator in CoreSAN prüfen, ob für alle Datenträger dieser VM nur ein einziger Host Schreibrechte hat.'
+        : 'Ask an administrator to verify in CoreSAN that the same host has exclusive write access to every VM disk.'}</li>
+    </ol>
+  </div>
+}
+
 function Warning() {
   return <p role="alert" className="text-vmm-warning">Handover is unverified. Do not start either copy, retry migration or clear locks.
     Check the source and destination runtimes with an administrator. Verify storage fencing and exclusive write access before taking action.</p>
@@ -369,7 +391,7 @@ function Report({ data: s, vm, task, hold }: { data: Snapshot, hold?: MigrationH
       {!task && s.task && <> · <Link className="text-vmm-accent" to={'/operations/tasks?id=' + encodeURIComponent(s.task.task_id)}>View migration task</Link></>}
     </p>
     {bothActive && <p className="font-semibold text-vmm-danger">Both hosts report an active VM. Escalate immediately to the storage and cluster administrators.</p>}
-    {uncertain && <Warning />}
+    {!steps ? <JournalWarning /> : uncertain && <Warning />}
     <dl className="grid grid-cols-1 md:grid-cols-2 gap-3">
       <div><dt className="text-vmm-text-muted">Last confirmation</dt>
         <dd>{steps?.last ?? 'Unknown'}{steps?.time && <div className="text-xs">{steps.time}</div>}</dd></div>
@@ -394,7 +416,6 @@ function Report({ data: s, vm, task, hold }: { data: Snapshot, hold?: MigrationH
       <p>Destination verification · {checkpoint.target_verified ? 'Confirmed' : 'Awaiting confirmation'}</p>
       <p className="text-vmm-text-dim">These acknowledgements alone cannot authorize a writer change or a VM start.</p>
     </section>}
-    {!steps && <p className="text-vmm-warning">Journal unavailable or inconsistent. Progress and runtime cannot confirm a step.</p>}
     {steps?.legacy && <p>Legacy task checkpoint only. Intermediate steps and pending requests were not recorded.</p>}
     <div className="border-t border-vmm-border pt-3 space-y-1">
       <p>Registered host · {s.owner_host_id ? <HostName id={s.owner_host_id} /> : 'Unknown'}</p>

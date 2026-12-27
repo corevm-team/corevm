@@ -23,6 +23,12 @@ const policy = {
 }
 
 // All network requests are intercepted. No real credentials or running guests.
+async function journalTitle(page) {
+  return await page.evaluate(() => navigator.language.startsWith('de'))
+    ? 'Das Migrationsprotokoll fehlt oder ist widersprüchlich. Die Übergabe ist ungeklärt.'
+    : 'Migration journal unavailable or inconsistent. Handover is unverified.'
+}
+
 async function exercise(page, mode) {
   const { width } = page.viewportSize()
   const cluster = mode === 'cluster'
@@ -67,7 +73,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -1178,7 +1184,7 @@ async function exercise(page, mode) {
     await damaged.waitFor()
     await damaged.filter({ hasText: /berlin-01 \(h0\)/ }).waitFor()
     assert.equal(await main.getByText(/source instance cannot be identified reliably/).count(), 0)
-    await main.getByText(/Journal unavailable or inconsistent/).waitFor()
+    await main.getByRole('alert').getByText(await journalTitle(page), { exact: true }).waitFor()
     await main.getByText('Destination start · Status unknown', { exact: true }).waitFor()
     await main.getByRole('region', { name: 'Historical destination start' }).getByText(/Unknown. No matching start receipt/).waitFor()
     assert.equal(await main.getByRole('region', { name: 'CoreSAN stop checkpoint' }).count(), 0)
@@ -2772,7 +2778,11 @@ async function exercise(page, mode) {
     assert.deepEqual(writes, [])
     return
   }
-  if (cluster && process.argv.includes('--receipt-loss')) {
+  if (cluster && (process.argv.includes('--receipt-loss') || process.argv.includes('--journal-help'))) {
+    const expert = process.argv.includes('--journal-help')
+    if (expert) role = 'operator'
+    await page.addInitScript(language => Object.defineProperty(navigator, 'language', { value: language }),
+      expert ? 'de-DE' : 'en-US')
     const key = 'vms/vm0/migration/status'
     const main = page.locator('main')
     const history = main.getByRole('region', { name: 'Historical destination start' })
@@ -2807,9 +2817,20 @@ async function exercise(page, mode) {
     }
     async function unknown() {
       await history.getByText(/Unknown. No matching start receipt/).waitFor()
-      await main.getByText(/Journal unavailable or inconsistent/).waitFor()
-      await main.getByText(/Compare the task ID with the migration journal/).waitFor()
-      await main.getByRole('alert').filter({ hasText: /Do not start either copy, retry migration or clear locks/ }).waitFor()
+      const warning = main.getByRole('alert')
+      await warning.getByText(await journalTitle(page), { exact: true }).waitFor()
+      assert.equal(await warning.count(), 1)
+      assert.equal(await warning.getAttribute('lang'), expert ? 'de' : 'en')
+      await warning.getByText(expert ? /Keine Kopie starten.*nicht wiederholen.*keine Sperren aufheben/
+        : /Do not start either copy, retry migration or clear locks/).waitFor()
+      const steps = warning.getByRole('listitem')
+      assert.equal(await steps.count(), 2)
+      assert.match(await steps.nth(0).innerText(), expert ? /VM-ID aus der Aufgabe.*Quell- und Zielhost/
+        : /VM ID from the task.*source and destination hosts/)
+      assert.match(await steps.nth(1).innerText(), expert ? /Administrator.*CoreSAN.*alle Datenträger.*nur ein einziger Host Schreibrechte/
+        : /administrator.*CoreSAN.*same host has exclusive write access.*every VM disk/)
+      await main.getByText(expert ? /Vergleichen Sie die Aufgaben-ID.*Migrationsprotokoll/
+        : /Compare the task ID with the migration journal/).waitFor()
       assert.deepEqual(await main.locator('dl dd').allTextContents(), ['Unknown', 'Unknown'])
       await cleared()
       await checkWidth(page)
@@ -2830,8 +2851,9 @@ async function exercise(page, mode) {
     await button('General').press('Enter')
     await button('Cold migrate').press('Enter')
     const dialog = page.getByRole('dialog', { name: 'Cold migration' })
+    if (expert) await button('Expert mode').press('Enter')
     await dialog.getByLabel('Destination host').selectOption('h0')
-    await button('Next').press('Enter')
+    if (!expert) await button('Next').press('Enter')
     await dialog.getByRole('checkbox').press('Space')
     await button('Start cold migration').press('Enter')
     await dialog.getByRole('alert').filter({ hasText: /Review recovery and CoreSAN write ownership.*No migration was requested/ }).waitFor()
@@ -2842,7 +2864,23 @@ async function exercise(page, mode) {
     await page.keyboard.press('Enter')
     await main.locator('#migration-diagnosis:focus').waitFor()
     await unknown()
-    assert.deepEqual(diagnoses, Array(4).fill(['admin', key, 'GET']))
+    assert.deepEqual(diagnoses, Array(4).fill([expert ? 'operator' : 'admin', key, 'GET']))
+    if (expert) {
+      overrides.set('tasks/transfer', [{ ...datasets.tasks[0], id: 'transfer', status: 'completed', progress_pct: 100 }])
+      await page.keyboard.press('Tab')
+      await refresh.and(page.locator(':focus')).waitFor()
+      await page.keyboard.press('Tab')
+      await main.getByRole('link', { name: 'View migration task' }).and(page.locator(':focus')).waitFor()
+      await page.keyboard.press('Enter')
+      await main.getByText('Task ID transfer').waitFor()
+      await unknown()
+      role = 'viewer'
+      await visit('/operations/tasks?id=transfer')
+      await main.getByText('Task ID transfer').waitFor()
+      assert.equal(await refresh.count(), 0)
+      assert.equal(await main.getByText(await journalTitle(page)).count(), 0)
+      assert.deepEqual(diagnoses, Array(5).fill(['operator', key, 'GET']))
+    }
     assert.deepEqual(writes, [])
     assert.deepEqual(errors, [])
     console.log(width, 'confirmed receipt cleared during refresh, unavailable journal blocks repeat migration')
@@ -6166,7 +6204,7 @@ async function migrationChecks(page, visit, button, overrides) {
   const legacy = { ...data, ack_journal: { format: 'legacy' }, last_confirmed_step: 'source_stopped', pending_step: null }
   await show(legacy, 'Source confirmed stopped')
   await page.getByText(/Legacy task checkpoint only/).waitFor()
-  await show({ ...legacy, last_confirmed_step: null }, /Journal unavailable/)
+  await show({ ...legacy, last_confirmed_step: null }, await journalTitle(page))
   assert.equal(await page.getByText('Source confirmed stopped').count(), 0)
   const gap = journal(steps.slice(0, 13))
   gap.entries[4].seq = 6
@@ -6174,7 +6212,7 @@ async function migrationChecks(page, visit, button, overrides) {
     { ack_journal: gap }, { ack_journal: journal([]) }, { ack_journal: { format: 'unavailable' } },
     { pending_step: 'start' }, { last_confirmed_step: 'target_installed' },
   ]) {
-    await show({ ...data, ...diff }, /Journal unavailable/)
+    await show({ ...data, ...diff }, await journalTitle(page))
     assert.equal(await page.getByText(/Install destination definition/).count(), 0)
   }
   await show({ ...data, source: { ...source, observation: null, error: 'not_connected' } }, /Host disconnected/)
@@ -6780,7 +6818,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-retry') || process.argv.includes('--console-auth') || process.argv.includes('--console-fullscreen') || process.argv.includes('--console-session') || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
