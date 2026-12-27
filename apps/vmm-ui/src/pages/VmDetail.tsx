@@ -58,7 +58,7 @@ export default function VmDetail() {
   const { operator, admin } = useAccess()
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const [vm, setVm] = useState<VmDetailType | null>(null)
+  const [vm, setVm] = useState<(VmDetailType & { inventoryProvided: boolean }) | null>(null)
   const [params, setParams] = useSearchParams()
   const location = useLocation()
   const navigation = useNavigationType()
@@ -117,7 +117,7 @@ export default function VmDetail() {
     const { data } = await api.get(`/api/vms/${id}`)
     const detail = data.vm ? { ...data.vm, config: data.config || data.vm.config } : data
     if (!detail.config || detail.id !== id) throw new Error('Invalid machine response')
-    setVm({ ...detail, disks: data.disks ?? [] })
+    setVm({ ...detail, disks: data.disks ?? [], inventoryProvided: data.disks !== undefined })
     api.get<AuditEntry[]>(`/api/system/activity?limit=50&target_id=${id}`)
       .then(({ data }) => setActivities(data.filter(entry => entry.target_id === id)))
       .catch(() => setActivities([]))
@@ -172,10 +172,15 @@ export default function VmDetail() {
   const hasPath = (path: unknown): path is string => typeof path === 'string' && !!path.trim()
   const hasUsage = (disk: VmDetailType['disks'][number]) =>
     Number.isFinite(disk?.size_bytes) && disk.size_bytes > 0 && Number.isFinite(disk.used_bytes) && disk.used_bytes >= 0
-  // Empty config slots are valid. Missing metadata is not evidence of an empty disk.
-  const incomplete = !Array.isArray(vm.disks) || (disks.length
-    ? disks.some(disk => !hasPath(disk?.path) || !hasUsage(disk))
-    : !Array.isArray(vm.config.disk_images) || paths.some(path => path !== '' && !hasPath(path)))
+  // Cluster responses may omit usage entirely. When provided, compare full paths
+  // including multiplicity, without depending on slot gaps or response order.
+  const configured = paths.filter(hasPath).sort()
+  const reported = disks.map(disk => disk?.path).filter(hasPath).sort()
+  const incomplete = !Array.isArray(vm.disks) || !Array.isArray(vm.config.disk_images) ||
+    paths.some(path => path !== '' && !hasPath(path)) ||
+    disks.some(disk => !hasPath(disk?.path) || !hasUsage(disk)) ||
+    (vm.inventoryProvided && (configured.length !== reported.length ||
+      configured.some((path, i) => path !== reported[i])))
 
   // Never present a partial inventory as the VM's total capacity.
   const totalDiskBytes = incomplete ? 0 : disks.reduce((sum, d) => sum + d.size_bytes, 0)

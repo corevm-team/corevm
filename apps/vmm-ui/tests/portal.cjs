@@ -3445,6 +3445,55 @@ async function exercise(page, mode) {
     await page.addInitScript(value => Object.defineProperty(navigator, 'language', { value }), de ? 'de-DE' : 'en-US')
     const key = 'vms/vm0/ha'
     overrides.set(key, [{ error: 'Forbidden' }, 403])
+    if (process.argv.includes('--disk-font')) {
+      role = 'viewer'
+      assert.equal(width, 320)
+      const path = '/vmm/san/archive/' + 'directory'.repeat(12) + '/billing.raw'
+      overrides.set('vms/vm0', [{ vm: vms[0], config: { ...vms[0], disk_images: [path] },
+        disks: [{ path, size_bytes: 8 * GiB, used_bytes: GiB }] }])
+      await page.addInitScript(() => document.addEventListener('DOMContentLoaded', () => {
+        document.documentElement.style.fontSize = '200%'
+      }, { once: true }))
+      await visit('/vms/vm0?tab=ha')
+      async function focused(item) {
+        await item.and(page.locator(':focus')).waitFor()
+        assert(await item.evaluate(el => {
+          const r = el.getBoundingClientRect()
+          const area = el.closest('main').getBoundingClientRect()
+          return r.top >= Math.max(area.top, 0) && r.bottom <= Math.min(area.bottom, innerHeight) &&
+            r.left >= 0 && r.right <= innerWidth && el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))
+        }), 'Keyboard focus clipped at 200%')
+      }
+      await focused(main.locator('#ha-heading'))
+      await page.keyboard.press('Tab')
+      await focused(main.locator('a[href="/vms/vm0?tab=storage"]'))
+      await page.keyboard.press('Enter')
+      await focused(main.locator('#vm-disks'))
+      for (const text of ['8.0 GB', '1.0 GB / 8.0 GB', path]) {
+        const line = main.getByText(text, { exact: true })
+        await line.waitFor()
+        await line.evaluate(el => el.scrollIntoView({ block: 'end' }))
+        assert(await line.evaluate(el => {
+          const style = getComputedStyle(el)
+          const range = document.createRange()
+          range.selectNodeContents(el)
+          const rects = [...range.getClientRects()]
+          const area = el.closest('main').getBoundingClientRect()
+          const last = rects.at(-1)
+          return !!last && last.top >= Math.max(0, area.top) && last.bottom <= Math.min(innerHeight, area.bottom) &&
+            el.contains(document.elementFromPoint(last.left + last.width / 2, last.top + last.height / 2)) &&
+            parseFloat(style.fontSize) >= 24 && style.textOverflow !== 'ellipsis' &&
+            el.scrollHeight <= el.clientHeight + 1 && rects.length > 0 &&
+            rects.every(r => r.left >= area.left && r.right <= area.right)
+        }), 'Clipped or unscaled disk detail: ' + text)
+      }
+      await checkWidth(page)
+      assert.deepEqual(protectionRequests, [])
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'viewer keyboard focus, sizes and full CoreSAN path at 200% font size')
+      return
+    }
     if (process.argv.includes('--inventory')) {
       role = 'viewer'
       const paths = ['first', 'second'].map(part => '/vmm/san/archive/' + 'directory'.repeat(12) + part + '/billing.raw')
@@ -3452,7 +3501,9 @@ async function exercise(page, mode) {
       const storage = '/vms/vm0?tab=storage'
       const heading = main.locator('#vm-disks:focus')
       const warning = main.locator('#disk-warning')
-      detail(paths, paths.map(path => ({ path, size_bytes: GiB, used_bytes: 0 })))
+      const sparse = ['', paths[0], '', paths[1]]
+      const usage = paths.map(path => ({ path, size_bytes: GiB, used_bytes: 0 }))
+      detail(sparse, [usage[1], usage[0]])
       await visit('/vms/vm0?tab=ha')
       await (await readerDisks(page, de)).press('Enter')
       await page.waitForURL(origin + storage)
@@ -3466,6 +3517,7 @@ async function exercise(page, mode) {
       assert.equal(await warning.count(), 0)
       await checkWidth(page)
       for (const [images, disks] of [[undefined], [['', null, paths[1]]],
+        [sparse, [usage[1]]], [sparse, []], [sparse, [usage[1], { ...usage[0], path: '/vmm/san/archive/other/billing.raw' }]],
         [paths, [null, { path: paths[1], size_bytes: 0, used_bytes: 0 }]]]) {
         detail(images, disks)
         await visit(storage)
@@ -3476,6 +3528,11 @@ async function exercise(page, mode) {
         assert.equal(await main.getByText('No disks attached').count(), 0)
         await checkWidth(page)
       }
+      if (width !== 640) {
+        detail(sparse, [usage[1]])
+        await visit('/vms/vm0')
+        await main.getByText('Disk usage unavailable', { exact: true }).waitFor()
+      }
       detail([])
       await visit(storage)
       await main.getByText('No disks attached').waitFor()
@@ -3484,6 +3541,33 @@ async function exercise(page, mode) {
       assert.deepEqual(writes, [])
       assert.deepEqual(errors, [])
       console.log(width, 'viewer disk paths wrap, incomplete metadata distinct from empty inventory')
+      return
+    }
+    if (process.argv.includes('--disk-back')) {
+      role = 'viewer'
+      const ha = '/vms/vm0?tab=ha'
+      await visit(ha)
+      await main.locator('a[href="/vms/vm0?tab=storage"]').press('Enter')
+      await main.locator('#vm-disks:focus').waitFor()
+      await page.goBack()
+      await page.waitForURL(origin + ha)
+      async function visibleFocus(item) {
+        await item.and(page.locator(':focus')).waitFor()
+        assert(await item.evaluate(el => {
+          const rect = el.getBoundingClientRect()
+          const area = el.closest('main').getBoundingClientRect()
+          return rect.top >= Math.max(0, area.top) && rect.bottom <= Math.min(innerHeight, area.bottom) &&
+            rect.left >= Math.max(0, area.left) && rect.right <= Math.min(innerWidth, area.right) &&
+            el.contains(document.elementFromPoint((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
+        }), 'History focus must be visible without scrolling')
+      }
+      await visibleFocus(main.locator('#ha-heading'))
+      await page.keyboard.press('Tab')
+      await visibleFocus(main.locator('a[href="/vms/vm0?tab=storage"]'))
+      assert.deepEqual(protectionRequests, [])
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'viewer Back from disks focuses HA and Tab reaches the same VM disk link')
       return
     }
     async function disks() {
@@ -7364,7 +7448,10 @@ async function main() {
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     const checkFocus = ['--task-return', '--migration-viewer', '--focus-visibility'].every(arg => process.argv.includes(arg))
     if (checkFocus) widths.splice(0, widths.length, 320, 640)
-    if (process.argv.includes('--ha-readonly-disks')) widths.push(640)
+    if (process.argv.includes('--ha-readonly-disks')) {
+      if (process.argv.includes('--disk-font')) widths.splice(0, widths.length, 320)
+      else widths.push(640)
+    }
     for (const mode of modes) for (const width of widths) {
       const landscape = width === 640 && (checkFocus || process.argv.includes('--ha-readonly-disks'))
       const page = await browser.newPage({ hasTouch: landscape, viewport: { width, height: landscape ? 320 : width === 320 ? 640 : 840 } })
