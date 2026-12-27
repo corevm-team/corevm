@@ -270,7 +270,7 @@ async fn recover_with<A: RestartAgent>(
     connect: impl FnOnce(&NodeConnection) -> Result<A, String>,
 ) -> Result<(), String> {
     let _operation = crate::operations::VmOperation::acquire(state, &vm.id)?;
-    let (p, task) = {
+    let (p, task, details) = {
         let db = state.db.lock().map_err(|_| "DB unavailable")?;
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
         let p = plan(state, &tx, vm, source, Stage::Select)?;
@@ -283,10 +283,11 @@ async fn recover_with<A: RestartAgent>(
         // This snapshot never selects a future destination or grants authority.
         let details = json!({"vm_name":vm.name,"source_host":source,"target_host":p.node.node_id,
             "missing_evidence_at_selection":diagnostics::gaps(p.mode,&p.config,Some(source),Some(&p.node.node_id),&Default::default())});
-        let task = TaskService::create(&tx, kind, "vm", &vm.id, None, Some(&details.to_string()))?;
+        let details = details.to_string();
+        let task = TaskService::create(&tx, kind, "vm", &vm.id, None, Some(&details))?;
         TaskService::start(&tx, &task)?;
         tx.commit().map_err(|e| e.to_string())?;
-        (p, task)
+        (p, task, details)
     };
     let reserve = |permit: &fencing::Permit<'_>| {
         let db = state.db.lock().map_err(|_| "DB unavailable")?;
@@ -364,6 +365,10 @@ async fn recover_with<A: RestartAgent>(
                 "Activation on {} uncertain; manual reconciliation required: {e}",
                 p.node.node_id
             );
+            if p.mode == Mode::RamMirror {
+                record_ram_review(&db, &request, &details, &reason)?;
+                return Err(reason);
+            }
             db.execute(
                 "UPDATE tasks SET status='needs_review',error=?1 WHERE id=?2 AND status='running' AND target_type='vm' AND target_id=?3",
                 params![reason, task, vm.id],
@@ -378,6 +383,36 @@ async fn recover_with<A: RestartAgent>(
         )
         .map_err(|e| e.to_string())?;
         return Err(e);
+    }
+    Ok(())
+}
+
+// Only called after activation_sent. A changed selection keeps its running
+// interlock and must never inherit a different operation's review phase.
+fn record_ram_review(
+    db: &Connection,
+    request: &fencing::Attempt<'_>,
+    details: &str,
+    reason: &str,
+) -> Result<(), String> {
+    let marked = db
+        .execute(
+            "UPDATE tasks SET status='needs_review',error=?1,
+           details_json=json_set(details_json,'$.ram_review',json_object(
+             'phase','activation_sent','operation',id,'vm_id',target_id,'target_host',?4))
+         WHERE id=?2 AND target_type='vm' AND target_id=?3 AND task_type='vm.ha_restore'
+           AND status='running' AND details_json=?5",
+            params![
+                reason,
+                request.operation,
+                request.vm,
+                request.target,
+                details
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    if marked != 1 {
+        return Err(format!("{reason}. HA task or selection changed"));
     }
     Ok(())
 }

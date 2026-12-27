@@ -104,19 +104,79 @@ fn status(id: &str, p: &Policy) -> Json<Value> {
     }))
 }
 
+// Release records only the dispatch boundary, never proof of delivery.
+fn ram_review_phase(db: &Connection, vm: &str) -> rusqlite::Result<Option<&'static str>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Review {
+        phase: String,
+        operation: String,
+        vm_id: String,
+        target_host: String,
+    }
+    #[derive(Deserialize)]
+    struct Selection {
+        target_host: String,
+        ram_review: Review,
+    }
+
+    let mut stmt = db.prepare_cached(
+        "SELECT CASE WHEN task_type='vm.ha_restore' AND status='needs_review' THEN id END,
+                details_json FROM tasks WHERE target_type='vm' AND target_id=?1
+           AND task_type IN ('vm.ha_restore','vm.ha_restart')
+           AND status IN ('running','needs_review') LIMIT 2",
+    )?;
+    let mut rows = stmt.query([vm])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let (Ok(id), Ok(raw)) = (row.get::<_, String>(0), row.get::<_, String>(1)) else {
+        return Ok(None);
+    };
+    if rows.next()?.is_some() || id.trim().is_empty() {
+        return Ok(None);
+    }
+    // Require objects and decode original bytes to reject duplicate fields.
+    let Ok(shape) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(None);
+    };
+    if !shape["ram_review"].is_object() {
+        return Ok(None);
+    }
+    let Ok(selected) = serde_json::from_str::<Selection>(&raw) else {
+        return Ok(None);
+    };
+    let review = selected.ram_review;
+    Ok((review.phase == "activation_sent"
+        && review.operation == id
+        && review.vm_id == vm
+        && !selected.target_host.trim().is_empty()
+        && review.target_host == selected.target_host)
+        .then_some("activation_sent"))
+}
+
 pub async fn get(
     State(state): State<Arc<ClusterState>>,
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
     require_admin(&user)?;
-    let db = state.db.lock().map_err(database_error)?;
-    let mut policy = read(&db, &id)?;
+    let mut db = state.db.lock().map_err(database_error)?;
+    let snapshot = db.savepoint().map_err(database_error)?;
+    let mut policy = read(&snapshot, &id)?;
     if policy.recovery_running && !state.active_vms.contains(&id) {
         policy.activation_review = true;
         policy.recovery_needs_review = true;
     }
-    Ok(status(&id, &policy))
+    let phase = if policy.activation_review {
+        ram_review_phase(&snapshot, &id).map_err(database_error)?
+    } else {
+        None
+    };
+    snapshot.commit().map_err(database_error)?;
+    let mut response = status(&id, &policy);
+    response.0["ram_review_phase"] = json!(phase);
+    Ok(response)
 }
 
 pub async fn update(

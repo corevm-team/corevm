@@ -52,6 +52,112 @@ pub(crate) fn fixture() -> (ClusterState, ClusterVm) {
     (state, vm)
 }
 
+#[tokio::test]
+async fn ram_review_phase_release_unsent_stays_unmarked() {
+    let (state, vm) = fixture();
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("INSERT INTO vm_ha_policy(vm_id,mode) VALUES('vm','ram_mirror')")
+        .unwrap();
+    let err = recover_with::<NodeClient>(&state, &vm, "a", |_| panic!("unexpected restart"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("RAM HA blocked"), "{err}");
+    state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT 1 FROM tasks WHERE task_type='vm.ha_restore' AND status='failed'
+         AND json_type(details_json,'$.ram_review') IS NULL",
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ram_review_phase_release_is_atomic_bound_and_nested() {
+    use axum::extract::{Path, State};
+    let state = Arc::new(fixture().0);
+    let details = r#"{"source_host":"a","target_host":"c"}"#;
+    let request = fencing::Attempt {
+        cluster: "c",
+        vm: "vm",
+        source: "a",
+        target: "c",
+        source_san: "a",
+        target_san: "b",
+        operation: "private-op",
+        config: &Value::Null,
+        mode: Mode::RamMirror,
+    };
+    {
+        let db = state.db.lock().unwrap();
+        db.execute_batch("BEGIN").unwrap();
+        db.execute(
+            "INSERT INTO tasks(id,task_type,target_type,target_id,status,details_json)
+            VALUES('private-op','vm.ha_restore','vm','vm','running',?1)",
+            [details],
+        )
+        .unwrap();
+        assert!(record_ram_review(&db, &request, "{}", "changed").is_err());
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_review AFTER UPDATE OF status ON tasks
+            WHEN NEW.status='needs_review' BEGIN SELECT RAISE(ABORT,'lost'); END;",
+        )
+        .unwrap();
+        assert!(record_ram_review(&db, &request, details, "lost").is_err());
+        db.query_row(
+            "SELECT 1 FROM tasks WHERE status='running' AND details_json=?1 AND error IS NULL",
+            [details],
+            |_| Ok(()),
+        )
+        .unwrap();
+        db.execute_batch("DROP TRIGGER fail_review").unwrap();
+        record_ram_review(&db, &request, details, "private-error").unwrap();
+    }
+    for change in [
+        "",
+        "UPDATE tasks SET error='Activation on c uncertain; manual reconciliation required: timeout',
+            details_json=json_remove(details_json,'$.ram_review')",
+        "UPDATE tasks SET details_json=json_remove(details_json,'$.ram_review.target_host')",
+        "UPDATE tasks SET task_type='vm.ha_restart'",
+        "UPDATE tasks SET details_json=json_set(details_json,'$.ram_review.operation','other')",
+        "UPDATE tasks SET details_json=json_set(details_json,'$.ram_review.vm_id','other')",
+        "UPDATE tasks SET details_json=json_set(details_json,'$.target_host','other')",
+        "UPDATE tasks SET details_json=json_set(details_json,'$.ram_review.phase','before_resume')",
+        "INSERT INTO tasks(id,task_type,target_type,target_id,status) VALUES('other','vm.ha_restore','vm','vm','running')",
+    ] {
+        let count = {
+            let db = state.db.lock().unwrap();
+            db.execute_batch("SAVEPOINT variant").unwrap();
+            db.execute_batch(change).unwrap();
+            db.execute_batch("PRAGMA query_only=ON").unwrap();
+            db.total_changes()
+        };
+        let user = crate::auth::middleware::AuthUser {
+            id: 1,
+            username: "test".into(),
+            role: "admin".into(),
+        };
+        let result = crate::api::ha::get(State(state.clone()), user, Path("vm".into()))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.1)).0;
+        let expected = json!(change.is_empty().then_some("activation_sent"));
+        assert_eq!(result.get("ram_review_phase"), Some(&expected), "{change}");
+        assert_eq!(result["recovery_needs_review"], true);
+        assert!(!result.to_string().contains("private-"));
+        let db = state.db.lock().unwrap();
+        assert!(!db.is_autocommit());
+        assert_eq!(db.total_changes(), count);
+        db.execute_batch("PRAGMA query_only=OFF; ROLLBACK TO variant; RELEASE variant").unwrap();
+    }
+    state.db.lock().unwrap().execute_batch("ROLLBACK").unwrap();
+}
+
 #[test]
 fn selects_connected_same_cluster_host_with_all_images() {
     let (state, vm) = fixture();

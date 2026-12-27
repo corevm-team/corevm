@@ -1,7 +1,7 @@
 import { diskAssignmentHelp } from '../api/coreSan'
 import ActivationNotice from './ActivationNotice'
 import RestartNotice from './RestartNotice'
-import { Link } from 'react-router-dom'
+import { Link, useLocation, useNavigationType } from 'react-router-dom'
 import MirrorStatus from './MirrorStatus'
 import { currentTarget, cvgCode, cvgHelp, cvgSource } from '../api/haPlacement'
 import { firmwareCode, firmwareTarget } from '../api/firmwareEvidence'
@@ -15,7 +15,7 @@ import { Review } from './Guide'
 import Button from './Button'
 
 import type { VmDetail } from '../api/types'
-import { activationReason, validActivation, restartBlocker, activationPending, evidence, matchesVm, restartCode, restartPending, type Gap, type MirrorReport } from '../api/haEvidence'
+import { ramReviewPhase, activationReason, validActivation, restartBlocker, activationPending, evidence, matchesVm, restartCode, restartPending, type Gap, type MirrorReport } from '../api/haEvidence'
 import Evidence from './HaEvidence'
 
 interface Policy extends MirrorReport {
@@ -24,7 +24,6 @@ interface Policy extends MirrorReport {
   ha_protected?: boolean
   cluster_ha_enabled?: boolean
   host_monitoring?: boolean
-  recovery_needs_review?: boolean
 }
 
 function messages(list: unknown): list is string[] {
@@ -51,6 +50,8 @@ function editable(p: Policy, vm: Pick<VmDetail, 'host_id'>) {
 
 export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, stale: boolean, onDiagnosis: (target?: string | null, source?: string | null) => void }) {
   const id = vm.id
+  const { state } = useLocation()
+  const origin = useNavigationType() === 'PUSH' ? state?.haTask : undefined
   const hostId = vm.host_id
   const updateHaHolds = useVmStore(state => state.updateHaHolds)
   const remembered = useVmStore(state => state.haHolds.get(id))
@@ -160,13 +161,19 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
       <h2 id="ha-heading" tabIndex={-1} className="text-lg font-semibold">High availability</h2>
       <Button size="sm" variant="outline" aria-disabled={busy} onClick={() => { if (!busy) reload() }}>Refresh HA</Button>
     </div>
+    {origin?.vm === id && typeof origin.task === 'string' && origin.task && <Link
+      className="block text-vmm-accent underline" to={'/operations/tasks?id=' + encodeURIComponent(origin.task)}
+      state={{ haTask: origin, vmTasks: origin.filtered ? origin : undefined }}>Back to HA task · {origin.task}</Link>}
     <Link className="inline-block text-vmm-accent" to={'/operations/tasks?vm=' + encodeURIComponent(id)}>Recent VM tasks</Link>
     {restart && <RestartNotice />}
-    {activation && <ActivationNotice />}
+    {activation && <ActivationNotice phase={ramReviewPhase(id, policy)} />}
     {remembered?.review && !activation && !restart && <p role="alert" className="text-vmm-warning">Activation is uncertain. HA may have changed write ownership before sending a start request.
       Verify both hosts and exclusive storage ownership. Do not retry recovery or start either copy.</p>}
     {remembered?.close && !hold && <p role="alert">The last CoreSAN handover check is unresolved. Refresh HA to verify source FLUSH and CLOSE.</p>}
-    {stale ? <p role="alert">VM inventory is out of date. Wait for the VM to refresh.</p> : failed ? <p role="alert">Cannot read HA policy. Check administrator access and refresh.</p>
+    {stale ? <p role="alert">VM inventory is out of date. Wait for the VM to refresh.</p> : failed ? <>
+        <p role="alert">Cannot read HA policy. Check administrator access and refresh.</p>
+        <Link className="inline-block text-vmm-accent underline" to={'/vms/' + encodeURIComponent(id) + '?tab=storage'}>Review attached disks</Link>
+      </>
       : !policy ? <p role="status">Loading HA policy…</p> : <>
       <p>Restart HA attempts a new boot after failure. Unsaved memory is lost. A configured policy alone cannot guarantee recovery.</p>
       <Review rows={[

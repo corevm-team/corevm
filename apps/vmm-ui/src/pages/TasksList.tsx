@@ -37,13 +37,15 @@ export default function TasksList() {
   const id = params.get('id') || ''
   const vm = id ? '' : params.get('vm') || ''
   // Keep the list origin out of copied links. A task URL alone has no VM filter.
-  const context: { vm?: unknown, task?: unknown } | undefined = useLocation().state?.vmTasks
+  const { state } = useLocation()
+  const context: { vm?: unknown, task?: unknown } | undefined = state?.vmTasks
   const origin = id && context?.task === id && typeof context.vm === 'string' ? context.vm : ''
   const restore = vm && context?.vm === vm && typeof context.task === 'string' ? context.task : ''
-  return <TaskResults key={JSON.stringify([id, vm, origin, restore])} id={id} vm={vm} origin={origin} restore={restore} />
+  const expected = id && state?.haTask?.task === id && typeof state.haTask.vm === 'string' ? state.haTask.vm : origin
+  return <TaskResults key={JSON.stringify([id, vm, origin, restore, expected])} expected={expected} id={id} vm={vm} origin={origin} restore={restore} />
 }
 
-function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, origin: string, restore: string }) {
+function TaskResults({ id, vm, origin, restore, expected }: { expected: string, id: string, vm: string, origin: string, restore: string }) {
   const [, setParams] = useSearchParams()
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
@@ -68,7 +70,7 @@ function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, orig
         return
       }
       const { data } = await api.get<Task>(`/api/tasks/${encodeURIComponent(id)}`)
-      if (data?.id !== id || (origin && (data.target_type !== 'vm' || data.target_id !== origin))) {
+      if (data?.id !== id || (expected && (data.target_type !== 'vm' || data.target_id !== expected))) {
         setTask(null)
         setDenied(false)
         setMismatch(true)
@@ -87,7 +89,7 @@ function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, orig
       } else if (id && code === 404) setDenied(false)
       if (!id || code !== 404) throw error
     }
-  }, [id, origin])
+  }, [id, expected])
   useEffect(() => {
     // A focused task link disappears on revocation. Leave outside focus alone.
     if (denied && document.activeElement === document.body) heading.current?.focus()
@@ -141,7 +143,7 @@ function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, orig
         <p>Historical task evidence only. Verify the current policy and disk ownership separately.</p>
         <HaEvidence gaps={history?.gaps} />
         {liveCheck
-          ? <CurrentHaTarget task={task} />
+          ? <CurrentHaTarget task={task} filtered={!!origin} />
           : <p>Ask an administrator to verify the current destination.</p>}
       </section>}
       {isRecovery && !liveCheck && task.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Activation is uncertain. Check both hosts and exclusive disk ownership. Do not start either copy or retry recovery.</p>}

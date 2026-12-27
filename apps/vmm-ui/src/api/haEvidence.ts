@@ -14,14 +14,34 @@ export interface Gap {
 // Older controllers report the activation reason in top-level blockers only.
 export const restartBlocker = 'Restart reservation unresolved. Verify the activation and storage ownership before retrying.'
 
-export function activationReason(reason: unknown) {
-  return reason === 'HA activation uncertain. Verify both hosts and storage ownership before retrying.' ||
-    reason === 'HA writer transition or activation uncertain. Verify both hosts and storage ownership before retrying.'
+function blockerPhase(reason: unknown) {
+  if (reason === 'RAM recovery stopped before resume. Verify writer ownership.') return 'before_resume'
+  if (reason === 'RAM resume may have reached the target. Check the target before retrying.') return 'activation_sent'
 }
 
+export function activationReason(reason: unknown) {
+  return reason === 'HA activation uncertain. Verify both hosts and storage ownership before retrying.' ||
+    reason === 'HA writer transition or activation uncertain. Verify both hosts and storage ownership before retrying.' ||
+    blockerPhase(reason) !== undefined
+}
+
+// A lone phase or blocker requires review, but cannot establish a journal phase.
 export function activationPending(report?: MirrorReport | null) {
   return report?.activation_review === true ||
+    report?.ram_review_phase === 'before_resume' || report?.ram_review_phase === 'activation_sent' ||
     (Array.isArray(report?.blockers) && report.blockers.some(activationReason))
+}
+
+export function ramReviewPhase(vm: string, report: (MirrorReport & { vm_id: string }) | null) {
+  if (!vm || report?.vm_id !== vm || report.activation_review !== true ||
+      (report.recovery_needs_review !== undefined && report.recovery_needs_review !== true)) return
+  const phase = report.ram_review_phase
+  if (phase !== 'before_resume' && phase !== 'activation_sent') return
+  if (report.blockers !== undefined && (!Array.isArray(report.blockers) || report.blockers.some(reason => {
+    const hint = blockerPhase(reason)
+    return typeof reason !== 'string' || (hint !== undefined && hint !== phase)
+  }))) return
+  return phase
 }
 
 export function validActivation(report: MirrorReport) {
@@ -91,6 +111,8 @@ export function taskSelection(raw?: string | null): { target: string, gaps: Gap[
 
 export interface MirrorReport {
   activation_review?: boolean
+  recovery_needs_review?: boolean
+  ram_review_phase?: unknown
   blockers?: string[]
   mode?: string | null
   missing_evidence?: Gap[]
@@ -108,7 +130,7 @@ export function mirrorSummary(report: MirrorReport) {
     : report.mode === 'ram_mirror' ? 'Configured' : 'Unknown'
   const availability = ram?.available === false ? 'Unavailable'
     : ram?.available !== true || !evidence(ram.missing_evidence) || !Array.isArray(ram.blockers) ? 'Unknown'
-      : quorumMissing || ram.missing_evidence.length || ram.blockers.length ||
+      : activationPending(report) || quorumMissing || ram.missing_evidence.length || ram.blockers.length ||
         (report.mode === 'ram_mirror' && (!evidence(report.missing_evidence) || report.missing_evidence.length))
         ? 'Conflicting reports' : 'Available according to controller'
   return { policy, availability, quorumMissing }

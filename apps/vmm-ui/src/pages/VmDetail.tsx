@@ -58,7 +58,7 @@ export default function VmDetail() {
   const isCluster = backendMode === 'cluster'
   const requested = params.get('tab')
   const activeTab = requested && (tabs.some(tab => tab.id === requested) ||
-    (isCluster && operator && ['ha', 'migration'].includes(requested)))
+    (isCluster && (requested === 'ha' || (operator && requested === 'migration'))))
     ? requested : volumeCluster && volume && name ? 'storage' : 'general'
   type Context = { key: string, target?: string | null, source?: string | null }
   // Source and destination hints belong only to the transition from a live HA check.
@@ -93,7 +93,9 @@ export default function VmDetail() {
   }, [showMigrateDialog, migrationHold])
   const held = writerHeld || !!haHold || !!migrationHold
   const diagnosis = activeTab === 'migration' || activeTab === 'ha'
-  const showLandscapeConsole = !held && !diagnosis && isMobileLandscape && !landscapeExitOverride && !showMigrateDialog && !showDeleteConfirm
+  // Keep the HA link to attached disks usable on touch devices in landscape.
+  const showLandscapeConsole = !held && !diagnosis && !(isCluster && activeTab === 'storage') &&
+    isMobileLandscape && !landscapeExitOverride && !showMigrateDialog && !showDeleteConfirm
   const load = useCallback(async () => {
     const { data } = await api.get(`/api/vms/${id}`)
     const detail = data.vm ? { ...data.vm, config: data.config || data.vm.config } : data
@@ -278,7 +280,7 @@ export default function VmDetail() {
         tabs[0],
         ...(isCluster && operator ? [{ id: 'migration', label: 'Migration diagnosis' }] : []),
         ...tabs.slice(1),
-        ...(isCluster && operator ? [{ id: 'ha', label: admin ? 'HA policy' : 'HA information' }] : []),
+        ...(isCluster ? [{ id: 'ha', label: admin ? 'HA policy' : 'HA information' }] : []),
       ]} active={activeTab} onChange={tab => setActiveTab(tab, true)} />
 
       {/* ── General Tab ────────────────────────────────────────────── */}
@@ -406,16 +408,19 @@ export default function VmDetail() {
       {operator && isCluster && activeTab === 'migration' && <MigrationDiagnostics vm={vm.id} refusedTarget={refusedTarget} currentHost={state === 'ready' ? vm.host_id : undefined}
         haTarget={haContext?.key === policyKey ? haContext.target : haContext?.target === undefined ? undefined : null}
         haSource={haContext?.key === policyKey ? haContext.source : haContext?.source === undefined ? undefined : null} />}
-      {operator && isCluster && activeTab === 'ha' && (admin ? <VmHaPolicy
+      {isCluster && activeTab === 'ha' && (admin ? <VmHaPolicy
         key={policyKey}
         vm={vm} stale={state === 'error'} onDiagnosis={(target, source) => {
           setActiveTab('migration', false, { key: policyKey, target, source })
         }} /> :
         <Card className="text-sm space-y-2">
           <h2 id="ha-heading" tabIndex={-1} className="font-semibold">High availability</h2>
-          <p>Inventory protection flag · {vm.ha_protected === true ? 'Enabled' : vm.ha_protected === false ? 'Disabled' : 'Unknown'}</p>
-          <p>This flag cannot confirm recovery readiness. Ask an administrator to verify quorum, source isolation and exclusive access to each disk.</p>
-          <Link className="text-vmm-accent" to={'/operations/tasks?vm=' + encodeURIComponent(vm.id)}>Recent VM tasks</Link>
+          {operator ? <>
+            <p>Inventory protection flag · {vm.ha_protected === true ? 'Enabled' : vm.ha_protected === false ? 'Disabled' : 'Unknown'}</p>
+            <p>This flag cannot confirm recovery readiness. Ask an administrator to verify quorum, source isolation and exclusive access to each disk.</p>
+            <Link className="text-vmm-accent" to={'/operations/tasks?vm=' + encodeURIComponent(vm.id)}>Recent VM tasks</Link>
+          </> : <p>HA checks require administrator access. You can review this VM’s configured disks.</p>}
+          <Link className="block text-vmm-accent underline" to={'/vms/' + encodeURIComponent(vm.id) + '?tab=storage'}>Review attached disks</Link>
         </Card>)}
 
       {/* ── Logs Tab ───────────────────────────────────────────────── */}

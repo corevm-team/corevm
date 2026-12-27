@@ -67,7 +67,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -2846,8 +2846,213 @@ async function exercise(page, mode) {
     console.log(width, 'destination generation changed, missing, and ordinary later boot')
     return
   }
+  if (cluster && process.argv.includes('--ha-task-return')) {
+    const main = page.locator('main')
+    const task = { ...datasets.tasks[0], task_type: 'vm.ha_restore', status: 'needs_review' }
+    const key = 'vms/vm0/ha'
+    overrides.set('tasks', [[task]])
+    overrides.set('tasks/0', [task])
+    overrides.set(key, [{ ...policy, missing_evidence: [], activation_review: true, recovery_needs_review: true,
+      ram_review_phase: 'activation_sent', blockers: ['RAM resume may have reached the target. Check the target before retrying.'] }])
+    await page.addInitScript(() => Object.defineProperty(navigator, 'language', { value: 'en-US' }))
+    const current = main.getByRole('region', { name: 'Current HA check' })
+    const review = current.getByRole('link', { name: 'Review current HA for VM vm0' })
+    const back = main.getByRole('link', { name: 'Back to HA task · 0' })
+    await visit('/operations/tasks?vm=vm0')
+    await main.locator('a[href="/operations/tasks?id=0"]').press('Enter')
+    for (const changed of [false, true]) {
+      await current.getByText(/Activation is uncertain/).waitFor()
+      assert.equal(await current.getByText(/send phase|ACK|RAM resume may/).count(), 0)
+      assert.equal(await main.locator('a[href="/vms/vm0?tab=ha"]').count(), 1)
+      await checkWidth(page)
+      await review.press('Enter')
+      await page.waitForURL(origin + '/vms/vm0?tab=ha')
+      await main.locator('#ha-heading:focus').waitFor()
+      await main.getByText(/send phase.*neither delivery nor acknowledgement/).waitFor()
+      await page.keyboard.press('Tab')
+      await button('Refresh HA').and(page.locator(':focus')).waitFor()
+      await page.keyboard.press('Tab')
+      await back.and(page.locator(':focus')).waitFor()
+      await checkWidth(page)
+      if (changed) overrides.set('tasks/0', [{ ...task, target_id: 'vm1' }])
+      await page.keyboard.press('Enter')
+      await page.waitForURL(origin + '/operations/tasks?id=0')
+      await main.getByRole('heading', { name: 'Tasks', exact: true }).and(page.locator(':focus')).waitFor()
+      await main.getByRole('link', { name: 'Back to tasks for VM · vm0' }).waitFor()
+    }
+    await main.getByText(/does not match the requested task/).waitFor()
+    assert.equal(await current.count(), 0)
+    assert(protectionRequests.every(([, path, method]) => path === key && method === 'GET'))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'HA task to current policy and back, retained VM filter, changed target rejected')
+    return
+  }
+  if (cluster && process.argv.includes('--ha-readonly-disks')) {
+    const main = page.locator('main')
+    const link = main.getByRole('link', { name: 'Review attached disks' })
+    const key = 'vms/vm0/ha'
+    overrides.set(key, [{ error: 'Forbidden' }, 403])
+    async function disks() {
+      await link.waitFor()
+      assert.equal(await link.getAttribute('href'), '/vms/vm0?tab=storage')
+      assert.equal(await button('Save policy').count(), 0)
+      assert.equal(await main.getByText('Loading HA policy…').count(), 0)
+      await checkWidth(page)
+      await link.press('Enter')
+      await page.waitForURL(origin + '/vms/vm0?tab=storage')
+      await main.locator('#vm-disks:focus').waitFor()
+      await main.getByText('/vmm/san/archive/billing.raw', { exact: true }).waitFor()
+      if (width === 640) {
+        assert(await page.evaluate(() => navigator.maxTouchPoints > 0 && innerWidth > innerHeight))
+        assert.equal(await page.getByTitle('Ctrl+Alt+Del').count(), 0)
+      }
+      await checkWidth(page)
+    }
+    role = 'viewer'
+    await visit('/vms/vm0?tab=ha')
+    await main.locator('#ha-heading:focus').waitFor()
+    await main.getByText(/HA checks require administrator access/).waitFor()
+    assert.equal(await main.getByRole('link', { name: 'Recent VM tasks' }).count(), 0)
+    await disks()
+    await button('HA information').press('Enter')
+    await main.getByText(/HA checks require administrator access/).waitFor()
+    await disks()
+    assert.deepEqual(protectionRequests, [])
+    role = 'admin'
+    await visit('/vms/vm0?tab=ha')
+    await main.getByText(/Cannot read HA policy/).waitFor()
+    await disks()
+    assert(protectionRequests.length > 0 && protectionRequests.every(([user, path, method]) =>
+      user === 'admin' && path === key && method === 'GET'))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'viewer HA direct route and tab, denied HA GET, keyboard to the same VM disks')
+    return
+  }
+  if (cluster && process.argv.includes('--ha-ram-phase')) {
+    const key = 'vms/vm0/ha'
+    const main = page.locator('main')
+    const notice = main.getByRole('region', { name: 'RAM activation' })
+    const refresh = button('Refresh HA')
+    const generic = 'HA writer transition or activation uncertain. Verify both hosts and storage ownership before retrying.'
+    const before = 'RAM recovery stopped before resume. Verify writer ownership.'
+    const sent = 'RAM resume may have reached the target. Check the target before retrying.'
+    const base = { ...policy, mode: 'ram_mirror', activation_review: true, recovery_needs_review: true,
+      missing_evidence: [], ram_mirror: { ...policy.ram_mirror, missing_evidence: [] } }
+    overrides.set(key, [{ ...base, ram_review_phase: 'before_resume', blockers: [generic, before] }])
+    await page.addInitScript(() => Object.defineProperty(navigator, 'language', { configurable: true, value: 'de-DE' }))
+    await visit('/vms/vm0?tab=ha')
+    async function check(message) {
+      await notice.getByText(message).waitFor()
+      assert.equal(await notice.getByRole('alert').count(), 1)
+      for (const raw of [generic, before, sent]) assert.equal(await main.getByText(raw, { exact: true }).count(), 0)
+      assert.equal(await button('Power On').count(), 0)
+      assert(await button('Save policy').isDisabled())
+      assert(await main.getByLabel('Change policy').isDisabled())
+      await checkWidth(page)
+    }
+    await check(/vor dem Fortsetzen.*CoreSAN-Schreibrechte/)
+    for (const [phase, language, message] of [
+      ['activation_sent', 'de-DE', /Versandphase.*Weder Zustellung.*ACK.*beiden Hosts/],
+      ['before_resume', 'en-US', /before the VM resumed.*exclusive CoreSAN write access/],
+      ['activation_sent', 'en-US', /send phase.*neither delivery nor acknowledgement.*both hosts/],
+      ['future', 'en-US', /Activation is uncertain/],
+    ]) {
+      await page.evaluate(value => { Object.defineProperty(navigator, 'language', { configurable: true, value }) }, language)
+      overrides.set(key, [{ ...base, ram_review_phase: phase, blockers: [generic, phase === 'before_resume' ? before : sent] }])
+      await refresh.press('Enter')
+      await check(message)
+      assert(await refresh.evaluate(el => el === document.activeElement))
+    }
+    // A partial response may contain only one journal blocker. A conflicting
+    // phase must not replace the warning with a specific claim about resume.
+    for (const partial of [
+      { activation_review: undefined, recovery_needs_review: false, blockers: [before] },
+      { activation_review: false, recovery_needs_review: false, blockers: [sent] },
+      { ram_review_phase: 'before_resume', blockers: [sent] },
+      { ram_review_phase: 'activation_sent', blockers: [before, sent] },
+    ]) {
+      const previous = await notice.elementHandle()
+      overrides.set(key, [{ ...base, ...partial }])
+      await refresh.press('Enter')
+      await previous.waitForElementState('hidden')
+      await check(/Check both hosts.*exclusive CoreSAN write access/)
+      assert.equal(await notice.getByText(/before the VM resumed|send phase|ACK/).count(), 0)
+      assert(await refresh.evaluate(el => el === document.activeElement))
+    }
+    await page.evaluate(() => { Object.defineProperty(navigator, 'language', { configurable: true, value: 'de-DE' }) })
+    overrides.set(key, [{ ...base, activation_review: false, recovery_needs_review: false,
+      ram_review_phase: 'activation_sent', blockers: [] }])
+    await refresh.press('Enter')
+    await check(/beiden Hosts.*CoreSAN-Schreibrechte/)
+    assert.equal(await notice.getByText(/Versandphase|Fortsetzen|ACK/).count(), 0)
+    overrides.set(key, [{ ...base, vm_id: 'vm1', ram_review_phase: 'activation_sent' }])
+    await refresh.press('Enter')
+    await main.getByText(/Cannot read HA policy/).waitFor()
+    assert.equal(await notice.count(), 0)
+    assert.equal(await button('Power On').count(), 0)
+    await main.getByRole('link', { name: 'Recent VM tasks' }).press('Enter')
+    await page.waitForURL(origin + '/operations/tasks?vm=vm0')
+    assert(protectionRequests.every(([, path, method]) => path === key && method === 'GET'))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'HA RAM review phases in German and English, neutral unknown, foreign VM ignored')
+    return
+  }
+  if (cluster && process.argv.includes('--ha-task-switch')) {
+    const main = page.locator('main')
+    const current = main.getByRole('region', { name: 'Current HA check' })
+    const tasks = datasets.tasks.slice(0, 2).map(task => ({ ...task, task_type: 'vm.ha_restore', status: 'completed', error: null }))
+    overrides.set('tasks', [tasks])
+    for (const task of tasks) overrides.set('tasks/' + task.id, [task])
+    const selected = (vm_id, host_id, review) => ({ ...policy, vm_id, recovery_needs_review: review,
+      missing_evidence: [{ code: 'atomic_activation', role: 'target', host_id }] })
+    let release, finished
+    const delayed = new Promise(resolve => { release = resolve })
+    const settled = new Promise(resolve => { finished = resolve })
+    await page.route(origin + '/api/vms/vm0/ha', async route => {
+      if (route.request().method() !== 'GET') return route.fallback()
+      await delayed
+      try { await route.fulfill({ json: selected('vm0', 'h1', false) }) }
+      finally { finished() }
+    })
+    overrides.set('vms/vm1', [{ vm: vms[1], config: { ...vms[1], disk_images: ['/vmm/san/archive/gateway.raw'] } }])
+    overrides.set('vms/vm1/ha', [selected('vm1', 'h0', true)])
+    const loading = page.waitForRequest(origin + '/api/vms/vm0/ha')
+    await visit('/operations/tasks?id=0')
+    await loading
+    await current.getByText('Current destination · Checking…').waitFor()
+    await button('Show all recent tasks').press('Enter')
+    await main.locator('a[href="/operations/tasks?id=1"]').press('Enter')
+    await page.waitForURL(origin + '/operations/tasks?id=1')
+    const known = current.getByText('Current destination · berlin-01 (h0)')
+    await known.waitFor()
+    await current.getByRole('alert').filter({ hasText: /Activation is uncertain/ }).waitFor()
+    release()
+    await settled
+    await checkWidth(page)
+    await known.waitFor()
+    assert.equal(await current.getByText(/berlin-02/).count(), 0)
+    await button('Show all recent tasks').press('Enter')
+    const review = main.getByRole('link', { name: 'Review HA activation' })
+    await review.waitFor()
+    assert.equal(await review.getAttribute('href'), '/vms/vm1?tab=ha')
+    await review.press('Enter')
+    await page.waitForURL(origin + '/vms/vm1?tab=ha')
+    await main.locator('#ha-heading:focus').waitFor()
+    await main.getByText(/Activation is uncertain/).waitFor()
+    assert(protectionRequests.every(([, , method]) => method === 'GET'))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'late first HA read cannot replace second VM destination or remove its hold')
+    return
+  }
   if (cluster && (process.argv.includes('--ha-activation') || process.argv.includes('--ha-activation-compat'))) {
     const compat = process.argv.includes('--ha-activation-compat')
+    const warning = compat ? /Die Aktivierung ist ungeklärt/ : /Activation is uncertain/
+    await page.addInitScript(language => Object.defineProperty(navigator, 'language', { value: language }),
+      compat ? 'de-DE' : 'en-US')
     const key = 'vms/vm0/ha'
     const main = page.locator('main')
     const restart = main.getByRole('region', { name: 'Previous HA restart' })
@@ -2868,7 +3073,7 @@ async function exercise(page, mode) {
       if (uncertain) await activation.waitFor()
       assert.equal(await restart.count(), Number(reserved))
       assert.equal(await activation.count(), Number(uncertain))
-      assert.equal(await main.getByText(/Activation is uncertain/).count(), Number(uncertain))
+      assert.equal(await main.getByText(warning).count(), Number(uncertain))
       assert.equal(await main.getByText(/before retrying|unresolved_restart_reservation/).count(), 0)
       assert.equal(await button('Power On').count(), 0)
       await checkWidth(page)
@@ -6487,14 +6692,16 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-retry') || process.argv.includes('--console-auth') || process.argv.includes('--console-fullscreen') || process.argv.includes('--console-session') || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
+    if (process.argv.includes('--ha-readonly-disks')) widths.push(640)
     for (const mode of modes) for (const width of widths) {
-      const page = await browser.newPage({ viewport: { width, height: width === 320 ? 640 : 840 } })
+      const landscape = width === 640 && process.argv.includes('--ha-readonly-disks')
+      const page = await browser.newPage({ hasTouch: landscape, viewport: { width, height: landscape ? 320 : width === 320 ? 640 : 840 } })
       const live = await require('../../../tools/test-live/browser.cjs')(page, 'Portal · ' + mode)
       try {
         await exercise(page, mode)

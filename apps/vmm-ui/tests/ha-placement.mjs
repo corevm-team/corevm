@@ -11,7 +11,7 @@ for (const name of ['coreSan', 'cpuProfile', 'firmwareEvidence', 'stopEvidence',
   urls.set(name, 'data:text/javascript,' + encodeURIComponent(code))
 }
 const { currentTarget, cvgSource, placementKey } = await import(urls.get('haPlacement'))
-const { evidence, taskSelection, mirrorSummary, drsStatus, verifiedCloseClear, restartPending, activationPending } = await import(urls.get('haEvidence'))
+const { evidence, taskSelection, mirrorSummary, drsStatus, verifiedCloseClear, restartPending, activationPending, ramReviewPhase, activationReason } = await import(urls.get('haEvidence'))
 const gap = { code: 'verify_cvg1_quiescence', role: 'source', host_id: 'a' }
 const target = { code: 'atomic_activation', role: 'target', host_id: 'c' }
 const host = { id: 'c', status: 'online', cluster_id: 'production' }
@@ -220,4 +220,44 @@ test('activation_review supplements both historical blockers and cannot cancel o
   assert(drsStatus('vm0', { ...base, activation_review: false, recovery_needs_review: true }).review)
   assert(drsStatus('vm0', { ...base, activation_review: false,
     missing_evidence: [{ code: 'unresolved_restart_reservation', role: 'cluster' }] }).review)
+})
+
+test('RAM journal phase requires a matching VM and active activation review', () => {
+  const report = { vm_id: 'vm0', activation_review: true }
+  for (const phase of ['before_resume', 'activation_sent']) {
+    const current = { ...report, ram_review_phase: phase }
+    assert.equal(ramReviewPhase('vm0', current), phase)
+    assert.equal(ramReviewPhase('vm1', current), undefined)
+    for (const flag of [false, undefined, 'true', null])
+      assert.equal(ramReviewPhase('vm0', { ...current, activation_review: flag }), undefined)
+  }
+  for (const phase of [undefined, null, 'sent', 'activation_sent ', ['before_resume']]) {
+    const current = { ...report, ram_review_phase: phase }
+    assert.equal(ramReviewPhase('vm0', current), undefined)
+    assert(activationPending(current))
+  }
+  assert(activationReason('RAM recovery stopped before resume. Verify writer ownership.'))
+  assert(activationReason('RAM resume may have reached the target. Check the target before retrying.'))
+  assert(!activationReason('RAM recovery stopped before resume. Check another issue.'))
+})
+
+test('partial and conflicting RAM reviews keep both hosts under review without a phase', () => {
+  const before = 'RAM recovery stopped before resume. Verify writer ownership.'
+  const sent = 'RAM resume may have reached the target. Check the target before retrying.'
+  const base = { vm_id: 'vm0', recovery_needs_review: false, missing_evidence: [],
+    ram_mirror: { available: true, blockers: [], missing_evidence: [] } }
+  for (const extra of [
+    { blockers: [before] }, { blockers: [sent], activation_review: false },
+    { ram_review_phase: 'activation_sent' },
+    { activation_review: true, ram_review_phase: 'before_resume', blockers: [before] },
+    { activation_review: true, recovery_needs_review: true, ram_review_phase: 'activation_sent', blockers: [before] },
+    { activation_review: true, recovery_needs_review: true, ram_review_phase: 'before_resume', blockers: [before, sent] },
+  ]) {
+    const report = { ...base, ...extra }
+    assert(activationPending(report))
+    assert(drsStatus('vm0', report).review)
+    assert.equal(ramReviewPhase('vm0', report), undefined)
+    assert.equal(mirrorSummary(report).availability, 'Conflicting reports')
+  }
+  assert(!activationPending({ ...base, ram_review_phase: 'future' }))
 })

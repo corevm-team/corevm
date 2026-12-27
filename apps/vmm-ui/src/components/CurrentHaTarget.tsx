@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import ActivationNotice from './ActivationNotice'
 import RestartNotice from './RestartNotice'
 import { useVmStore } from '../stores/vmStore'
@@ -22,7 +23,8 @@ interface Result {
 // The task poll provides a fresh object. Do not retain the last candidate
 // while the current policy is loading, even when the task ID is unchanged.
 // Report a timeout before the next five-second task poll replaces this request.
-export default function CurrentHaTarget({ task }: { task: Task }) {
+export default function CurrentHaTarget({ task, filtered }: { task: Task, filtered: boolean }) {
+  const vm = task.target_id
   const hosts = useClusterStore(state => state.hosts)
   const revision = useClusterStore(state => state.placementRevision)
   const holds = useVmStore(state => state.haHolds.get(task.target_id))
@@ -68,5 +70,9 @@ export default function CurrentHaTarget({ task }: { task: Task }) {
     {holds?.close && <p role="alert">CoreSAN handover unresolved. Verify source FLUSH and CLOSE separately from HA activation.</p>}
     {(holds?.review || task.status === 'needs_review') && !activation && !restart && <p role="alert">Activation is uncertain. Check both hosts and exclusive disk ownership. Do not start either copy or retry recovery. Refresh the VM’s HA policy.</p>}
     <p>A candidate for verification does not confirm activation or permission to start.</p>
+    {typeof vm === 'string' && vm !== '.' && vm !== '..' && vm.trim() && <Link className="inline-block text-vmm-accent underline wrap-anywhere"
+      to={'/vms/' + encodeURIComponent(vm) + '?tab=ha'} state={{ haTask: { vm, task: task.id, filtered } }}>
+      Review current HA for VM {vm}
+    </Link>}
   </section>
 }
