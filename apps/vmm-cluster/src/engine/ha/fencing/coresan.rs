@@ -9,7 +9,7 @@ pub(super) struct Evidence {
     source: ColdSanIdentity,
     target: ColdSanIdentity,
     process: u32,
-    opened: ColdSanOpen,
+    pub(super) opened: ColdSanOpen,
     // Same-session response at the final barrier, including the exact FLUSH.
     barrier: Vec<u8>,
 }

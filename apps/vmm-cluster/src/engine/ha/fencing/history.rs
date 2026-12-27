@@ -15,9 +15,10 @@ impl Permit<'_> {
              operation TEXT NOT NULL) STRICT",
         )
         .map_err(|e| e.to_string())?;
-        let members = serde_json::to_string(&proof.members).map_err(|e| e.to_string())?;
         for (domain, grant) in &proof.grants {
             let writer = &grant.writers[0];
+            let members =
+                serde_json::to_string(&grant.membership.members).map_err(|e| e.to_string())?;
             // rusqlite refuses out-of-range unsigned integers. Never truncate
             // an epoch or use lexical comparisons for consensus indexes.
             let changed = tx
@@ -37,7 +38,7 @@ impl Permit<'_> {
                         domain,
                         writer.epoch,
                         writer.node,
-                        proof.membership_epoch,
+                        grant.membership.epoch,
                         members,
                         grant.grant_index,
                         grant.operation,
@@ -104,9 +105,17 @@ impl Checkpoint {
 impl Pending {
     pub(in crate::engine::ha) fn check_current(&self, db: &Connection) -> Result<(), String> {
         for (domain, epoch) in &self.expected.epochs {
+            let group = self
+                .expected
+                .transition
+                .memberships
+                .get(domain)
+                .ok_or("Missing reserved membership")?;
+            let members = serde_json::to_string(&group.members).map_err(|e| e.to_string())?;
             db.query_row(
-                "SELECT 1 FROM ha_writer_history WHERE domain=?1 AND epoch=?2 AND operation=?3",
-                params![domain, epoch, self.expected.operation],
+                "SELECT 1 FROM ha_writer_history WHERE domain=?1 AND epoch=?2 AND operation=?3
+                 AND membership=?4 AND members=?5",
+                params![domain, epoch, self.expected.operation, group.epoch, members],
                 |_| Ok(()),
             )
             .map_err(|_| "Writer reservation unavailable or superseded")?;
@@ -156,30 +165,32 @@ mod tests {
         let request = super::super::tests::attempt(&config);
         let now = Instant::now();
         let db = Connection::open_in_memory().unwrap();
-        fn make<'a>(request: &Attempt<'a>, now: Instant) -> Proof<'a> {
-            let mut proof = fixture(request, now);
-            let mut second = fixture(request, now).grants.remove(TEST_VOLUME).unwrap();
-            second.domain = "vol2".into();
-            proof.bindings[1].domain = second.domain.clone();
-            proof.bindings[1].san = coresan::fixture(1, "vol2");
-            proof.grants.insert(second.domain.clone(), second);
-            proof
-        };
         let save = |permit: &Permit<'_>| -> Result<(), String> {
             let tx = db.unchecked_transaction().unwrap();
             permit.reserve(&tx)?;
             tx.commit().unwrap();
             Ok(())
         };
-        let old = authorize(&request, make(&request, now), now).unwrap();
+        let old = authorize(&request, two_volume_fixture(&request, now), now).unwrap();
         save(&old).unwrap();
         let pending = old.pending();
+        for change in ["membership=membership+1", "members='[]'"] {
+            db.execute_batch("SAVEPOINT changed_membership").unwrap();
+            db.execute(
+                &format!("UPDATE ha_writer_history SET {change} WHERE domain=?1"),
+                [SECOND_VOLUME],
+            )
+            .unwrap();
+            assert!(pending.check_current(&db).is_err());
+            db.execute_batch("ROLLBACK TO changed_membership; RELEASE changed_membership")
+                .unwrap();
+        }
         let new = Attempt {
             operation: "next",
             ..request.clone()
         };
         let transition = || {
-            let mut proof = make(&new, now);
+            let mut proof = two_volume_fixture(&new, now);
             for b in &mut proof.bindings {
                 b.previous_epoch = 6;
             }
@@ -193,23 +204,22 @@ mod tests {
         };
         let faults: &[fn(&mut Proof)] = &[
             |p| {
-                p.membership_epoch = 6;
-                for g in p.grants.values_mut() {
-                    g.membership_epoch = 6;
-                }
+                p.memberships.get_mut(SECOND_VOLUME).unwrap().epoch = 6;
+                p.grants.get_mut(SECOND_VOLUME).unwrap().membership.epoch = 6;
             },
             |p| {
-                p.members.insert("extra".into());
-                for g in p.grants.values_mut() {
-                    g.voters.insert("a".into());
-                }
+                let g = p.grants.get_mut(SECOND_VOLUME).unwrap();
+                g.membership.members.insert("extra".into());
+                p.memberships
+                    .insert(SECOND_VOLUME.into(), g.membership.clone());
+                g.voters.insert("a".into(), g.domain.clone());
             },
-            |p| p.grants.get_mut("vol2").unwrap().fence_index = 13,
+            |p| p.grants.get_mut(SECOND_VOLUME).unwrap().fence_index = 13,
             |p| {
                 p.bindings[1].previous_epoch = 5;
-                p.grants.get_mut("vol2").unwrap().revoked_through = 5;
+                p.grants.get_mut(SECOND_VOLUME).unwrap().revoked_through = 5;
             },
-            |p| p.grants.get_mut("vol2").unwrap().writers[0].epoch = u64::MAX,
+            |p| p.grants.get_mut(SECOND_VOLUME).unwrap().writers[0].epoch = u64::MAX,
         ];
         for fault in faults {
             let mut proof = transition();

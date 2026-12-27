@@ -6,6 +6,7 @@
 mod coresan;
 mod history;
 pub(super) mod readback;
+mod votes;
 
 use super::{Mode, Value};
 use std::{
@@ -52,8 +53,8 @@ struct Grant {
     domain: String,
     fence_receipt: String,
     operation: String,
-    membership_epoch: u64,
-    voters: BTreeSet<String>,
+    membership: votes::Membership,
+    voters: votes::Votes,
     previous_writer: String,
     revoked_through: u64,
     fence_index: u64,
@@ -65,8 +66,7 @@ struct Grant {
 
 pub(super) struct Proof<'a> {
     attempt: Attempt<'a>,
-    members: BTreeSet<String>,
-    membership_epoch: u64,
+    memberships: BTreeMap<String, votes::Membership>,
     source_node: String,
     target_node: String,
     fenced_host: String,
@@ -102,7 +102,8 @@ struct Validity {
 impl Validity {
     fn check(&self, now: Instant) -> Result<(), String> {
         let mut last = self.last.lock().map_err(|_| "Lease clock unavailable")?;
-        if last.is_none_or(|t| now < t) || now >= self.deadline {
+        let previous = last.ok_or("Fencing attempt already invalidated")?;
+        if now < previous || now >= self.deadline {
             *last = None;
             return Err("Source fence or writer lease expired or clock regressed".into());
         }
@@ -339,14 +340,7 @@ pub(super) fn authorize<'a>(
         || proof.source_node != request.source_san
         || proof.target_node != request.target_san
         || proof.source_node == proof.target_node
-        || proof.membership_epoch == 0
-        || proof.members.len() < 2
-        || proof
-            .members
-            .iter()
-            .any(|s| s.is_empty() || s.trim() != s || s.chars().any(char::is_control))
-        || !proof.members.contains(&proof.source_node)
-        || !proof.members.contains(&proof.target_node)
+        || !proof.memberships.keys().eq(proof.grants.keys())
     {
         return Err("Invalid takeover identity, membership or host fence".into());
     }
@@ -362,7 +356,8 @@ pub(super) fn authorize<'a>(
     for ((slot, path), binding) in images.into_iter().zip(&proof.bindings) {
         if slot != binding.slot
             || path != binding.image
-            || binding.domain.trim().is_empty()
+            || !uuid::Uuid::parse_str(&binding.domain)
+                .is_ok_and(|id| !id.is_nil() && id.to_string() == binding.domain)
             || binding.file.trim().is_empty()
             || !files.insert((&binding.domain, &binding.file))
         {
@@ -376,13 +371,23 @@ pub(super) fn authorize<'a>(
             .grants
             .get(&binding.domain)
             .ok_or("Missing writer grant")?;
+        let group = proof
+            .memberships
+            .get(&binding.domain)
+            .ok_or("Missing CoreSAN volume membership")?;
         domains.insert(&binding.domain);
         if grant.domain != binding.domain
             || grant.fence_receipt != proof.fence_receipt
             || grant.operation != request.operation
-            || grant.membership_epoch != proof.membership_epoch
-            || grant.voters.len() <= proof.members.len() / 2
-            || !grant.voters.is_subset(&proof.members)
+            || grant.membership != *group
+            || group.epoch == 0
+            || !group.members.contains(&proof.source_node)
+            || !group.members.contains(&proof.target_node)
+            || group
+                .members
+                .iter()
+                .any(|s| s.is_empty() || s.trim() != s || s.chars().any(char::is_control))
+            || !votes::majority(&binding.domain, &group.members, &grant.voters)
         {
             return Err("Missing current quorum for writer transition".into());
         }
@@ -432,6 +437,9 @@ pub(super) fn test_flush(slot: usize) -> String {
 #[cfg(test)]
 pub(super) const TEST_VOLUME: &str = "11223344-1122-4334-8112-123456789012";
 
+#[cfg(test)]
+const SECOND_VOLUME: &str = "21223344-1122-4334-8112-123456789012";
+
 // Simulated independent authority reports a later tenure on A (epoch 6),
 // fenced by a new majority. No controller code may manufacture such a grant.
 #[cfg(test)]
@@ -477,8 +485,11 @@ pub(super) fn fixture<'a>(request: &Attempt<'a>, now: Instant) -> Proof<'a> {
         domain: TEST_VOLUME.into(),
         fence_receipt: "host-fence".into(),
         operation: request.operation.into(),
-        membership_epoch: 7,
-        voters: ["b".into(), "c".into()].into(),
+        membership: votes::Membership {
+            epoch: 7,
+            members: ["a".into(), "b".into(), "c".into()].into(),
+        },
+        voters: votes::fixture(TEST_VOLUME, &["b", "c"]),
         previous_writer: "a".into(),
         revoked_through: 4,
         fence_index: 12,
@@ -493,8 +504,7 @@ pub(super) fn fixture<'a>(request: &Attempt<'a>, now: Instant) -> Proof<'a> {
     };
     Proof {
         attempt: request.clone(),
-        members: ["a".into(), "b".into(), "c".into()].into(),
-        membership_epoch: 7,
+        memberships: [(TEST_VOLUME.into(), grant.membership.clone())].into(),
         source_node: "a".into(),
         target_node: "b".into(),
         fenced_host: request.source.into(),
@@ -503,6 +513,22 @@ pub(super) fn fixture<'a>(request: &Attempt<'a>, now: Instant) -> Proof<'a> {
         bindings,
         grants: [(TEST_VOLUME.into(), grant)].into(),
     }
+}
+
+#[cfg(test)]
+fn two_volume_fixture<'a>(request: &Attempt<'a>, now: Instant) -> Proof<'a> {
+    let mut proof = fixture(request, now);
+    proof.bindings[1].domain = SECOND_VOLUME.into();
+    proof.bindings[1].san = coresan::fixture(1, SECOND_VOLUME);
+    let mut second = fixture(request, now).grants.remove(TEST_VOLUME).unwrap();
+    second.lease = "other".into();
+    second.domain = SECOND_VOLUME.into();
+    second.voters = votes::fixture(SECOND_VOLUME, &["b", "c"]);
+    proof
+        .memberships
+        .insert(SECOND_VOLUME.into(), second.membership.clone());
+    proof.grants.insert(SECOND_VOLUME.into(), second);
+    proof
 }
 
 #[cfg(test)]
@@ -543,8 +569,8 @@ mod tests {
             |p| p.fence_receipt.clear(),
             |p| p.fence_expires -= Duration::from_secs(5),
             |p| p.target_node = "a".into(),
-            |p| p.members.clear(),
-            |p| p.membership_epoch += 1,
+            |p| p.memberships.clear(),
+            |p| p.memberships.get_mut(TEST_VOLUME).unwrap().epoch += 1,
             |p| p.bindings.truncate(1),
             |p| p.bindings[1].image = "other".into(),
             |p| p.bindings[1].slot = 1,
@@ -605,24 +631,15 @@ mod tests {
             serde_json::json!({"disk_images":["/vmm/san/demo/disk-0","/vmm/san/demo/disk-1"]});
         let request = attempt(&config);
         let now = Instant::now();
-        let two_domains = || {
-            let mut proof = fixture(&request, now);
-            proof.bindings[1].domain = "vol2".into();
-            proof.bindings[1].san = coresan::fixture(1, "vol2");
-            let mut second = fixture(&request, now).grants.remove(TEST_VOLUME).unwrap();
-            second.lease = "other".into();
-            second.domain = "vol2".into();
-            proof.grants.insert("vol2".into(), second);
-            proof
-        };
+        let two_domains = || two_volume_fixture(&request, now);
         assert!(authorize(&request, two_domains(), now).is_ok());
         let faults: &[fn(&mut Grant)] = &[
             |g| g.operation = "old".into(),
             |g| g.domain = TEST_VOLUME.into(),
             |g| g.fence_receipt = "stale".into(),
             |g| g.writers[0].session = "different-incarnation".into(),
-            |g| g.voters = ["b".into()].into(),
-            |g| g.voters = ["b".into(), "unknown".into()].into(),
+            |g| g.voters = votes::fixture(SECOND_VOLUME, &["b"]),
+            |g| g.voters = votes::fixture(SECOND_VOLUME, &["b", "unknown"]),
             |g| g.previous_writer = "c".into(),
             |g| g.revoked_through = 0,
             |g| g.fence_index = 0,
@@ -651,7 +668,7 @@ mod tests {
         ];
         for (i, fault) in faults.iter().enumerate() {
             let mut proof = two_domains();
-            fault(proof.grants.get_mut("vol2").unwrap());
+            fault(proof.grants.get_mut(SECOND_VOLUME).unwrap());
             assert!(
                 authorize(&request, proof, now).is_err(),
                 "accepted grant fault {i}"
