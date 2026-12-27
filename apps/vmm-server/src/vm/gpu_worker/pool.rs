@@ -3,7 +3,7 @@
 use super::{control, Binding, ExitEvidence, Key};
 use libcorevm::gpu::{
     booking::{
-        ledger::{Error as LedgerError, Ledger, SavedReservation},
+        ledger::{Error as LedgerError, Ledger, SavedReservation, SessionCheckpoint},
         Booking,
     },
     cvb1::{Error, Rejection},
@@ -73,26 +73,17 @@ impl SessionControl<'_> {
 
 impl HostWorkers {
     /// Host identity and both generation counters come from the trusted owner.
-    /// Compare the independent list of outstanding bindings with the saved
+    /// Compare the independent list of per-session budgets with the saved
     /// plans before allowing a new worker. The caller must obtain both from
     /// the same reconciled inventory. Missing evidence is not an empty list.
     pub(crate) fn reconciled(
         host: String,
         inventory: u64,
         previous: u64,
-        outstanding: &[Binding],
+        outstanding: &[SessionCheckpoint<'_>],
         saved: &[SavedReservation<'_>],
     ) -> Result<Self, LedgerError> {
-        if outstanding.len() != saved.len() {
-            return Err(LedgerError::Unconfirmed);
-        }
-        let ledger = Ledger::restore(host, inventory, previous, saved)?;
-        let mut seen = std::collections::BTreeSet::new();
-        for owner in outstanding {
-            if !seen.insert(&owner.bdf) || ledger.held(&owner.bdf).map(|p| p.0) != Some(owner) {
-                return Err(LedgerError::Unconfirmed);
-            }
-        }
+        let ledger = Ledger::restore_checked(host, inventory, previous, saved, outstanding)?;
         Ok(Self(Mutex::new(ledger)))
     }
 

@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn restart_requires_all_outstanding_cards_and_blocks_a_second_owner_before_spawn() {
-        use libcorevm::gpu::booking::ledger::{Error, SavedReservation};
+        use libcorevm::gpu::booking::ledger::{Error, SavedReservation, SessionCheckpoint};
         let owner = binding();
         let initial = Booking {
             percent: 35,
@@ -427,8 +427,14 @@ mod tests {
             confirmed_total: latest,
             uncertain: true,
         };
-        let expected = std::slice::from_ref(&owner);
-        let restore = |claims: &[Binding], plans: &[SavedReservation<'_>]| {
+        let checkpoint = SessionCheckpoint {
+            binding: &owner,
+            confirmed_ordinal: 1,
+            sessions: &[(FIRST, latest)],
+            uncertain: true,
+        };
+        let expected = std::slice::from_ref(&checkpoint);
+        let restore = |claims: &[SessionCheckpoint<'_>], plans: &[SavedReservation<'_>]| {
             pool::HostWorkers::reconciled("lab".into(), 9, 17, claims, plans)
         };
         assert!(matches!(restore(expected, &[]), Err(Error::Unconfirmed)));
@@ -438,7 +444,30 @@ mod tests {
             ..binding()
         };
         assert!(matches!(
-            restore(std::slice::from_ref(&successor), &[saved]),
+            restore(
+                &[SessionCheckpoint {
+                    binding: &successor,
+                    ..checkpoint
+                }],
+                &[saved]
+            ),
+            Err(Error::Unconfirmed)
+        ));
+        // The same total and sequence on a different connection do not match.
+        assert!(matches!(
+            restore(
+                &[SessionCheckpoint {
+                    sessions: &[(
+                        Key {
+                            generation: 2,
+                            ..FIRST
+                        },
+                        latest
+                    )],
+                    ..checkpoint
+                }],
+                &[saved]
+            ),
             Err(Error::Unconfirmed)
         ));
         let pool = restore(expected, &[saved]).unwrap();

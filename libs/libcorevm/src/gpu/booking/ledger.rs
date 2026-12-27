@@ -38,6 +38,18 @@ pub struct SavedReservation<'a> {
     pub uncertain: bool,
 }
 
+/// Independent controller evidence for one outstanding card at a specific
+/// ACK ordinal. Include every authorized connection, even completed ones.
+/// Future reconnects carry the last inherited budget. Do not derive this
+/// checkpoint from the replay input being checked.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionCheckpoint<'a> {
+    pub binding: &'a Binding,
+    pub confirmed_ordinal: u64,
+    pub sessions: &'a [(Key, Booking)],
+    pub uncertain: bool,
+}
+
 #[derive(Debug)]
 struct Plan {
     binding: Binding,
@@ -221,6 +233,43 @@ impl Ledger {
             plan.restored = true;
             plan.uncertain = entry.uncertain;
             ledger.cards.insert(b.bdf.clone(), plan);
+        }
+        Ok(ledger)
+    }
+
+    /// Reconcile both the complete set of cards and the exact per-connection
+    /// budgets before publishing any recovered ledger. Order is immaterial.
+    /// On mismatch keep admission closed, never retry without checkpoints.
+    pub fn restore_checked(
+        host: String,
+        inventory: u64,
+        last_process: u64,
+        saved: &[SavedReservation<'_>],
+        checkpoints: &[SessionCheckpoint<'_>],
+    ) -> Result<Self, Error> {
+        if saved.len() != checkpoints.len() {
+            return Err(Error::Unconfirmed);
+        }
+        let ledger = Self::restore(host, inventory, last_process, saved)?;
+        let mut seen = BTreeSet::new();
+        for checkpoint in checkpoints {
+            let bdf = &checkpoint.binding.bdf;
+            let plan = ledger.cards.get(bdf).ok_or(Error::Unconfirmed)?;
+            if !seen.insert(bdf)
+                || plan.binding != *checkpoint.binding
+                || plan.acknowledgements != checkpoint.confirmed_ordinal
+                || plan.uncertain != checkpoint.uncertain
+                || plan.sessions.len() != checkpoint.sessions.len()
+            {
+                return Err(Error::Unconfirmed);
+            }
+            let mut connections = BTreeSet::new();
+            for entry @ (key, _) in checkpoint.sessions {
+                let id = (key.vm, key.generation);
+                if !connections.insert(id) || plan.sessions.get(&id) != Some(entry) {
+                    return Err(Error::Unconfirmed);
+                }
+            }
         }
         Ok(ledger)
     }
@@ -1075,5 +1124,186 @@ mod tests {
             }),
             Error::VramExceeded
         );
+    }
+
+    #[test]
+    fn equal_totals_and_ordinals_do_not_identify_vm_budgets() {
+        let a = card("0000:01:00.0", 11);
+        let x = key(1, 11);
+        let y = key(2, 11);
+        let low = budget(20, GIB);
+        let high = budget(40, 3 * GIB);
+        let total = budget(60, 4 * GIB);
+        let saved = SavedReservation {
+            binding: &a,
+            original: &[(x, budget(30, 2 * GIB)), (y, budget(30, 2 * GIB))],
+            acks: &[(1, x, low), (2, y, high)],
+            confirmed_ordinal: 2,
+            confirmed_total: total,
+            uncertain: false,
+        };
+        let swapped = SavedReservation {
+            acks: &[(1, x, high), (2, y, low)],
+            ..saved
+        };
+        let checkpoint = SessionCheckpoint {
+            binding: &a,
+            confirmed_ordinal: 2,
+            sessions: &[(y, high), (x, low)],
+            uncertain: false,
+        };
+        // Both replays pass the original aggregate-only check.
+        for record in [saved, swapped] {
+            let l = Ledger::restore("alpha".into(), 5, 11, &[record]).unwrap();
+            assert_eq!(l.held(&a.bdf), Some((&a, total)));
+        }
+        let checked = |record: SavedReservation<'_>, cp: SessionCheckpoint<'_>| {
+            Ledger::restore_checked("alpha".into(), 5, 11, &[record], &[cp])
+        };
+        assert_eq!(
+            checked(swapped, checkpoint).unwrap_err(),
+            Error::Unconfirmed
+        );
+        for bad in [
+            [(x, budget(40, GIB)), (y, budget(20, 3 * GIB))],
+            [(x, budget(20, 3 * GIB)), (y, budget(40, GIB))],
+            [(x, low), (x, low)],
+            [
+                (x, low),
+                (
+                    Key {
+                        vm_generation: 99,
+                        ..y
+                    },
+                    high,
+                ),
+            ],
+            [(x, low), (Key { process: 12, ..y }, high)],
+        ] {
+            assert_eq!(
+                checked(
+                    saved,
+                    SessionCheckpoint {
+                        sessions: &bad,
+                        ..checkpoint
+                    }
+                )
+                .unwrap_err(),
+                Error::Unconfirmed
+            );
+        }
+        let mut l = checked(saved, checkpoint).unwrap();
+        assert_eq!(l.held(&a.bdf), Some((&a, total)));
+        assert_eq!(
+            l.reserve(&card(&a.bdf, 12), &[(key(3, 12), low)]),
+            Err(Error::Occupied)
+        );
+    }
+
+    #[test]
+    fn checked_restore_requires_all_cards_and_historical_connections() {
+        let a = card("0000:01:00.0", 11);
+        let b = card("0000:02:00.0", 12);
+        let first = key(1, 11);
+        let next = Key {
+            generation: 2,
+            ..first
+        };
+        let other = key(1, 12);
+        let old = budget(10, GIB);
+        let new = budget(35, 2 * GIB);
+        let saved = SavedReservation {
+            binding: &a,
+            original: &[(first, old), (next, old)],
+            acks: &[(1, next, new)],
+            confirmed_ordinal: 1,
+            confirmed_total: new,
+            uncertain: false,
+        };
+        let peer = SavedReservation {
+            binding: &b,
+            original: &[(other, new)],
+            acks: &[],
+            confirmed_ordinal: 0,
+            confirmed_total: new,
+            uncertain: true,
+        };
+        let cp = SessionCheckpoint {
+            binding: &a,
+            confirmed_ordinal: 1,
+            sessions: &[(next, new), (first, old)],
+            uncertain: false,
+        };
+        let cp2 = SessionCheckpoint {
+            binding: &b,
+            confirmed_ordinal: 0,
+            sessions: &[(other, new)],
+            uncertain: true,
+        };
+        let checked = |cps: &[SessionCheckpoint<'_>]| {
+            Ledger::restore_checked("alpha".into(), 5, 12, &[saved, peer], cps)
+        };
+        assert_eq!(checked(&[cp]).unwrap_err(), Error::Unconfirmed);
+        for bad in [
+            cp2,
+            SessionCheckpoint {
+                confirmed_ordinal: 0,
+                ..cp
+            },
+            SessionCheckpoint {
+                uncertain: true,
+                ..cp
+            },
+            SessionCheckpoint {
+                binding: &Binding {
+                    inventory_generation: 4,
+                    ..a.clone()
+                },
+                ..cp
+            },
+            SessionCheckpoint {
+                sessions: &[(next, new)],
+                ..cp
+            },
+            SessionCheckpoint {
+                sessions: &[(first, new), (next, new)],
+                ..cp
+            },
+            SessionCheckpoint {
+                sessions: &[(first, new), (next, old)],
+                ..cp
+            },
+            SessionCheckpoint {
+                sessions: &[
+                    (first, old),
+                    (
+                        Key {
+                            generation: 3,
+                            ..next
+                        },
+                        new,
+                    ),
+                ],
+                ..cp
+            },
+        ] {
+            assert_eq!(checked(&[cp2, bad]).unwrap_err(), Error::Unconfirmed);
+        }
+        let mut l = checked(&[cp2, cp]).unwrap();
+        let reports = [report((first, old)), report((next, new))];
+        assert_eq!(
+            l.settle(&a, true, Some(&last(&a, new, next, 6)), Some(&reports)),
+            Ok(new)
+        );
+        assert_eq!(
+            l.settle(
+                &b,
+                true,
+                Some(&last(&b, new, other, 3)),
+                Some(&[report((other, new))])
+            ),
+            Err(Error::Unconfirmed)
+        );
+        assert_eq!(l.held(&b.bdf), Some((&b, new)));
     }
 }
