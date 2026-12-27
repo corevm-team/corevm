@@ -4,7 +4,7 @@
 
 use super::{DiskPoint, PausedRestore, Permit};
 use serde::Deserialize;
-use std::{collections::BTreeSet, time::Instant};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 const VERIFY: &str = "/api/replication/v1/verify";
@@ -245,11 +245,9 @@ pub(super) async fn verify_all(
         pins.push(receipt);
     }
     for ((_, disk), pin) in restore.disks.iter().zip(pins) {
-        permit.check_live(Instant::now())?;
-        let reply = verifier
-            .post(permit.storage_node(), VERIFY, &disk.pinned_receipt)
+        let reply = permit
+            .until_expiry(verifier.post(permit.storage_node(), VERIFY, &disk.pinned_receipt))
             .await?;
-        permit.check_live(Instant::now())?;
         if reply.status != 200 || reply.peer != permit.storage_node() || parse(&reply.body)? != pin
         {
             return Err("Target did not verify the exact pinned CoreSAN receipt".into());

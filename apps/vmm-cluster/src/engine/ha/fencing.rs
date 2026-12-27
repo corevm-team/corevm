@@ -101,6 +101,27 @@ struct Validity {
 }
 
 impl Validity {
+    // All reads for an attempt share its earliest fence or writer expiry.
+    // The timer cancels a stalled transport. Check again after a ready future
+    // because it can finish in the same poll as the deadline.
+    async fn until_expiry<T>(
+        &self,
+        io: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        self.check(Instant::now())?;
+        let result = tokio::time::timeout_at(self.deadline.into(), io).await;
+        match result {
+            Ok(reply) => {
+                self.check(Instant::now())?;
+                reply
+            }
+            Err(_) => {
+                *self.last.lock().map_err(|_| "Lease clock unavailable")? = None;
+                Err("Source fence or writer lease expired during verification".into())
+            }
+        }
+    }
+
     fn check(&self, now: Instant) -> Result<(), String> {
         let mut last = self.last.lock().map_err(|_| "Lease clock unavailable")?;
         let previous = last.ok_or("Fencing attempt already invalidated")?;
@@ -195,6 +216,13 @@ impl Permit<'_> {
             },
             validity: self.validity.clone(),
         }
+    }
+
+    pub(super) async fn until_expiry<T>(
+        &self,
+        io: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        self.validity.until_expiry(io).await
     }
 
     pub(super) fn check_live(&self, now: Instant) -> Result<(), String> {

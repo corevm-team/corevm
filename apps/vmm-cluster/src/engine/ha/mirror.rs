@@ -364,6 +364,7 @@ mod tests {
             if index == 1 {
                 let mut wire: Value = serde_json::from_slice(pinned).unwrap();
                 match self.fault {
+                    "stalled" => return std::future::pending().await,
                     "timeout" => return Err("timeout".into()),
                     "wrong-peer" => reply.peer = "a".into(),
                     "conflict" => reply.status = 409,
@@ -424,6 +425,29 @@ mod tests {
             .unwrap();
         db.execute("UPDATE ha_generation_history SET generation=generation+1 WHERE volume='11223344-1122-4334-8112-123456789012' AND object_id=?1",[fencing::test_file_id(2).to_string()]).unwrap();
         assert!(pending.check_current(&db).is_err());
+    }
+
+    #[tokio::test]
+    async fn second_disk_verification_cannot_outlive_the_writer_lease() {
+        let config = serde_json::json!({"bios_type":"seabios","disk_images":["/vmm/san/demo/disk-0","","/vmm/san/demo/disk-2"]});
+        let request = request(&config);
+        // The fixture supplies a five-second lease. Begin near its end.
+        let proof = fixture(&request, Instant::now() - Duration::from_millis(4700));
+        let target = TargetMock::new(&proof, "stalled");
+        let (permit, restore) = validate(&request, proof, Instant::now()).unwrap();
+        let pending = permit.pending();
+        let receipt = permit.pending().simulated_reply();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            receipts::verify_all(&permit, restore, &target),
+        )
+        .await
+        .expect("stalled target exceeded the lease")
+        .err()
+        .expect("unexpected verified restore");
+        assert!(error.contains("expired"), "{error}");
+        assert_eq!(target.calls.get(), 2);
+        assert!(pending.confirm(receipt, Instant::now()).is_err());
     }
 
     #[tokio::test]

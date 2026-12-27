@@ -123,7 +123,10 @@ impl Pending {
         authority: &impl Authority,
     ) -> Result<(), String> {
         let guard = self.begin_readback()?;
-        let observation = authority.observe(&guard.challenge).await?;
+        let observation = guard
+            .validity
+            .until_expiry(authority.observe(&guard.challenge))
+            .await?;
         guard.finish(observation)
     }
 }
@@ -172,6 +175,42 @@ impl Challenge<'_> {
 mod tests {
     use super::super::{authorize, fixture, tests::attempt};
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_readback_drops_observation_and_invalidates_the_attempt() {
+        use std::{sync::Mutex, time::Duration};
+        use tokio::sync::oneshot;
+
+        struct Hanging(Mutex<Option<oneshot::Receiver<()>>>);
+        impl Authority for Hanging {
+            async fn observe(&self, _: &Challenge<'_>) -> Result<Observation, String> {
+                let wait = self.0.lock().unwrap().take().expect("unexpected retry");
+                let _ = wait.await;
+                panic!("sender must stay alive throughout the observation");
+            }
+        }
+
+        let config = serde_json::json!({"disk_images":["/vmm/san/demo/disk-0"]});
+        let request = attempt(&config);
+        let (sender, receiver) = oneshot::channel();
+        let authority = Hanging(Mutex::new(Some(receiver)));
+        let now = std::time::Instant::now();
+        let mut proof = fixture(&request, now);
+        proof.fence_expires = now + Duration::from_millis(150);
+        let permit = authorize(&request, proof, now).unwrap();
+        let pending = permit.pending();
+        let sibling = permit.pending();
+
+        // The outer timeout is only a watchdog. The fence must end the wait.
+        tokio::time::timeout(Duration::from_secs(2), pending.revalidate(&authority))
+            .await
+            .expect("readback outlived the fence")
+            .expect_err("missing quorum response accepted");
+        // Only a polled, then dropped observation closes this receiver.
+        assert!(sender.is_closed());
+        assert!(pending.validity.last.lock().unwrap().is_none());
+        assert!(sibling.revalidate(&authority).await.is_err());
+    }
 
     #[test]
     fn ram_late_volume_readback_cannot_complete_the_next_activation_check() {
