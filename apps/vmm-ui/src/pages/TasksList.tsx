@@ -32,6 +32,17 @@ function taskLabel(type: string) {
   return type.replace(/[._]/g, ' ')
 }
 
+function TaskHaLink({ vm, review }: { vm: string, review: boolean }) {
+  const de = navigator.language.startsWith('de')
+  const label = review
+    ? (de ? 'HA-Aktivierung prüfen' : 'Review HA activation')
+    : (de ? 'HA prüfen' : 'Review HA')
+  return <Link lang={de ? 'de' : 'en'} to={`/vms/${encodeURIComponent(vm)}?tab=ha`}
+    className={`block wrap-anywhere ${review ? 'text-vmm-warning' : 'text-vmm-accent'}`}>
+    {label} · VM {vm}
+  </Link>
+}
+
 export default function TasksList() {
   const [params] = useSearchParams()
   const id = params.get('id') || ''
@@ -40,7 +51,11 @@ export default function TasksList() {
   const { state } = useLocation()
   const context: { vm?: unknown, task?: unknown, migrationCreatedAt?: unknown } | undefined = state?.vmTasks
   const origin = id && context?.task === id && typeof context.vm === 'string' ? context.vm : ''
-  const restore = vm && context?.vm === vm && typeof context.task === 'string' ? context.task : ''
+  // Reloading the same URL can retain history state from a previous operator.
+  // Never reuse a migration diagnosis as the return context for a viewer.
+  const { operator } = useAccess()
+  const canRestore = context?.migrationCreatedAt === undefined || operator
+  const restore = canRestore && vm && context?.vm === vm && typeof context.task === 'string' ? context.task : ''
   const migrationTime = restore && typeof context?.migrationCreatedAt === 'string' ? context.migrationCreatedAt : undefined
   const expected = id && state?.haTask?.task === id && typeof state.haTask.vm === 'string' ? state.haTask.vm : origin
   return <TaskResults key={JSON.stringify([id, vm, origin, restore, expected, migrationTime])} migrationTime={migrationTime} expected={expected} id={id} vm={vm} origin={origin} restore={restore} />
@@ -108,6 +123,7 @@ function TaskResults({ id, vm, origin, restore, expected, migrationTime }: { mig
   const candidate = matches.length === 1 ? matches[0] : undefined
   const original = candidate && recent.includes(candidate) && (migrationTime === undefined ||
     (migrationTime && candidate.task_type === 'vm.migrate' && candidate.created_at === migrationTime)) ? candidate : undefined
+  const de = navigator.language.startsWith('de')
   const vmLink = vm && operator && !['.', '..'].includes(vm) && !vm.includes('/') &&
     <Link className="text-sm text-vmm-accent wrap-anywhere" to={'/vms/' + encodeURIComponent(vm) + '?tab=ha'}>VM HA · {vm}</Link>
   const title = <h1 ref={heading} tabIndex={-1} className="text-2xl" aria-describedby={denied ? 'task-denied' : vm ? 'vm-task-scope' : undefined}>Tasks</h1>
@@ -131,9 +147,13 @@ function TaskResults({ id, vm, origin, restore, expected, migrationTime }: { mig
       {title}
       {returnLink}
       {vm && <div className="space-y-2 text-sm wrap-anywhere">
-        <p id="vm-task-scope">Tasks for VM {vm} among the latest 50 cluster tasks. Task history cannot confirm current quorum or authorize recovery.</p>
-        {migrationTime !== undefined && state === 'ready' && !original && <p role="status" className="text-vmm-warning">
-          The original migration cannot be identified among the latest 50 tasks. Showing recent tasks for VM {vm}.
+        <p id="vm-task-scope" lang={de ? 'de' : 'en'}>{de
+          ? `Aufgaben für VM ${vm} aus den letzten 50 Clusteraufgaben. Dieser Verlauf bestätigt weder das aktuelle Quorum noch die Freigabe zur Wiederherstellung.`
+          : `Tasks for VM ${vm} among the latest 50 cluster tasks. Task history cannot confirm current quorum or authorize recovery.`}</p>
+        {migrationTime !== undefined && state === 'ready' && !original && <p role="status" lang={de ? 'de' : 'en'} className="text-vmm-warning">
+          {de
+            ? `Die ursprüngliche Migration lässt sich unter den letzten 50 Aufgaben nicht eindeutig zuordnen. Angezeigt werden die letzten Aufgaben für VM ${vm}.`
+            : `The original migration cannot be identified among the latest 50 tasks. Showing recent tasks for VM ${vm}.`}
         </p>}
         {vmLink}
       </div>}
@@ -145,7 +165,12 @@ function TaskResults({ id, vm, origin, restore, expected, migrationTime }: { mig
       </div>}
       {state === 'ready' && task?.task_type === 'vm.migrate' && task.target_type === 'vm' && task.target_id && operator && backendMode === 'cluster'
         ? <MigrationDiagnostics taskStatus={task.status} vm={task.target_id} task={id} />
-        : task?.task_type === 'vm.migrate' && ['failed', 'needs_review'].includes(task.status) && <p role="alert">Check the source and destination with an operator. Do not start either copy or retry migration.</p>}
+        : task?.task_type === 'vm.migrate' && ['failed', 'needs_review'].includes(task.status) &&
+          <p role="alert" lang={de ? 'de' : 'en'} className="text-sm text-vmm-warning wrap-anywhere">
+            {de
+              ? 'Die Aufgabe zeigt nicht, wo die VM läuft. Ein weiterer Start könnte Daten gefährden. Keine Kopie starten und die Migration nicht wiederholen. Bitten Sie einen Operator, anhand der VM-ID zu prüfen, ob die VM auf dem Quell- oder Zielhost läuft und wer die exklusiven CoreSAN-Schreibrechte hat.'
+              : 'This task cannot show where the VM is running. Another start could put data at risk. Do not start either copy or retry migration. Ask an operator to use the VM ID to check both hosts for a running copy and verify exclusive CoreSAN write access.'}
+          </p>}
       {state === 'ready' && isRecovery && operator && backendMode === 'cluster' && <section className="space-y-2 text-sm wrap-anywhere">
         <h2 className="font-semibold">HA checks at destination selection</h2>
         <p>Recorded destination · {history?.target || 'Host unknown'}</p>
@@ -172,10 +197,10 @@ function TaskResults({ id, vm, origin, restore, expected, migrationTime }: { mig
             ? <div className="space-y-1">
               <Link className="text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}`}>VM · {t.target_id}</Link>
               {!id && operator && backendMode === 'cluster' && haHolds.get(t.target_id)?.review &&
-                <Link className="block text-vmm-warning" to={`/vms/${encodeURIComponent(t.target_id)}?tab=ha`}>Review HA activation</Link>}
+                <TaskHaLink vm={t.target_id} review />}
               {!id && operator && backendMode === 'cluster' && !haHolds.get(t.target_id)?.review &&
                 ['vm.ha_restart', 'vm.ha_restore'].includes(t.task_type) &&
-                <Link className="block text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}?tab=ha`}>Review HA</Link>}
+                <TaskHaLink vm={t.target_id} review={false} />}
               {operator && backendMode === 'cluster' && t.task_type === 'vm.migrate' &&
                 (t.status === 'completed' && haHolds.get(t.target_id)?.close
                   ? <CloseNotice vm={t.target_id} task taskOrigin={vm || origin ? { vm: vm || origin, task: t.id, createdAt: t.created_at } : undefined}

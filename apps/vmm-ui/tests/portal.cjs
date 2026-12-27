@@ -23,10 +23,26 @@ const policy = {
 }
 
 // All network requests are intercepted. No real credentials or running guests.
+async function taskHaLink(page, vm, review) {
+  const de = await page.evaluate(() => navigator.language.startsWith('de'))
+  const name = review ? (de ? 'HA-Aktivierung prüfen' : 'Review HA activation') : (de ? 'HA prüfen' : 'Review HA')
+  return page.locator('main').getByRole('link', { name: name + ' · VM ' + vm, exact: true })
+}
+
 async function journalTitle(page) {
   return await page.evaluate(() => navigator.language.startsWith('de'))
     ? 'Das Migrationsprotokoll fehlt oder ist widersprüchlich. Die Übergabe ist ungeklärt.'
     : 'Migration journal unavailable or inconsistent. Handover is unverified.'
+}
+
+async function migrationNotice(page, vm = 'vm0', target = 'h1') {
+  const de = await page.evaluate(() => navigator.language.startsWith('de'))
+  const message = de
+    ? `Migration für VM ${vm} von Host h0 zu Host ${target} unbestätigt. Prüfen Sie beide Hosts. Keine Kopie starten und die Migration nicht wiederholen.`
+    : `Migration of VM ${vm} from host h0 to host ${target} is unconfirmed. Check both hosts. Do not start either copy or retry migration.`
+  const warning = page.getByRole('alert').filter({ has: page.getByText(message, { exact: true }) })
+  const review = warning.getByRole('link', { name: de ? 'Unbestätigte Migration prüfen' : 'Review unconfirmed migration', exact: true })
+  return { warning, review }
 }
 
 async function exercise(page, mode) {
@@ -73,7 +89,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--migration-task-changed', '--migration-task-return', '--dual-active', '--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--ha-task-links', '--migration-task-changed', '--migration-task-return', '--dual-active', '--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -1315,7 +1331,8 @@ async function exercise(page, mode) {
     await main.getByText('No cold migration found for this VM.').waitFor()
     await main.getByText('VM ID · ' + first, { exact: true }).waitFor()
     await button('General').press('Enter')
-    await main.getByRole('link', { name: 'Review unconfirmed migration' }).waitFor()
+    await (await migrationNotice(page, first, target)).review.waitFor()
+    await checkWidth(page)
     assert.equal(await button('Power On').count(), 0)
     assert.equal(await button('Cold migrate').count(), 0)
     if (width < 1024) await button('Open navigation').press('Enter')
@@ -1407,6 +1424,8 @@ async function exercise(page, mode) {
     return
   }
   if (process.argv.includes('--migration-hold')) {
+    const language = width === 390 ? 'en' : 'de'
+    await page.addInitScript(value => Object.defineProperty(navigator, 'language', { value }), language === 'de' ? 'de-DE' : 'en-US')
     const posts = []
     await page.route(origin + '/api/vms/vm0/migrate', route => {
       posts.push([route.request().method(), route.request().postDataJSON()])
@@ -1416,8 +1435,7 @@ async function exercise(page, mode) {
     overrides.set(status, noMigration)
     await visit('/vms/vm0')
     const dialog = page.getByRole('dialog', { name: 'Cold migration' })
-    const warning = page.getByRole('alert').filter({ hasText: 'Migration request unconfirmed for VM vm0 from h0 to h1' })
-    const review = page.getByRole('link', { name: 'Review unconfirmed migration' })
+    const { warning, review } = await migrationNotice(page)
     await button('Cold migrate').press('Enter')
     await dialog.getByLabel('Destination host').selectOption('h1')
     await button('Next').press('Enter')
@@ -1428,12 +1446,16 @@ async function exercise(page, mode) {
     await button('Close').and(page.locator(':focus')).waitFor()
     await page.keyboard.press('Enter')
     await review.and(page.locator(':focus')).waitFor()
-    await warning.waitFor()
+    assert.equal(await warning.getAttribute('lang'), language)
+    assert.equal(await warning.count(), 1)
+    assert.equal(await review.getAttribute('href'), '/vms/vm0?tab=migration')
     assert.equal(await button('Cold migrate').count(), 0)
     await checkWidth(page)
     await page.keyboard.press('Enter')
     await page.locator('#migration-diagnosis:focus').waitFor()
     await page.getByText('No cold migration found for this VM.').waitFor()
+    assert.equal(await warning.count(), 1)
+    assert.equal(await review.count(), 0)
     await button('General').press('Enter')
     await review.waitFor()
     assert.equal(await button('Cold migrate').count(), 0)
@@ -1599,7 +1621,7 @@ async function exercise(page, mode) {
         if (foreign) {
           assert.equal(await main.getByText(/vor dem Anlegen einer Aufgabe/).count(), 0)
           await button('General').press('Enter')
-          await main.getByRole('link', { name: 'Review unconfirmed migration' }).waitFor()
+          await (await migrationNotice(page)).review.waitFor()
           assert.equal(await button('Cold migrate').count(), 0)
           assert.equal(await button('Power On').count(), 0)
           // Stay in the same SPA session so DRS must observe the manual hold.
@@ -1961,6 +1983,44 @@ async function exercise(page, mode) {
     console.log(width, 'operator task poll 403 clears VM context, restores focus and permits overview only')
     return
   }
+  if (cluster && process.argv.includes('--task-return') && process.argv.includes('--migration-viewer')) {
+    role = 'viewer'
+    const main = page.locator('main')
+    const list = '/operations/tasks?vm=vm0'
+    const row = main.getByTitle('reader-task', { exact: true })
+    for (const [status, lang] of [['failed', 'de'], ['needs_review', 'en'], ['needs_review', 'de'], ['failed', 'en'], ['completed', 'de']]) {
+      const task = { ...datasets.tasks[0], id: 'reader-task', status }
+      overrides.set('tasks', [[task]])
+      overrides.set('tasks/reader-task', [task])
+      await visit(list)
+      await page.evaluate(value => { Object.defineProperty(navigator, 'language', { value }) }, lang)
+      await row.press('Enter')
+      await main.getByText('Task ID reader-task', { exact: true }).waitFor()
+      const warning = main.getByRole('alert')
+      assert.equal(await warning.count(), status === 'completed' ? 0 : 1)
+      if (status !== 'completed') {
+        assert.equal(await warning.getAttribute('lang'), lang)
+        assert.match(await warning.innerText(), lang === 'de'
+          ? /nicht, wo die VM läuft.*Start könnte Daten gefährden.*Keine Kopie starten.*nicht wiederholen.*Operator.*VM-ID.*Quell- oder Zielhost.*exklusiven CoreSAN-Schreibrechte/
+          : /cannot show where the VM is running.*start could put data at risk.*Do not start either copy or retry migration.*operator.*VM ID.*both hosts.*exclusive CoreSAN write access/)
+      }
+      assert.equal(await main.locator('a[href*="tab=migration"], a[href*="tab=ha"], #migration-diagnosis').count(), 0)
+      assert.equal(await main.getByRole('button', { name: /refresh diagnosis|start|migrate|apply|power on/i }).count(), 0)
+      await main.getByRole('heading', { name: 'Tasks', exact: true }).and(page.locator(':focus')).waitFor()
+      await checkWidth(page)
+      await page.keyboard.press('Tab')
+      await main.getByRole('link', { name: 'Back to tasks for VM · vm0', exact: true }).and(page.locator(':focus')).waitFor()
+      await page.keyboard.press('Enter')
+      await page.waitForURL(origin + list)
+      await row.and(page.locator(':focus')).waitFor()
+    }
+    assert.deepEqual(diagnoses, [])
+    assert.deepEqual(protectionRequests, [])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'viewer migration warning, both languages, keyboard return without operator actions')
+    return
+  }
   if (cluster && process.argv.includes('--task-return')) {
     const main = page.locator('main')
     const vm = 'vm0'
@@ -1980,7 +2040,8 @@ async function exercise(page, mode) {
     await visit(list)
     async function open(reply, text) {
       overrides.set('tasks/job-7', reply)
-      await main.getByText(/Tasks for VM vm0 among/).waitFor()
+      const de = await page.evaluate(() => navigator.language.startsWith('de'))
+      await main.locator('#vm-task-scope').filter({ hasText: de ? /Aufgaben für VM vm0 aus den letzten 50/ : /Tasks for VM vm0 among/ }).waitFor()
       assert.equal(await row.getAttribute('href'), detail)
       assert.equal(await main.getByTitle(other.id).count(), 0)
       await row.press('Enter')
@@ -2371,7 +2432,7 @@ async function exercise(page, mode) {
         await main.getByText('No cold migration found for this VM.').waitFor()
         assert.equal(new URL(page.url()).pathname, '/vms/vm0')
         if (lost || mismatch) {
-          await main.getByText(/Migration request unconfirmed for VM vm0 from h0 to h1/).waitFor()
+          await (await migrationNotice(page)).warning.waitFor()
           assert.equal(await button('Cold migrate').count(), 0)
         }
         if (coded) await checkRefusedDiagnosis(false)
@@ -2385,13 +2446,18 @@ async function exercise(page, mode) {
     }
     if (process.argv.includes('--drs-conflict')) {
       const reload = button('Refresh recommendations')
-      const unknown = /Outcome unknown for destination h1/
+      const de = width !== 390
+      await page.addInitScript(value => Object.defineProperty(navigator, 'language', { value }), de ? 'de-DE' : 'en-US')
       for (const [body, rejected] of [
         [{}, false],
         [{ error: 'Conflict', ok: true, task_id: 'accepted', code: 'inspect_coresan_close_history', vm_id: 'vm0' }, false],
         [{ error: 'Conflict', target_host_id: 'h2' }, false],
         [{ error: 'Destination unavailable', vm_id: 'vm0', target_host_id: 'h1' }, true],
       ]) {
+        const mismatch = body.target_host_id === 'h2'
+        const unknown = de
+          ? mismatch ? /VM- oder Ziel-ID.*ungewiss.*VM vm0.*Ziel h1.*wiederholen/ : /Bestätigung des Controllers fehlt.*ungewiss.*VM vm0.*Ziel h1.*wiederholen/
+          : mismatch ? /VM or destination ID.*Outcome unknown for destination h1.*Do not retry.*VM vm0/ : /No confirmation.*Outcome unknown for destination h1.*Do not retry.*VM vm0/
         overrides.set(list, [plan])
         overrides.set('drs/1/apply:write', [body, 409])
         overrides.set('vms/vm0/migration/status', noMigration)
@@ -2426,7 +2492,7 @@ async function exercise(page, mode) {
           await page.locator('#migration-diagnosis:focus').waitFor()
           await page.getByText('No cold migration found for this VM.').waitFor()
           await button('General').press('Enter')
-          await main.getByRole('link', { name: 'Review unconfirmed migration' }).waitFor()
+          await (await migrationNotice(page)).review.waitFor()
           assert.equal(await button('Cold migrate').count(), 0)
         }
         assert.deepEqual(writes.splice(0), ['drs/1/apply'])
@@ -2745,7 +2811,7 @@ async function exercise(page, mode) {
     } else {
       overrides.set('tasks', [[datasets.tasks[0], { ...datasets.tasks[0], id: 'restore', task_type: 'vm.ha_restore' }]])
       await visit('/operations/tasks')
-      await main.getByRole('link', { name: 'Review HA', exact: true }).press('Enter')
+      await (await taskHaLink(page, 'vm0', false)).press('Enter')
       await diagnosis('ha')
       await button('Migration diagnosis').press('Enter')
       await page.waitForURL(origin + '/vms/vm0?tab=migration')
@@ -2760,7 +2826,7 @@ async function exercise(page, mode) {
       await main.getByRole('link', { name: 'Migration diagnosis', exact: true }).press('Enter')
       await diagnosis('migration')
       await page.goBack()
-      await main.getByRole('link', { name: 'Review HA', exact: true }).waitFor()
+      await (await taskHaLink(page, 'vm0', false)).waitFor()
       await checkWidth(page)
     }
     assert(protectionRequests.every(([role,,method]) => role === 'admin' && method === 'GET'))
@@ -3080,22 +3146,39 @@ async function exercise(page, mode) {
     const other = { ...task, id: 'other', status: 'completed' }
     const latest = Array.from({ length: 49 }, (_, i) => ({ ...datasets.tasks[1], id: 'foreign-' + i }))
     overrides.set('vms/vm0/migration/status', noMigration)
-    for (const replacement of [
+    const scope = main.locator('#vm-task-scope')
+    async function checkScope(de) {
+      await scope.waitFor()
+      assert.equal(await scope.getAttribute('lang'), de ? 'de' : 'en')
+      assert.equal(await scope.innerText(), de
+        ? 'Aufgaben für VM vm0 aus den letzten 50 Clusteraufgaben. Dieser Verlauf bestätigt weder das aktuelle Quorum noch die Freigabe zur Wiederherstellung.'
+        : 'Tasks for VM vm0 among the latest 50 cluster tasks. Task history cannot confirm current quorum or authorize recovery.')
+      assert.equal(await main.getByRole('heading', { name: 'Tasks', exact: true }).getAttribute('aria-describedby'), 'vm-task-scope')
+      assert.equal(await main.getByTitle('other', { exact: true }).getAttribute('href'), '/operations/tasks?id=other')
+      assert.equal(await main.locator('a[title^="foreign-"]').count(), 0)
+    }
+    for (const [index, replacement] of [
       { ...task, task_type: 'vm.ha_restart' },
       { ...task, created_at: '2026-05-02 11:15:00' },
       { ...task, target_id: 'vm1' },
       null,
-    ]) {
+    ].entries()) {
       overrides.set('tasks', [[task]])
       await visit(list)
       await main.getByRole('link', { name: 'Migration diagnosis', exact: true }).press('Enter')
       await main.getByText('No cold migration found for this VM.').waitFor()
+      const de = index % 2 === 0
+      await page.evaluate(value => { Object.defineProperty(navigator, 'language', { value }) }, de ? 'de-DE' : 'en-US')
       overrides.set('tasks', [[other, ...(replacement ? [replacement, ...latest.slice(1)] : latest)]])
       await main.getByRole('link', { name: 'Back to tasks for VM · vm0' }).press('Enter')
       await page.waitForURL(origin + list)
-      const notice = main.getByText(/The original migration cannot be identified among the latest 50 tasks/)
+      const notice = main.getByRole('status').filter({ hasText: de
+        ? 'Die ursprüngliche Migration lässt sich unter den letzten 50 Aufgaben nicht eindeutig zuordnen. Angezeigt werden die letzten Aufgaben für VM vm0.'
+        : 'The original migration cannot be identified among the latest 50 tasks. Showing recent tasks for VM vm0.' })
       await notice.waitFor()
-      await main.getByTitle('other', { exact: true }).waitFor()
+      assert.equal(await notice.getAttribute('lang'), de ? 'de' : 'en')
+      await checkScope(de)
+      assert.equal(await main.getByTitle(task.id, { exact: true }).count(), replacement?.target_id === 'vm0' ? 1 : 0)
       const heading = main.getByRole('heading', { name: 'Tasks', exact: true })
       await heading.and(page.locator(':focus')).waitFor()
       for (const el of [heading, notice]) assert(await el.evaluate(node => {
@@ -3106,6 +3189,18 @@ async function exercise(page, mode) {
       await page.keyboard.press('Tab')
       await main.getByRole('link', { name: 'VM HA · vm0', exact: true }).and(page.locator(':focus')).waitFor()
     }
+    role = 'viewer'
+    const german = width !== 390
+    await page.addInitScript(value => Object.defineProperty(navigator, 'language', { value }), german ? 'de-DE' : 'en-US')
+    await visit(list)
+    await checkScope(german)
+    assert.equal(await main.getByRole('link', { name: /VM HA|Migration diagnosis/ }).count(), 0)
+    assert.equal(await main.getByText(/ursprüngliche Migration|original migration/).count(), 0)
+    await main.getByRole('heading', { name: 'Tasks', exact: true }).and(page.locator(':focus')).waitFor()
+    await page.keyboard.press('Tab')
+    await button('Show all recent tasks').and(page.locator(':focus')).waitFor()
+    await checkWidth(page)
+    assert.deepEqual(diagnoses, Array(4).fill(['operator', 'vms/vm0/migration/status', 'GET']))
     assert.deepEqual(writes, [])
     assert.deepEqual(errors, [])
     console.log(width, 'changed or expired migration keeps focus on filtered task heading')
@@ -3309,6 +3404,49 @@ async function exercise(page, mode) {
     console.log(width, 'HA RAM review phases in German and English, neutral unknown, foreign VM ignored')
     return
   }
+  if (cluster && process.argv.includes('--ha-task-links')) {
+    const main = page.locator('main')
+    const de = width !== 390
+    await page.addInitScript(value => Object.defineProperty(navigator, 'language', { value }), de ? 'de-DE' : 'en-US')
+    const twins = ['vm0', 'vm1'].map(id => ({ ...vms[0], id }))
+    overrides.set('vms', [twins])
+    overrides.set('tasks', [twins.map((vm, i) => ({ ...datasets.tasks[0], id: 'job-' + i, target_id: vm.id,
+      task_type: i ? 'vm.ha_restore' : 'vm.ha_restart', status: 'completed' }))])
+    for (const vm of twins) {
+      overrides.set('vms/' + vm.id, [{ vm, config: { ...vm, disk_images: ['/vmm/san/archive/' + vm.id + '.raw'] } }])
+      overrides.set('vms/' + vm.id + '/ha', [{ ...policy, vm_id: vm.id, recovery_needs_review: true,
+        activation_review: true, missing_evidence: [], ram_mirror: { ...policy.ram_mirror, missing_evidence: [] } }])
+    }
+    await visit('/operations/tasks')
+    for (const review of [false, true]) for (const { id } of twins) {
+      const link = await taskHaLink(page, id, review)
+      const vmLink = main.getByRole('link', { name: 'VM · ' + id, exact: true })
+      await vmLink.focus()
+      await page.keyboard.press('Tab')
+      await link.and(page.locator(':focus')).waitFor()
+      assert.equal(await link.getAttribute('lang'), de ? 'de' : 'en')
+      assert.equal(await link.getAttribute('href'), '/vms/' + id + '?tab=ha')
+      await checkWidth(page)
+      await page.keyboard.press('Enter')
+      await page.waitForURL(origin + '/vms/' + id + '?tab=ha')
+      await main.locator('#ha-heading:focus').waitFor()
+      await main.getByText('VM ID · ' + id, { exact: true }).waitFor()
+      await main.getByRole('region', { name: 'RAM activation' }).getByRole('alert').waitFor()
+      await page.goBack()
+      await page.waitForURL(origin + '/operations/tasks')
+      await (await taskHaLink(page, id, true)).waitFor()
+    }
+    role = 'viewer'
+    await visit('/operations/tasks')
+    await main.getByTitle('job-0').waitFor()
+    assert.equal(await main.locator('a[href$="?tab=ha"]').count(), 0)
+    assert.deepEqual(protectionRequests.map(([, path, method]) => [path, method]),
+      ['vm0', 'vm1', 'vm0', 'vm1'].map(id => ['vms/' + id + '/ha', 'GET']))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'HA task links identify same-name VMs, preserve keyboard targets and respect viewer access')
+    return
+  }
   if (cluster && process.argv.includes('--ha-task-switch')) {
     const main = page.locator('main')
     const current = main.getByRole('region', { name: 'Current HA check' })
@@ -3344,7 +3482,7 @@ async function exercise(page, mode) {
     await known.waitFor()
     assert.equal(await current.getByText(/berlin-02/).count(), 0)
     await button('Show all recent tasks').press('Enter')
-    const review = main.getByRole('link', { name: 'Review HA activation' })
+    const review = await taskHaLink(page, 'vm1', true)
     await review.waitFor()
     assert.equal(await review.getAttribute('href'), '/vms/vm1?tab=ha')
     await review.press('Enter')
@@ -3418,6 +3556,7 @@ async function exercise(page, mode) {
     return
   }
   if (cluster && process.argv.includes('--ha-restart')) {
+    await page.addInitScript(value => Object.defineProperty(navigator, 'language', { value }), width === 390 ? 'en-US' : 'de-DE')
     const main = page.locator('main')
     const key = 'vms/vm0/ha'
     const restart = { code: 'unresolved_restart_reservation', role: 'cluster' }
@@ -3456,15 +3595,18 @@ async function exercise(page, mode) {
     await checkNotice()
     overrides.set(key, [report([restart])])
     await main.getByRole('link', { name: 'VM · vm0', exact: true }).press('Enter')
-    await button('Review HA · Activation uncertain').press('Enter')
+    await openHold(page, 'both')
     await checkNotice()
     assert.equal(await handover.count(), 0)
+    await button('General').press('Enter')
+    await openHold(page, 'review')
+    await checkNotice()
     overrides.set(key, [report([close])])
     await button('Refresh HA').press('Enter')
     await handover.waitFor()
     assert.equal(await notice.count(), 0)
     await button('General').press('Enter')
-    await button('Review HA · Activation uncertain').waitFor()
+    await holdButton(page, 'both')
     assert.equal(await button('Power On').count(), 0)
     assert(protectionRequests.every(([role, path, method]) => role === 'admin' && path === key && method === 'GET'))
     assert.deepEqual(writes, [])
@@ -5466,6 +5608,29 @@ async function startReceiptChecks(page, visit, button, overrides) {
   assert.equal(await main.getByText(id).count(), 0)
 }
 
+async function holdButton(page, reason) {
+  const de = await page.evaluate(() => navigator.language.startsWith('de'))
+  const name = {
+    writer: de ? 'Migration prüfen · Wer hat die CoreSAN-Schreibrechte?' : 'Check migration · Who has CoreSAN write access?',
+    review: de ? 'HA prüfen · Aktivierung unklar' : 'Check HA · Activation uncertain',
+    close: de ? 'HA prüfen · CoreSAN-Übergabe offen' : 'Check HA · CoreSAN handover pending',
+    both: de ? 'HA prüfen · Aktivierung unklar und CoreSAN-Übergabe offen' : 'Check HA · Activation uncertain and CoreSAN handover pending',
+  }[reason]
+  const action = page.getByRole('button', { name, exact: true })
+  await action.waitFor()
+  assert.equal(await action.getAttribute('lang'), de ? 'de' : 'en')
+  assert(await action.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight))
+  await checkWidth(page)
+  return action
+}
+
+async function openHold(page, reason) {
+  const action = await holdButton(page, reason)
+  assert.equal(await page.getByRole('button', { name: 'Power On', exact: true }).count(), 0)
+  await action.press('Enter')
+  await page.locator(reason === 'writer' ? '#migration-diagnosis:focus' : '#ha-heading:focus').waitFor()
+}
+
 async function dualHoldChecks(page, visit, button, overrides) {
   const key = 'vms/vm0/ha'
   const diagnosis = 'vms/vm0/migration/status'
@@ -5501,12 +5666,12 @@ async function dualHoldChecks(page, visit, button, overrides) {
   const reload = page.waitForRequest(req => req.method() === 'GET' && req.url().endsWith('/api/tasks'))
   await button('Show all recent tasks').press('Enter')
   await reload
-  await main.getByRole('link', { name: 'Review HA activation' }).waitFor()
+  await (await taskHaLink(page, 'vm0', true)).waitFor()
   await main.getByRole('link', { name: 'VM · vm0', exact: true }).press('Enter')
-  await button('Review HA · Activation uncertain').waitFor()
+  await holdButton(page, 'both')
   assert.equal(await button('Power On').count(), 0)
   status(false, true)
-  await button('Review HA · Activation uncertain').press('Enter')
+  await openHold(page, 'both')
   await main.getByLabel('Change policy').waitFor()
   await review.waitFor()
   assert.equal(await hold.count(), 0)
@@ -5521,7 +5686,7 @@ async function dualHoldChecks(page, visit, button, overrides) {
   await review.waitFor({ state: 'hidden' })
   await hold.waitFor()
   await button('General').press('Enter')
-  await button('Review HA · CoreSAN handover unresolved').waitFor()
+  await holdButton(page, 'close')
   assert.equal(await button('Power On').count(), 0)
   assert.equal(await button('Cold migrate').count(), 0)
   await checkWidth(page)
@@ -5529,6 +5694,7 @@ async function dualHoldChecks(page, visit, button, overrides) {
 }
 
 async function writerChecks(page, visit, button, overrides, posts) {
+  await page.addInitScript(value => Object.defineProperty(navigator, 'language', { value }), page.viewportSize().width === 390 ? 'en-US' : 'de-DE')
   const key = 'vms/vm0/migration/status'
   const main = page.locator('main')
   const target = main.getByRole('heading', { name: 'Destination · berlin-02 (h1)' }).locator('..')
@@ -5555,7 +5721,7 @@ async function writerChecks(page, visit, button, overrides, posts) {
     assert.deepEqual(posts.splice(0), [['vms/vm0/start', 'POST']])
     assert.equal(await button(name).count(), 0)
     if (path === '/machines/list') await main.getByRole('link', { name: 'Review writer handoff' }).press('Enter')
-    else await button('Review migration · CoreSAN writer handoff').press('Enter')
+    else await openHold(page, 'writer')
     await target.getByText(blocked).waitFor()
     await target.getByText('Runtime · stopped').waitFor()
     assert.equal(await source.getByText(/CoreSAN writer handoff/).count(), 0)
@@ -5578,7 +5744,7 @@ async function writerChecks(page, visit, button, overrides, posts) {
   await target.getByText(/Technically possible. No authorization implied/).waitFor()
   assert(await refresh.evaluate(el => el === document.activeElement))
   await button('General').press('Enter')
-  await button('Review migration · CoreSAN writer handoff').waitFor()
+  await holdButton(page, 'writer')
   assert.equal(await button('Power On').count(), 0)
   await checkWidth(page)
   console.log(page.viewportSize().width, 'CoreSAN writer handoff, direct diagnosis, no repeated start')
@@ -5865,9 +6031,7 @@ async function closeChecks(page, visit, button, overrides) {
   // The diagnosis tab also hides power controls. Wait for the general
   // view to render its actual hold before testing it and switching back.
   await main.getByRole('heading', { name: 'Recent Activity' }).waitFor()
-  await button('Review HA · CoreSAN handover unresolved').waitFor()
-  assert.equal(await button('Power On').count(), 0)
-  await button('HA policy').press('Enter')
+  await openHold(page, 'close')
   await hold.waitFor()
   overrides.set(diagnosis, noMigration)
   await button('Open migration diagnosis').press('Enter')
@@ -7002,7 +7166,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--migration-task-changed', '--migration-task-return', '--dual-active', '--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--ha-task-links', '--migration-task-changed', '--migration-task-return', '--dual-active', '--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-retry') || process.argv.includes('--console-auth') || process.argv.includes('--console-fullscreen') || process.argv.includes('--console-session') || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]

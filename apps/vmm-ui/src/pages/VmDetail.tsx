@@ -32,6 +32,21 @@ import { getActionLabel, getActionSeverity } from '../utils/auditLabels'
 import { useVmStore } from '../stores/vmStore'
 import { useClusterStore } from '../stores/clusterStore'
 
+const holdLabels = {
+  de: {
+    writer: 'Migration prüfen · Wer hat die CoreSAN-Schreibrechte?',
+    review: 'HA prüfen · Aktivierung unklar',
+    close: 'HA prüfen · CoreSAN-Übergabe offen',
+    both: 'HA prüfen · Aktivierung unklar und CoreSAN-Übergabe offen',
+  },
+  en: {
+    writer: 'Check migration · Who has CoreSAN write access?',
+    review: 'Check HA · Activation uncertain',
+    close: 'Check HA · CoreSAN handover pending',
+    both: 'Check HA · Activation uncertain and CoreSAN handover pending',
+  },
+}
+
 const tabs = [
   { id: 'general', label: 'General' },
   { id: 'storage', label: 'Storage' },
@@ -87,11 +102,13 @@ export default function VmDetail() {
   const writerHeld = !!id && isCluster && writerHolds.has(id)
   const haHold = id && isCluster ? haHolds.get(id) : undefined
   const migrationHold = id && isCluster ? migrationHolds.get(id) : undefined
+  const holdLanguage = navigator.language.startsWith('de') ? 'de' : 'en'
   const reviewLink = useRef<HTMLAnchorElement>(null)
   useEffect(() => {
     if (!showMigrateDialog && migrationHold) reviewLink.current?.focus()
   }, [showMigrateDialog, migrationHold])
   const held = writerHeld || !!haHold || !!migrationHold
+  const labels = holdLabels[holdLanguage]
   const diagnosis = activeTab === 'migration' || activeTab === 'ha'
   // Keep the HA link to attached disks usable on touch devices in landscape.
   const showLandscapeConsole = !held && !diagnosis && !(isCluster && activeTab === 'storage') &&
@@ -238,20 +255,26 @@ export default function VmDetail() {
           </div>
         </div>
 
-        {operator && migrationHold && !showMigrateDialog && <div role="alert" className="min-w-0 text-sm wrap-anywhere text-vmm-warning">
-          Migration request unconfirmed for VM {vm.id} from {migrationHold.source} to {migrationHold.target}.
-          {' '}Do not retry or start either copy. Verify both hosts and refresh the diagnosis.
+        {operator && migrationHold && !showMigrateDialog && <div role="alert" lang={holdLanguage}
+          className="min-w-0 text-sm wrap-anywhere text-vmm-warning">
+          <p>{holdLanguage === 'de'
+            ? `Migration für VM ${vm.id} von Host ${migrationHold.source} zu Host ${migrationHold.target} unbestätigt. Prüfen Sie beide Hosts. Keine Kopie starten und die Migration nicht wiederholen.`
+            : `Migration of VM ${vm.id} from host ${migrationHold.source} to host ${migrationHold.target} is unconfirmed. Check both hosts. Do not start either copy or retry migration.`}</p>
           {activeTab !== 'migration' && <Link ref={reviewLink} className="block underline text-vmm-accent"
-            to={'/vms/' + encodeURIComponent(vm.id) + '?tab=migration'}>Review unconfirmed migration</Link>}
+            to={'/vms/' + encodeURIComponent(vm.id) + '?tab=migration'}>
+            {holdLanguage === 'de' ? 'Unbestätigte Migration prüfen' : 'Review unconfirmed migration'}
+          </Link>}
         </div>}
         {/* Power controls */}
-        {operator && writerHeld && !diagnosis && <Button variant="outline" onClick={() => {
-          setPowerError('')
-          setActiveTab('migration')
-        }}>Review migration · CoreSAN writer handoff</Button>}
-        {operator && haHold && !diagnosis && <Button variant="outline" onClick={() => {
-          setActiveTab('ha')
-        }}>Review HA · {haHold.review ? 'Activation uncertain' : 'CoreSAN handover unresolved'}</Button>}
+        {operator && writerHeld && !diagnosis && <Button variant="outline"
+          lang={holdLanguage} className="min-w-0 max-w-full whitespace-normal wrap-anywhere" onClick={() => {
+            setPowerError('')
+            setActiveTab('migration')
+          }}>{labels.writer}</Button>}
+        {operator && haHold && !diagnosis && <Button variant="outline"
+          lang={holdLanguage} className="min-w-0 max-w-full whitespace-normal wrap-anywhere" onClick={() => {
+            setActiveTab('ha')
+          }}>{haHold.review && haHold.close ? labels.both : haHold.review ? labels.review : labels.close}</Button>}
         {operator && !diagnosis && !held && <div className="flex items-center gap-2 flex-wrap">
           {isStopped ? (
             <Button variant="primary" size="sm" icon={<Power size={14} />} disabled={pending} onClick={handleStart}>Power On</Button>
