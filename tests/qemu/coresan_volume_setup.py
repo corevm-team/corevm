@@ -12,9 +12,16 @@ def _check_guest(guest, index):
                 'Expected disposable CoreSAN pair guest')
 
 
-def wait_volumes(guest, pair):
+def wait_volumes(guest, pair, *, after_restart=False):
     for pin in pair.bindings:
-        wait_pair_socket(guest, pin.volume)
+        if after_restart:
+            guest.vm.preview.step(f'Nach Neustart · Zielsocket Disk({pin.slot}) prüfen')
+        try:
+            wait_pair_socket(guest, pin.volume)
+        except (RuntimeError, OSError):
+            if after_restart:
+                guest.vm.preview.finish(False, f'Nach Neustart · Socket Disk({pin.slot}) nicht bestätigt')
+            raise
 
 
 def _check_setup(guests, pair):
@@ -45,5 +52,6 @@ def restart_volumes(guests, pair):
     target = guests[1]
     target.restart()
     with san.phase('restart_quorum', target.name):
-        wait_volumes(target, pair)
+        wait_volumes(target, pair, after_restart=True)
+        target.vm.preview.step('Nach Neustart · Zielquorum prüfen')
         san.quorum(guests)

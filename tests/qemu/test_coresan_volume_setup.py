@@ -3,7 +3,7 @@ import base64
 import json
 import shlex
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import coresan as san
 from coresan_volume_setup import provision_volumes, restart_volumes
@@ -14,7 +14,7 @@ from test_coresan_volumes import A, B
 class Setup(unittest.TestCase):
     def setUp(self):
         self.pair = VolumePair([A, B])
-        self.guests = [san.Guest(i, None, None, self.shell) for i in range(2)]
+        self.guests = [san.Guest(i, Mock(), None, self.shell) for i in range(2)]
         for i, g in enumerate(self.guests):
             g.node = 'node-' + str(i)
             g.root = '/var/tmp/coresan.abcdefg' + str(i)
@@ -70,7 +70,21 @@ class Setup(unittest.TestCase):
             restart_volumes(self.guests, self.pair)
         self.assertEqual(target.shell.call_count, 2)
         self.assertIn(A, target.shell.call_args_list[0].args[0])
+        self.assertIn(B, target.shell.call_args_list[1].args[0])
+        target.vm.preview.finish.assert_called_once_with(False, 'Nach Neustart · Socket Disk(2) nicht bestätigt')
         self.quorum.assert_not_called()
+
+    def test_preview_identifies_slots_before_quorum(self):
+        target = self.guests[1]
+        target.restart = Mock()
+        restart_volumes(self.guests, self.pair)
+        self.assertEqual(target.vm.preview.step.call_args_list, [
+            call('Nach Neustart · Zielsocket Disk(0) prüfen'),
+            call('Nach Neustart · Zielsocket Disk(2) prüfen'),
+            call('Nach Neustart · Zielquorum prüfen'),
+        ])
+        target.vm.preview.finish.assert_not_called()
+        self.quorum.assert_called_once_with(self.guests)
 
     def test_wrong_guest_before_any_commands(self):
         self.guests[1].pair = False
