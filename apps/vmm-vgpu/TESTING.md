@@ -411,6 +411,24 @@ prüft den servereigenen CVB1-Socket, abgelehnte Überbuchungen, zwei gültige
 Vulkan-Initialisierung, Renderer, Hostadapter oder Gast. Sie liefern keinen
 Nachweis für native PCI-Bindung, Hardwarequoten oder GPU-Leistung.
 
+Für die Prüfung der Auftragsreihenfolge im gleichen Server-Testbinary
+zusätzlich die folgenden CPU-Tests ausführen. Die Tests starten nur eigene
+Testprozesse mit privaten Unix-Sockets.
+
+```bash
+"$server" --test-threads=1 \
+  invalid_group_before_control_connect \
+  invalid_group_interrupts_pending_update \
+  acknowledged_update_without_worker_group \
+  unresponsive_worker_after_invalid_group
+```
+
+Alle vier Fälle müssen bestehen. Bei einer fehlenden oder widersprüchlichen
+Sitzungsgruppe darf der Host die Karte auch nach Exit 0 nicht freigeben.
+Ein unverändertes Budget wird vor dem Versand erkannt. Der Test
+`host_limits_stop_both_overbookings_before_the_worker_socket` prüft diesen
+Fall zusammen mit den getrennten Grenzen für Zeitanteil und VRAM.
+
 ## Nativer CVG1-Transport mit separatem CPU-Testprozess
 
 Der ignorierte Test `worker::tests::native::external_cpu_worker` ist nur

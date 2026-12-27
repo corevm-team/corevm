@@ -79,9 +79,23 @@ impl Client {
         self.finish()
     }
 
+    /// Include the caller's wait for the session and its observation in
+    /// the same deadline. A later caller deadline cannot extend our timeout.
+    pub fn update_before(
+        &mut self,
+        key: Key,
+        budget: Booking,
+        deadline: Instant,
+    ) -> Result<(Key, Booking), Error> {
+        self.begin_with(key, budget, Some(deadline), Instant::now, |mut s, buf| {
+            s.write(buf)
+        })?;
+        self.finish()
+    }
+
     /// Sending alone never confirms a booking. Finish before the deadline.
     pub fn begin(&mut self, key: Key, budget: Booking) -> Result<(), Error> {
-        self.begin_with(key, budget, Instant::now, |mut s, buf| s.write(buf))
+        self.begin_with(key, budget, None, Instant::now, |mut s, buf| s.write(buf))
     }
 
     fn remaining(&mut self, deadline: Instant, now: Instant) -> Result<Duration, Error> {
@@ -96,6 +110,7 @@ impl Client {
         &mut self,
         key: Key,
         budget: Booking,
+        bound: Option<Instant>,
         now: impl Fn() -> Instant,
         mut write: impl FnMut(&UnixStream, &[u8]) -> io::Result<usize>,
     ) -> Result<(), Error> {
@@ -109,6 +124,7 @@ impl Client {
             return Err(Error::InvalidInput);
         }
         let deadline = now().checked_add(self.timeout).ok_or(Error::InvalidInput)?;
+        let deadline = bound.map_or(deadline, |limit| limit.min(deadline));
         let mut wire = [0; 36];
         wire[..4].copy_from_slice(b"CVB1");
         wire[4..12].copy_from_slice(&key.vm.to_le_bytes());
@@ -230,6 +246,16 @@ mod tests {
     }
 
     #[test]
+    fn external_deadline_cannot_restart_the_timeout_or_send_a_late_update() {
+        let (mut client, mut peer) = pair();
+        assert_eq!(
+            client.update_before(KEY, BUDGET, Instant::now()),
+            Err(Error::Unconfirmed(ErrorKind::TimedOut))
+        );
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
     fn fragmented_ok_must_return_strictly_before_original_deadline() {
         for elapsed in [LIMIT - TICK, LIMIT, LIMIT + TICK] {
             let (mut client, mut peer) = pair();
@@ -239,6 +265,7 @@ mod tests {
                 .begin_with(
                     KEY,
                     BUDGET,
+                    None,
                     || clock.get(),
                     |mut socket, buf| {
                         let sent = socket.write(buf)?;
@@ -282,6 +309,7 @@ mod tests {
             let result = client.begin_with(
                 KEY,
                 BUDGET,
+                None,
                 || clock.get(),
                 |mut socket, buf| {
                     calls += 1;

@@ -4,6 +4,7 @@
 pub mod ledger;
 pub mod release;
 mod strict;
+pub mod update_order;
 pub use strict::SessionBudget;
 
 use super::{ffi::broker::REQUIRED_BYTES, valid_bdf};

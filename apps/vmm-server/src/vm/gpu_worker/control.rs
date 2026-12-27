@@ -1,6 +1,6 @@
 //! Single owner of the launcher's CVB1 connection. A positive reply is
 //! evidence of an update only for this process and this exact session.
-use super::{Binding, ExitEvidence, Key, Release};
+use super::{pool::Updates, Binding, ExitEvidence, Key, Release};
 use libcorevm::gpu::{
     booking::Booking,
     cvb1::{Client, Error},
@@ -30,7 +30,21 @@ impl Control {
         }
     }
 
-    pub(crate) fn update(&mut self, key: Key, budget: Booking) -> Result<(), Error> {
+    pub(super) fn abort(&mut self) {
+        self.uncertain = true;
+        self.client.interrupt_handle().shutdown();
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.uncertain
+    }
+
+    pub(super) fn update(
+        &mut self,
+        key: Key,
+        budget: Booking,
+        deadline: Instant,
+    ) -> Result<(), Error> {
         if self.uncertain {
             return Err(Error::Closed);
         }
@@ -42,7 +56,7 @@ impl Control {
         if budget.percent > self.limits.percent || budget.bytes > self.limits.bytes {
             return Err(Error::InvalidInput);
         }
-        match self.client.update(key, budget) {
+        match self.client.update_before(key, budget, deadline) {
             Ok((confirmed, value)) if confirmed == key && value == budget => {
                 *last = Some(value);
                 Ok(())
@@ -75,7 +89,7 @@ pub(super) fn supervise_controlled(
     plan: &[(Key, Booking)],
     listener: UnixListener,
     timeout: Duration,
-    drive: impl FnOnce(&mut Control),
+    drive: impl FnOnce(&mut Control, &Updates),
 ) -> io::Result<ExitEvidence> {
     let process = binding.process_generation;
     let limits = binding.limits;
@@ -86,11 +100,13 @@ pub(super) fn supervise_controlled(
     listener.set_nonblocking(true)?;
     let keys: Vec<_> = plan.iter().map(|(key, _)| *key).collect();
     let keys = keys.as_slice();
+    let updates = Updates::new(binding.clone());
+    let order = &updates;
     super::run(
         command,
         binding,
         keys,
-        Some(plan),
+        Some((plan, order)),
         move |pid, observation| {
             let socket = loop {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -115,7 +131,7 @@ pub(super) fn supervise_controlled(
             }
             let mut control = Control::new(Client::new(socket, process, timeout)?, limits, keys);
             observation.lock().unwrap().attach(&control.client)?;
-            drive(&mut control);
+            drive(&mut control, order);
             Ok(Some(control))
         },
     )
@@ -153,11 +169,12 @@ mod tests {
         assert!(!control.matches(&[report]));
         report.limit_bytes -= 1;
         drop(worker);
+        let deadline = Instant::now() + Duration::from_secs(1);
         assert!(matches!(
-            control.update(key, budget),
+            control.update(key, budget, deadline),
             Err(Error::Unconfirmed(_))
         ));
-        assert_eq!(control.update(key, budget), Err(Error::Closed));
+        assert_eq!(control.update(key, budget, deadline), Err(Error::Closed));
         assert!(!control.matches(&[report]));
     }
 }

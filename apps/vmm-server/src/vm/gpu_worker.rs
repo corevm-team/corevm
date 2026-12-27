@@ -50,7 +50,7 @@ fn read_sessions(
     reader: &mut Reader,
     pipe: &mut impl io::BufRead,
     sessions: &mut [Session],
-    initial: Option<&[(Key, Booking)]>,
+    initial: Option<(&[(Key, Booking)], &pool::Updates)>,
 ) -> Option<Vec<Release>> {
     let mut phases = vec![Phase::Pending; sessions.len()];
     let position = |sessions: &[Session], vm, vm_generation, generation| {
@@ -61,46 +61,51 @@ fn read_sessions(
     };
     loop {
         match reader.read_next(pipe, sessions).ok()? {
-            Record::Booking(snapshot) => match snapshot.event {
-                Event::Start => {
-                    let rows = reader.session_rows()?;
-                    if initial.is_some_and(|plan| !matches_initial(rows, plan)) {
-                        return None;
+            Record::Booking(snapshot) => {
+                match snapshot.event {
+                    Event::Start => {
+                        let rows = reader.session_rows()?;
+                        if initial.is_some_and(|(plan, _)| !matches_initial(rows, plan)) {
+                            return None;
+                        }
                     }
-                }
-                Event::Update => {}
-                Event::Open {
-                    vm,
-                    vm_generation,
-                    generation,
-                } => {
-                    let i = position(sessions, vm, vm_generation, generation)?;
-                    if phases[i] != Phase::Pending
-                        || sessions.iter().enumerate().any(|(j, s)| {
-                            s.key().vm == vm
-                                && (matches!(phases[j], Phase::Open | Phase::Finished)
-                                    || (phases[j] == Phase::Reported
-                                        && s.key().generation >= generation))
-                        })
-                    {
-                        return None;
+                    Event::Update => {}
+                    Event::Open {
+                        vm,
+                        vm_generation,
+                        generation,
+                    } => {
+                        let i = position(sessions, vm, vm_generation, generation)?;
+                        if phases[i] != Phase::Pending
+                            || sessions.iter().enumerate().any(|(j, s)| {
+                                s.key().vm == vm
+                                    && (matches!(phases[j], Phase::Open | Phase::Finished)
+                                        || (phases[j] == Phase::Reported
+                                            && s.key().generation >= generation))
+                            })
+                        {
+                            return None;
+                        }
+                        phases[i] = Phase::Open;
                     }
-                    phases[i] = Phase::Open;
-                }
-                Event::Finish {
-                    vm,
-                    vm_generation,
-                    generation,
-                } => {
-                    let i = position(sessions, vm, vm_generation, generation)?;
-                    if phases[i] != Phase::Open {
-                        return None;
+                    Event::Finish {
+                        vm,
+                        vm_generation,
+                        generation,
+                    } => {
+                        let i = position(sessions, vm, vm_generation, generation)?;
+                        if phases[i] != Phase::Open {
+                            return None;
+                        }
+                        phases[i] = Phase::Finished;
                     }
-                    phases[i] = Phase::Finished;
+                    // A never-opened allocation needs a separate controller decision.
+                    Event::Unused { .. } => return None,
                 }
-                // A never-opened allocation needs a separate controller decision.
-                Event::Unused { .. } => return None,
-            },
+                if let Some((_, updates)) = initial {
+                    updates.group(reader)?;
+                }
+            }
             Record::Released(report) => {
                 let k = report.key;
                 let i = position(sessions, k.vm, k.vm_generation, k.generation)?;
@@ -191,7 +196,7 @@ fn run(
     command: &mut Command,
     binding: Binding,
     keys: &[Key],
-    initial: Option<&[(Key, Booking)]>,
+    initial: Option<(&[(Key, Booking)], &pool::Updates)>,
     connect: impl FnOnce(u32, &Mutex<Observation>) -> io::Result<Option<control::Control>>,
 ) -> io::Result<ExitEvidence> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid CVG1 launch binding");
@@ -229,6 +234,8 @@ fn run(
         let state = &observation;
         let observer = scope.spawn(move || {
             let releases = read_sessions(&mut reader, &mut pipe, &mut sessions, initial);
+            let complete = initial.is_none_or(|(_, order)| order.close());
+            let releases = releases.filter(|_| complete);
             if releases.is_none() {
                 state.lock().unwrap().fail();
             }
@@ -241,7 +248,8 @@ fn run(
             (reader.last_booking().cloned(), releases)
         });
         let mut control = connect(child.0.id(), &observation)?;
-        let status = if outcome.recv() == Ok(true) {
+        let complete = control.as_ref().is_none_or(|c| !c.failed()) && outcome.recv() == Ok(true);
+        let status = if complete {
             child.0.wait()?
         } else {
             drop(control.take());
@@ -251,7 +259,7 @@ fn run(
             .join()
             .map_err(|_| io::Error::other("CVG1 observation failed"))?;
         let releases = releases.filter(|reports| {
-            status.success() && control.as_ref().is_none_or(|c| c.matches(reports))
+            complete && status.success() && control.as_ref().is_none_or(|c| c.matches(reports))
         });
         Ok(ExitEvidence {
             status,
@@ -637,6 +645,58 @@ mod tests {
     }
 
     #[test]
+    fn invalid_group_before_control_connect_skips_callback_and_holds_card() {
+        let (lab, listener) = Lab::listener();
+        let pid_path = lab.0.join("worker.pid");
+        // No connect and no EOF until the supervisor terminates this exact PID.
+        // exec keeps the waiter in the shell's process, with no descendants.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"printf '%s' "$$" > "$1" || exit 91
+printf '%s' "$2" >&2
+exec /bin/sleep 12"#,
+            "preconnect",
+        ])
+        .arg(&pid_path)
+        .arg(START.replace("count=1", "count=2"));
+        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16, &[], &[]).unwrap();
+        let initial = Booking {
+            percent: 35,
+            bytes: 2 * GIB,
+        };
+        let mut called = false;
+        let handshake = Duration::from_secs(8);
+        let start = Instant::now();
+        let result = pool.supervise(
+            &mut cmd,
+            binding(),
+            &[(FIRST, initial)],
+            listener,
+            handshake,
+            |_| called = true,
+        );
+        let elapsed = start.elapsed();
+        let pid: u32 = std::fs::read_to_string(&pid_path).unwrap().parse().unwrap();
+        std::fs::remove_file(pid_path).unwrap();
+        // An unreaped zombie would still have a proc entry.
+        assert_eq!(
+            std::fs::metadata(format!("/proc/{pid}"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!called);
+        assert!(elapsed < handshake / 2, "early rejection took {elapsed:?}");
+        assert_eq!(
+            pool.held(&binding().bdf).unwrap(),
+            Some((binding(), initial))
+        );
+        eprintln!("preconnect rejected after {elapsed:?}, PID {pid} reaped");
+    }
+
+    #[test]
     fn invalid_group_interrupts_pending_update_before_drain_and_holds_the_card() {
         use std::io::{Read, Write};
         const FIXTURE: &str = "COREVM_TEST_BAD_GROUP_SOCKET";
@@ -645,6 +705,7 @@ mod tests {
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
+            eprint!("{START}{OPEN}");
             socket.read_exact(&mut [0; 36]).unwrap();
             // A missing second session row, then a worker that waits for
             // control EOF before writing more than a pipe's capacity.
@@ -692,7 +753,74 @@ mod tests {
             .unwrap();
         assert!(start.elapsed() < Duration::from_secs(4));
         assert!(result.status.success());
-        assert!(result.last_booking.is_none() && result.releases.is_none());
+        assert_eq!(result.last_booking.unwrap().seq, 2);
+        assert!(result.releases.is_none());
+        assert_eq!(
+            pool.held(&binding().bdf).unwrap(),
+            Some((binding(), initial))
+        );
+    }
+
+    #[test]
+    fn acknowledged_update_without_worker_group_times_out_and_holds_initial_plan() {
+        use std::io::{Read, Write};
+        const FIXTURE: &str = "COREVM_TEST_ACK_ONLY_SOCKET";
+        if let Some(path) = std::env::var_os(FIXTURE) {
+            let mut socket = std::os::unix::net::UnixStream::connect(path).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            eprint!("{START}{OPEN}");
+            let mut wire = [0; 36];
+            socket.read_exact(&mut wire).unwrap();
+            assert_eq!(&wire[..4], b"CVB1");
+            socket.write_all(b"OK\n").unwrap();
+            // Acknowledgement alone must not alter either host reservation.
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            return;
+        }
+        let (lab, listener) = Lab::listener();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "vm::gpu_worker::tests::acknowledged_update_without_worker_group_times_out_and_holds_initial_plan",
+            "--nocapture",
+            "--test-threads=1",
+        ]).env(FIXTURE, lab.0.join("ctl"));
+        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16, &[], &[]).unwrap();
+        let initial = Booking {
+            percent: 35,
+            bytes: 2 * GIB,
+        };
+        let start = Instant::now();
+        let result = pool
+            .supervise(
+                &mut cmd,
+                binding(),
+                &[(FIRST, initial)],
+                listener,
+                Duration::from_secs(1),
+                |control| {
+                    let new = Booking {
+                        percent: 14,
+                        bytes: 3 * GIB,
+                    };
+                    assert_eq!(
+                        control.update(FIRST, new),
+                        Err(libcorevm::gpu::cvb1::Error::Unconfirmed(
+                            io::ErrorKind::TimedOut
+                        ))
+                    );
+                    assert_eq!(
+                        control.update(FIRST, new),
+                        Err(libcorevm::gpu::cvb1::Error::Closed)
+                    );
+                },
+            )
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(result.status.success());
+        assert!(result.releases.is_none());
         assert_eq!(
             pool.held(&binding().bdf).unwrap(),
             Some((binding(), initial))

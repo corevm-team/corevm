@@ -25,6 +25,7 @@ impl SessionBudget {
 #[derive(Default)]
 pub(super) struct State {
     rows: Vec<SessionBudget>,
+    update: Option<SessionBudget>,
     history: BTreeMap<(u64, u64, u32), Booking>,
     pub(super) awaiting: Option<Key>,
 }
@@ -46,6 +47,24 @@ impl Reader {
         Some(&self.strict.as_ref()?.rows)
     }
 
+    /// Only for the current complete update group. Compare with the single
+    /// outstanding controller request. This observation is not a CVB1 ACK.
+    pub fn last_update(&self) -> Option<(Key, Booking)> {
+        if self.closed {
+            return None;
+        }
+        let row = self.strict.as_ref()?.update?;
+        Some((
+            Key {
+                process: self.binding.process_generation,
+                vm: row.vm,
+                vm_generation: row.vm_generation,
+                generation: row.generation,
+            },
+            row.budget,
+        ))
+    }
+
     /// Most recent observed budget for this exact opened connection, including
     /// earlier generations. No inference about unobserved successor sessions.
     pub fn observed_budget(&self, key: Key) -> Option<Booking> {
@@ -62,6 +81,7 @@ impl Reader {
 
 #[derive(Default)]
 pub(super) struct Group {
+    marker: Option<SessionBudget>,
     seq: u64,
     count: usize,
     rows: Vec<SessionBudget>,
@@ -69,20 +89,28 @@ pub(super) struct Group {
 
 impl Group {
     pub(super) fn pending(&self) -> bool {
-        !self.rows.is_empty()
+        self.marker.is_some() || !self.rows.is_empty()
     }
 
     pub(super) fn consume(&mut self, line: &str) -> Result<bool, Error> {
-        match line.split_ascii_whitespace().next() {
-            Some("vgpu_session") => (),
+        let marker = match line.split_ascii_whitespace().next() {
+            Some("vgpu_update") if !self.pending() => true,
+            Some("vgpu_session") => false,
             Some("vgpu_booking") => return Ok(false),
             _ if self.pending() => return Err(Error::Gap),
             _ => return Ok(false),
-        }
-        let mut words = line.strip_suffix('\n').ok_or(Error::Framing)?.split(' ');
-        if words.next() != Some("vgpu_session") {
-            return Err(Error::Fields);
-        }
+        };
+        let prefix = if marker {
+            "vgpu_update "
+        } else {
+            "vgpu_session "
+        };
+        let mut words = line
+            .strip_suffix('\n')
+            .ok_or(Error::Framing)?
+            .strip_prefix(prefix)
+            .ok_or(Error::Fields)?
+            .split(' ');
         let mut take = |name: &str| {
             number(
                 words
@@ -91,9 +119,15 @@ impl Group {
                     .ok_or(Error::Fields)?,
             )
         };
-        let seq = take("seq=")?;
-        let index = take("index=")?;
-        let count = usize::try_from(take("count=")?).map_err(|_| Error::Limits)?;
+        let header = if marker {
+            None
+        } else {
+            Some((
+                take("seq=")?,
+                take("index=")?,
+                usize::try_from(take("count=")?).map_err(|_| Error::Limits)?,
+            ))
+        };
         let vm = take("vm=")?;
         let vm_generation = take("vm_generation=")?;
         let generation = take("generation=")?;
@@ -102,22 +136,10 @@ impl Group {
         if words.next().is_some() || vm == 0 || vm_generation == 0 || generation > 65536 {
             return Err(Error::Fields);
         }
-        if !(1..=MAX_SESSIONS).contains(&count)
-            || !(1..=100).contains(&percent)
-            || bytes < REQUIRED_BYTES
-        {
+        if !(1..=100).contains(&percent) || bytes < REQUIRED_BYTES {
             return Err(Error::Limits);
         }
-        if index != self.rows.len() as u64 + 1
-            || self.rows.len() >= count
-            || (self.pending() && (seq != self.seq || count != self.count))
-            || self.rows.last().is_some_and(|r| r.vm >= vm)
-        {
-            return Err(Error::Conflict);
-        }
-        self.seq = seq;
-        self.count = count;
-        self.rows.push(SessionBudget {
+        let row = SessionBudget {
             vm,
             vm_generation,
             generation: generation as u32,
@@ -125,7 +147,27 @@ impl Group {
                 percent: percent as u8,
                 bytes,
             },
-        });
+        };
+        let Some((seq, index, count)) = header else {
+            if generation == 0 {
+                return Err(Error::Fields);
+            }
+            self.marker = Some(row);
+            return Ok(true);
+        };
+        if !(1..=MAX_SESSIONS).contains(&count) {
+            return Err(Error::Limits);
+        }
+        if index != self.rows.len() as u64 + 1
+            || self.rows.len() >= count
+            || (!self.rows.is_empty() && (seq != self.seq || count != self.count))
+            || self.rows.last().is_some_and(|r| r.vm >= vm)
+        {
+            return Err(Error::Conflict);
+        }
+        self.seq = seq;
+        self.count = count;
+        self.rows.push(row);
         Ok(true)
     }
 }
@@ -154,6 +196,9 @@ impl State {
     ) -> Result<(), Error> {
         if self.awaiting.is_some() || g.count != g.rows.len() || (g.pending() && g.seq != s.seq) {
             return Err(Error::Gap);
+        }
+        if g.marker.is_some() != (s.event == Event::Update) {
+            return Err(Error::Conflict);
         }
         let mut total = Booking {
             percent: 0,
@@ -256,22 +301,22 @@ impl State {
                 if self.rows.len() != g.rows.len() {
                     return Err(Error::Conflict);
                 }
-                let mut changes = 0;
-                let mut active = false;
+                // Local no-ops never reach CVB1. Require exactly one delta,
+                // even if another live VM already has the requested limits.
+                let marker = g.marker.ok_or(Error::Gap)?;
+                let mut changed = false;
                 for (prior, row) in self.rows.iter().zip(&g.rows) {
                     if prior.id() != row.id() {
                         return Err(Error::Conflict);
                     }
-                    let open = row.generation != 0 && authorized(row)?.final_report().is_none();
-                    active |= open;
                     if prior.budget != row.budget {
-                        changes += 1;
-                        if !open || changes > 1 {
+                        if *row != marker || authorized(row)?.final_report().is_some() {
                             return Err(Error::Conflict);
                         }
+                        changed = true;
                     }
                 }
-                if !active {
+                if !changed {
                     return Err(Error::Conflict);
                 }
             }
@@ -281,6 +326,7 @@ impl State {
                 self.history.insert(r.id(), r.budget);
             }
         }
+        self.update = g.marker;
         self.rows = g.rows;
         self.awaiting = awaiting;
         Ok(())
@@ -342,6 +388,7 @@ mod tests {
             + &group(3, 1, 40000, "finish")
             + RELEASE
             + &group(4, 2, 40000, "open")
+            + "vgpu_update vm=1 vm_generation=41 generation=2 percent=20 limit_bytes=50000\n"
             + &group(5, 2, 50000, "update");
         for size in [1, 7, 4096] {
             let mut reader = Reader::new_strict(binding()).unwrap();
@@ -560,5 +607,99 @@ mod tests {
             .read_next(&mut old.as_bytes(), &mut sessions)
             .is_err());
         assert_eq!(strict.last_booking(), None);
+    }
+
+    fn pair(seq: u64, bytes: u64, event: &str) -> String {
+        let a = row(seq, u32::from(seq >= 2), bytes).replace("count=1", "count=2");
+        let b = row(seq, u32::from(seq >= 3), 50000).replace(
+            "index=1 count=1 vm=1 vm_generation=41",
+            "index=2 count=2 vm=2 vm_generation=42",
+        );
+        format!(
+            "{a}{b}vgpu_booking booked_percent=40 booked_bytes={} seq={seq} event={event}\n",
+            bytes + 50000
+        )
+    }
+
+    const MARKER: &str =
+        "vgpu_update vm=1 vm_generation=41 generation=1 percent=20 limit_bytes=50000\n";
+
+    fn opened_pair() -> (Reader, [Session; 2]) {
+        let mut reader = Reader::new_strict(binding()).unwrap();
+        let mut sessions = [session(1, 1), session(2, 1)];
+        let wire = pair(1, 40000, "start")
+            + &pair(2, 40000, "open vm=1 vm_generation=41 generation=1")
+            + &pair(3, 40000, "open vm=2 vm_generation=42 generation=1");
+        let mut input = wire.as_bytes();
+        for _ in 1..=3 {
+            reader.read_next(&mut input, &mut sessions).unwrap();
+            assert_eq!(reader.last_update(), None);
+        }
+        (reader, sessions)
+    }
+
+    #[test]
+    fn exact_marker_commits_once_even_when_final_budgets_are_equal() {
+        let (mut reader, mut sessions) = opened_pair();
+        let wire = MARKER.to_owned() + &pair(4, 50000, "update") + &pair(5, 40000, "update");
+        let mut input = BufReader::with_capacity(1, wire.as_bytes());
+        reader.read_next(&mut input, &mut sessions).unwrap();
+        assert_eq!(
+            reader.last_update(),
+            Some((
+                sessions[0].key(),
+                Booking {
+                    percent: 20,
+                    bytes: 50000
+                }
+            ))
+        );
+        assert!(reader.read_next(&mut input, &mut sessions).is_err());
+        assert_eq!(reader.last_update(), None);
+        assert_eq!(reader.last_booking().unwrap().seq, 4);
+    }
+
+    #[test]
+    fn broken_or_misdirected_marker_never_changes_history() {
+        let update = pair(4, 50000, "update");
+        let wrong = MARKER.replace("vm=1 vm_generation=41", "vm=2 vm_generation=42");
+        let noop = pair(4, 40000, "update");
+        for bad in [
+            update.clone(),
+            wrong.clone() + &update,
+            wrong + &noop,
+            MARKER.to_owned() + MARKER + &update,
+            MARKER.replace("=41 ", "=42 ") + &update,
+            MARKER.replace("generation=1 ", "generation=2 ") + &update,
+            MARKER.replace("generation=1 ", "generation=0 ") + &update,
+            MARKER.replace("20 ", "21 ") + &update,
+            MARKER.replace("50000", "49999") + &update,
+            MARKER.replace("50000", "50000 extra=1") + &update,
+            MARKER.to_owned(),
+            MARKER.to_owned() + RELEASE,
+            MARKER.to_owned() + &pair(4, 40000, "finish vm=1 vm_generation=41 generation=1"),
+            MARKER.to_owned() + &row(4, 1, 50000),
+            MARKER.to_owned() + "diagnostic\n" + &update,
+            update.replace("vgpu_booking", &format!("{MARKER}vgpu_booking")),
+        ] {
+            let (mut reader, mut sessions) = opened_pair();
+            assert!(
+                reader
+                    .read_next(&mut bad.as_bytes(), &mut sessions)
+                    .is_err(),
+                "{bad}"
+            );
+            assert_eq!(reader.last_booking().unwrap().seq, 3);
+            assert_eq!(
+                reader.observed_budget(sessions[0].key()).unwrap().bytes,
+                40000
+            );
+            assert_eq!(reader.last_update(), None);
+            assert!(sessions.iter().all(|s| s.final_report().is_none()));
+            assert_eq!(
+                reader.read_next(&mut update.as_bytes(), &mut sessions),
+                Err(ReadError::Booking(Error::Closed))
+            );
+        }
     }
 }

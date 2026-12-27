@@ -93,15 +93,20 @@ impl Control {
     // Sequence numbers order complete observations on this worker stream only.
     // Reconnects retain the plan, so equal totals must still advance the sequence.
     pub(super) fn log_booking(&mut self, event: std::fmt::Arguments<'_>) -> Result<(), String> {
+        self.emit_booking("", event)
+    }
+
+    fn emit_booking(&mut self, marker: &str, event: std::fmt::Arguments<'_>) -> Result<(), String> {
         let seq = self
             .sequence
             .checked_add(1)
             .ok_or("Booking sequence exhausted")?;
         let (Booking { percent, bytes }, rows) = self.snapshot(seq)?;
         self.sequence = seq;
-        // One stderr lock across the bounded rows and their legacy commit line.
+        // A session reader can log vgpu_delivery concurrently. Keep the
+        // marker, rows and commit under one stderr lock after snapshotting.
         eprintln!(
-            "{rows}vgpu_booking booked_percent={percent} booked_bytes={bytes} seq={seq} event={event}"
+            "{marker}{rows}vgpu_booking booked_percent={percent} booked_bytes={bytes} seq={seq} event={event}"
         );
         Ok(())
     }
@@ -157,9 +162,9 @@ impl Control {
             }
             self.received = 0;
             self.response = match self.apply(pool, sessions) {
-                Ok(()) => {
+                Ok(marker) => {
                     // An inconsistent snapshot is fatal, never NACK a committed update.
-                    self.log_booking(format_args!("update"))?;
+                    self.emit_booking(&marker, format_args!("update"))?;
                     #[cfg(test)]
                     if let Some(notify) = &self.fixture_updates {
                         notify.try_send(()).map_err(|_| "CPU fixture stopped")?;
@@ -184,7 +189,7 @@ impl Control {
         &mut self,
         pool: &mut Scheduler,
         sessions: &mut BTreeMap<u64, Session<B>>,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let r = &self.request;
         if &r[..4] != b"CVB1" {
             return Err("Protocol".into());
@@ -220,8 +225,7 @@ impl Control {
         }
         s.config.percent = percent;
         s.config.limit = limit;
-        eprintln!("vgpu_update vm={vm} vm_generation={epoch} generation={connection} percent={percent} limit_bytes={limit}");
-        Ok(())
+        Ok(format!("vgpu_update vm={vm} vm_generation={epoch} generation={connection} percent={percent} limit_bytes={limit}\n"))
     }
 }
 
