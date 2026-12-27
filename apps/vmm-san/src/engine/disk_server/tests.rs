@@ -98,6 +98,76 @@ async fn request(
     out
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_path_two_volumes_keep_independent_writers() {
+    use tokio::net::UnixStream;
+    use SanCommand::*;
+
+    let (_dir, state, _rx) = fixture();
+    let volumes = [
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    ];
+    let [a, b] = volumes
+        .each_ref()
+        .map(|v| chunk::deterministic_file_id(v, "disk"));
+    assert_ne!(a, b);
+    for (volume, id) in volumes.iter().zip([a, b]) {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO volumes(id,name,status,chunk_size_bytes) VALUES(?1,?1,'online',8)",
+            [volume],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO file_map(id,volume_id,rel_path,size_bytes) VALUES(?1,?2,'disk',8)",
+            params![id, volume],
+        )
+        .unwrap();
+    }
+    let [(mut left, l), (mut right, r)] = volumes.each_ref().map(|v| {
+        let (client, server) = UnixStream::pair().unwrap();
+        (
+            client,
+            tokio::spawn(handle_connection(state.clone(), v.clone(), server)),
+        )
+    });
+    let ok = SanStatus::Ok;
+    let (first, second) = tokio::join!(
+        request(&mut left, Open, 0, b"disk", ok),
+        request(&mut right, Open, 0, b"disk", ok)
+    );
+    assert_eq!(first, a.to_le_bytes());
+    assert_eq!(second, b.to_le_bytes());
+    assert_eq!(state.disk_writers.len(), 2);
+
+    request(&mut left, Write, 0, b"volume-A", ok).await;
+    request(&mut right, Write, 0, b"volume-B", ok).await;
+    request(&mut right, Flush, 0, &[], ok).await;
+    let point = || (*state.disk_writers.get(&b).unwrap()).unwrap();
+    let confirmed = point();
+    assert!(state.disk_writers.get(&a).unwrap().is_none());
+    request(&mut left, Flush, 0, &[], ok).await;
+    assert_eq!(point(), confirmed);
+    request(&mut left, Close, 0, &[], ok).await;
+    assert!(!state.disk_writers.contains_key(&a));
+    assert_eq!(point(), confirmed);
+    assert_eq!(request(&mut right, Read, 0, &[0; 8], ok).await, b"volume-B");
+    request(&mut right, Write, 7, b"C", ok).await;
+    request(&mut right, Close, 0, &[], ok).await;
+    drop((left, right));
+    l.await.unwrap().unwrap();
+    r.await.unwrap().unwrap();
+    assert!(state.disk_writers.is_empty());
+
+    // Fresh sessions must read the persisted bytes, not the original caches.
+    for (volume, expected) in volumes.iter().zip([b"volume-A", b"volume-C"]) {
+        let mut disk = DiskSession::open(&state, volume, "disk".into()).unwrap();
+        assert_eq!(disk.read(&state, 0, 8).unwrap(), expected);
+        disk.release(&state);
+    }
+}
+
 #[tokio::test]
 async fn failed_flush_and_close_keep_session_retryable() {
     use SanCommand::*;
