@@ -40,6 +40,9 @@ use super::RuntimeControl;
 
 // ── Exit dispatch ───────────────────────────────────────────────────────────
 
+#[cfg(all(test, feature = "linux"))]
+mod pci_smp;
+
 /// Action to take after dispatching a VM exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExitAction {
@@ -69,6 +72,8 @@ pub(crate) fn dispatch_exit(
     vcpu_id: u32,
     exit: &CExitReason,
 ) -> ExitAction {
+    #[cfg(all(test, feature = "linux"))]
+    let _pci_sample = pci_smp::observe(handle, vcpu_id, exit);
     match exit.reason {
         0 => {
             // IoIn
