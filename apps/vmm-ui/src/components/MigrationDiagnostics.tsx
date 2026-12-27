@@ -446,7 +446,7 @@ export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, h
       <Button size="sm" variant="outline" onClick={() => setRevision(n => n + 1)}>Refresh diagnosis</Button>
     </div>
     {origin?.vm === vm && validId(origin.task) && <Link className="block text-vmm-accent underline"
-      to={'/operations/tasks?vm=' + encodeURIComponent(vm)} state={{ vmTasks: { vm, task: origin.task } }}>
+      to={'/operations/tasks?vm=' + encodeURIComponent(vm)} state={{ vmTasks: { vm, task: origin.task, migrationCreatedAt: origin.createdAt || '' } }}>
       Back to tasks for VM · {vm}
     </Link>}
     {holds?.review && <p role="alert" className="text-vmm-warning">HA activation requires review. A completed migration cannot confirm HA write ownership.

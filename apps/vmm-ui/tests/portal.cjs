@@ -73,7 +73,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--migration-task-return', '--dual-active', '--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--migration-task-changed', '--migration-task-return', '--dual-active', '--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -2997,6 +2997,45 @@ async function exercise(page, mode) {
     assert.deepEqual(writes, [])
     assert.deepEqual(errors, [])
     console.log(width, 'destination generation changed, missing, and ordinary later boot')
+    return
+  }
+  if (cluster && process.argv.includes('--migration-task-changed')) {
+    role = 'operator'
+    const main = page.locator('main')
+    const list = '/operations/tasks?vm=vm0'
+    const task = datasets.tasks[0]
+    const other = { ...task, id: 'other', status: 'completed' }
+    const latest = Array.from({ length: 49 }, (_, i) => ({ ...datasets.tasks[1], id: 'foreign-' + i }))
+    overrides.set('vms/vm0/migration/status', noMigration)
+    for (const replacement of [
+      { ...task, task_type: 'vm.ha_restart' },
+      { ...task, created_at: '2026-05-02 11:15:00' },
+      { ...task, target_id: 'vm1' },
+      null,
+    ]) {
+      overrides.set('tasks', [[task]])
+      await visit(list)
+      await main.getByRole('link', { name: 'Migration diagnosis', exact: true }).press('Enter')
+      await main.getByText('No cold migration found for this VM.').waitFor()
+      overrides.set('tasks', [[other, ...(replacement ? [replacement, ...latest.slice(1)] : latest)]])
+      await main.getByRole('link', { name: 'Back to tasks for VM · vm0' }).press('Enter')
+      await page.waitForURL(origin + list)
+      const notice = main.getByText(/The original migration cannot be identified among the latest 50 tasks/)
+      await notice.waitFor()
+      await main.getByTitle('other', { exact: true }).waitFor()
+      const heading = main.getByRole('heading', { name: 'Tasks', exact: true })
+      await heading.and(page.locator(':focus')).waitFor()
+      for (const el of [heading, notice]) assert(await el.evaluate(node => {
+        const rect = node.getBoundingClientRect()
+        return rect.top >= 0 && rect.bottom <= innerHeight
+      }))
+      await checkWidth(page)
+      await page.keyboard.press('Tab')
+      await main.getByRole('link', { name: 'VM HA · vm0', exact: true }).and(page.locator(':focus')).waitFor()
+    }
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'changed or expired migration keeps focus on filtered task heading')
     return
   }
   if (cluster && process.argv.includes('--migration-task-return')) {
@@ -6890,7 +6929,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--migration-task-return', '--dual-active', '--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--migration-task-changed', '--migration-task-return', '--dual-active', '--journal-help', '--receipt-loss', '--ha-task-return', '--ha-readonly-disks', '--ha-ram-phase', '--ha-task-switch', '--migration-proof-code', '--drs-proof-code', '--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-retry') || process.argv.includes('--console-auth') || process.argv.includes('--console-fullscreen') || process.argv.includes('--console-session') || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]

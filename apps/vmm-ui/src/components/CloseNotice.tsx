@@ -8,7 +8,7 @@ import { Link } from 'react-router-dom'
 
 // The hold is VM-wide. The unresolved CLOSE may belong to a different task.
 export default function CloseNotice({ vm, task = false, focusId, taskOrigin }: {
-  vm: string, task?: boolean, focusId?: string, taskOrigin?: { vm: string, task: string }
+  vm: string, task?: boolean, focusId?: string, taskOrigin?: { vm: string, task: string, createdAt: string }
 }) {
   const { admin } = useAccess()
   const notice = useRef<HTMLDivElement>(null)

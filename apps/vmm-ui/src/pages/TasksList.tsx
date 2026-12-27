@@ -38,14 +38,15 @@ export default function TasksList() {
   const vm = id ? '' : params.get('vm') || ''
   // Keep the list origin out of copied links. A task URL alone has no VM filter.
   const { state } = useLocation()
-  const context: { vm?: unknown, task?: unknown } | undefined = state?.vmTasks
+  const context: { vm?: unknown, task?: unknown, migrationCreatedAt?: unknown } | undefined = state?.vmTasks
   const origin = id && context?.task === id && typeof context.vm === 'string' ? context.vm : ''
   const restore = vm && context?.vm === vm && typeof context.task === 'string' ? context.task : ''
+  const migrationTime = restore && typeof context?.migrationCreatedAt === 'string' ? context.migrationCreatedAt : undefined
   const expected = id && state?.haTask?.task === id && typeof state.haTask.vm === 'string' ? state.haTask.vm : origin
-  return <TaskResults key={JSON.stringify([id, vm, origin, restore, expected])} expected={expected} id={id} vm={vm} origin={origin} restore={restore} />
+  return <TaskResults key={JSON.stringify([id, vm, origin, restore, expected, migrationTime])} migrationTime={migrationTime} expected={expected} id={id} vm={vm} origin={origin} restore={restore} />
 }
 
-function TaskResults({ id, vm, origin, restore, expected }: { expected: string, id: string, vm: string, origin: string, restore: string }) {
+function TaskResults({ id, vm, origin, restore, expected, migrationTime }: { migrationTime?: string, expected: string, id: string, vm: string, origin: string, restore: string }) {
   const [, setParams] = useSearchParams()
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
@@ -102,6 +103,11 @@ function TaskResults({ id, vm, origin, restore, expected }: { expected: string, 
     if (state === 'ready' && document.activeElement === heading.current) previousRow.current?.focus()
   }, [restore, state])
   const recent = vm ? tasks.filter(t => t.target_type === 'vm' && t.target_id === vm) : tasks
+  // Status and progress can change. Restore only a unique, unchanged migration identity.
+  const matches = restore ? tasks.filter(t => t.id === restore) : []
+  const candidate = matches.length === 1 ? matches[0] : undefined
+  const original = candidate && recent.includes(candidate) && (migrationTime === undefined ||
+    (migrationTime && candidate.task_type === 'vm.migrate' && candidate.created_at === migrationTime)) ? candidate : undefined
   const vmLink = vm && operator && !['.', '..'].includes(vm) && !vm.includes('/') &&
     <Link className="text-sm text-vmm-accent wrap-anywhere" to={'/vms/' + encodeURIComponent(vm) + '?tab=ha'}>VM HA · {vm}</Link>
   const title = <h1 ref={heading} tabIndex={-1} className="text-2xl" aria-describedby={denied ? 'task-denied' : vm ? 'vm-task-scope' : undefined}>Tasks</h1>
@@ -126,6 +132,9 @@ function TaskResults({ id, vm, origin, restore, expected }: { expected: string, 
       {returnLink}
       {vm && <div className="space-y-2 text-sm wrap-anywhere">
         <p id="vm-task-scope">Tasks for VM {vm} among the latest 50 cluster tasks. Task history cannot confirm current quorum or authorize recovery.</p>
+        {migrationTime !== undefined && state === 'ready' && !original && <p role="status" className="text-vmm-warning">
+          The original migration cannot be identified among the latest 50 tasks. Showing recent tasks for VM {vm}.
+        </p>}
         {vmLink}
       </div>}
       {!id && !vm && <p className="text-sm text-vmm-text-dim">Latest 50 tasks. Open a task to follow its progress or copy its link.</p>}
@@ -155,7 +164,7 @@ function TaskResults({ id, vm, origin, restore, expected }: { expected: string, 
         search={t => [t.id, t.task_type, taskLabel(t.task_type), t.target_type, t.target_id, t.error].join(' ')}
         columns={[
           ['Task', t => <div><span className="flex items-center gap-2 capitalize"><ListChecks size={16} /><Link
-            ref={t.id === restore ? previousRow : undefined} title={t.id} to={`/operations/tasks?id=${encodeURIComponent(t.id)}`}
+            ref={t === original ? previousRow : undefined} title={t.id} to={`/operations/tasks?id=${encodeURIComponent(t.id)}`}
             state={vm || origin ? { vmTasks: { vm: vm || origin, task: t.id } } : undefined}>{taskLabel(t.task_type)}</Link></span>
             {t.error && <div className="text-vmm-danger text-xs font-normal mt-1">{t.error}</div>}</div>],
           ['Status', t => <StateLabel value={t.status} />],
@@ -169,9 +178,9 @@ function TaskResults({ id, vm, origin, restore, expected }: { expected: string, 
                 <Link className="block text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}?tab=ha`}>Review HA</Link>}
               {operator && backendMode === 'cluster' && t.task_type === 'vm.migrate' &&
                 (t.status === 'completed' && haHolds.get(t.target_id)?.close
-                  ? <CloseNotice vm={t.target_id} task taskOrigin={vm || origin ? { vm: vm || origin, task: t.id } : undefined}
+                  ? <CloseNotice vm={t.target_id} task taskOrigin={vm || origin ? { vm: vm || origin, task: t.id, createdAt: t.created_at } : undefined}
                       focusId={id ? 'migration-diagnosis' : undefined} />
-                  : !id && <Link className="block text-vmm-accent" state={vm ? { migrationOrigin: { vm, task: t.id } } : undefined}
+                  : !id && <Link className="block text-vmm-accent" state={vm ? { migrationOrigin: { vm, task: t.id, createdAt: t.created_at } } : undefined}
                       to={`/vms/${encodeURIComponent(t.target_id)}?tab=migration`}>Migration diagnosis</Link>)}
             </div>
             : <span>{t.target_type} · {t.target_id || '—'}</span>],
