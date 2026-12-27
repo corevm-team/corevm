@@ -138,6 +138,9 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const [healthLoading, setHealthLoading] = useState(false)
 
   const [removal, setRemoval] = useState<{ node: string, volume: string, result: ReturnType<typeof removalReceipt> }>()
+  const rejected = isCluster && typeof removal?.result === 'string' && removal.result !== 'unknown'
+  const [reviewed, setReviewed] = useState<CoreSanVolume>()
+  const returning = useRef(false)
   const removalNotice = useRef<HTMLParagraphElement>(null)
   const removing = useRef(false)
   useLayoutEffect(() => {
@@ -197,17 +200,34 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
 
   // ── Data fetching ────────────────────────────────────────────
 
+  useLayoutEffect(() => {
+    if (returning.current && !removal) {
+      returning.current = false
+      backendToggle.current?.focus()
+    }
+  }, [removal])
+
   async function reloadInventory() {
+    const request = ++currentRequest.current
+    setReviewed(undefined)
     if (isCluster) {
       try {
         await fetchClusters()
-        if (!useClusterStore.getState().clusters.some(c => c.id === clusterId)) return
+        if (request !== currentRequest.current) return
+        if (!useClusterStore.getState().clusters.some(c => c.id === clusterId)) throw Error()
       } catch {
+        if (request !== currentRequest.current) return
         setSanAvailable(false)
         return
       }
     }
-    await refresh()
+    const fresh = await refresh()
+    // Automatic reads after a POST never authorize a return to selection.
+    if (!rejected || !fresh || !removal) return
+    const volume = uniqueVolume(fresh, requested, removal.volume)
+    if (!volume) return
+    setReviewed(volume)
+    reloadBackends()
   }
   const currentRequest = useRef(0)
   const refresh = useCallback(async () => {
@@ -243,6 +263,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
         sanFetch(sanApi('/api/health')).then(r => r.ok ? r.json() : null).then(setSanHealth).catch(() => {})
       }
       setLoading(false)
+      if (pRes.ok && Array.isArray(peersData)) return vols as CoreSanVolume[]
     } catch {
       if (request !== currentRequest.current) return
       setSanAvailable(false)
@@ -427,6 +448,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
 
   const handleRemoveHost = async (nodeId: string) => {
     if (!canRemove || !sel || removing.current || removal) return
+    setReviewed(undefined)
     removing.current = true
     try {
       if (!await verifySelection()) return
@@ -594,6 +616,8 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
     acc[b.node_id].push(b)
     return acc
   }, Object.create(null))
+  const canReturn = rejected && !!reviewed && reviewed === sel && canRemove &&
+    Object.keys(backendsByNode).length >= 2
   const totalNodes = 1 + peers.length
   const onlineNodes = 1 + peers.filter(p => p.status === 'online').length
   const availableHosts = hosts.filter(h => (!isCluster || h.cluster_id === clusterId) && h.status === 'online' && !h.san_enabled)
@@ -609,8 +633,14 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
     lang={de ? 'de' : 'en'} className={removed ? 'text-sm wrap-anywhere' : 'text-sm text-vmm-warning wrap-anywhere'}>
     <strong>{de ? 'Knoten' : 'Node'} <bdi>{removal.node}</bdi> · Volume <bdi>{removal.volume}</bdi></strong>
     {' · '}{removalMessage(removal.result, de)}
-    {' '}{de ? 'Laden Sie das Inventar neu und prüfen Sie Cluster, Volume und Knoten. Bei Lesefehlern nichts entfernen.'
-      : 'Reload the inventory and check the cluster, volume and node. Do not remove anything if the read fails.'}
+    {' '}{canReturn
+      ? (de ? 'Inventar aktualisiert. Wählen Sie „Zur Knotenauswahl“, um die aktuellen Knoten zu prüfen.'
+        : 'Inventory refreshed. Choose “Return to node selection” to review the current nodes.')
+      : rejected && sanAvailable
+        ? (de ? 'Aktualisieren Sie das Inventar mit „Refresh CoreSAN“. Nach vollständiger Prüfung können Sie zur Knotenauswahl zurückkehren.'
+          : 'Use “Refresh CoreSAN” to reload the inventory. After a complete check you can return to node selection.')
+        : (de ? 'Laden Sie das Inventar neu und prüfen Sie Cluster, Volume und Knoten. Bei Lesefehlern nichts entfernen.'
+          : 'Reload the inventory and check the cluster, volume and node. Do not remove anything if the read fails.')}
   </p>
 
   if (!sanAvailable) {
@@ -655,6 +685,13 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="ghost" aria-label="Refresh CoreSAN" onClick={reloadInventory}><RefreshCw size={14} /></Button>
+          {canReturn && <Button variant="outline" lang={de ? 'de' : 'en'} onClick={() => {
+            returning.current = true
+            setActiveTab('volumes')
+            setBackendsExpanded(true)
+            setReviewed(undefined)
+            setRemoval(undefined)
+          }}>{de ? 'Zur Knotenauswahl' : 'Return to node selection'}</Button>}
           {operator && <Button variant="outline" onClick={openAutoClaim} disabled={!sanAvailable}>
             <Disc size={14} /> Auto-Claim
           </Button>}
@@ -1220,6 +1257,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                                       ? `Replikatzuordnungen für Knoten „${nodeId}“ aus Volume „${sel.name}“ entfernen?`
                                       : `Remove replica mappings for node "${nodeId}" from volume "${sel.name}"?`)) handleRemoveHost(nodeId) }}
                                     className="p-0.5 rounded hover:bg-vmm-danger/10 text-vmm-text-muted hover:text-vmm-danger transition-colors cursor-pointer ml-auto"
+                                    aria-label={de ? `Knoten ${nodeId} entfernen` : `Remove host ${nodeId}`}
                                     title="Remove Host">
                                     <X size={12} />
                                   </button>

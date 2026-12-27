@@ -607,6 +607,104 @@ async function exercise(page, mode) {
       console.log(width, 'reader distinguishes unavailable and partial CoreSAN backend lists')
       return
     }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--remove-host-return')) {
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      const key = 'san/volumes/' + id
+      const poolKey = key + '/backends'
+      const next = { ...poolRows[1], node_id: 'replacement', path: '/fresh' }
+      const updated = [poolRows[0], next]
+      const main = page.locator('main')
+      const toggle = main.getByRole('button', { name: /Storage Backends/ })
+      const refresh = button('Refresh CoreSAN')
+      const back = button(de ? 'Zur Knotenauswahl' : 'Return to node selection')
+      const actions = main.getByTitle('Remove Host', { exact: true })
+      const posts = []
+      const prompts = []
+      let rejected
+      page.on('dialog', async dialog => {
+        prompts.push(dialog.message())
+        if (dialog.message().includes('node1')) await dialog.accept()
+        else await dialog.dismiss()
+      })
+      await page.route(url => url.hostname === 'portal.test' && url.pathname === '/api/' + key + '/remove-host', route => {
+        const req = route.request()
+        posts.push([req.method(), new URL(req.url()).search, req.postDataJSON()])
+        return route.fulfill({ status: 409, json: { code: 'coresan_replicas_pending',
+          volume_id: id, node_id: rejected ? 'node1' : 'wrong-node', error: 'Replicas pending' } })
+      })
+      async function focused(el) {
+        await el.and(page.locator(':focus')).waitFor()
+        assert(await el.evaluate(node => {
+          const r = node.getBoundingClientRect()
+          return r.left >= 0 && r.right <= innerWidth && node.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))
+        }))
+      }
+      async function locked() {
+        assert.equal(await back.count(), 0)
+        assert.equal(await actions.count(), 0)
+      }
+      for (role of ['operator', 'admin']) for (rejected of [false, true]) {
+        const start = posts.length
+        const firstPrompt = prompts.length
+        overrides.set('san/volumes:c1', [[volume]])
+        overrides.set(poolKey, completePool)
+        await open()
+        await main.locator('#volume-heading:focus').waitFor()
+        await toggle.press('Enter')
+        await actions.first().press('Enter')
+        const notice = main.getByRole('alert').filter({ hasText: 'node1' })
+        await focused(notice)
+        await main.getByText('/node2', { exact: true }).waitFor()
+        await locked()
+        await page.keyboard.press('Tab')
+        await focused(refresh)
+        if (!rejected) {
+          overrides.set('san/volumes:c1', [[{ ...volume, backend_count: 7 }]])
+          const read = page.waitForResponse(r => new URL(r.url()).pathname === '/api/san/volumes')
+          await page.keyboard.press('Enter')
+          await read
+          await main.getByText('7 backends', { exact: true }).waitFor()
+          await locked()
+          await notice.waitFor()
+        } else {
+          overrides.set(poolKey, [updated, 200, { 'X-CoreVM-Inventory': 'partial' }])
+          await page.keyboard.press('Enter')
+          await main.getByText('/fresh', { exact: true }).waitFor()
+          await locked()
+          let release
+          overrides.set(poolKey, new Promise(resolve => { release = resolve }))
+          const started = page.waitForRequest(r => new URL(r.url()).pathname === '/api/' + poolKey)
+          await focused(refresh)
+          await page.keyboard.press('Enter')
+          await started
+          await locked()
+          release([updated, 200, { 'X-CoreVM-Inventory': 'complete' }])
+          await back.waitFor()
+          await focused(refresh)
+          await page.keyboard.press('Tab')
+          await focused(back)
+          await page.keyboard.press('Enter')
+          await focused(toggle)
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+          assert.equal(await notice.count(), 0)
+          assert.equal(await actions.count(), 2)
+          await page.keyboard.press('Tab')
+          await page.keyboard.press('Tab')
+          await focused(button(de ? 'Knoten replacement entfernen' : 'Remove host replacement'))
+          await checkWidth(page)
+          await page.keyboard.press('Enter')
+          assert(prompts.at(-1).includes('replacement'))
+          assert.equal(await actions.count(), 2)
+        }
+        assert.equal(prompts.length, firstPrompt + (rejected ? 2 : 1))
+        assert.deepEqual(posts.slice(start), [['POST', '?cluster_id=c1', { node_id: 'node1' }]])
+      }
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'explicit inventory refresh after rejection, new node focus, no replay, uncertain result held')
+      return
+    }
     if (process.argv.includes('--volume-return') && process.argv.includes('--remove-host-conflict')) {
       role = 'operator'
       const de = width === 320
