@@ -912,6 +912,81 @@ impl<C> ColdCommand<C> {
     }
 }
 
+/// Correlates the ordered disk and ISO receipts, never authorizes I/O.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ColdSlotBinding {
+    pub checkpoint_id: String,
+    pub receipt_ids: Vec<String>,
+}
+
+impl ColdSanGrant {
+    pub fn slot_binding(&self) -> ColdSlotBinding {
+        ColdSlotBinding {
+            checkpoint_id: self.checkpoint_id.clone(),
+            receipt_ids: self
+                .slots
+                .iter()
+                .map(|s| s.verified.receipt_id.clone())
+                .collect(),
+        }
+    }
+}
+
+impl ColdSlotBinding {
+    /// Read the immutable local journal without constructing a trusted grant.
+    /// Slots are indexed before skipping empty bays, then followed by the ISO.
+    pub fn from_journal(config: &serde_json::Value, grant: &serde_json::Value) -> Option<Self> {
+        let checkpoint_id = grant["checkpoint_id"].as_str()?.to_owned();
+        let [source, target] = grant["san_nodes"].as_array()?.as_slice() else {
+            return None;
+        };
+        let images = cold_images(config).ok()?;
+        let slots = grant["slots"].as_array()?;
+        if images.len() != slots.len() {
+            return None;
+        }
+        let mut receipt_ids = Vec::new();
+        for ((slot, path), proof) in images.into_iter().zip(slots) {
+            let pinned = &proof["pinned"];
+            let (_, rel) = slot.split(path).ok()?;
+            let receipt: ColdSanReceipt = serde_json::from_value(proof["verified"].clone()).ok()?;
+            // The final receipt must still describe this OPEN, even if a
+            // previous task on the same VM used exactly the same file.
+            let open: ColdSanOpen = serde_json::from_value(proof["source_open"].clone()).ok()?;
+            let manifest = &receipt.manifest;
+            let request = &manifest.request;
+            if source.as_str()? != request.source_node
+                || target.as_str()? != request.target_node
+                || open.node_id != request.source_node
+                || open.volume_id != request.volume_id
+                || open.rel_path != request.rel_path
+                || open.file_id != request.file_id.to_string()
+                || open.version != manifest.version
+                || open.writer_epoch != manifest.writer_epoch
+                || open.flush_id != manifest.flush_id
+                || pinned["slot"] != serde_json::json!(slot)
+                || pinned["rel_path"] != rel
+                || pinned != &proof["source"]
+                || pinned != &proof["target"]
+                || proof["confirmed"] != proof["verified"]
+                || request.checkpoint_id != checkpoint_id
+                || request.rel_path != rel
+                || pinned["volume_id"] != request.volume_id
+                || pinned["file_id"] != request.file_id
+                || receipt_ids.contains(&receipt.receipt_id)
+            {
+                return None;
+            }
+            receipt_ids.push(receipt.receipt_id);
+        }
+        Some(Self {
+            checkpoint_id,
+            receipt_ids,
+        })
+    }
+}
+
 /// Read-only cold_v1 observation. The local start interlock is not a storage lease.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
@@ -1242,6 +1317,25 @@ mod cold_v1_tests {
                 .check_source(&proof.source, &grant.san_nodes.0, proof.source_pid)
                 .is_err());
             assert!(open.after_drain(&alias.source_open).is_err());
+        }
+    }
+
+    #[test]
+    fn cold_journal_rejects_stale_open_or_changed_host_pair() {
+        let (prior, _) = two_slot_grant(0);
+        let (current, images) = two_slot_grant(1);
+        let config = json!({"disk_images":[images[0].path, images[1].path]});
+        let read = |grant: &ColdSanGrant| {
+            ColdSlotBinding::from_journal(&config, &to_value(grant).unwrap())
+        };
+        assert_eq!(read(&current), Some(current.slot_binding()));
+        let mut mixed = current.clone();
+        mixed.slots[1].source_open = prior.slots[1].source_open.clone();
+        assert_eq!(read(&mixed), None);
+        for nodes in [("other", "b"), ("a", "other")] {
+            let mut moved = current.clone();
+            moved.san_nodes = (nodes.0.into(), nodes.1.into());
+            assert_eq!(read(&moved), None);
         }
     }
 
