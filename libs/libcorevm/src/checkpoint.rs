@@ -57,6 +57,7 @@ pub struct RamMirror {
     slots: Vec<RamSlot>,
     size: usize,
     sequence: u64,
+    accepted_pages: u64,
     image: Vec<u8>,
 }
 
@@ -99,6 +100,7 @@ impl RamMirror {
             slots,
             size,
             sequence: 0,
+            accepted_pages: 0,
             image: Vec::new(),
         })
     }
@@ -177,6 +179,32 @@ impl RamMirror {
     /// Validate the complete frame against local bounds before changing
     /// any bytes. Sequence 1 must cover every page exactly once.
     pub fn apply_ram(&mut self, frame: &[u8]) -> Result<(), RamError> {
+        self.apply_ram_with_previous(frame).map(|_| ())
+    }
+
+    /// Last locally applied generation, pages carried by that frame and
+    /// the complete reconstructed backing for hashing (including gaps).
+    /// Retain the authenticated baseline metadata at sequence 1, before
+    /// applying deltas. This view cannot attest durability or guest restore.
+    pub fn accepted_ram(&self) -> Option<(Generation, u64, &[u8])> {
+        (self.sequence != 0).then_some((
+            Generation {
+                stream: self.stream,
+                sequence: self.sequence,
+            },
+            self.accepted_pages,
+            self.image.as_slice(),
+        ))
+    }
+
+    /// Return the actual prior head only when the entire next frame
+    /// committed. Only the baseline has no predecessor. The caller must
+    /// compare its independently confirmed manifest before advancing again.
+    pub fn apply_ram_with_previous(
+        &mut self,
+        frame: &[u8],
+    ) -> Result<Option<Generation>, RamError> {
+        let predecessor = self.accepted_ram().map(|(generation, _, _)| generation);
         let header = self.header()?;
         if frame.get(..16) != Some(&header[..16]) {
             return Err(RamError::Version);
@@ -216,8 +244,9 @@ impl RamMirror {
             let start = u64::from_le_bytes(record[..8].try_into().unwrap()) as usize * PAGE;
             self.image[start..start + PAGE].copy_from_slice(&record[8..]);
         }
+        self.accepted_pages = count;
         self.sequence += 1;
-        Ok(())
+        Ok(predecessor)
     }
 
     /// Copy only into an isolated, unstarted destination. This does not
@@ -648,6 +677,65 @@ mod tests {
         assert!(m.image.iter().all(|b| *b == 0));
         m.sequence = u64::MAX;
         assert_eq!(m.encode(&src), Err(RamError::Sequence));
+    }
+
+    #[test]
+    fn accepted_ram_links_only_committed_frames_and_exposes_the_whole_image() {
+        let mut m = mirror();
+        let mut memory = GuestMemory::new(3 * PAGE);
+        memory.ram_mut().as_mut_slice().fill(42);
+        let base = m.encode(&memory).unwrap();
+        assert_eq!(m.accepted_ram(), None);
+        assert!(m.apply_ram_with_previous(&base[..base.len() - 1]).is_err());
+        assert_eq!(m.accepted_ram(), None);
+        assert_eq!(m.apply_ram_with_previous(&base), Ok(None));
+        let generation = |sequence| Generation {
+            stream: STREAM,
+            sequence,
+        };
+        assert_eq!(
+            m.accepted_ram(),
+            Some((generation(1), 3, memory.ram().as_slice()))
+        );
+
+        memory.ram_mut().as_mut_slice()[PAGE] = 9;
+        let delta = m.encode(&memory).unwrap();
+        assert_eq!(m.apply_ram_with_previous(&delta), Ok(Some(generation(1))));
+        assert_eq!(
+            m.accepted_ram(),
+            Some((generation(2), 1, memory.ram().as_slice()))
+        );
+        let unchanged = m.encode(&memory).unwrap();
+        let mut wrong_stream = unchanged.clone();
+        wrong_stream[32] ^= 1;
+        let mut skipped = unchanged.clone();
+        skipped[40..48].copy_from_slice(&4u64.to_le_bytes());
+        for rejected in [
+            &wrong_stream[..],
+            &skipped,
+            &delta,
+            &unchanged[..unchanged.len() - 1],
+        ] {
+            assert!(m.apply_ram_with_previous(rejected).is_err());
+            assert_eq!(
+                m.accepted_ram(),
+                Some((generation(2), 1, memory.ram().as_slice()))
+            );
+        }
+        assert_eq!(
+            m.apply_ram_with_previous(&unchanged),
+            Ok(Some(generation(2)))
+        );
+        assert_eq!(
+            m.accepted_ram(),
+            Some((generation(3), 0, memory.ram().as_slice()))
+        );
+        memory.ram_mut().as_mut_slice().fill(0);
+        m.apply_ram(&m.encode(&memory).unwrap()).unwrap();
+        assert_eq!(
+            m.accepted_ram(),
+            Some((generation(4), 3, memory.ram().as_slice()))
+        );
     }
 
     #[test]
