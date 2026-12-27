@@ -66,6 +66,7 @@ const AddHost = page(() => import('./pages/AddHost'))
 const ClusterSettings = page(() => import('./pages/ClusterSettings'))
 const DatastoresList = page(() => import('./pages/DatastoresList'))
 const TasksList = page(() => import('./pages/TasksList'))
+const OperationsOverview = page(() => import('./pages/OperationsOverview'))
 const EventsList = page(() => import('./pages/EventsList'))
 const DrsPage = page(() => import('./pages/DrsPage'))
 const AlarmsList = page(() => import('./pages/AlarmsList'))
@@ -177,6 +178,7 @@ export default function App() {
           <Route path="cluster/detail/:id" element={<ClusterDetail />} />
           <Route path="cluster/datastores" element={backendMode === 'cluster' ? <DatastoresList /> : <ClusterLinkUnavailable />} />
           <Route path="cluster/drs" element={<DrsPage />} />
+          <Route path="operations/overview" element={backendMode === 'cluster' ? <OperationsOverview /> : <ClusterLinkUnavailable />} />
           <Route path="operations/logs" element={<LogsPage />} />
           <Route path="operations/tasks" element={backendMode === 'cluster' ? <TasksList /> : <ClusterLinkUnavailable />} />
           <Route path="operations/events" element={<EventsList />} />

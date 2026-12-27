@@ -1,3 +1,4 @@
+import { hostCpu, hasCpuSample } from '../utils/hostCpu'
 import { ClusterDrsSettings } from '../components/DrsSettings'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
 import { useCallback } from 'react'
@@ -37,7 +38,8 @@ export default function ClusterDetail() {
   const freeRam = clusterHosts.reduce((s, h) => s + h.free_ram_mb, 0)
   const usedRam = totalRam - freeRam
   const ramPct = totalRam > 0 ? Math.round((usedRam / totalRam) * 100) : 0
-  const avgCpu = clusterHosts.length > 0 ? clusterHosts.reduce((s, h) => s + h.cpu_usage_pct, 0) / clusterHosts.length : 0
+  const avgCpu = clusterHosts.length > 0 && clusterHosts.every(hasCpuSample)
+    ? clusterHosts.reduce((s, h) => s + h.cpu_usage_pct, 0) / clusterHosts.length : undefined
 
   return (
     <div className="space-y-5">
@@ -73,10 +75,10 @@ export default function ClusterDetail() {
           subtitle={`${clusterVms.length} total`} icon={<Monitor size={18} />}
           progress={clusterVms.length > 0 ? Math.round((runningVms.length / clusterVms.length) * 100) : 0}
           color="accent" />
-        <MetricCard label="CPU" value={clusterHosts.length ? `${avgCpu.toFixed(0)}% Avg` : '—'}
+        <MetricCard label="CPU" value={avgCpu === undefined ? 'Unavailable' : `${avgCpu.toFixed(0)}% Avg`}
           subtitle={`${clusterHosts.reduce((s, h) => s + h.cpu_cores, 0)} total cores`}
-          icon={<Cpu size={18} />} progress={Math.round(avgCpu)}
-          color={avgCpu > 80 ? 'danger' : avgCpu > 60 ? 'warning' : 'accent'} />
+          icon={<Cpu size={18} />} progress={avgCpu === undefined ? undefined : Math.round(avgCpu)}
+          color={avgCpu === undefined ? undefined : avgCpu > 80 ? 'danger' : avgCpu > 60 ? 'warning' : 'accent'} />
         <MetricCard label="Memory" value={totalRam ? `${ramPct}%` : '—'}
           subtitle={`${formatRam(usedRam)} / ${formatRam(totalRam)}`}
           icon={<MemoryStick size={18} />} progress={ramPct}
@@ -100,7 +102,7 @@ export default function ClusterDetail() {
                     <Circle size={6} className={host.status === 'online' ? 'fill-vmm-success text-vmm-success' : host.status === 'maintenance' ? 'fill-yellow-400 text-yellow-400' : 'fill-vmm-danger text-vmm-danger'} />
                     <div className="flex-1">
                       <div className="text-sm font-medium text-vmm-text">{host.hostname}</div>
-                      <div className="text-[10px] text-vmm-text-muted">{host.vm_count} VMs &bull; CPU {host.cpu_usage_pct.toFixed(0)}% &bull; RAM {hRamPct}%</div>
+                      <div className="text-[10px] text-vmm-text-muted">{host.vm_count} VMs &bull; CPU {hostCpu(host)} &bull; RAM {hRamPct}%</div>
                     </div>
                     <div className="w-20">
                       <div className="w-full bg-vmm-bg rounded-full h-1.5">

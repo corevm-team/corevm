@@ -2986,6 +2986,60 @@ async function exercise(page, mode) {
     console.log(mode, width, 'overview, expert details and keyboard navigation')
     return
   }
+  if (process.argv.includes('--operations-overview')) {
+    if (!cluster) return
+    const de = width === 320
+    await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+    const t = (a,b) => de ? a : b
+    const history = []
+    page.on('request', req => {
+      if (req.url().includes('/api/operations/history')) history.push([req.method(), req.url()])
+    })
+    const now = 1798331460
+    const row = { id: 1, scope: 'host', target_id: 'berlin-01', metric: 'ram_used_pct', unit: '%',
+      samples: 20, missing: 2, status: 'forecast', value: 87, last_ts: now - 7, age_s: 7,
+      baseline: { lower: 60, median: 74, upper: 90, mad: 4 },
+      forecast: { limit: 100, slope_per_hour: 13, lead_s: 3600, earliest_s: 2700, latest_s: null, method: 'trend' },
+      alarm: { id: 9, triggered: true, acknowledged: false, reason: 'Memory pressure' } }
+    const emptyRow = { ...row, id: 2, scope: 'corenet', metric: 'link_used_pct', value: null, samples: 0,
+      status: 'missing', forecast: null, baseline: null, alarm: null, last_ts: null, age_s: null }
+    overrides.set('operations', [{ now, min_samples: 12, stale_after_s: 30,
+      series: [row, emptyRow,
+        { ...row, id: 4, metric: 'cpu_usage_pct', value: 0, status: 'normal', missing: 0, forecast: null, baseline: null, alarm: null },
+        { ...emptyRow, id: 5, scope: 'host', metric: 'cpu_usage_pct', target_id: 'berlin-02' },
+        { ...row, id: 3, target_id: 'berlin-02', age_s: 90, last_ts: now - 90, status: 'stale', alarm: null, forecast: null }],
+      sources: [{ scope: 'host', available: true, reason: null }, { scope: 'corenet', available: false, reason: 'no measured link samples' }] }])
+    overrides.set('operations/history', [{ id: 1, bucket_s: 300, points: [{ ts: now - 600, min: 70, max: 84, avg: 76, count: 3 }] }])
+    role = 'viewer'
+    await visit('/operations/overview')
+    const main = page.locator('main')
+    await main.getByText(/no measured link samples/).waitFor()
+    const cpu = t('CPU-Auslastung', 'CPU usage')
+    await main.locator('#series-4 summary').getByText(cpu + ' · berlin-01', { exact: true }).waitFor()
+    await main.locator('#series-4 summary').getByText(/^0 % ·/).waitFor()
+    await main.locator('#series-5 summary').getByText(cpu + ' · berlin-02', { exact: true }).waitFor()
+    await main.locator('#series-5 summary').getByText(/^— · (Messwert fehlt|Missing value)/).waitFor()
+    await main.locator('#series-2 summary').getByText(/Messwert fehlt|Missing value/).waitFor()
+    await main.locator('#series-3 summary').getByText(/Veraltet|Stale/).waitFor()
+    await main.getByRole('button', { name: /Alarm.*berlin-01/ }).press('Enter')
+    await main.locator('#series-1 summary:focus').waitFor()
+    await main.locator('#series-1').getByText(/Geringe Aussagekraft|Low confidence/).waitFor()
+    await main.getByText(/Obergrenze offen|No upper bound/).waitFor()
+    assert.deepEqual(history, [])
+    await button(t('Zeitverlauf', 'History')).press('Space')
+    await main.getByText(/76 %.*84 %/).waitFor()
+    assert.deepEqual(history, [['GET', origin + '/api/operations/history?id=1&bucket_s=300&limit=144']])
+    await checkWidth(page)
+    if (process.env.PORTAL_CAPTURE) await page.screenshot({ path: process.env.PORTAL_CAPTURE + '/operations-' + width + '.png' })
+    overrides.set('operations', [{}, 503])
+    await button(t('Aktualisieren', 'Refresh')).press('Enter')
+    await main.getByRole('alert').waitFor()
+    assert.equal(await main.locator('#series-1').count(), 0)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'operations, partial sources, forecast uncertainty, history and refresh')
+    return
+  }
   if (process.argv.includes('--gpu-unmeasured')) {
     const gpu = { model: 'Same GPU', vendor: '10de', device: '2b85', driver: 'nvidia', profiles: [],
       group_members: [], exclusive_blockers: [], iommu_group: null }
@@ -3023,6 +3077,40 @@ async function exercise(page, mode) {
     assert.deepEqual(writes, [])
     assert.deepEqual(errors, [])
     console.log(mode, width, 'same GPU model, missing VRAM, current draft only, no hardware action')
+    return
+  }
+  if (process.argv.includes('--host-cpu')) {
+    if (!cluster) return
+    const main = page.locator('main')
+    const idle = { ...hosts[1], cpu_usage_valid: true, cpu_usage_pct: 0 }
+    const first = { ...hosts[0], cpu_usage_pct: 89 }
+    const sample = (host, pct) => ({ ...host, cpu_usage_valid: true, cpu_usage_pct: pct })
+    overrides.set('hosts', [[first, idle]])
+    await visit('/')
+    await main.getByText(/CPU Unavailable/).waitFor()
+    await main.getByText(/CPU 0%/).waitFor()
+    await visit('/cluster/hosts')
+    await main.getByText('16 cores · Unavailable').waitFor()
+    await main.getByText('16 cores · 0%').waitFor()
+    await checkWidth(page)
+    for (const host of [first, { ...first, cpu_usage_valid: false }, sample(first, null), sample(first, 101)]) {
+      overrides.set('hosts', [[host, idle]])
+      await visit('/cluster/detail/c1')
+      await main.getByText('Unavailable', { exact: true }).waitFor()
+      await main.getByText(/CPU Unavailable/).waitFor()
+      assert.equal(await main.getByText(/% Avg/).count(), 0)
+    }
+    await visit('/cluster/hosts/h0')
+    await main.getByText('CPU Usage', { exact: true }).locator('..').getByText('Unavailable').waitFor()
+    await visit('/cluster/hosts/h1')
+    await main.getByText('0.0%', { exact: true }).waitFor()
+    overrides.set('hosts', [[sample(first, 80), idle]])
+    await visit('/cluster/detail/c1')
+    await main.getByText('40% Avg').waitFor()
+    await checkWidth(page)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'CPU invalid, absent, measured idle and complete cluster average')
     return
   }
   if (process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error')) {
@@ -9147,12 +9235,14 @@ async function main() {
     if (process.argv.includes('--calm-ui')) widths.splice(0, widths.length, 320, 390, 1366)
     if (process.argv.includes('--vm-edit')) widths.splice(0, widths.length, 320, 390, 1366)
     if (process.argv.includes('--drs-settings')) widths.splice(0, widths.length, 320, 390, 1366)
+    if (process.argv.includes('--host-cpu')) widths.splice(0, widths.length, 320, 390, 1366)
     if (checkFocus) widths.splice(0, widths.length, 320, 640)
     if (process.argv.includes('--volume-return') && process.argv.includes('--volume-escape')) widths.splice(0, widths.length, 320)
     if (process.argv.includes('--ha-readonly-disks')) {
       if (process.argv.includes('--disk-font')) widths.splice(0, widths.length, 320)
       else widths.push(640)
     }
+    if (process.argv.includes('--operations-overview')) widths.splice(0, widths.length, 320, 390, 1366)
     for (const mode of modes) for (const width of widths) {
       const landscape = width === 640 && (checkFocus || process.argv.includes('--ha-readonly-disks'))
       const page = await browser.newPage({ hasTouch: landscape, viewport: { width, height: landscape ? 320 : width === 320 ? 640 : 840 } })

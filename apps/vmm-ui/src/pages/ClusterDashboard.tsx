@@ -1,3 +1,4 @@
+import { hostCpu } from '../utils/hostCpu'
 import CloseNotice from '../components/CloseNotice'
 import { useVmStore } from '../stores/vmStore'
 import { useEffect, useState } from 'react'
@@ -143,7 +144,7 @@ export default function ClusterDashboard() {
                     } />
                     <div className="flex-1 min-w-0">
                       <div className="text-sm font-medium text-vmm-text">{host.hostname}</div>
-                      <div className="text-xs text-vmm-text-muted">{host.vm_count} VMs &bull; CPU {host.cpu_usage_pct.toFixed(0)}%</div>
+                      <div className="text-xs text-vmm-text-muted">{host.vm_count} VMs &bull; CPU {hostCpu(host)}</div>
                     </div>
                     <div className="w-24">
                       <div className="text-xs text-vmm-text-muted text-right mb-0.5">RAM {hostRamPct}%</div>

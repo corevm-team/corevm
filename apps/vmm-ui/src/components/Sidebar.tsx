@@ -81,6 +81,7 @@ const clusterNavItems: NavItem[] = [
   {
     to: '/operations', icon: Activity, label: 'Operations',
     children: [
+      { to: '/operations/overview', icon: LayoutDashboard, label: 'Operations overview' },
       { to: '/operations/logs', icon: FileText, label: 'Logs' },
       { to: '/operations/events', icon: Bell, label: 'Events' },
       { to: '/operations/alarms', icon: Bell, label: 'Alarms' },

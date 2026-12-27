@@ -1,3 +1,4 @@
+import { hostCpu } from '../utils/hostCpu'
 import useAccess from '../hooks/useAccess'
 import { Link, useNavigate } from 'react-router-dom'
 import { Server, Plus } from 'lucide-react'
@@ -26,7 +27,7 @@ export default function HostsList() {
             <div className="font-normal text-xs text-vmm-text-muted">{h.address}</div></div>],
           ['Status', h => <div><StateLabel value={h.status} />{h.maintenance_mode && h.status !== 'maintenance' && <div>Maintenance</div>}</div>],
           ['VMs', h => h.vm_count],
-          ['CPU', h => `${h.cpu_cores} cores · ${Number.isFinite(h.cpu_usage_pct) ? h.cpu_usage_pct.toFixed(0) + '%' : 'Unavailable'}`],
+          ['CPU', h => `${h.cpu_cores} cores · ${hostCpu(h)}`],
           ['Memory used', h => h.total_ram_mb > 0 && Number.isFinite(h.free_ram_mb) && h.free_ram_mb >= 0 && h.free_ram_mb <= h.total_ram_mb ? <div>
             {formatRam(h.total_ram_mb - h.free_ram_mb)} / {formatRam(h.total_ram_mb)}
             <progress className="block h-2 w-full accent-vmm-accent" value={h.total_ram_mb - h.free_ram_mb} max={h.total_ram_mb} />

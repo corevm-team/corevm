@@ -264,6 +264,7 @@ export interface Host {
   cpu_threads: number
   total_ram_mb: number
   free_ram_mb: number
+  cpu_usage_valid?: boolean
   cpu_usage_pct: number
   hw_virtualization: boolean
   status: 'online' | 'offline' | 'maintenance' | 'connecting' | 'error'

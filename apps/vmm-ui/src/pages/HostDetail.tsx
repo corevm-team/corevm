@@ -1,3 +1,4 @@
+import { hostCpu } from '../utils/hostCpu'
 import CopyLink from '../components/CopyLink'
 import axios from 'axios'
 import GpuDiagnostics from '../components/GpuDiagnostics'
@@ -137,7 +138,7 @@ export default function HostDetail() {
               <SpecRow icon={<Server size={14} />} label="Version" value={`v${host.version}`} />
               <SpecRow icon={<Cpu size={14} />} label="CPU" value={host.cpu_model || 'Unavailable'} />
               <SpecRow icon={<Cpu size={14} />} label="Cores / Threads" value={`${host.cpu_cores} / ${host.cpu_threads}`} />
-              <SpecRow icon={<Cpu size={14} />} label="CPU Usage" value={Number.isFinite(host.cpu_usage_pct) ? `${host.cpu_usage_pct.toFixed(1)}%` : 'Unavailable'} />
+              <SpecRow icon={<Cpu size={14} />} label="CPU Usage" value={hostCpu(host, 1)} />
             </div>
           </div>
         </Card>
