@@ -691,6 +691,8 @@ def main():
                         help='Only with --coresan --restart-target: verify the current receipt on node2')
     parser.add_argument('--coresan-pair', action='store_true',
                         help='Use the Linux agent for two sparse slots on both isolated nodes')
+    parser.add_argument('--coresan-volumes', nargs=2, action='append', metavar=('A', 'B'),
+                        help='Use separate, preselected volume UUIDs for Disk(0) and Disk(2)')
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument('--generations', action='store_true',
                           help='CoreSAN: verify three different write sizes on a single open disk')
@@ -734,6 +736,15 @@ def main():
         parser.error('--coresan-agent requires --coresan and --restart-target')
     if args.coresan_pair and not args.coresan_agent:
         parser.error('--coresan-pair requires --coresan-agent')
+    if args.coresan_volumes is not None:
+        if not args.coresan_pair or len(args.coresan_volumes) != 1:
+            parser.error('--coresan-volumes requires --coresan-pair and exactly one ordered pair')
+        from coresan_volumes import VolumePair
+        args.coresan_volumes = args.coresan_volumes[0]
+        try:
+            args.volume_pair = VolumePair(args.coresan_volumes)
+        except RuntimeError as exc:
+            parser.error(str(exc))
     if args.metrics and not (args.iso or args.coresan):
         parser.error('--metrics requires --iso or --coresan')
     if not args.iso and (args.diagnose_network or args.no_slirp):

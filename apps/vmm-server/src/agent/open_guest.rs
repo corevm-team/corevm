@@ -179,7 +179,10 @@ const PAIR_FILES: [(usize, &str); 2] = [(0, "probe.raw"), (2, "second.raw")];
 struct PairInput {
     source: String,
     target: String,
-    volume: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volume: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volumes: Option<[String; 2]>,
     checkpoint: String,
     data: [String; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +201,52 @@ struct PairSlot {
     file_id: i64,
     size_bytes: u64,
     receipt: vmm_core::cluster::ColdSanReceipt,
+}
+
+impl PairInput {
+    // The host chooses either a single volume or two ordered, distinct volumes.
+    // Never derive this mapping from an OPEN response or a received receipt.
+    fn ordered_volumes(&self) -> Option<[&str; 2]> {
+        let ids = match (&self.volume, &self.volumes) {
+            (Some(id), None) => [id.as_str(); 2],
+            (None, Some([a, b])) if a != b => [a.as_str(), b.as_str()],
+            _ => return None,
+        };
+        ids.iter()
+            .all(|id| uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == *id))
+            .then_some(ids)
+    }
+}
+
+#[test]
+fn pair_volume_contract_is_explicit_and_ordered() {
+    let a = "abcdef01-2222-4333-8444-555555555555";
+    let b = "abcdef02-2222-4333-8444-555555555555";
+    let mut input = PairInput {
+        source: a.into(),
+        target: b.into(),
+        volume: Some(a.into()),
+        volumes: None,
+        checkpoint: a.into(),
+        data: [String::new(), String::new()],
+        slots: None,
+    };
+    assert_eq!(input.ordered_volumes(), Some([a, a]));
+    input.volumes = Some([a.into(), b.into()]);
+    assert!(input.ordered_volumes().is_none());
+    input.volume = None;
+    assert_eq!(input.ordered_volumes(), Some([a, b]));
+    for invalid in [
+        a.to_owned(),
+        String::new(),
+        b.to_uppercase(),
+        uuid::Uuid::nil().to_string(),
+    ] {
+        input.volumes = Some([a.into(), invalid]);
+        assert!(input.ordered_volumes().is_none());
+    }
+    input.volumes = None;
+    assert!(input.ordered_volumes().is_none());
 }
 
 fn pair_lab(target: bool) -> (PairInput, LocalOpenReader) {
@@ -242,12 +291,10 @@ fn pair_lab(target: bool) -> (PairInput, LocalOpenReader) {
             == serde_json::to_value(&input).unwrap()
     );
     assert_eq!(input.slots.is_some(), target);
-    for id in [
-        &input.source,
-        &input.target,
-        &input.volume,
-        &input.checkpoint,
-    ] {
+    input
+        .ordered_volumes()
+        .expect("Invalid CoreSAN pair volumes");
+    for id in [&input.source, &input.target, &input.checkpoint] {
         let parsed = uuid::Uuid::parse_str(id).unwrap();
         assert!(!parsed.is_nil() && parsed.to_string() == *id);
     }
@@ -321,12 +368,11 @@ async fn guest_coresan_pair_source() {
     ] {
         assert!(absent(path));
     }
-    let mut disks =
-        PAIR_FILES.map(|(_, path)| SanDiskConnection::open(&input.volume, path).unwrap());
+    let volumes = input.ordered_volumes().unwrap();
+    let mut disks = [0, 1].map(|i| SanDiskConnection::open(volumes[i], PAIR_FILES[i].1).unwrap());
     assert_ne!(disks[0].file_id, disks[1].file_id);
     assert!(disks.iter().all(|disk| disk.disk_size == 0));
-    let slots =
-        [0, 1].map(|i| pair_identity(&input.volume, i, disks[i].file_id.try_into().unwrap()));
+    let slots = [0, 1].map(|i| pair_identity(volumes[i], i, disks[i].file_id.try_into().unwrap()));
     for (disk, payload) in disks.iter().zip(&input.data) {
         disk.pwrite(payload.as_bytes(), PAIR_OFFSET).unwrap();
         disk.flush().unwrap();
@@ -391,7 +437,11 @@ async fn guest_coresan_pair_source() {
     for disk in &mut disks {
         disk.close_confirmed().unwrap();
     }
-    println!("\nAGENT_PAIR_SOURCE_OK slots=2");
+    if input.volumes.is_some() {
+        println!("\nAGENT_PAIR_SOURCE_VOLUMES_V1_OK slots=2");
+    } else {
+        println!("\nAGENT_PAIR_SOURCE_OK slots=2");
+    }
 }
 
 #[tokio::test]
@@ -408,29 +458,31 @@ async fn guest_coresan_pair_target() {
     }
 
     let (input, reader) = pair_lab(true);
-    let expected = input.slots.expect("Missing target receipts");
+    let volumes = input.ordered_volumes().unwrap();
+    let expected = input.slots.as_ref().expect("Missing target receipts");
     let slots = [0, 1].map(|i| {
         let entry = &expected[i];
         assert_eq!((entry.slot, entry.rel_path.as_str()), PAIR_FILES[i]);
         assert!(entry.source == input.source && entry.target == input.target);
-        assert!(entry.checkpoint == input.checkpoint && entry.volume == input.volume);
+        assert!(entry.checkpoint == input.checkpoint && entry.volume == volumes[i]);
         assert_eq!(entry.size_bytes, PAIR_SIZE);
-        pair_identity(&input.volume, i, entry.file_id)
+        pair_identity(volumes[i], i, entry.file_id)
     });
+    assert_ne!(slots[0].file_id, slots[1].file_id);
     let pid = service_pid("pid");
     assert_ne!(pid, service_pid("previous.pid"));
     let images = slots
         .each_ref()
         .map(|slot| vmm_core::cluster::ColdSanImage {
             slot: slot.slot,
-            path: format!("/vmm/san/demo/{}", slot.rel_path),
+            path: format!("/vmm/san/lab-{}/{}", slot.volume_id, slot.rel_path),
             volume_id: slot.volume_id.clone(),
         });
     let slots = reader
         .inspect_target(&input.target, pid, &images, &slots)
         .await
         .unwrap();
-    let pinned = expected.map(|entry| entry.receipt);
+    let pinned = input.slots.unwrap().map(|entry| entry.receipt);
     let verified = reader
         .verify_slots(&input.source, &input.checkpoint, &slots, &pinned)
         .await
@@ -444,6 +496,7 @@ async fn guest_coresan_pair_target() {
         .unwrap();
     assert_eq!(rechecked, slots);
     // OPEN acquires a local lease. Verify the entire pair before either OPEN.
+    let mut opened = Vec::new();
     for (slot, payload) in slots.iter().zip(&input.data) {
         let mut disk = SanDiskConnection::open(&slot.volume_id, &slot.rel_path).unwrap();
         assert_eq!(disk.file_id, slot.file_id as u64);
@@ -455,7 +508,15 @@ async fn guest_coresan_pair_target() {
         );
         assert_eq!(bytes[0], 0);
         assert!(&bytes[1..] == payload.as_bytes());
+        opened.push((&slot.volume_id, disk.file_id));
         disk.close_confirmed().unwrap();
     }
-    println!("\nAGENT_PAIR_TARGET_LOCAL_IDENTITY_V1_OK slots=2");
+    if input.volumes.is_some() {
+        let file = fs::File::create_new("opened.json").unwrap();
+        serde_json::to_writer(&file, &opened).unwrap();
+        file.sync_all().unwrap();
+        println!("\nAGENT_PAIR_TARGET_VOLUMES_V1_OK slots=2");
+    } else {
+        println!("\nAGENT_PAIR_TARGET_LOCAL_IDENTITY_V1_OK slots=2");
+    }
 }

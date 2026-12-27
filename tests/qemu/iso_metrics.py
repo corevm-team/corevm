@@ -75,6 +75,18 @@ def error_kind(exc):
     return 'check_failed'
 
 
+VOLUME_SCENARIO = 'restart_target_volumes'
+
+
+def _volume_pair(volumes):
+    # coresan_volumes imports coresan, which uses this module for its phases.
+    from coresan_volumes import VolumePair
+    try:
+        return VolumePair(volumes)
+    except RuntimeError as exc:
+        raise ValueError('Expected two distinct canonical CoreSAN volume UUIDs') from exc
+
+
 class Run:
     def __init__(self, args, stream):
         self.stream = stream
@@ -101,7 +113,13 @@ class Run:
             self.meta.update(schema='corevm.coresan.v1', boot='debian_overlay', slirp=False,
                              interrupt_link=args.interrupt_link, migration='blocked', ha='blocked',
                              replication='unverified')
-            if getattr(args, 'coresan_pair', False):
+            volumes = getattr(args, 'coresan_volumes', None)
+            if volumes is not None:
+                if not getattr(args, 'coresan_pair', False):
+                    raise ValueError('CoreSAN volumes require pair mode')
+                _volume_pair(volumes)
+                self.meta['scenario'] = VOLUME_SCENARIO
+            elif getattr(args, 'coresan_pair', False):
                 self.meta['scenario'] = 'restart_target_local_identity'
             elif getattr(args, 'generations', False):
                 self.meta['scenario'] = 'generations'
@@ -242,6 +260,29 @@ def pair_digests(payloads, manifests):
         fields.update(slots=[0, 2], slot_payloads=payloads, slot_manifests=manifests)
 
 
+def _identity_digests(values):
+    return [hashlib.sha256(str(value).encode('ascii')).hexdigest() for value in values]
+
+
+def pair_identities(volumes, files):
+    """Record measured slot identities, never substitute expected IDs for observations."""
+    fields = _active.get()
+    if fields is None:
+        return
+    if (_current.get().meta.get('scenario') != VOLUME_SCENARIO
+            or (fields['phase'], fields['node']) not in (('open_proof', 'node1'), ('uds_target', 'node2'))
+            or 'volume_digests' in fields):
+        raise ValueError('Unexpected or repeated CoreSAN identities')
+    if not isinstance(volumes, (list, tuple)):
+        raise ValueError('Expected ordered CoreSAN volumes')
+    _volume_pair(list(volumes))
+    if (not isinstance(files, (list, tuple)) or len(files) != 2 or files[0] == files[1]
+            or any(type(fid) is not int or not 0 < fid < 2**63 for fid in files)):
+        raise ValueError('Wrong CoreSAN file IDs')
+    fields.update(slots=[0, 2], volume_digests=_identity_digests(volumes),
+                  file_id_digests=_identity_digests(files))
+
+
 def pair_opens(records, checkpoint):
     fields = _active.get()
     if fields is not None:
@@ -282,14 +323,29 @@ def pair_receipts(replies):
         ]
 
 
-def verify_pair(rows, require):
+def _reject_volume_evidence(rows, require_volumes):
+    if require_volumes is not None or any('volume_digests' in r or 'file_id_digests' in r for r in rows):
+        raise ValueError('Unexpected CoreSAN volume evidence')
+
+
+def verify_pair(rows, require, *, require_volumes=None):
     source = require('uds_source', 'node1')
     close = require('uds_close', 'node1')
     receipts = require('restart_verify', 'node2')
     target = require('uds_target', 'node2')
     result = rows[-1]
     bound = ()
-    if result.get('scenario') in ('restart_target_confirm', 'restart_target_drain', 'restart_target_local_identity'):
+    multi = result.get('scenario') == VOLUME_SCENARIO
+    opening = require('open_proof', 'node1') if multi else None
+    if multi:
+        from coresan_volume_metrics import verify_volume_digests
+        pins = _volume_pair(require_volumes).bindings
+        verify_volume_digests(rows, volumes=_identity_digests(p.volume for p in pins),
+                              files=_identity_digests(p.file_id for p in pins))
+    else:
+        _reject_volume_evidence(rows, require_volumes)
+    if multi or result.get('scenario') in ('restart_target_confirm', 'restart_target_drain',
+                                          'restart_target_local_identity'):
         sent = require('agent_confirm', 'node1', 'node2')
         checked = require('new_checkpoint', 'node1', 'node2')
         bound = (sent, checked, receipts)
@@ -306,10 +362,14 @@ def verify_pair(rows, require):
         if ('agent_marker' in row) != (row in (close, target)):
             raise ValueError('Wrong pair agent phase')
         for key in ('slots', 'slot_payloads', 'slot_manifests'):
-            if (key in row) != (row in (receipts, target)):
+            allowed = row in (receipts, target) or (key == 'slots' and row is opening)
+            if (key in row) != allowed:
                 raise ValueError('Wrong pair evidence phase')
     target_role = 'TARGET_LOCAL_IDENTITY_V1' if result.get('scenario') == 'restart_target_local_identity' else 'TARGET'
-    for start, end, name in ((source, close, 'SOURCE'), (receipts, target, target_role)):
+    source_role = 'SOURCE'
+    if multi:
+        source_role, target_role = 'SOURCE_VOLUMES_V1', 'TARGET_VOLUMES_V1'
+    for start, end, name in ((source, close, source_role), (receipts, target, target_role)):
         digest = start['agent_input_sha256']
         if (not re.fullmatch('[a-f0-9]{64}', digest) or end['agent_input_sha256'] != digest
                 or end['agent_marker'] != f'AGENT_PAIR_{name}_OK slots=2'):
@@ -506,7 +566,7 @@ def scenario_name(result):
 
 
 def verify(rows, *, require_scenario=None, require_accel=None, require_first_boot_marker=False, require_iso_sha256=False,
-           check_san_inventory=False, check_guest_ovmf=False):
+           check_san_inventory=False, check_guest_ovmf=False, require_volumes=None):
     """Check one completed acceptance stream without trusting a lone result line."""
     if len(rows) < 3 or rows[0]['event'] != 'start' or rows[-1]['event'] != 'result':
         raise ValueError('Missing start or result')
@@ -514,6 +574,8 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
     san = result['schema'] == 'corevm.coresan.v1'
     if result['schema'] not in ('corevm.iso.v2', 'corevm.coresan.v1') or result['status'] != 'passed' or result['failure'] is not None:
         raise ValueError('Lab acceptance did not pass')
+    if not san:
+        _reject_volume_evidence(rows, require_volumes)
     marked = result.get('require_first_boot_marker', False)
     if (type(marked) is not bool or (require_first_boot_marker and not marked)
             or any(r.get('require_first_boot_marker', False) is not marked for r in rows)
@@ -642,7 +704,7 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
         expected.append(require('coresan_join'))
         expected.extend(require('coresan_volume', node) for node in (a, b))
         scenario = result.get('scenario', 'baseline')
-        drain = scenario in ('restart_target_drain', 'restart_target_local_identity')
+        drain = scenario in ('restart_target_drain', 'restart_target_local_identity', VOLUME_SCENARIO)
         confirm = drain or scenario == 'restart_target_confirm'
         pair = confirm or scenario == 'restart_target_pair'
         if (not pair and scenario not in ('baseline', 'before_put', 'restart_target', 'restart_target_agent', 'generations')
@@ -650,6 +712,8 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
             raise ValueError('Invalid CoreSAN scenario')
         if not drain and any({'session_digests', 'flush_digests', 'checkpoint_digest'}.intersection(r) for r in rows):
             raise ValueError('Unexpected CoreSAN drain proof')
+        if not pair:
+            _reject_volume_evidence(rows, require_volumes)
         if not pair and any({'slots', 'slot_payloads', 'slot_manifests', 'receipt_digests'}.intersection(r) for r in rows):
             raise ValueError('Unexpected pair proof')
 
@@ -720,7 +784,7 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
             if not re.fullmatch('[a-f0-9]{64}', binary) or binary == result[digest]:
                 raise ValueError('Missing agent binary identity')
             if pair:
-                verify_pair(rows, require)
+                verify_pair(rows, require, require_volumes=require_volumes)
             else:
                 agent = require('agent_verify', b)
                 expected.append(agent)
@@ -803,7 +867,8 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
             elif name in ('confirm_rejected', 'reject_superseded', 'reject_other_volume'):
                 required = {'409': 1}
             elif name == 'coresan_volume':
-                required = {'200': 1, '201': 1}
+                count = 2 if scenario == VOLUME_SCENARIO else 1
+                required = {'200': count, '201': count}
             elif name in ('reject_previous_2', 'reject_previous_3'):
                 required = {'409': int(name[-1])-1}
             elif name in ('uds_source_2', 'uds_source_3'):
@@ -1053,7 +1118,7 @@ def check_pair_hashes(rows, agent, service):
     result = rows[-1]
     if (result.get('schema') != 'corevm.coresan.v1'
             or scenario_name(result) not in ('restart_target_pair', 'restart_target_confirm',
-                                             'restart_target_drain', 'restart_target_local_identity')
+                                             'restart_target_drain', 'restart_target_local_identity', VOLUME_SCENARIO)
             or agent == service):
         raise ValueError('Expected a CoreSAN pair and two distinct binary hashes')
     for key, expected in (('agent_sha256', agent), ('san_sha256', service)):
@@ -1075,7 +1140,7 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description='Verify one ISO or CoreSAN JSONL file or one lab log with ISO_METRIC lines.')
     parser.add_argument('log', type=Path)
-    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'restart_target_agent', 'restart_target_pair', 'restart_target_confirm', 'restart_target_drain', 'restart_target_local_identity', 'generations', 'iso', 'iso_serial', 'iso_reboot'))
+    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'restart_target_agent', 'restart_target_pair', 'restart_target_confirm', 'restart_target_drain', 'restart_target_local_identity', VOLUME_SCENARIO, 'generations', 'iso', 'iso_serial', 'iso_reboot'))
     parser.add_argument('--require-iso-sha256', action='store_true', help='Require verified builder checksum')
     parser.add_argument('--check-guest-ovmf', action='store_true', help='Require installed Bookworm firmware files')
     parser.add_argument('--check-san-inventory', action='store_true', help='Require read-only inventory comparison')
@@ -1084,7 +1149,11 @@ if __name__ == '__main__':
     parser.add_argument('--require-accel', choices=('kvm', 'tcg'))
     parser.add_argument('--require-pair-sha256', nargs=2, action='append', metavar=('AGENT', 'SAN'),
                         help='Require both independent lowercase SHA256 values (agent-tests, vmm-san)')
+    parser.add_argument('--require-volumes', nargs=2, action='append', metavar=('A', 'B'),
+                        help='Mandatory for restart_target_volumes only. Independent UUIDs in Disk(0), Disk(2) order.')
     args = parser.parse_args()
+    if args.require_volumes and len(args.require_volumes) != 1:
+        parser.error('Supply --require-volumes exactly once')
     if args.require_pair_sha256 and len(args.require_pair_sha256) != 1:
         parser.error('Supply --require-pair-sha256 exactly once')
     try:
@@ -1101,7 +1170,11 @@ if __name__ == '__main__':
             if summary:
                 diagnostic += ' ' + json.dumps(summary, separators=(',', ':'))
             parser.error(diagnostic)
+        if (rows and isinstance(rows[-1], dict) and rows[-1].get('scenario') == VOLUME_SCENARIO
+                and not args.require_volumes):
+            parser.error('restart_target_volumes requires --require-volumes A B')
         result = verify(rows, require_scenario=args.require_scenario, require_accel=args.require_accel,
+                        require_volumes=args.require_volumes[0] if args.require_volumes else None,
                         require_first_boot_marker=args.require_first_boot_marker,
                         require_iso_sha256=args.require_iso_sha256, check_san_inventory=args.check_san_inventory,
                         check_guest_ovmf=args.check_guest_ovmf)

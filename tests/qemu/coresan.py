@@ -241,7 +241,7 @@ def quorum(guests):
     raise TimeoutError('No two-node CoreSAN quorum')
 
 
-def provision(guests, key, volume):
+def provision(guests, key, volume, *, second=None):
     a, b = guests
     require(a.node != b.node, 'Duplicate node identity')
     with phase('coresan_join'):
@@ -251,12 +251,17 @@ def provision(guests, key, volume):
         quorum(guests)
     for g in guests:
         with phase('coresan_volume', g.name):
-            reply = g.api('volumes/sync', dict(id=volume, name='lab-'+volume, ftt=1,
-                                               chunk_size_bytes=CHUNK, local_raid='stripe'))
-            require(reply['synced'] is True and reply['already_exists'] is False, 'Volume was not new')
-            backend = g.api(f'volumes/{volume}/backends', dict(path=g.root+'/chunks'), expected=201)
-            require(backend['node_id'] == g.node and backend['path'] == g.root+'/chunks'
-                    and backend['status'] == 'online', 'Unexpected chunk store')
+            backends = [(volume, '/chunks')]
+            if second is not None:
+                backends.append((second, '/chunks-2'))
+            for uid, directory in backends:
+                reply = g.api('volumes/sync', dict(id=uid, name='lab-'+uid, ftt=1,
+                                                   chunk_size_bytes=CHUNK, local_raid='stripe'))
+                require(reply['synced'] is True and reply['already_exists'] is False, 'Volume was not new')
+                path = g.root + directory
+                backend = g.api(f'volumes/{uid}/backends', dict(path=path), expected=201)
+                require(backend['node_id'] == g.node and backend['path'] == path
+                        and backend['status'] == 'online', 'Unexpected chunk store')
     with phase('coresan_empty_source', a.name):
         a.api('file-meta/sync', dict(volume_id=volume, rel_path=DISK, size_bytes=0, version=0,
                                      chunk_count=0, chunk_size_bytes=CHUNK))
@@ -532,6 +537,10 @@ def pack(root, binary, agent=None):
 def run(root, stack, args, qemu, shell):
     from iso_metrics import identify
     pair = getattr(args, 'coresan_pair', False)
+    inventory = getattr(args, 'volume_pair', None)
+    if getattr(args, 'coresan_volumes', None) is not None:
+        require(pair and inventory and [d.volume for d in inventory.bindings] == args.coresan_volumes,
+                'Missing pinned CoreSAN lab volumes')
     with phase('coresan_payload'):
         agent = getattr(args, 'coresan_agent', None)
         pack(root, args.coresan, agent)
@@ -555,7 +564,7 @@ def run(root, stack, args, qemu, shell):
             consoles.append(console)
 
     key = secrets.token_hex(32)
-    volume = str(uuid.uuid4())
+    volume = inventory.bindings[0].volume if inventory else str(uuid.uuid4())
     with ExitStack() as cleanup:
         for guest, console in zip(guests, consoles):
             with phase('coresan_start', guest.name):
@@ -564,10 +573,14 @@ def run(root, stack, args, qemu, shell):
                 console.sendall(b"stty -echo; PS1=''; echo SHELL-$$\r")
                 qemu['expect'](console, rb'SHELL-\d+', 15)
                 guest.start(key, cleanup, agent_hashes, pair=pair)
-        provision(guests, key, volume)
+        if inventory:
+            from coresan_volume_setup import provision_volumes
+            provision_volumes(guests, key, inventory)
+        else:
+            provision(guests, key, volume)
         if pair:
             from coresan_pair import replicate_pair
-            replicate_pair(guests, volume, agent_hashes)
+            replicate_pair(guests, volume, agent_hashes, inventory=inventory)
         else:
             replicate(guests, volume, args.interrupt_before_put, args.restart_target, args.generations, agent_hashes)
         if args.interrupt_link:

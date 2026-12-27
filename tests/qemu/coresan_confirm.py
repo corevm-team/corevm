@@ -25,7 +25,7 @@ _EXCHANGE = (
 )
 
 
-def confirm_once(guest, *, target, checkpoint, disks):
+def confirm_once(guest, *, target, checkpoint, disks, inventory=None):
     """Call only after both OPENs, prior receipts and live quorum are checked.
 
     Returns two /confirm replies in VM order. Keep the source open through
@@ -34,6 +34,8 @@ def confirm_once(guest, *, target, checkpoint, disks):
     """
     slots._guest(guest, 0)
     try:
+        if inventory is not None:
+            inventory.check_disks(disks)
         source = san.identifier(guest.node)
         san.identifier(target)
         san.identifier(checkpoint)
@@ -42,7 +44,7 @@ def confirm_once(guest, *, target, checkpoint, disks):
         for i, path in enumerate(('probe.raw', 'second.raw')):
             disk = disks[i]
             if (not isinstance(disk, slots.LabDisk) or type(disk.slot) is not int or disk.slot != 2*i
-                    or disk.rel_path != path or disk.volume != disks[0].volume
+                    or disk.rel_path != path or (inventory is None and disk.volume != disks[0].volume)
                     or type(disk.file_id) is not int or disk.file_id <= 0
                     or disk.file_id != san.file_id(san.identifier(disk.volume), path)
                     or not isinstance(disk.data, bytes) or not re.fullmatch(rb'[a-fA-F0-9]{48}', disk.data)

@@ -91,6 +91,31 @@ Each guest creates a private directory at `/run/vmm-san`. The target agent reads
 
 Require both `AGENT_PAIR_SOURCE_OK slots=2` and `AGENT_PAIR_TARGET_LOCAL_IDENTITY_V1_OK slots=2`, the ordered per-slot digests, both service stops and successful cleanup. This scenario checks replication and the agent's read path. It leaves the source writer's authority unchanged. VM migration and RAM takeover remain blocked.
 
+### Verify two separate CoreSAN volumes
+
+Use the preceding build instructions for the agent test binary and CoreSAN service. Reserve the lab with the coordinator for this one cluster test. The existing lab helper acquires the exclusive lock, creates two fresh Debian overlays and connects them through a private QEMU link. The following commands run from the repository root in Bash. Keep the separately recorded UUIDs and binary hashes with the build records.
+
+```bash
+set -euo pipefail
+out=$(mktemp -d dist/qemu-lab/QEMU/volumes.XXXXXXXX)
+service="${CARGO_TARGET_DIR:-target}/debug/vmm-san"
+python3 -c 'import uuid; print(uuid.uuid4(), uuid.uuid4())' >"$out/volumes"
+read -r a b <"$out/volumes"
+sha256sum "$agent" "$service" >"$out/binaries.sha256"
+agent_sha=$(awk 'NR==1 {print $1}' "$out/binaries.sha256")
+san_sha=$(awk 'NR==2 {print $1}' "$out/binaries.sha256")
+python3 -B tests/qemu/lab.py --accel kvm --coresan "$service" --restart-target \
+  --coresan-agent "$agent" --coresan-pair --coresan-volumes "$a" "$b" --metrics "$out/run.jsonl"
+sha256sum -c "$out/binaries.sha256"
+python3 -B tests/qemu/iso_metrics.py "$out/run.jsonl" --require-accel kvm \
+  --require-scenario restart_target_volumes --require-volumes "$a" "$b" \
+  --require-pair-sha256 "$agent_sha" "$san_sha"
+```
+
+Volume A holds `Disk(0)/probe.raw` and volume B holds `Disk(2)/second.raw`. Each node creates two separate chunk directories. The two files share one final checkpoint. Both target listeners must return after the service restart. The guest agent checks the local metadata for both files before and after VERIFY, reads the bytes through each volume socket, and confirms both CLOSEs before publishing its observed IDs.
+
+Require the markers `AGENT_PAIR_SOURCE_VOLUMES_V1_OK slots=2` and `AGENT_PAIR_TARGET_VOLUMES_V1_OK slots=2`, ordered volume and file digests at both ends, two service stops and successful cleanup. Reversing the original UUIDs must fail offline verification. Previous single-volume logs remain valid only for their own scenario. The two-volume run leaves migration and HA blocked.
+
 ## AHCI reset during a CoreSAN read
 
 The [guest test](../../libs/libcorevm/src/devices/ahci/coresan_reset.rs) writes two different sectors across a chunk boundary and flushes them. A local relay holds the first read reply from the real service until after controller reset and slot reuse. The test checks guest memory, completion state and interrupt delivery before accepting the second read and confirming CLOSE. All data lives in one disposable Debian guest. This exercises the AHCI device model inside the guest, without a nested VM or a cluster.

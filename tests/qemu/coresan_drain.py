@@ -5,9 +5,11 @@ import coresan as san
 from coresan_slots import LabDisk
 
 
-def after_drain(*, source, pid, disks, before, after):
+def after_drain(*, source, pid, disks, before, after, inventory=None):
     """Return fresh LabDisk pins in VM order for expected_pair. No guest I/O."""
     try:
+        if inventory is not None:
+            inventory.check_disks(disks)
         san.identifier(source)
         if type(pid) is not int or not 0 < pid < 2**32:
             raise ValueError
@@ -17,7 +19,7 @@ def after_drain(*, source, pid, disks, before, after):
         result, sessions, flushes = [], set(), set()
         for slot, disk, first, last in zip((0, 2), disks, before, after):
             if (not isinstance(disk, LabDisk) or type(disk.slot) is not int or disk.slot != slot
-                    or disk.volume != disks[0].volume or type(disk.file_id) is not int
+                    or (inventory is None and disk.volume != disks[0].volume) or type(disk.file_id) is not int
                     or disk.file_id != san.file_id(san.identifier(disk.volume), disk.rel_path)):
                 raise ValueError
             request = dict(source_node=source, volume_id=disk.volume,
