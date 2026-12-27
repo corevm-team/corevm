@@ -13,6 +13,7 @@ pub enum Error {
     InvalidBinding,
     StaleInventory,
     StaleProcess,
+    StaleGeneration,
     Occupied,
     InvalidPlan,
     Duplicate,
@@ -33,14 +34,16 @@ struct Plan {
 }
 
 impl Plan {
-    fn apply_ack(&mut self, ordinal: u64, key: Key, value: Booking) -> Result<Booking, Error> {
-        if self.acknowledgements.checked_add(1) != Some(ordinal)
-            || self
-                .latest
-                .get(&key.vm)
-                .is_some_and(|&g| key.generation < g)
-        {
+    fn projected(&self, key: Key, value: Booking) -> Result<Booking, Error> {
+        if self.uncertain || self.acknowledgements == u64::MAX {
             return Err(Error::Unconfirmed);
+        }
+        if self
+            .latest
+            .get(&key.vm)
+            .is_some_and(|&g| key.generation < g)
+        {
+            return Err(Error::StaleGeneration);
         }
         let id = (key.vm, key.generation);
         let &(expected, old) = self.sessions.get(&id).ok_or(Error::InvalidPlan)?;
@@ -66,6 +69,20 @@ impl Plan {
         if bytes > self.binding.limits.bytes {
             return Err(Error::VramExceeded);
         }
+        Ok(Booking { percent, bytes })
+    }
+
+    fn apply_ack(&mut self, ordinal: u64, key: Key, value: Booking) -> Result<Booking, Error> {
+        if self.acknowledgements.checked_add(1) != Some(ordinal) {
+            return Err(Error::Unconfirmed);
+        }
+        let total = match self.projected(key, value) {
+            // A stale request can be declined locally. A positive reply for
+            // that request contradicts the confirmed worker generation.
+            Err(Error::StaleGeneration) => return Err(Error::Unconfirmed),
+            result => result?,
+        };
+        let id = (key.vm, key.generation);
         // Worker Event::Open inherits the current policy on reconnect.
         // Earlier connections retain their own terminal limits.
         for (_, (_, budget)) in self.sessions.range_mut(id..=(key.vm, u32::MAX)) {
@@ -73,7 +90,7 @@ impl Plan {
         }
         self.latest.insert(key.vm, key.generation);
         self.acknowledgements = ordinal;
-        self.total = Booking { percent, bytes };
+        self.total = total;
         Ok(self.total)
     }
 
@@ -250,6 +267,25 @@ impl Ledger {
         Ok(total)
     }
 
+    /// Project the host plan before sending a CVB1 update. This checks the
+    /// registered connection and host ceilings, not worker liveness or usage.
+    /// No reservation, acknowledgement or quarantine is created here.
+    /// Serialize updates on the channel and call ack only after verified OK.
+    pub fn check_update(
+        &self,
+        binding: &Binding,
+        key: Key,
+        value: Booking,
+    ) -> Result<Booking, Error> {
+        self.check(binding)?;
+        let plan = self
+            .cards
+            .get(&binding.bdf)
+            .filter(|p| p.binding == *binding)
+            .ok_or(Error::StaleProcess)?;
+        plan.projected(key, value)
+    }
+
     /// Record a verified CVB1 OK in serialized channel order. The controller
     /// assigns ordinals 1.. per worker to positive replies only (not pipe seq).
     /// Pass the exact key and absolute budget confirmed by the client. Never
@@ -269,9 +305,6 @@ impl Ledger {
             .ok_or(Error::StaleProcess)?;
         if p.binding != *binding {
             return Err(Error::StaleProcess);
-        }
-        if p.uncertain {
-            return Err(Error::Unconfirmed);
         }
         let result = p.apply_ack(ordinal, key, value);
         if result.is_err() {
@@ -656,5 +689,101 @@ mod tests {
                 assert_eq!(l.held(&a.bdf), Some((&a, changed)));
             }
         }
+    }
+
+    #[test]
+    fn preflight_enforces_lower_host_limits_without_consuming_ack_or_quarantining() {
+        let mut l = Ledger::new("alpha".into(), 5, 16).unwrap();
+        let mut a = card("0000:01:00.0", 17);
+        a.limits = budget(70, 5 * GIB);
+        let k = key(1, 17);
+        let peer = key(2, 17);
+        let old = budget(20, 2 * GIB);
+        let other = budget(40, 2 * GIB);
+        let target = budget(30, 3 * GIB);
+        l.reserve(&a, &[(k, old), (peer, other)]).unwrap();
+        let initial = budget(60, 4 * GIB);
+        for (request, err) in [
+            (budget(31, 2 * GIB), Error::TimeExceeded),
+            (budget(20, 3 * GIB + 1), Error::VramExceeded),
+            (budget(20, u64::MAX), Error::Overflow),
+            (budget(0, GIB), Error::InvalidPlan),
+            (budget(20, REQUIRED_BYTES - 1), Error::InvalidPlan),
+        ] {
+            assert_eq!(l.check_update(&a, k, request), Err(err));
+            assert_eq!(l.held(&a.bdf), Some((&a, initial)));
+        }
+        let wider = Binding {
+            limits: budget(100, 8 * GIB),
+            ..a.clone()
+        };
+        assert_eq!(l.check_update(&wider, k, target), Err(Error::StaleProcess));
+        assert_eq!(l.check_update(&a, k, target), Ok(a.limits));
+        assert_eq!(l.check_update(&a, peer, other), Ok(initial));
+        assert_eq!(l.held(&a.bdf), Some((&a, initial)));
+        assert_eq!(l.ack(&a, 1, k, target), Ok(a.limits));
+        assert_eq!(
+            l.check_update(&a, peer, budget(41, 2 * GIB)),
+            Err(Error::TimeExceeded)
+        );
+        assert_eq!(
+            l.check_update(&a, peer, budget(40, 2 * GIB + 1)),
+            Err(Error::VramExceeded)
+        );
+        assert_eq!(
+            l.settle(
+                &a,
+                true,
+                Some(&last(&a, a.limits, k, 6)),
+                Some(&[report((k, target)), report((peer, other))])
+            ),
+            Ok(a.limits)
+        );
+        assert_eq!(l.check_update(&a, k, target), Err(Error::StaleProcess));
+    }
+
+    #[test]
+    fn preflight_tracks_confirmed_reconnect_only_and_respects_quarantine() {
+        let mut l = Ledger::new("alpha".into(), 5, 16).unwrap();
+        let a = card("0000:01:00.0", 17);
+        let k = key(1, 17);
+        let next = Key { generation: 2, ..k };
+        let old = budget(20, 4 * GIB);
+        let smaller = budget(20, 2 * GIB);
+        let peer = (key(2, 17), budget(60, 2 * GIB));
+        l.reserve(&a, &[(k, old), (next, old), peer]).unwrap();
+        for wrong in [
+            Key { process: 16, ..k },
+            Key {
+                vm_generation: 99,
+                ..k
+            },
+            Key { generation: 3, ..k },
+        ] {
+            assert_eq!(l.check_update(&a, wrong, smaller), Err(Error::InvalidPlan));
+        }
+        let stale = Binding {
+            inventory_generation: 4,
+            ..a.clone()
+        };
+        assert_eq!(l.check_update(&stale, k, old), Err(Error::StaleInventory));
+        assert_eq!(
+            l.check_update(&card(&a.bdf, 16), k, old),
+            Err(Error::StaleProcess)
+        );
+        // Previewing the next connection cannot retire the first one.
+        assert_eq!(l.check_update(&a, next, smaller), Ok(budget(80, 4 * GIB)));
+        assert_eq!(l.check_update(&a, k, smaller), Ok(budget(80, 4 * GIB)));
+        l.ack(&a, 1, k, smaller).unwrap();
+        assert_eq!(l.check_update(&a, next, old), Ok(a.limits));
+        l.ack(&a, 2, next, old).unwrap();
+        assert_eq!(l.check_update(&a, k, smaller), Err(Error::StaleGeneration));
+        assert_eq!(l.check_update(&a, next, smaller), Ok(budget(80, 4 * GIB)));
+        assert_eq!(l.ack(&a, 3, next, smaller), Ok(budget(80, 4 * GIB)));
+        assert_eq!(l.settle(&a, false, None, None), Err(Error::Unconfirmed));
+        assert_eq!(l.check_update(&a, next, old), Err(Error::Unconfirmed));
+        assert_eq!(l.held(&a.bdf), Some((&a, budget(80, 4 * GIB))));
+        l.advance_inventory(6).unwrap();
+        assert_eq!(l.check_update(&a, next, old), Err(Error::StaleInventory));
     }
 }

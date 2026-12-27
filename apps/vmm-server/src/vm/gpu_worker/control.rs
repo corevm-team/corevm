@@ -21,6 +21,15 @@ pub(crate) struct Control {
 }
 
 impl Control {
+    pub(super) fn new(client: Client, limits: Booking, keys: &[Key]) -> Self {
+        Self {
+            client,
+            limits,
+            expected: keys.iter().copied().map(|k| (k, None)).collect(),
+            uncertain: false,
+        }
+    }
+
     pub(crate) fn update(&mut self, key: Key, budget: Booking) -> Result<(), Error> {
         if self.uncertain {
             return Err(Error::Closed);
@@ -94,12 +103,7 @@ pub(super) fn supervise_controlled(
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let mut control = Control {
-            client: Client::new(socket, process, timeout)?,
-            limits,
-            expected: keys.iter().copied().map(|k| (k, None)).collect(),
-            uncertain: false,
-        };
+        let mut control = Control::new(Client::new(socket, process, timeout)?, limits, keys);
         drive(&mut control);
         Ok(Some(control))
     })
