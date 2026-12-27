@@ -1,4 +1,5 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
+import { Link, useLocation } from 'react-router-dom'
 import { Bell, AlertTriangle, Check } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
@@ -6,7 +7,16 @@ import Card from '../components/Card'
 export default function AlarmsList() {
   const { alarms, fetchAlarms, acknowledgeAlarm } = useClusterStore()
 
-  useEffect(() => { fetchAlarms() }, [])
+  const filter = useLocation().state?.operationsFilter
+  const heading = useRef<HTMLHeadingElement>(null)
+  const de = navigator.language.startsWith('de')
+  useEffect(() => { fetchAlarms() }, [fetchAlarms])
+  useEffect(() => {
+    if (filter) {
+      heading.current?.focus()
+      heading.current?.scrollIntoView({ block: 'start' })
+    }
+  }, [filter])
 
   const active = alarms.filter(a => a.triggered && !a.acknowledged)
   const acknowledged = alarms.filter(a => a.acknowledged)
@@ -23,7 +33,11 @@ export default function AlarmsList() {
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-2xl font-bold text-vmm-text">Alarms</h1>
+        <h1 ref={heading} tabIndex={-1} className="text-2xl font-bold text-vmm-text">{de ? 'Alarme' : 'Alarms'}</h1>
+        {typeof filter === 'string' && filter && <Link to="/operations/overview" replace state={{ operationsFilter: filter }}
+          className="inline-block text-vmm-accent py-2">
+          {de ? 'Zurück zu den gefilterten Messreihen' : 'Back to filtered metrics'}
+        </Link>}
         <p className="text-sm text-vmm-text-muted mt-1">
           {active.length} active &bull; {acknowledged.length} acknowledged &bull; {cleared.length} cleared
         </p>

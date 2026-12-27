@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import Button from '../components/Button'
 import api from '../api/client'
 
@@ -53,15 +53,23 @@ function Chart({ points, series, bucket }: { points: Point[], series: Series, bu
   const unit = series.unit === 'count' ? t('Sitzungen', 'sessions')
     : series.unit === 'bool' ? '' : series.unit === 's' ? t('Sekunden', 'seconds') : series.unit
   const exact = (n: number) => (de ? String(n).replace('.', ',') : String(n)) + (unit ? ' ' + unit : '')
-  const describe = (p: Point) => date(p.ts) + ' · ' + t('Mittel ', 'Average ') + exact(p.avg) +
-    ' · Min ' + exact(p.min) + ' · Max ' + exact(p.max) + ' · ' + p.count + t(' Werte', ' samples')
+  const samples = (count: number) => count + (count === 1 ? t(' Messwert', ' sample') : t(' Messwerte', ' samples'))
+  const describe = (p: Point) => [date(p.ts), t('Mittelwert ', 'Average ') + exact(p.avg),
+    'Min ' + exact(p.min), 'Max ' + exact(p.max), samples(p.count)].join(', ')
+  const interval = (p: Point) => <>
+    <p className="text-xs text-vmm-text-dim">{date(p.ts)}</p>
+    <p className="flex flex-wrap gap-x-4 gap-y-1">
+      <strong className="font-medium">{t('Mittelwert', 'Average')} {exact(p.avg)}</strong>
+      <span>Min {exact(p.min)}</span><span>Max {exact(p.max)}</span>
+      <span className="text-vmm-text-dim">{samples(p.count)}</span>
+    </p>
+  </>
   const gap = (i: number) => i > 0 && points[i].ts - points[i - 1].ts > bucket
   const gapLabel = t('Zeitlücke', 'Time gap')
   const name = label(series.metric) + ' · ' + series.target_id
   return <div className="space-y-2">
-    <p>{name} · {bucket === 300 ? t('5-Minuten-Intervalle', 'Five-minute intervals') : t('Stunden mit Messwerten', 'Hours with readings') + ' · ' + points.length}</p>
-    <p className="text-vmm-text-dim">{t('Balken zeigen Minimum und Maximum, Punkte den Mittelwert. Lücken bleiben offen.',
-      'Bars show minimum and maximum, dots show the average. Gaps are left open.')}</p>
+    <p className="text-xs text-vmm-text-dim">{bucket === 300 ? t('5-Minuten-Intervalle', 'Five-minute intervals')
+      : t('Stunden mit Messwerten', 'Hours with readings') + ' (' + points.length + ')'}</p>
     {series.unit === 'bool' && <p>{t('0 = aus, 1 = läuft. Mittelwert = Anteil laufender Stichproben.',
       '0 = off, 1 = running. Average = fraction of samples running.')}</p>}
     <div className="flex items-stretch gap-2 text-xs">
@@ -78,16 +86,21 @@ function Chart({ points, series, bucket }: { points: Point[], series: Series, bu
         </g>)}
       </svg>
     </div>
-    <div className="flex flex-wrap justify-between text-xs text-vmm-text-dim"><span>{t('Erstes Intervall', 'First interval')} · {date(first.ts)}</span>
-      <span>{t('Letztes Intervall', 'Last interval')} · {date(last.ts)}</span></div>
+    <div className="flex flex-wrap justify-between gap-2 text-xs text-vmm-text-dim">
+      <p>{t('Erstes Intervall', 'First interval')}<span className="block">{date(first.ts)}</span></p>
+      <p>{t('Letztes Intervall', 'Last interval')}<span className="block">{date(last.ts)}</span></p>
+    </div>
     {points.length > 1 && <input type="range" min={0} max={points.length - 1} value={index} className="w-full accent-vmm-accent"
-      aria-label={t('Messintervall', 'Sample interval')} aria-valuetext={describe(chosen)}
+      aria-label={t('Messintervall', 'Sample interval')} aria-valuetext={(gap(index) ? gapLabel + ', ' : '') + describe(chosen)}
       onChange={event => select(Number(event.target.value))} />}
-    <p>{gap(index) && <span className="text-vmm-warning">{gapLabel} · </span>}{describe(chosen)}</p>
+    {gap(index) && <span className="text-vmm-warning">{gapLabel}</span>}
+    {interval(chosen)}
+    <p className="text-xs text-vmm-text-dim">{t('Punkte zeigen den Mittelwert, Balken die Spanne. Lücken bleiben offen.',
+      'Dots show the average, bars show the range. Gaps are left open.')}</p>
     <details>
       <summary className="cursor-pointer text-vmm-accent">{t('Alle Messwerte als Text', 'All values as text')}</summary>
       <ol className="divide-y divide-vmm-border">{points.map((p,i) => <li key={p.ts} className="py-2">
-        {gap(i) && <p className="text-vmm-warning">{gapLabel}</p>}{describe(p)}
+        {gap(i) && <p className="text-vmm-warning">{gapLabel}</p>}{interval(p)}
       </li>)}</ol>
     </details>
   </div>
@@ -165,9 +178,9 @@ function alarmReason(row: Series, state: string) {
   const metric = label(row.metric)
   switch (state) {
     case 'saturation': return metric + t(' ist voll ausgelastet.', ' is at full capacity.')
-    case 'recovering': return t('Der Wert ist wieder normal. Der Alarm bleibt bis zu weiteren normalen Messungen offen.',
+    case 'recovering': return t('Der Wert ist wieder normal. Der Alarm bleibt offen, bis weitere Messungen die Erholung bestätigen.',
       'The reading is back to normal. The alarm stays open until more normal readings confirm recovery.')
-    case 'open': return t('Der Wert ist normal. Der Alarm ist noch offen.', 'The reading is normal. The alarm is still open.')
+    case 'open': return t('Der aktuelle Wert liegt im Normalbereich.', 'The current reading is within the normal range.')
     case 'forecast': return metric + t(' könnte den Grenzwert erreichen', ' may reach its limit')
     case 'anomaly': return metric + t(' weicht vom üblichen Bereich ab', ' is outside its typical range')
     default: return t('Letzter Alarmstand. Aktuelle Lage unklar.', 'Last reported alarm. Current situation unknown.')
@@ -181,20 +194,40 @@ function Reading({ row, snapshot, outdated }: { row: Series, snapshot: Overview,
   const weak = row.samples < snapshot.min_samples || row.missing > 0 || row.status === 'warming' || f?.latest_s === null
   return <details className="p-4 space-y-3 text-sm" id={'series-' + row.id}>
     <summary className="cursor-pointer rounded">
-      <span className="font-medium">{label(row.metric)} · {row.target_id}</span>
-      <span className="block sm:inline sm:ml-4 tabular-nums">{state === 'missing' ? '—' : value(row.value, row.unit)} · {conditions.get(state) ?? label(state)}</span>
-      {row.age_s != null && row.age_s >= 0 && <span className="text-vmm-text-dim"> · {t('Alter', 'Age')} {duration(row.age_s)}</span>}
+      <span className="font-semibold">{label(row.metric)}</span>
+      <bdi className="block sm:inline sm:ml-2 text-vmm-text-dim">{row.target_id}</bdi>
+      <span className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <strong className="font-semibold text-lg tabular-nums">{state === 'missing' ? '—' : value(row.value, row.unit)}</strong>
+        <span className={row.alarm?.triggered && !outdated ? 'font-medium' : ''}>{conditions.get(state) ?? label(state)}</span>
+        {row.age_s != null && row.age_s >= 0 && <span className="text-xs text-vmm-text-dim">{t('Alter', 'Age')} {duration(row.age_s)}</span>}
+      </span>
       {weak && <span className="block text-vmm-warning">{t('Geringe Aussagekraft', 'Low confidence')}</span>}
     </summary>
-    {row.last_ts != null && <p>{t('Zuletzt gemessen', 'Last measured')} · {date(row.last_ts)}</p>}
-    <p>{row.samples} {t('Messwerte', 'samples')} · {row.missing} {t('Lücken', 'gaps')}</p>
-    {row.baseline && <p>{t('Üblicher Bereich', 'Typical range')} · {value(row.baseline.lower, row.unit)} – {value(row.baseline.upper, row.unit)}</p>}
-    {row.alarm?.triggered && <p className="text-vmm-warning">{alarmReason(row, state)} · {row.alarm.acknowledged ? t('Quittiert', 'Acknowledged') : t('Nicht quittiert', 'Unacknowledged')}</p>}
-    {f ? <p>{t('Prognose', 'Forecast')} · {value(f.limit, row.unit)} {t('in etwa', 'in about')} {duration(f.lead_s)}
-      {f.earliest_s !== f.lead_s && <> · {t('frühestens in', 'earliest in')} {duration(f.earliest_s)}</>}
-      {f.latest_s == null ? <> · {t('Obergrenze offen', 'No upper bound')}</>
-        : f.latest_s !== f.lead_s && f.latest_s !== f.earliest_s && <> · {t('spätestens in', 'latest in')} {duration(f.latest_s)}</>}
-    </p> : <p>{t('Keine aktuelle Prognose', 'No current forecast')}</p>}
+    {row.alarm?.triggered && <div className="border-l-2 border-vmm-warning pl-3 space-y-1">
+      <p>{alarmReason(row, state)}</p>
+      <p className="text-xs text-vmm-text-dim">{row.alarm.acknowledged ? t('Alarm quittiert', 'Alarm acknowledged') : t('Alarm noch nicht quittiert', 'Alarm not yet acknowledged')}</p>
+    </div>}
+    {f && <div className="space-y-1">
+      <p><strong className="font-medium">{t('Prognose', 'Forecast')}</strong> {value(f.limit, row.unit)} {t('in etwa', 'in about')} {duration(f.lead_s)}</p>
+      <p className="text-xs text-vmm-text-dim flex flex-wrap gap-x-3">
+        {f.earliest_s !== f.lead_s && <span>{t('Frühestens in', 'Earliest in')} {duration(f.earliest_s)}</span>}
+        {f.latest_s == null ? <span>{t('Obergrenze offen', 'No upper bound')}</span>
+          : f.latest_s !== f.lead_s && f.latest_s !== f.earliest_s && <span>{t('Spätestens in', 'Latest in')} {duration(f.latest_s)}</span>}
+      </p>
+    </div>}
+    {row.last_ts != null && <p className="text-xs text-vmm-text-dim flex flex-wrap gap-x-2">
+      {t('Zuletzt gemessen', 'Last measured')} <span>{date(row.last_ts)}</span>
+    </p>}
+    <details className="text-xs text-vmm-text-dim space-y-2">
+      <summary className="cursor-pointer rounded py-1">{t('Messdetails', 'Measurement details')}</summary>
+      <dl className="space-y-1">
+        <div className="flex flex-wrap gap-x-2"><dt>{t('Messwerte', 'Samples')}</dt><dd>{row.samples}</dd></div>
+        <div className="flex flex-wrap gap-x-2"><dt>{t('Lücken', 'Gaps')}</dt><dd>{row.missing}</dd></div>
+        {row.baseline && <div className="flex flex-wrap gap-x-2"><dt>{t('Üblicher Bereich', 'Typical range')}</dt>
+          <dd>{value(row.baseline.lower, row.unit)} – {value(row.baseline.upper, row.unit)}</dd></div>}
+      </dl>
+      {!f && <p>{t('Keine aktuelle Prognose', 'No current forecast')}</p>}
+    </details>
     <button className="text-vmm-accent cursor-pointer" aria-expanded={history} onClick={() => setHistory(!history)}>
       {t('Zeitverlauf', 'History')}
     </button>
@@ -206,7 +239,9 @@ export default function OperationsOverview() {
   const [data, setData] = useState<Overview>()
   const [error, setError] = useState(false)
   const [attempt, reload] = useState(0)
-  const [query, setQuery] = useState('')
+  const restored = useLocation().state?.operationsFilter
+  const [query, setQuery] = useState<string>(typeof restored === 'string' ? restored : '')
+  const restoreFocus = useRef(Boolean(query))
   const search = useRef<HTMLInputElement>(null)
   const [auto, setAuto] = useState(false)
   const [busy, setBusy] = useState(true)
@@ -221,8 +256,14 @@ export default function OperationsOverview() {
     return () => window.clearTimeout(timer)
   }, [auto, busy])
   useLayoutEffect(() => {
+    if (restoreFocus.current && search.current) {
+      restoreFocus.current = false
+      search.current.focus()
+      search.current.scrollIntoView({ block: 'center' })
+    }
     const last = anchor.current
     anchor.current = null
+    if (last && !last.element.isConnected && document.activeElement === document.body) search.current?.focus()
     if (last?.element.isConnected && document.activeElement === last.element) {
       last.element.closest('main')?.scrollBy(0, last.element.getBoundingClientRect().top - last.top)
     }
@@ -245,7 +286,7 @@ export default function OperationsOverview() {
     }).finally(() => {
       if (controller.signal.aborted) return
       const element = document.activeElement
-      if (element instanceof HTMLElement && element.closest('details[open]')) {
+      if (element instanceof HTMLElement && (element.closest('details[open]') || element === search.current || element.matches('[data-filter-alarms]'))) {
         anchor.current = { element, top: element.getBoundingClientRect().top }
       }
       setBusy(false)
@@ -281,7 +322,7 @@ export default function OperationsOverview() {
     </p>}
     {error && !data ? <p role="alert">{t('Messreihen nicht verfügbar. Zugriff und Verbindung prüfen.', 'Metrics unavailable. Check access and connectivity.')}</p>
       : !data ? <p role="status">{t('Lädt…', 'Loading…')}</p> : <>
-        <p className="text-sm text-vmm-text-dim">{t('Stand und Datenalter zum Abrufzeitpunkt', 'Snapshot and data ages at retrieval')} · {date(data.now)}</p>
+        <p className="text-sm text-vmm-text-dim">{t('Stand und Datenalter zum Abrufzeitpunkt', 'Snapshot and data ages at retrieval')} <span className="inline-block">{date(data.now)}</span></p>
         <div className="text-sm space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <input ref={search} type="search" className="flex-1 w-full min-w-0 basis-56 bg-vmm-surface border border-vmm-border rounded-lg px-3 py-2"
@@ -291,10 +332,13 @@ export default function OperationsOverview() {
               {t('Filter löschen', 'Clear filter')}
             </button>}
           </div>
-          <p role="status">{terms && <span>{matches.length ? t('Treffer', 'Matches') + ' · ' + matches.length + ' / ' + index.length
+          <div role="status">{terms && <span>{matches.length ? t('Treffer', 'Matches') + ' · ' + matches.length + ' / ' + index.length
             : t('Keine passenden Messreihen.', 'No matching metrics.')}</span>}
-            {hiddenAlarms > 0 && <span className="block text-vmm-warning">{t('Alarme außerhalb des Filters', 'Alarms outside the filter')} · {hiddenAlarms}</span>}
-          </p>
+          </div>
+          {hiddenAlarms > 0 && <Link data-filter-alarms="" className="block text-vmm-warning underline underline-offset-4"
+            to="/operations/alarms" state={{ operationsFilter: query }}>
+            {t('Alarme außerhalb des Filters', 'Alarms outside the filter')} · {hiddenAlarms}
+          </Link>}
         </div>
         <section className="space-y-2">
           <h2 className="text-lg font-semibold">{error ? t('Letzter Stand', 'Previous snapshot') : terms ? t('Handlungsbedarf im Filter', 'Needs attention in results') : t('Handlungsbedarf', 'Needs attention')}</h2>
@@ -305,11 +349,15 @@ export default function OperationsOverview() {
               detail.querySelector('summary')?.focus()
               detail.scrollIntoView({ block: 'start' })
             }
-          }}>{error ? label('stale') : row.alarm?.triggered ? ['Alarm', conditions.get(condition(row, data, error))].filter(Boolean).join(' · ') : label(row.status)} · {label(row.metric)} · {row.target_id} →</button>)}
+          }}>
+            <span className="font-medium">{error ? label('stale') : row.alarm?.triggered ? 'Alarm' : label(row.status)} {label(row.metric)}</span>
+            {' '}<bdi>{row.target_id}</bdi>
+            {!error && row.alarm?.triggered && <span className="block text-sm">{conditions.get(condition(row, data, error))}</span>}
+          </button>)}
           {gaps > 0 && <p className="text-vmm-warning">{t('Fehlende oder veraltete Messreihen', 'Missing or stale metrics')} · {gaps}</p>}
           {!data.series.length ? <p>{t('Keine Messreihen gemeldet.', 'No metrics reported.')}</p>
             : matches.length > 0 && !urgent.length && !gaps && !error && <p>{terms ? t('Keine Auffälligkeiten in den Treffern.', 'No issues in the results.') : t('Keine Auffälligkeiten in den gemeldeten Messreihen.', 'No issues in the reported metrics.')}</p>}
-          <Link className="inline-block text-vmm-accent text-sm" to="/operations/alarms">{t('Zur Alarmliste', 'View alarms')}</Link>
+          {!hiddenAlarms && <Link className="inline-block text-vmm-accent text-sm" to="/operations/alarms" state={terms ? { operationsFilter: query } : null}>{t('Zur Alarmliste', 'View alarms')}</Link>}
         </section>
         {data.sources.length > 0 && <details className="text-sm space-y-2">
           <summary className="cursor-pointer rounded">{t('Datenquellen', 'Data sources')} · {data.sources.length}</summary>
