@@ -104,7 +104,7 @@ pub(super) async fn retry_page(state: &CoreSanState, client: &PeerClient, after:
         .collect::<Vec<_>>()
     };
 
-    let mut next = if stale.len() == 200 {
+    let next = if stale.len() == 200 {
         stale.last().unwrap().rowid
     } else {
         0
@@ -113,13 +113,15 @@ pub(super) async fn retry_page(state: &CoreSanState, client: &PeerClient, after:
     tracing::debug!("Replication: {} stale chunk replicas to sync", stale.len());
 
     let mut retried = std::collections::HashSet::new();
-    let mut failed = std::collections::HashMap::new();
+    let mut failed = std::collections::HashSet::new();
+    let mut resume = None;
     for replica in stale {
-        if let Some(&rowid) = failed.get(&replica.node_id) {
-            // Resume after the failed file even on a short page. Otherwise
-            // a disk-specific conflict starves every other disk on this peer.
-            if next == 0 && !retried.contains(&(replica.file_id, replica.node_id.clone())) {
-                next = rowid;
+        if failed.contains(&replica.node_id) {
+            // The page boundary must not hide an untried file behind a
+            // persistent error. The query uses rowid > cursor, so restart
+            // just before the first skipped file, even on a full page.
+            if resume.is_none() && !retried.contains(&(replica.file_id, replica.node_id.clone())) {
+                resume = Some(replica.rowid - 1);
             }
             continue;
         }
@@ -142,13 +144,13 @@ pub(super) async fn retry_page(state: &CoreSanState, client: &PeerClient, after:
                 )
                 .await
                 {
-                    failed.insert(replica.node_id.clone(), replica.rowid);
+                    failed.insert(replica.node_id.clone());
                     tracing::warn!("Retry to {} failed: {e}", replica.node_id);
                 }
             }
         }
     }
-    next
+    resume.unwrap_or(next)
 }
 
 /// Sync a stale local chunk replica by pulling chunk data from a peer.

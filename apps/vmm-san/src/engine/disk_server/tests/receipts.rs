@@ -529,6 +529,64 @@ async fn stale_retry_rotates_past_blocked_first_page() {
 }
 
 #[tokio::test]
+async fn locked_volume_cannot_hide_other_volume_at_end_of_full_retry_page() {
+    use crate::engine::replication::retry_page;
+
+    let mut p = Pair::new().await;
+    let locked = open(&p.dst);
+    // Keep each request below the disk session cache limit. A occupies
+    // the first 199 stale rows for the same peer, B exactly the last one.
+    for (offset, chunks) in [(0, 100), (800, 99)] {
+        p.disk.write(&p.src, offset, &vec![1; chunks * 8]).unwrap();
+        p.disk.flush(&p.src).unwrap();
+    }
+    let volume = uuid::Uuid::new_v4().to_string();
+    let file = chunk::deterministic_file_id(&volume, "disk");
+    for state in [&p.src, &p.dst] {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO volumes(id,name,status,chunk_size_bytes) VALUES(?1,'second','online',8)",
+            [&volume],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO file_map(id,volume_id,rel_path) VALUES(?1,?2,'disk')",
+            params![file, volume],
+        )
+        .unwrap();
+    }
+    let mut other = DiskSession::open(&p.src, &volume, "disk".into()).unwrap();
+    other.write(&p.src, 0, b"arrived!").unwrap();
+    other.flush(&p.src).unwrap();
+    let path = chunk::chunk_path(p.target_dir.0.to_str().unwrap(), &volume, file, 0);
+    let stale = || {
+        p.src
+            .db
+            .read()
+            .query_row(
+                "SELECT COUNT(*) FROM chunk_replicas WHERE node_id='target' AND state='stale'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(stale(), 200);
+    let client = PeerClient::new(SECRET);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let next = retry_page(&p.src, &client, 0).await;
+        assert!(next > 0);
+        assert!(!path.exists());
+        assert_eq!(retry_page(&p.src, &client, next).await, 0);
+        assert_eq!(stale(), 199);
+        assert_eq!(fs::read(&path).unwrap(), b"arrived!");
+        assert!(!p.path(0).exists());
+    })
+    .await
+    .unwrap();
+    locked.release(&p.dst);
+}
+
+#[tokio::test]
 async fn stale_local_copy_falls_back_after_oversized_peer_response() {
     use crate::engine::replication::process_stale_chunk_replicas;
     let mut p = Pair::new().await;
