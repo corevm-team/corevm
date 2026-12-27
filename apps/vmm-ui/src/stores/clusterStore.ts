@@ -1,4 +1,4 @@
-import { migrationRefusal, migrationTaskId } from '../api/migrationReceipt'
+import { migrationIdentityMismatch, migrationRefusal, migrationTaskId } from '../api/migrationReceipt'
 import { placementKey } from '../api/haPlacement'
 import { create } from 'zustand'
 import axios from 'axios'
@@ -63,7 +63,7 @@ interface ClusterState {
   setMaintenance: (hostId: string, enabled: boolean) => Promise<void>
   createCluster: (name: string, description: string) => Promise<string>
   deleteCluster: (id: string) => Promise<void>
-  migrateVm: (vmId: string, source: string, target: string) => Promise<{ task?: string, rejection?: string, missingProof?: boolean, blocked?: boolean }>
+  migrateVm: (vmId: string, source: string, target: string) => Promise<{ task?: string, rejection?: string, missingProof?: boolean, identityMismatch?: boolean, blocked?: boolean }>
   decideDrs: (rec: DrsRecommendation, apply: boolean, check: () => Promise<boolean>) => Promise<void>
   acknowledgeAlarm: (id: number) => Promise<void>
 }
@@ -209,6 +209,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     }
     const session = manualRequests
     session.add(vm)
+    let identityMismatch = false
     try {
       const { data } = await api.post(`/api/vms/${encodeURIComponent(vm)}/migrate`, { target_host_id: target }, { timeout: 30000 })
       const task = migrationTaskId(data, 'manual', vm, target)
@@ -217,12 +218,13 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       const response = axios.isAxiosError(error) ? error.response : undefined
       const refusal = migrationRefusal(response?.status, response?.data, vm, target)
       if (refusal) return refusal
+      identityMismatch = response?.status === 409 && migrationIdentityMismatch(response.data, vm, target)
     } finally {
       session.delete(vm)
     }
     if (session !== manualRequests) return {}
     set({ migrationHolds: new Map(get().migrationHolds).set(vm, { source, target }) })
-    return {}
+    return { identityMismatch }
   },
 
   decideDrs: async (rec, apply, check) => {

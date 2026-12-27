@@ -1,3 +1,9 @@
+export function migrationIdentityMismatch(response: unknown, vm: string, target: string) {
+  if (!response || typeof response !== 'object' || Array.isArray(response)) return false
+  return ('vm_id' in response && response.vm_id !== vm) ||
+    ('target_host_id' in response && response.target_host_id !== target)
+}
+
 // A receipt identifies the reserved task. It does not confirm the handover.
 export function migrationTaskId(
   response: unknown, mode: 'manual' | 'drs', vmId: string, targetHostId: string,
@@ -32,8 +38,7 @@ export function migrationRejection(
       'task_id' in data || 'action' in data ||
       ('ok' in data && data.ok !== false) || ('success' in data && data.success !== false) ||
       ('migration_type' in data && data.migration_type !== 'cold') ||
-      ('vm_id' in data && data.vm_id !== vmId) ||
-      ('target_host_id' in data && data.target_host_id !== targetHostId)) return
+      migrationIdentityMismatch(data, vmId, targetHostId)) return
   return data.error.trim()
 }
 

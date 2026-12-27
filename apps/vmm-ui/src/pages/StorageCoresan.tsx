@@ -930,7 +930,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
               <Card>
                 <div className="flex flex-wrap gap-2 items-center justify-between mb-4">
                   <div className="flex items-center gap-2">
-                    <h2 tabIndex={-1} ref={detail} className="font-semibold">Volume · {sel.name}</h2>
+                    <h2 id="volume-heading" tabIndex={-1} ref={detail} className="font-semibold">Volume · {sel.name}</h2>
                     <button onClick={openEditVolume} className="p-1 rounded hover:bg-vmm-accent/10 text-vmm-text-muted hover:text-vmm-accent transition-colors cursor-pointer" title="Edit Volume">
                       <Pencil size={13} />
                     </button>

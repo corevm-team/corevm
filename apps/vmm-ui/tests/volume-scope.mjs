@@ -132,3 +132,17 @@ test('ISO references use unambiguous roots and combine disk inventory and VM pat
   for (const iso_image of ['', '/vmm/san/old-extra/file.iso', '/vmm/san/old/../file.iso', null])
     assert(!configuredMedia(roots, { disk_images: [], iso_image }, false).iso)
 })
+
+test('unreadable disk slots flag partial results without discarding disk or ISO references', () => {
+  const roots = new Set(['/vmm/san/archive'])
+  const disk = '/vmm/san/archive/data.raw'
+  const other = '/vmm/san/else/data.raw'
+  for (const bad of [null, 42, ' ', 'dir/path', '/vmm/san/archive', '/vmm/san/archive//file', '/vmm/san/archive/../file']) {
+    assert.deepEqual(configuredMedia(roots, { disk_images: [disk, bad, other], iso_image: disk + '.iso' }, false),
+      { disk: true, iso: true, incomplete: true })
+    assert.deepEqual(configuredMedia(roots, { disk_images: [other, bad, ''] }, false),
+      { disk: false, iso: false, incomplete: true })
+  }
+  assert.deepEqual(configuredMedia(roots, { disk_images: ['', other, '/local/image.raw'], iso_image: '' }, false),
+    { disk: false, iso: false, incomplete: false })
+})

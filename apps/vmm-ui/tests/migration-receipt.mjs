@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = readFileSync(new URL('../src/api/migrationReceipt.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { migrationTaskId, migrationRejection, migrationRefusal, migrationRisk } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { migrationIdentityMismatch, migrationTaskId, migrationRejection, migrationRefusal, migrationRisk } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const receipt = { ok: true, action: 'migration_started', migration_type: 'cold', task_id: '87f83f0d-e8f8-4972-9add-52dac807f936' }
 for (const mode of ['manual', 'drs']) {
@@ -112,4 +112,16 @@ test('CoreSAN proof guidance requires the exact confirmed migration conflict', (
     assert.equal(read({ error, ...extra }), undefined)
   assert.equal(read({ error }, 502), undefined)
   assert.equal(migrationRefusal(undefined, undefined, 'v', 't'), undefined)
+})
+
+test('manual 409 distinguishes conflicting identities from a legacy or absent reply', () => {
+  const request = { vm_id: 'vm0', target_host_id: 'h1' }
+  const error = 'CoreSAN UDS proof and verified target receipt are required for every slot'
+  for (const body of [undefined, { error }, { error, ...request }])
+    assert.equal(migrationIdentityMismatch(body, 'vm0', 'h1'), false)
+  for (const change of [{ vm_id: 'vm1' }, { target_host_id: 'h2' }, { vm_id: null }, { target_host_id: '' }]) {
+    const body = { error, ...request, ...change }
+    assert(migrationIdentityMismatch(body, 'vm0', 'h1'))
+    assert.equal(migrationRefusal(409, body, 'vm0', 'h1'), undefined)
+  }
 })

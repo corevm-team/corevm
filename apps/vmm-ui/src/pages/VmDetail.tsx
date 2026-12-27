@@ -212,7 +212,7 @@ export default function VmDetail() {
         onLogs={() => {
           setActiveTab('logs')
         }} />}
-      {isCluster && backToVolume && <Link className="text-sm text-vmm-accent wrap-anywhere" to={backToVolume}>Return to CoreSAN · {name}<ClusterIdentity id={volumeCluster} /></Link>}
+      {isCluster && backToVolume && <Link className="text-sm text-vmm-accent wrap-anywhere" to={backToVolume} state={{ fromVolumeVm: vm.id }}>Return to CoreSAN · {name}<ClusterIdentity id={volumeCluster} /></Link>}
       {/* ── VM Header ─────────────────────────────────────────────── */}
       <div className="flex flex-col xl:flex-row xl:items-start xl:justify-between gap-3">
         <div className="flex items-center gap-3 sm:gap-4 min-w-0">

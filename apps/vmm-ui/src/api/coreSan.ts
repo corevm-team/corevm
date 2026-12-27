@@ -98,12 +98,16 @@ export function volumeReferences(volume: CoreSanVolume, cluster: string, stores:
 // Configuration references are independent of disk index rows and write ownership.
 export function configuredMedia(roots: Set<string>, config: { disk_images?: unknown, iso_image?: unknown }, indexed: boolean) {
   const matches = (path: unknown) => roots.has(volumeRoot(path) ?? '')
+  // An empty slot is valid. A broken path cannot rule out a reference.
+  const unreadable = (path: unknown) => path !== '' && (typeof path !== 'string' ||
+    !path.startsWith('/') || !path.slice(1).split('/').every(pathPart) ||
+    ((path === '/vmm/san' || path.startsWith('/vmm/san/')) && !volumeRoot(path)))
   const disks = config.disk_images
   const iso = config.iso_image
   return {
     disk: indexed || (Array.isArray(disks) && disks.some(matches)),
     iso: matches(iso),
-    incomplete: !Array.isArray(disks) || (iso !== undefined && typeof iso !== 'string'),
+    incomplete: !Array.isArray(disks) || disks.some(unreadable) || (iso !== undefined && unreadable(iso)),
   }
 }
 

@@ -31,7 +31,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   const [checking, setChecking] = useState(false)
   const check = useRef<AbortController | null>(null)
   const [task, setTask] = useState('')
-  const [uncertain, setUncertain] = useState<{ vmId: string, destination: string }>()
+  const [uncertain, setUncertain] = useState<{ vmId: string, destination: string, identityMismatch?: boolean }>()
   const submitted = useRef(false)
   const diagnosis = useRef<HTMLAnchorElement>(null)
   const rejection = useRef<HTMLParagraphElement>(null)
@@ -110,14 +110,14 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
         setRisk({ preflight: reason })
         return
       }
-      const { task, rejection, blocked, missingProof } = await migrateVm(request.vmId, source.id, request.destination)
+      const { task, rejection, blocked, missingProof, identityMismatch } = await migrateVm(request.vmId, source.id, request.destination)
       if (task) setTask(`/operations/tasks?id=${encodeURIComponent(task)}`)
       else if (missingProof) setRisk('missingProof')
       else if (rejection || blocked) {
         submitted.current = false
         setApproval('')
         setError(blocked ? 'Review the previous migration first. No new request was sent.' : `Controller rejected the request. ${rejection}`)
-      } else setUncertain(request)
+      } else setUncertain({ ...request, identityMismatch })
     } finally { setBusy(false) }
   }
 
@@ -142,7 +142,11 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
       <Button variant="outline" onClick={onClose}>Close</Button>
     </div> : uncertain ? <div className="space-y-3 wrap-anywhere">
       <p role="alert" id="migration-unknown" className="text-vmm-warning">
-        Migration request unconfirmed. The controller may have accepted it. Do not retry or start either copy until you verify the handover.
+        {uncertain.identityMismatch && navigator.language.startsWith('de')
+          ? <span lang="de">Die VM- oder Ziel-ID der Antwort passt nicht zum Auftrag. Der Ausgang ist ungewiss.
+            Prüfen Sie die Übergabe auf beiden Hosts. Bis zur Klärung weder den Auftrag wiederholen noch eine Kopie starten.</span>
+          : <>{uncertain.identityMismatch && 'The VM or destination ID in the response does not match this request. '}
+            Migration request unconfirmed. The controller may have accepted it. Do not retry or start either copy until you verify the handover.</>}
       </p>
       <p>VM ID · {uncertain.vmId}</p>
       <p>Requested destination · {uncertain.destination}</p>

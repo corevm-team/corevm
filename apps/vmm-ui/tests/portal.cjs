@@ -67,7 +67,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -151,7 +151,7 @@ async function exercise(page, mode) {
     return respond(datasets[key] || [])
   })
 
-  if (process.argv.includes('--volume-refresh') || process.argv.includes('--volume-iso') || process.argv.includes('--volume-alias') || process.argv.includes('--volume-progress')) {
+  if (process.argv.includes('--volume-return') || process.argv.includes('--volume-slots') || process.argv.includes('--volume-refresh') || process.argv.includes('--volume-iso') || process.argv.includes('--volume-alias') || process.argv.includes('--volume-progress')) {
     const current = datasets['storage/datastores'][0]
     const id = current.mount_source.slice('coresan://'.length)
     const former = { ...current, id: 'old', mount_source: 'coresan://' + id.toUpperCase(),
@@ -179,6 +179,84 @@ async function exercise(page, mode) {
     const section = page.locator('main section').filter({ has: page.getByRole('heading', { name: /^VMs in the disk inventory/ }) }).last()
     const links = section.getByRole('link')
     const check = button('Check VM configurations')
+    if (process.argv.includes('--volume-slots')) {
+      const bad = section.getByRole('alert').filter({ hasText: 'VM inventory is incomplete' })
+      const disk = '/vmm/san/archive/vm.raw'
+      const outside = '/vmm/san/other/data.raw'
+      overrides.set('storage/images', [[]])
+      overrides.set('vms', [[vms[0]]])
+      await open()
+      await section.getByText(/No linked VM records/).waitFor()
+      async function scan(disk_images) {
+        overrides.set('vms/vm0', [{ vm: vms[0], config: { ...vms[0], disk_images } }])
+        const read = page.waitForRequest(r => r.url().endsWith('/api/vms/vm0'))
+        await check.press('Enter')
+        await read
+        await section.getByText('VM configurations processed · 1 of 1').waitFor()
+        await check.and(page.locator(':focus')).waitFor()
+      }
+      await scan([outside, null, disk])
+      await bad.waitFor()
+      await section.getByRole('link', { name: 'billing-db · vm0' }).waitFor()
+      await checkWidth(page)
+      await scan([outside, '/vmm/san/archive//broken', ''])
+      await bad.waitFor()
+      assert.equal(await links.count(), 0)
+      assert.equal(await section.getByText(/No linked VM records/).count(), 0)
+      await scan([outside, '', '/vmm/san/other/two.raw'])
+      await section.getByText(/No linked VM records/).waitFor()
+      assert.equal(await bad.count(), 0)
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'unreadable disk slots, retained match, incomplete empty result and valid unrelated paths')
+      return
+    }
+    if (process.argv.includes('--volume-return')) {
+      const iso = '/vmm/san/former/boot.iso'
+      const only = section.getByRole('link', { name: 'gateway · vm1 · ISO', exact: true })
+      const back = page.locator('main').getByRole('link', { name: /Return to CoreSAN.*archive/ })
+      const last = overrides.get('vms/vm2')
+      overrides.set('vms/vm1', [{ vm: vms[1], config: { ...vms[1], disk_images: [], iso_image: iso } }])
+      await open()
+      await section.getByRole('link', { name: 'billing-db · vm0' }).waitFor()
+      await check.press('Enter')
+      await only.waitFor()
+      let release
+      overrides.set('vms/vm2', new Promise(resolve => { release = resolve }))
+      await check.press('Enter')
+      await section.getByText('Checking VM configurations · 2 of 3').waitFor()
+      await only.press('Enter')
+      await back.waitFor()
+      await page.locator('main').getByText(iso, { exact: true }).waitFor()
+      overrides.set('vms/vm2', last)
+      const reads = []
+      page.on('request', req => {
+        if (/^\/api\/vms\/vm[0-2]$/.test(new URL(req.url()).pathname)) reads.push(new URL(req.url()).pathname)
+      })
+      await back.press('Enter')
+      await check.and(page.locator(':focus')).waitFor()
+      release(last)
+      await section.getByText(/previous VM link came from a configuration check/).waitFor()
+      assert.equal(await button('Select volume archive ' + id).getAttribute('aria-pressed'), 'true')
+      assert.equal(await only.count(), 0)
+      await checkWidth(page)
+      assert.deepEqual(reads, [])
+      await page.keyboard.press('Enter')
+      await only.and(page.locator(':focus')).waitFor()
+      assert.deepEqual(reads, ['/api/vms/vm0', '/api/vms/vm1', '/api/vms/vm2'])
+      await checkWidth(page)
+      await page.keyboard.press('Enter')
+      await back.waitFor()
+      overrides.set('san/volumes:c1', [[{ ...volume, id: other.mount_source.slice('coresan://'.length) }]])
+      await back.press('Enter')
+      await page.getByText(/Volume selection changed/).waitFor()
+      assert.equal(await check.count(), 0)
+      assert.equal(await page.locator('main button[aria-pressed=true][aria-label^="Select volume"]').count(), 0)
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'keyboard return during VM checks, explicit ISO rediscovery and conflicting volume ID')
+      return
+    }
     if (process.argv.includes('--volume-refresh')) {
       const second = { ...volume, id: other.mount_source.slice('coresan://'.length), name: 'second' }
       const stores = [current, former, { ...other, mount_path: '/vmm/san/second' }]
@@ -1419,8 +1497,10 @@ async function exercise(page, mode) {
     console.log(width, 'HA disk conflicts, distinct RAM and restart checks, keyboard to attached disks')
     return
   }
-  if (process.argv.includes('--migration-lost') || process.argv.includes('--migration-proof')) {
-    const proof = process.argv.includes('--migration-proof')
+  if (process.argv.includes('--migration-lost') || process.argv.includes('--migration-proof') || process.argv.includes('--migration-proof-ids')) {
+    const scoped = process.argv.includes('--migration-proof-ids')
+    const proof = scoped || process.argv.includes('--migration-proof')
+    let context = {}
     const refusal = proof ? 'CoreSAN UDS proof and verified target receipt are required for every slot' : 'Destination unavailable'
     if (proof) await page.addInitScript(() => Object.defineProperty(navigator, 'language', { value: 'de-DE' }))
     const posts = []
@@ -1430,7 +1510,7 @@ async function exercise(page, mode) {
       const req = route.request()
       if (req.method() !== 'POST') return route.fallback()
       posts.push(req.postDataJSON())
-      if (posts.length === 1 || proof) return route.fulfill({ status: 409, json: { error: refusal } })
+      if (posts.length === 1 || proof) return route.fulfill({ status: 409, json: { error: refusal, ...context } })
       await held
       return route.abort('connectionreset')
     })
@@ -1448,6 +1528,65 @@ async function exercise(page, mode) {
       if (!expert) await button('Next').press('Enter')
       await approval.press('Space')
       await start.press('Enter')
+    }
+    if (scoped) {
+      const main = page.locator('main')
+      const expected = { vm_id: 'vm0', target_host_id: 'h1' }
+      const rejected = /Migration abgelehnt.*CoreSAN.*Empfangsbestätigung.*ISO/
+      const mismatch = /VM- oder Ziel-ID.*Ausgang ist ungewiss/
+      overrides.set('drs/recommendations', [[1, 2].map(id => ({
+        id, cluster_id: 'c1', vm_id: 'vm0', vm_name: 'billing-db', source_host_id: 'h0', source_host_name: 'source',
+        target_host_id: 'h' + id, target_host_name: 'backup', priority: 'high', reason: 'Load', status: 'pending', created_at: '2026-04-04',
+      }))])
+      overrides.set('vms/vm0/ha', [{ ...policy, missing_evidence: [], ram_mirror: { ...policy.ram_mirror, missing_evidence: [] } }])
+      async function expertConflict(reply, foreign) {
+        context = reply
+        await submit(true)
+        const diagnosis = dialog.getByRole('link', { name: 'Migration diagnosis' })
+        await focused(diagnosis)
+        await dialog.getByRole('alert').filter({ hasText: foreign ? mismatch : rejected }).waitFor()
+        assert.equal(await dialog.getByText(foreign ? rejected : mismatch).count(), 0)
+        assert.equal(await start.count(), 0)
+        assert.equal(await approval.count(), 0)
+        if (foreign) {
+          await dialog.getByText('VM ID · vm0', { exact: true }).waitFor()
+          await dialog.getByText('Requested destination · h1', { exact: true }).waitFor()
+        }
+        await checkWidth(page)
+        await key('Enter')
+        await page.waitForURL(origin + '/vms/vm0?tab=migration')
+        await focused(page.locator('#migration-diagnosis'))
+        await main.getByText('No cold migration found for this VM.').waitFor()
+        if (foreign) {
+          await button('General').press('Enter')
+          await main.getByRole('link', { name: 'Review unconfirmed migration' }).waitFor()
+          assert.equal(await button('Cold migrate').count(), 0)
+          assert.equal(await button('Power On').count(), 0)
+          // Stay in the same SPA session so DRS must observe the manual hold.
+          if (width < 1024) await button('Open navigation').press('Enter')
+          await button('Manage').press('Enter')
+          const clusterMenu = page.locator('aside').getByRole('button', { name: 'Cluster', exact: true })
+          if (await clusterMenu.getAttribute('aria-expanded') === 'false') await clusterMenu.press('Enter')
+          await page.locator('aside a[href="/cluster/drs"]').press('Enter')
+          for (const id of [1, 2]) {
+            const row = main.getByRole('article', { name: 'Recommendation ' + id, exact: true })
+            await row.getByText(/Outcome unknown for destination h1/).waitFor()
+            await row.getByText(/Checking VM recovery/).waitFor({ state: 'hidden' })
+            assert(await row.getByRole('button', { name: 'Apply' }).isDisabled())
+          }
+          await checkWidth(page)
+        }
+        assert.deepEqual(posts.splice(0), [{ target_host_id: 'h1' }])
+        assert.deepEqual(writes, [])
+        assert.deepEqual(errors, [])
+      }
+      await expertConflict(expected, false)
+      await visit('/vms/vm0')
+      await expertConflict({ ...expected, vm_id: 'vm1' }, true)
+      await visit('/vms/vm0')
+      await expertConflict({ ...expected, target_host_id: 'h2' }, true)
+      console.log(width, 'manual expert 409, German guidance, foreign VM and destination keep both DRS proposals locked')
+      return
     }
     if (proof) {
       await submit(false)
@@ -6286,7 +6425,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--volume-return', '--volume-slots', '--migration-proof-ids', '--volume-refresh', '--drs-proof-ids', '--volume-iso', '--volume-progress', '--drs-proof', '--drs-lost', '--ha-disks', '--migration-proof', '--volume-alias', '--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-retry') || process.argv.includes('--console-auth') || process.argv.includes('--console-fullscreen') || process.argv.includes('--console-session') || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
