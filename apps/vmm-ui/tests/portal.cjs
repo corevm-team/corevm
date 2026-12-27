@@ -3140,8 +3140,8 @@ async function exercise(page, mode) {
 
     const contract = require('./fixtures/qa-0715-contract-overview.json')
     const original = contract.series[0]
-    async function transition(status, value, current_condition, expected, triggered = true) {
-      const updated = { ...original, status, value, forecast: null,
+    async function transition(status, value, current_condition, expected, triggered = true, changes = {}) {
+      const updated = { ...original, ...changes, status, value, forecast: null,
         alarm: { ...original.alarm, acknowledged: true, triggered, current_condition } }
       overrides.set('operations', [{ ...contract, series: [updated] }])
       await refresh.press('Enter')
@@ -3166,10 +3166,31 @@ async function exercise(page, mode) {
     await transition('normal', 55, 'recovering', t('Erholt sich', 'Recovering'))
     await alarm.press('Space')
     await reading.locator('summary:focus').waitFor()
-    await reading.getByText(t('Der Alarm bleibt offen, bis weitere Messungen die Erholung bestätigen.', 'The alarm stays open until more normal readings confirm recovery.')).waitFor()
+    const relief = reading.getByText(t(
+      'Die RAM-Auslastung ist unter den üblichen Bereich gesunken. Der Alarm bleibt offen, bis weitere Messungen die Entlastung bestätigen.',
+      'Memory usage has fallen below the usual range. The alarm stays open until more readings confirm the drop.'), { exact: true })
+    await relief.waitFor()
+    assert.doesNotMatch(await reading.innerText(), /wieder normal|Normalbereich|back to normal|within the normal range/i)
+    await page.keyboard.press('Tab')
+    await metadata.and(page.locator(':focus')).waitFor()
+    await page.keyboard.press('Space')
+    await reading.getByText(t('59,24 % – 89,26 %', '59.24 % – 89.26 %'), { exact: true }).waitFor()
+    await metadata.press('Space')
     await checkWidth(page)
     if (process.env.PORTAL_CAPTURE) await page.screenshot({path: process.env.PORTAL_CAPTURE + '/recovery-' + width + '.png'})
+    await transition('normal', 54, undefined, t('Alarm noch offen', 'Alarm still open'))
+    await relief.waitFor()
+    await transition('normal', 53, 'recovering', t('Veraltet', 'Stale'), true, { age_s: 90 })
+    assert.equal(await relief.count(), 0)
+    const normal = reading.getByText(t('Der Wert ist wieder normal.', 'The reading is back to normal.'))
+    await transition('normal', 52, 'recovering', t('Erholt sich', 'Recovering'), true, { metric: 'cpu_usage_pct' })
+    await normal.waitFor()
+    await transition('normal', 51, 'recovering', t('Erholt sich', 'Recovering'), true, { baseline: null })
+    await normal.waitFor()
+    await transition('normal', 50, 'recovering', t('Erholt sich', 'Recovering'), true, { baseline: { ...original.baseline, lower: 50 } })
+    await normal.waitFor()
     await transition('normal', 55, null, t('Unauffällig', 'Normal'), false)
+    assert.equal(await relief.count(), 0)
     assert.equal(await alarm.count(), 0)
     await transition('anomaly', 100, undefined, full)
     await transition('normal', 60, undefined, t('Alarm noch offen', 'Alarm still open'))

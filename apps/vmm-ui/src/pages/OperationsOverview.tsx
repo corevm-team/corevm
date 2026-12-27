@@ -175,6 +175,12 @@ const conditions = new Map([
   ['open', t('Alarm noch offen', 'Alarm still open')],
 ])
 function alarmReason(row: Series, state: string) {
+  if (row.metric === 'ram_used_pct' && (state === 'recovering' || state === 'open') &&
+      row.baseline && Number.isFinite(row.baseline.lower) && row.value != null &&
+      Number.isFinite(row.value) && row.value < row.baseline.lower) {
+    return t('Die RAM-Auslastung ist unter den üblichen Bereich gesunken. Der Alarm bleibt offen, bis weitere Messungen die Entlastung bestätigen.',
+      'Memory usage has fallen below the usual range. The alarm stays open until more readings confirm the drop.')
+  }
   const metric = label(row.metric)
   switch (state) {
     case 'saturation': return metric + t(' ist voll ausgelastet.', ' is at full capacity.')
