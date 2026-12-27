@@ -67,7 +67,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -151,6 +151,127 @@ async function exercise(page, mode) {
     return respond(datasets[key] || [])
   })
 
+  if (process.argv.includes('--console-retry')) {
+    const sockets = []
+    const inputs = []
+    const probes = []
+    await page.routeWebSocket('**/*', socket => {
+      sockets.push(socket)
+      socket.onMessage(message => inputs.push(JSON.parse(message).type))
+    })
+    await page.clock.install()
+    await visit('/vms/vm0/console')
+    const main = page.locator('main')
+    const ready = main.locator('button:enabled').filter({ hasText: 'Capture keyboard' })
+    const retry = button('Retry now')
+    const network = online => page.evaluate(value => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value })
+      window.dispatchEvent(new Event(value ? 'online' : 'offline'))
+    }, online)
+    await ready.waitFor()
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 10000)))
+    let status = 503
+    let hold, started
+    await page.route('**/api/auth/me', async route => {
+      probes.push(route.request().method())
+      if (hold) {
+        started()
+        await hold
+      }
+      await route.fulfill({ status, json: {} })
+    })
+    async function disconnect(delay) {
+      await sockets.at(-1).close()
+      await main.getByText('Console disconnected. Trying to reconnect after ' + delay + ' seconds.', { exact: true }).waitFor()
+    }
+    for (const delay of [2, 4, 8, 16, 30, 30]) {
+      const count = sockets.length
+      await disconnect(delay)
+      await page.clock.fastForward(delay * 1000 - 1)
+      assert.equal(sockets.length, count)
+      assert.equal(probes.length, count)
+      await page.clock.fastForward(1)
+      await ready.waitFor()
+      assert.equal(sockets.length, count + 1)
+    }
+    await disconnect(30)
+    await button('Enter fullscreen').focus()
+    await page.keyboard.press('Tab')
+    await retry.and(page.locator(':focus')).waitFor()
+    await checkWidth(page)
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Enter')
+    await ready.waitFor()
+    await main.getByRole('group', { name: 'Console keyboard' }).and(page.locator(':focus')).waitFor()
+    await page.clock.fastForward(31000)
+    assert.equal(sockets.length, 8)
+    await disconnect(2)
+    await network(false)
+    await main.getByText(/Offline.*Waiting for the network/).waitFor()
+    await retry.press('Enter')
+    await page.clock.fastForward(180000)
+    assert.equal(sockets.length, 8)
+    assert.equal(probes.length, 8)
+    await network(true)
+    await network(true)
+    await ready.waitFor()
+    assert.equal(sockets.length, 9)
+    assert.equal(probes.length, 9)
+    let resume
+    hold = new Promise(resolve => { resume = resolve })
+    const pending = new Promise(resolve => { started = resolve })
+    await sockets.at(-1).close()
+    await pending
+    // Exact timer boundaries are covered. Let the lazy VM detail route commit
+    // while the intercepted auth response is still held across navigation.
+    await page.clock.resume()
+    await button('Back').press('Enter')
+    await page.waitForURL(origin + '/vms/vm0')
+    await main.getByRole('heading', { name: 'billing-db', exact: true }).waitFor()
+    resume()
+    hold = null
+    await page.clock.fastForward(180000)
+    assert.equal(sockets.length, 9)
+    assert.equal(probes.length, 10)
+    // Return through history so the mocked clock and socket accounting stay in this document.
+    await page.goBack()
+    await ready.waitFor()
+    status = 401
+    await sockets.at(-1).close()
+    await main.getByText(/session is no longer valid.*retries stopped/).waitFor()
+    await network(false)
+    await network(true)
+    await page.clock.fastForward(180000)
+    assert.equal(sockets.length, 10)
+    assert.equal(probes.length, 11)
+    assert.equal(await retry.count(), 0)
+    await button('Back').press('Enter')
+    await page.waitForURL(origin + '/vms/vm0')
+    await main.getByRole('heading', { name: 'billing-db', exact: true }).waitFor()
+    // A separate synthetic sign-in for the user-change case.
+    await page.evaluate(() => localStorage.setItem('vmm_token', 'second-test-session'))
+    await page.goBack()
+    await ready.waitFor()
+    status = 503
+    await disconnect(2)
+    await page.evaluate(() => {
+      localStorage.setItem('vmm_token', 'other-test-user')
+      window.dispatchEvent(new StorageEvent('storage', { key: 'vmm_token', newValue: 'other-test-user' }))
+    })
+    await main.getByText(/sign-in has changed.*retries stopped/).waitFor()
+    await network(false)
+    await network(true)
+    await page.clock.fastForward(180000)
+    assert.equal(sockets.length, 11)
+    assert.equal(probes.length, 12)
+    assert(probes.every(method => method === 'GET'))
+    assert.equal(await retry.count(), 0)
+    assert.deepEqual(inputs, [])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(mode, width, 'bounded retry, double Enter, offline, navigation, 401 and user change')
+    return
+  }
   if (process.argv.includes('--console-auth')) {
     const sockets = []
     const inputs = []
@@ -1949,6 +2070,106 @@ async function exercise(page, mode) {
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
     assert.deepEqual(storagePosts, [])
+    return
+  }
+  if (cluster && process.argv.includes('--start-generation')) {
+    const key = 'vms/vm0/migration/status'
+    const main = page.locator('main')
+    const refresh = button('Refresh diagnosis')
+    const history = main.getByRole('region', { name: 'Historical destination start' })
+    const { id, later, task, snapshot, completed } = historicalSnapshot()
+    const changed = main.getByText(/current destination start ID differs/)
+    const missing = main.getByText(/current destination start ID could not be verified/)
+    function open(code) {
+      return { ...snapshot, status: 'needs_review', migration_blocked: true,
+        task: { ...task, task_status: 'failed', progress_pct: 75 }, last_confirmed_step: 'start_accepted',
+        ack_journal: { format: 'v1', entries: completed.ack_journal.entries.slice(0, 17) },
+        recovery: { cluster_start_blocked: true, ha_blocked: false, target_start: 'unconfirmed',
+          next_checks: [{ code, host_id: 'h1' }, { code: 'verify_target_runtime', host_id: 'h1' }] } }
+    }
+    overrides.set(key, [open('target_start_generation_changed')])
+    await visit('/vms/vm0?tab=migration')
+    for (const [present, absent] of [[changed, missing], [missing, changed]]) {
+      if (present === missing) {
+        overrides.set(key, [open('missing_target_start_generation')])
+        await refresh.press('Enter')
+      }
+      await present.waitFor()
+      assert.equal(await absent.count(), 0)
+      await history.getByText(id, { exact: true }).waitFor()
+      await main.getByText(/historical receipt cannot identify the current instance/).waitFor()
+      await main.getByText(/Handover is unverified/).waitFor()
+      assert.equal(await main.getByText(later).count(), 0)
+      assert.equal(await main.getByRole('button', { name: /retry|start|power on/i }).count(), 0)
+      await checkWidth(page)
+    }
+    overrides.set(key, [snapshot])
+    await refresh.press('Enter')
+    await main.getByText('Source definition retired').waitFor()
+    await history.getByText(id, { exact: true }).waitFor()
+    assert.equal(await main.getByText(/Handover is unverified|current destination start ID|CoreSAN writer handoff unverified/).count(), 0)
+    assert(await refresh.evaluate(el => el === document.activeElement))
+    assert(diagnoses.every(([, path, method]) => path === key && method === 'GET'))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'destination generation changed, missing, and ordinary later boot')
+    return
+  }
+  if (cluster && (process.argv.includes('--ha-activation') || process.argv.includes('--ha-activation-compat'))) {
+    const compat = process.argv.includes('--ha-activation-compat')
+    const key = 'vms/vm0/ha'
+    const main = page.locator('main')
+    const restart = main.getByRole('region', { name: 'Previous HA restart' })
+    const activation = main.getByRole('region', { name: 'RAM activation' })
+    function status(reserved, uncertain) {
+      const gaps = reserved ? [{ role: 'cluster', code: 'unresolved_restart_reservation' }] : []
+      const blockers = []
+      if (reserved) blockers.push('Restart reservation unresolved. Verify the activation and storage ownership before retrying.')
+      // Both reasons use the short release wording. Activation alone is boolean-only.
+      if (uncertain && !compat) blockers.push('HA writer transition or activation uncertain. Verify both hosts and storage ownership before retrying.')
+      if (uncertain && compat && reserved) blockers.push('HA activation uncertain. Verify both hosts and storage ownership before retrying.')
+      const signal = compat && !(reserved && uncertain) ? { activation_review: uncertain } : {}
+      overrides.set(key, [{ ...policy, ...signal, recovery_needs_review: true, blockers, missing_evidence: gaps,
+        ram_mirror: { ...policy.ram_mirror, missing_evidence: gaps } }])
+    }
+    async function check(reserved, uncertain) {
+      if (reserved) await restart.waitFor()
+      if (uncertain) await activation.waitFor()
+      assert.equal(await restart.count(), Number(reserved))
+      assert.equal(await activation.count(), Number(uncertain))
+      assert.equal(await main.getByText(/Activation is uncertain/).count(), Number(uncertain))
+      assert.equal(await main.getByText(/before retrying|unresolved_restart_reservation/).count(), 0)
+      assert.equal(await button('Power On').count(), 0)
+      await checkWidth(page)
+    }
+    status(true, true)
+    await visit('/vms/vm0?tab=ha')
+    await check(true, true)
+    for (const [reserved, uncertain] of [[false, true], [true, false]]) {
+      status(reserved, uncertain)
+      const previous = await (reserved ? activation : restart).elementHandle()
+      await button('Refresh HA').press('Enter')
+      await previous.waitForElementState('hidden')
+      await check(reserved, uncertain)
+    }
+    const task = { ...datasets.tasks[0], task_type: 'vm.ha_restore', status: 'needs_review', progress_pct: 100,
+      details_json: JSON.stringify({ source_host: 'h0', target_host: 'h1', missing_evidence_at_selection: [] }) }
+    overrides.set('tasks', [[task]])
+    overrides.set('tasks/0', [task])
+    status(true, true)
+    await main.getByRole('link', { name: 'Recent VM tasks' }).press('Enter')
+    await main.locator('a[href="/operations/tasks?id=0"]').press('Enter')
+    await main.getByRole('region', { name: 'Current HA check' }).waitFor()
+    await check(true, true)
+    status(true, false)
+    await activation.waitFor({ state: 'hidden' })
+    await check(true, false)
+    status(false, true)
+    await check(false, true)
+    assert(protectionRequests.every(([, path, method]) => path === key && method === 'GET'))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, compat ? 'release and boolean only' : 'legacy writer transition', 'independent HA restart and RAM activation blockers in policy and destination checks')
     return
   }
   if (cluster && process.argv.includes('--ha-restart')) {
@@ -5528,10 +5749,10 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-auth') || process.argv.includes('--console-fullscreen') || process.argv.includes('--console-session') || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-retry') || process.argv.includes('--console-auth') || process.argv.includes('--console-fullscreen') || process.argv.includes('--console-session') || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {

@@ -1,6 +1,6 @@
 import { emptyMigrationHistory } from '../api/migrationReceipt'
 import { canonicalUuid } from '../api/coreSan'
-import { missingWriter, pendingWriter, targetStartStatus, writerScope, writerState } from '../api/writerEvidence'
+import { changedGeneration, missingGeneration, missingWriter, pendingWriter, targetStartStatus, writerScope, writerState } from '../api/writerEvidence'
 import { useVmStore } from '../stores/vmStore'
 import { cvgCode, cvgHelp } from '../api/haPlacement'
 import { firmwareCode } from '../api/firmwareEvidence'
@@ -152,6 +152,8 @@ const checkLabels: Record<string, string> = {
   verify_install_receipt: 'Check the agent receipt for installation of the VM definition.',
   verify_retire_receipt: 'Check the agent receipt for retirement of the source definition.',
   verify_fence_receipt: 'Check the agent receipt for the source start lock.',
+  [changedGeneration]: 'The current destination start ID differs from the original start receipt. Check which instance is running and verify exclusive CoreSAN write access. Do not start either copy or repeat the migration.',
+  [missingGeneration]: 'The current destination start ID could not be verified. Check the destination agent and obtain a fresh start ID before comparing it with the original receipt. Do not start either copy or repeat the migration.',
   verify_target_runtime: 'Confirm the destination runtime directly on the host.',
   verify_source_runtime: 'Confirm the source runtime directly on the host.',
   verify_target_preflight: 'Verify the destination preflight result.',
@@ -268,6 +270,8 @@ function HostObservation({ label, side, info, targetStart }: {
 }) {
   return <div className="space-y-1">
     <h4 className="font-semibold">{label} · <HostName id={side.host_id} /></h4>
+    {targetStart === 'generation_unconfirmed' && <p className="text-vmm-warning">Destination start · Unconfirmed.
+      The historical receipt cannot identify the current instance.</p>}
     {targetStart === 'unconfirmed' && <p className="text-vmm-warning">Destination start · Unconfirmed.
       The definition is present. An open writer handoff does not prove a start request was sent.</p>}
     {targetStart === 'definition_missing' && <p className="text-vmm-warning">Destination definition missing.
@@ -336,7 +340,8 @@ function Report({ data: s, vm, task, hold }: { data: Snapshot, hold?: MigrationH
   const source = observation(s.source, vm, s.task?.task_id, recovery)
   const target = observation(s.target, vm, s.task?.task_id, recovery)
   const targetStart = targetStartStatus(recovery?.target_start, open, target?.defined,
-    s.target.observation?.writer_handoff_pending)
+    s.target.observation?.writer_handoff_pending, recovery?.next_checks.some(c =>
+      c.code === changedGeneration || c.code === missingGeneration))
   const bothActive = source && target && [source, target].every(info => ['running', 'paused', 'stopping'].includes(info.runtime))
   const checks = s.recovery?.next_checks
   const writerBlocked = s.recovery?.target_start != null || !!source?.hold || !!target?.hold || [s.source, s.target].some(side => side.observation?.writer_handoff_pending === true ||

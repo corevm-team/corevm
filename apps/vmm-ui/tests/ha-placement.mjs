@@ -11,7 +11,7 @@ for (const name of ['coreSan', 'cpuProfile', 'firmwareEvidence', 'stopEvidence',
   urls.set(name, 'data:text/javascript,' + encodeURIComponent(code))
 }
 const { currentTarget, cvgSource, placementKey } = await import(urls.get('haPlacement'))
-const { evidence, taskSelection, mirrorSummary, drsStatus, verifiedCloseClear, restartPending } = await import(urls.get('haEvidence'))
+const { evidence, taskSelection, mirrorSummary, drsStatus, verifiedCloseClear, restartPending, activationPending } = await import(urls.get('haEvidence'))
 const gap = { code: 'verify_cvg1_quiescence', role: 'source', host_id: 'a' }
 const target = { code: 'atomic_activation', role: 'target', host_id: 'c' }
 const host = { id: 'c', status: 'online', cluster_id: 'production' }
@@ -191,4 +191,33 @@ test('unconfirmed restart is cluster-scoped and independent of CLOSE and destina
   assert.deepEqual(drsStatus('vm0', report), { complete: true, review: true, close: true })
   assert.equal(drsStatus('vm01', report).review, false)
   assert(!verifiedCloseClear('vm0', { ...report, missing_evidence: [] }))
+})
+
+test('controller activation blocker remains independent of the restart reservation', () => {
+  const restart = 'Restart reservation unresolved. Verify the activation and storage ownership before retrying.'
+  const activation = 'HA writer transition or activation uncertain. Verify both hosts and storage ownership before retrying.'
+  assert(activationPending({ blockers: [restart, activation] }))
+  assert(activationPending({ blockers: [activation] }))
+  assert(!activationPending({ blockers: [restart] }))
+  assert(!activationPending({ ram_mirror: { blockers: [activation] } }))
+  assert(!activationPending({ blockers: activation }))
+})
+
+test('activation_review supplements both historical blockers and cannot cancel other holds', () => {
+  const release = 'HA activation uncertain. Verify both hosts and storage ownership before retrying.'
+  const wider = 'HA writer transition or activation uncertain. Verify both hosts and storage ownership before retrying.'
+  const base = { vm_id: 'vm0', recovery_needs_review: false, missing_evidence: [], ram_mirror: { missing_evidence: [] } }
+  for (const extra of [{ activation_review: true }, { blockers: [release] },
+    { activation_review: false, blockers: [wider] }, { activation_review: 'false', blockers: [release] },
+    { activation_review: true, blockers: [release, wider] }]) {
+    const report = { ...base, ...extra }
+    assert(activationPending(report))
+    assert(drsStatus('vm0', report).review)
+    assert(!drsStatus('vm1', report).review)
+  }
+  assert(!activationPending({ activation_review: 'true' }))
+  assert(!drsStatus('vm0', { ...base, activation_review: null }).complete)
+  assert(drsStatus('vm0', { ...base, activation_review: false, recovery_needs_review: true }).review)
+  assert(drsStatus('vm0', { ...base, activation_review: false,
+    missing_evidence: [{ code: 'unresolved_restart_reservation', role: 'cluster' }] }).review)
 })

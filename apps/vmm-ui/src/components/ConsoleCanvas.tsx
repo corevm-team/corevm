@@ -1,3 +1,4 @@
+import { consoleReconnect, type Connection } from './consoleReconnect'
 import { consoleFrames } from './consoleFrames'
 import { consolePointer } from './consolePointer'
 import { guestKeyboard } from './consoleKeyboard'
@@ -55,7 +56,9 @@ function ConsoleSession({ vmId }: Props) {
   const keyboard = useRef<ReturnType<typeof guestKeyboard> | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const [token] = useState(() => localStorage.getItem('vmm_token'))
-  const [connection, setConnection] = useState<'connecting' | 'connected' | 'retrying' | 'expired' | 'changed'>('connecting')
+  const [connection, setConnection] = useState<Connection>(token ? 'connecting' : 'expired')
+  const retryButton = useRef<HTMLButtonElement>(null)
+  const retryNow = useRef<(() => void) | null>(null)
   const connected = connection === 'connected'
   const [resolution, setResolution] = useState({ w: 0, h: 0 })
   const [captured, setCaptured] = useState(false)
@@ -94,11 +97,7 @@ function ConsoleSession({ vmId }: Props) {
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current
-    if (!vmId || !canvas) return
-    if (!token) {
-      setConnection('expired')
-      return
-    }
+    if (!vmId || !canvas || !token) return
     let disposeSession: (() => void) | undefined
 
     // In dev mode Vite proxies /ws/* to the backend, so always use the current host
@@ -106,46 +105,11 @@ function ConsoleSession({ vmId }: Props) {
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
     const url = `${proto}://${wsHost}/ws/console/${vmId}?token=${token}`
 
-    let reconnectTimer: ReturnType<typeof setTimeout>
-    const lifetime = new AbortController()
-
-    // Both servers reject JWTs before the upgrade. A socket close alone has no HTTP status.
-    async function retry() {
-      if (lifetime.signal.aborted) return
-      setConnection('retrying')
-      if (localStorage.getItem('vmm_token') !== token) {
-        setConnection('changed')
-        return
-      }
-      const probe = new AbortController()
-      const cancel = () => probe.abort()
-      lifetime.signal.addEventListener('abort', cancel)
-      const timeout = setTimeout(cancel, 5000)
-      let unauthorized = false
-      try {
-        // Avoid the API interceptor's automatic redirect on 401.
-        const response = await fetch('/api/auth/me', {
-          headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', redirect: 'error', signal: probe.signal,
-        })
-        unauthorized = response.status === 401
-      } catch {
-        // Offline or inconclusive. Keep the existing reconnect delay.
-      } finally {
-        clearTimeout(timeout)
-        lifetime.signal.removeEventListener('abort', cancel)
-      }
-      if (lifetime.signal.aborted) return
-      if (localStorage.getItem('vmm_token') !== token) setConnection('changed')
-      else if (unauthorized) setConnection('expired')
-      else reconnectTimer = setTimeout(connect, 2000)
-    }
-
-    const connect = () => {
-      if (lifetime.signal.aborted) return
-      if (localStorage.getItem('vmm_token') !== token) {
-        setConnection('changed')
-        return
-      }
+    const reconnect = consoleReconnect(token, state => {
+      if (retryButton.current && document.activeElement === retryButton.current &&
+        (state === 'connected' || state === 'changed' || state === 'expired')) barRef.current?.focus()
+      setConnection(state)
+    }, () => {
       const ws = new WebSocket(url)
       const frames = consoleFrames(canvas, setResolution)
       const detachPointer = consolePointer(canvas, ws)
@@ -156,9 +120,7 @@ function ConsoleSession({ vmId }: Props) {
       ws.binaryType = 'arraybuffer'
       wsRef.current = ws
 
-      ws.onopen = () => {
-        setConnection('connected')
-      }
+      ws.onopen = reconnect.opened
 
       ws.onclose = () => {
         if (document.activeElement === canvas) barRef.current?.focus()
@@ -167,13 +129,10 @@ function ConsoleSession({ vmId }: Props) {
         disposeSession = undefined
         setResolution({ w: 0, h: 0 })
         wsRef.current = null
-        void retry()
+        reconnect.disconnected()
       }
 
-      ws.onerror = () => {
-        // Suppress error on intentional close (React StrictMode double-mount)
-        if (!lifetime.signal.aborted) ws.close()
-      }
+      ws.onerror = () => ws.close()
 
       ws.onmessage = (ev) => {
         if (!(ev.data instanceof ArrayBuffer)) return
@@ -187,14 +146,15 @@ function ConsoleSession({ vmId }: Props) {
           void frames.render(jpegData, w, h)
         }
       }
-    }
+    }, () => wsRef.current?.close())
 
-    connect()
+    retryNow.current = reconnect.retryNow
+    reconnect.start()
     window.addEventListener('blur', release)
     return () => {
       window.removeEventListener('blur', release)
-      lifetime.abort()
-      clearTimeout(reconnectTimer)
+      retryNow.current = null
+      reconnect.dispose()
       disposeSession?.()
       keyboard.current?.release()
       keyboard.current = null
@@ -240,9 +200,15 @@ function ConsoleSession({ vmId }: Props) {
                 if (connection === 'expired' && localStorage.getItem('vmm_token') === token) localStorage.removeItem('vmm_token')
               }}>Sign in again</a>
             </div> :
-            <p role="status" className="p-3 text-center text-sm text-vmm-text-muted">
-              {connection === 'retrying' ? 'Console disconnected. Trying to reconnect…' : 'Connecting to console…'}
-            </p>}
+            <div className="p-3 text-center text-sm text-vmm-text wrap-anywhere">
+              <p role="status">{connection === 'offline' ? 'Offline. Waiting for the network to reconnect.'
+                : typeof connection === 'number' ? `Console disconnected. Trying to reconnect after ${connection} seconds.`
+                : connection === 'retrying' ? 'Console disconnected. Trying to reconnect…' : 'Connecting to console…'}</p>
+              {connection !== 'connecting' && <button type="button" ref={retryButton}
+                aria-disabled={typeof connection !== 'number'}
+                className="mt-2 rounded bg-vmm-accent px-3 py-2 text-white aria-disabled:opacity-60"
+                onClick={() => retryNow.current?.()}>Retry now</button>}
+            </div>}
         </div>
       )}
 

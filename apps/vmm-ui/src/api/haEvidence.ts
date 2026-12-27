@@ -11,6 +11,23 @@ export interface Gap {
   slot?: number
 }
 
+// Older controllers report the activation reason in top-level blockers only.
+export const restartBlocker = 'Restart reservation unresolved. Verify the activation and storage ownership before retrying.'
+
+export function activationReason(reason: unknown) {
+  return reason === 'HA activation uncertain. Verify both hosts and storage ownership before retrying.' ||
+    reason === 'HA writer transition or activation uncertain. Verify both hosts and storage ownership before retrying.'
+}
+
+export function activationPending(report?: MirrorReport | null) {
+  return report?.activation_review === true ||
+    (Array.isArray(report?.blockers) && report.blockers.some(activationReason))
+}
+
+export function validActivation(report: MirrorReport) {
+  return report.activation_review === undefined || typeof report.activation_review === 'boolean'
+}
+
 export const restartCode = 'unresolved_restart_reservation'
 
 export function restartPending(...lists: unknown[]) {
@@ -73,6 +90,8 @@ export function taskSelection(raw?: string | null): { target: string, gaps: Gap[
 }
 
 export interface MirrorReport {
+  activation_review?: boolean
+  blockers?: string[]
   mode?: string | null
   missing_evidence?: Gap[]
   ram_mirror?: { available?: boolean, blockers?: string[], missing_evidence?: Gap[] }
@@ -106,8 +125,8 @@ export function drsStatus(vmId: string, data: unknown) {
   const current = p.missing_evidence
   const ram = p.ram_mirror?.missing_evidence
   return {
-    complete: typeof p.recovery_needs_review === 'boolean' && evidence(current) && evidence(ram),
-    review: p.recovery_needs_review === true || restartPending(current, ram),
+    complete: typeof p.recovery_needs_review === 'boolean' && validActivation(p) && evidence(current) && evidence(ram),
+    review: p.recovery_needs_review === true || activationPending(p) || restartPending(current, ram),
     close: [current, ram].some(list => Array.isArray(list) && list.some(g => g?.code === closeCode)),
   }
 }

@@ -115,6 +115,8 @@ function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, orig
   </div>
   const history = taskSelection(task?.details_json)
   const isRecovery = task?.task_type === 'vm.ha_restart' || task?.task_type === 'vm.ha_restore'
+  const liveCheck = state === 'ready' && isRecovery && operator && backendMode === 'cluster' && admin &&
+    task.target_type === 'vm' && !!task.target_id
 
   return (
     <div className="space-y-5">
@@ -138,11 +140,11 @@ function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, orig
         <p>Recorded destination · {history?.target || 'Host unknown'}</p>
         <p>Historical task evidence only. Verify the current policy and disk ownership separately.</p>
         <HaEvidence gaps={history?.gaps} />
-        {admin && task.target_type === 'vm' && task.target_id
+        {liveCheck
           ? <CurrentHaTarget task={task} />
           : <p>Ask an administrator to verify the current destination.</p>}
       </section>}
-      {isRecovery && task.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Activation is uncertain. Check both hosts and exclusive disk ownership. Do not start either copy or retry recovery.</p>}
+      {isRecovery && !liveCheck && task.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Activation is uncertain. Check both hosts and exclusive disk ownership. Do not start either copy or retry recovery.</p>}
       {!isRecovery && task?.task_type !== 'vm.migrate' && task?.status === 'needs_review' && <p role="alert" className="text-vmm-warning">Check the source and destination hosts before retrying this operation.</p>}
       {mismatch ? <p role="alert">The response does not match the requested task or its original VM. Check the task list.</p>
         : state === 'ready' ? <InventoryTable key={id} label="tasks" items={id ? (task ? [task] : []) : recent}

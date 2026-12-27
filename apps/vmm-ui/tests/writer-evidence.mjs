@@ -49,3 +49,14 @@ test('target_start requires an explicit controller verdict and a matching observ
     assert.equal(writerScope(code, 'b', undefined, 'a', 'b'), true)
   }
 })
+
+test('destination generation checks are separate from a writer hold and scoped to the target', () => {
+  for (const code of ['target_start_generation_changed', 'missing_target_start_generation']) {
+    assert(writerScope(code, 'b', undefined, 'a', 'b'))
+    assert(!writerScope(code, 'a', undefined, 'a', 'b'))
+    assert(!writerScope(code, 'b', { disk: 0 }, 'a', 'b'))
+  }
+  assert.equal(targetStartStatus('unconfirmed', true, true, false, true), 'generation_unconfirmed')
+  assert.equal(targetStartStatus('unconfirmed', true, undefined, undefined, true), 'generation_unconfirmed')
+  assert.equal(targetStartStatus(null, false, true, false, false), 'unknown')
+})

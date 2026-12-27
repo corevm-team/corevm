@@ -1,3 +1,4 @@
+import ActivationNotice from './ActivationNotice'
 import RestartNotice from './RestartNotice'
 import { Link } from 'react-router-dom'
 import MirrorStatus from './MirrorStatus'
@@ -13,7 +14,7 @@ import { Review } from './Guide'
 import Button from './Button'
 
 import type { VmDetail } from '../api/types'
-import { evidence, matchesVm, restartCode, restartPending, type Gap, type MirrorReport } from '../api/haEvidence'
+import { activationReason, validActivation, restartBlocker, activationPending, evidence, matchesVm, restartCode, restartPending, type Gap, type MirrorReport } from '../api/haEvidence'
 import Evidence from './HaEvidence'
 
 interface Policy extends MirrorReport {
@@ -23,7 +24,6 @@ interface Policy extends MirrorReport {
   cluster_ha_enabled?: boolean
   host_monitoring?: boolean
   recovery_needs_review?: boolean
-  blockers?: string[]
 }
 
 function messages(list: unknown): list is string[] {
@@ -39,7 +39,7 @@ function policyHold(p: Policy) {
 }
 
 function editable(p: Policy, vm: Pick<VmDetail, 'host_id'>) {
-  if (policyHold(p) || restartPending(p.missing_evidence, p.ram_mirror?.missing_evidence)) return false
+  if (!validActivation(p) || activationPending(p) || policyHold(p) || restartPending(p.missing_evidence, p.ram_mirror?.missing_evidence)) return false
   const gaps = [p.missing_evidence, p.ram_mirror?.missing_evidence].filter(list => list !== undefined)
   if (!gaps.every(evidence) || !matchesVm(gaps.flat(), vm)) return false
   if (p.ha_protected !== undefined && p.ha_protected !== (p.mode !== 'off')) return false
@@ -89,8 +89,8 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
         matchesVm([...gaps, ...(ram ?? [])], { host_id: hostId })
       updateHaHolds(id, {
         close: policyHold(data) ? true : consistent && evidence(ram) ? false : undefined,
-        review: data.recovery_needs_review === true || restartPending(gaps, ram) ? true
-          : data.recovery_needs_review === false && (consistent || (!stale && editable(data, { host_id: hostId }))) ? false : undefined,
+        review: data.recovery_needs_review === true || activationPending(data) || restartPending(gaps, ram) ? true
+          : data.recovery_needs_review === false && validActivation(data) && (consistent || (!stale && editable(data, { host_id: hostId }))) ? false : undefined,
       })
       setPolicy(data)
     }).catch(() => { if (!controller.signal.aborted) setFailed(true) })
@@ -100,8 +100,9 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
   const hold = closeHold(policy?.missing_evidence, policy?.ram_mirror?.missing_evidence, rejected)
   const lists = [policy?.missing_evidence, policy?.ram_mirror?.missing_evidence, rejected]
   const restart = restartPending(...lists)
-  const blockers = policy && messages(policy.blockers) ? policy.blockers.filter(reason => !restart ||
-    reason !== 'Restart reservation unresolved. Verify the activation and storage ownership before retrying.') : []
+  const activation = activationPending(policy)
+  const blockers = policy && messages(policy.blockers) ? policy.blockers.filter(reason =>
+    !activationReason(reason) && (!restart || reason !== restartBlocker)) : []
   const cvg = cvgSource(hostId, ...lists)
   const cvgHosts = cvg ? hosts.filter(h => h.id === cvg && h.cluster_id === vm.cluster_id) : []
   const reported = firmwareTarget(hostId, ...lists)
@@ -152,7 +153,8 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
     </div>
     <Link className="inline-block text-vmm-accent" to={'/operations/tasks?vm=' + encodeURIComponent(id)}>Recent VM tasks</Link>
     {restart && <RestartNotice />}
-    {remembered?.review && !restart && <p role="alert" className="text-vmm-warning">Activation is uncertain. HA may have changed write ownership before sending a start request.
+    {activation && <ActivationNotice />}
+    {remembered?.review && !activation && !restart && <p role="alert" className="text-vmm-warning">Activation is uncertain. HA may have changed write ownership before sending a start request.
       Verify both hosts and exclusive storage ownership. Do not retry recovery or start either copy.</p>}
     {remembered?.close && !hold && <p role="alert">The last CoreSAN handover check is unresolved. Refresh HA to verify source FLUSH and CLOSE.</p>}
     {stale ? <p role="alert">VM inventory is out of date. Wait for the VM to refresh.</p> : failed ? <p role="alert">Cannot read HA policy. Check administrator access and refresh.</p>

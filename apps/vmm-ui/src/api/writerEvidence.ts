@@ -3,7 +3,9 @@ export const missingWriter = 'missing_writer_handoff_status'
 export const writerWarning = 'CoreSAN writer handoff unverified. Keep both copies stopped. Review migration diagnosis before any further operation.'
 
 const sourceChecks = ['missing_source_fence_slots', 'verify_source_fence_slots']
-const targetChecks = ['verify_target_definition', 'verify_target_runtime', 'missing_target_install_slots', 'verify_target_install_slots', 'verify_target_checkpoint_binding']
+export const changedGeneration = 'target_start_generation_changed'
+export const missingGeneration = 'missing_target_start_generation'
+const targetChecks = [changedGeneration, missingGeneration, 'verify_target_definition', 'verify_target_runtime', 'missing_target_install_slots', 'verify_target_install_slots', 'verify_target_checkpoint_binding']
 
 export function writerScope(code: string, host: string | null, slot: unknown, source: string, target: string) {
   if (code === 'compare_checkpoint_slot_order') return host === null && slot === undefined
@@ -27,9 +29,10 @@ export function writerState(pending: unknown, local: string | undefined, codes: 
 
 // An absent process says nothing about either installation or dispatch.
 // The controller owns this verdict. Local observations can only contradict it.
-export function targetStartStatus(value: unknown, blocked: boolean, defined?: boolean, pending?: boolean) {
+export function targetStartStatus(value: unknown, blocked: boolean, defined?: boolean, pending?: boolean, generationIssue = false) {
   if (value == null) return 'unknown'
   if (blocked && value === 'definition_missing' && defined === false) return value
+  if (blocked && value === 'unconfirmed' && generationIssue && defined !== false) return 'generation_unconfirmed'
   if (blocked && value === 'unconfirmed' && defined === true && pending === true) return value
   return 'inconsistent'
 }
