@@ -578,6 +578,7 @@ impl VirtioInput {
                     self.status = 0; self.driver_features = 0;
                     for q in &mut self.queues { q.ready = 0; q.last_avail_idx = 0; }
                     self.isr_status = 0; self.event_queue.clear();
+                    self.irq_pending = false;
                     self.led_state = 0;
                     return;
                 }

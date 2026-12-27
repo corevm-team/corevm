@@ -192,7 +192,7 @@ impl VirtioNet {
 
     fn notify_io(&self) {
         if let Some(cb) = self.io_activity_cb {
-            cb(self.io_activity_ctx);
+            super::notifications::Notification::Net(cb, self.io_activity_ctx).send();
         }
     }
 
@@ -544,6 +544,7 @@ impl VirtioNet {
                     self.driver_features = 0;
                     for q in &mut self.queues { q.ready = 0; q.last_avail_idx = 0; }
                     self.isr_status = 0;
+                    self.irq_pending = false;
                     self.rx_buffer.clear();
                     self.tx_buffer.clear();
                     return;
@@ -621,3 +622,6 @@ impl MmioHandler for VirtioNet {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "std"))]
+mod rx_tests;

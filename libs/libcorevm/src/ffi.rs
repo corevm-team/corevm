@@ -1045,11 +1045,9 @@ pub extern "C" fn corevm_poll_irqs(handle: u64) -> u32 {
                 mmio_unlock();
             }
 
-            // VirtIO-Net → IRQ 11 (level-triggered, shares with AHCI/E1000/VirtIO GPU)
+            // VirtIO-Net → IRQ 11 (level-triggered, shares with AHCI/E1000)
             if !vm.virtio_net_ptr.is_null() {
-                mmio_lock();
-                let net = unsafe { &mut *vm.virtio_net_ptr };
-                let want_asserted = net.isr_status != 0;
+                let want_asserted = with_mmio(|| unsafe { (*vm.virtio_net_ptr).isr_status != 0 });
                 #[cfg(feature = "linux")]
                 {
                     if want_asserted && !vm.virtio_net_irq_asserted.load(Ordering::Relaxed) {
@@ -1072,36 +1070,16 @@ pub extern "C" fn corevm_poll_irqs(handle: u64) -> u32 {
                         }
                     }
                 }
-                mmio_unlock();
             }
 
             // VirtIO Input (Keyboard + Tablet) → IRQ 10 (edge-triggered)
-            // MMIO_LOCK: VirtIO input devices may be accessed via MMIO from APs.
-            if !vm.virtio_kbd_ptr.is_null() {
-                mmio_lock();
-                let kbd = unsafe { &mut *vm.virtio_kbd_ptr };
-                if kbd.isr_status != 0 {
-                    #[cfg(feature = "linux")]
-                    {
-                        let _ = vm.backend.set_irq_line(10, true);
-                        let _ = vm.backend.set_irq_line(10, false);
-                        injected += 1;
-                    }
+            #[cfg(feature = "linux")]
+            for input in [vm.virtio_kbd_ptr, vm.virtio_tablet_ptr] {
+                if !input.is_null() && with_mmio(|| unsafe { (*input).isr_status != 0 }) {
+                    let _ = vm.backend.set_irq_line(10, true);
+                    let _ = vm.backend.set_irq_line(10, false);
+                    injected += 1;
                 }
-                mmio_unlock();
-            }
-            if !vm.virtio_tablet_ptr.is_null() {
-                mmio_lock();
-                let tablet = unsafe { &mut *vm.virtio_tablet_ptr };
-                if tablet.isr_status != 0 {
-                    #[cfg(feature = "linux")]
-                    {
-                        let _ = vm.backend.set_irq_line(10, true);
-                        let _ = vm.backend.set_irq_line(10, false);
-                        injected += 1;
-                    }
-                }
-                mmio_unlock();
             }
 
             // Software PIC injection (non-Linux only).
@@ -3180,8 +3158,7 @@ pub extern "C" fn corevm_net_poll(handle: u64) -> i32 {
             // Take TX packets from the active NIC and send to backend.
             // Lock is held only for the brief take_tx_packets() call.
             let tx_packets = if use_virtio_net {
-                let vnet = unsafe { &mut *vm.virtio_net_ptr };
-                vnet.take_tx_packets()
+                with_mmio(|| unsafe { &mut *vm.virtio_net_ptr }.take_tx_packets())
             } else if use_e1000 {
                 let mut e1000 = vm.e1000.as_ref().unwrap().lock().unwrap();
                 e1000.take_tx_packets()
@@ -3213,12 +3190,15 @@ pub extern "C" fn corevm_net_poll(handle: u64) -> i32 {
 
             if !rx_packets.is_empty() {
                 if use_virtio_net {
-                    let vnet = unsafe { &mut *vm.virtio_net_ptr };
-                    for pkt in &rx_packets {
-                        vnet.receive_packet(pkt);
-                    }
-                    vnet.process_rx();
+                    with_mmio(|| {
+                        let vnet = unsafe { &mut *vm.virtio_net_ptr };
+                        for pkt in &rx_packets {
+                            vnet.receive_packet(pkt);
+                        }
+                        vnet.process_rx();
+                    });
                 } else if use_e1000 {
+                    let _notifications = Batch::begin();
                     // Lock briefly to enqueue packets, then release before
                     // process_rx_ring to minimize contention with AP threads.
                     let mut e1000 = vm.e1000.as_ref().unwrap().lock().unwrap();
@@ -3859,15 +3839,17 @@ pub extern "C" fn corevm_setup_virtio_net(handle: u64, mac: *const u8) -> i32 {
 #[no_mangle]
 pub extern "C" fn corevm_virtio_net_process_rx(handle: u64) -> i32 {
     let mut access = get_vm(handle);
-    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
-    let net = match vm.virtio_net() { Some(n) => n, None => return 0 };
-    net.process_rx();
-    if net.irq_pending {
-        net.irq_pending = false;
-        1
-    } else {
-        0
-    }
+    with_mmio(|| {
+        let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
+        let net = match vm.virtio_net() { Some(n) => n, None => return 0 };
+        net.process_rx();
+        if net.irq_pending {
+            net.irq_pending = false;
+            1
+        } else {
+            0
+        }
+    })
 }
 
 /// Check if the VirtIO-Net device is set up and active.
@@ -3905,14 +3887,14 @@ pub extern "C" fn corevm_setup_virtio_input(handle: u64) -> i32 {
             let kbd = unsafe { &mut *vm.virtio_kbd_ptr };
             let vs = vm_slot;
             kbd.notify_callback = Some(alloc::boxed::Box::new(move || {
-                crate::backend::kvm::pulse_irq_and_cancel(vs, 10);
+                Notification::Input(crate::backend::kvm::pulse_irq_and_cancel, vs, 10).send();
             }));
         }
         if !vm.virtio_tablet_ptr.is_null() {
             let tablet = unsafe { &mut *vm.virtio_tablet_ptr };
             let vs = vm_slot;
             tablet.notify_callback = Some(alloc::boxed::Box::new(move || {
-                crate::backend::kvm::pulse_irq_and_cancel(vs, 10);
+                Notification::Input(crate::backend::kvm::pulse_irq_and_cancel, vs, 10).send();
             }));
         }
     }
@@ -3925,11 +3907,13 @@ pub extern "C" fn corevm_setup_virtio_input(handle: u64) -> i32 {
 #[no_mangle]
 pub extern "C" fn corevm_virtio_kbd_key(handle: u64, key: u16, pressed: i32) -> i32 {
     let mut access = get_vm(handle);
-    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
-    let kbd = match vm.virtio_kbd() { Some(k) => k, None => return -1 };
-    kbd.inject_key(key, pressed != 0);
-    kbd.process_eventq();
-    0
+    with_mmio(|| {
+        let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
+        let kbd = match vm.virtio_kbd() { Some(k) => k, None => return -1 };
+        kbd.inject_key(key, pressed != 0);
+        kbd.process_eventq();
+        0
+    })
 }
 
 /// Inject a PS/2 scancode into the VirtIO keyboard (auto-converts to Linux KEY_*).
@@ -3937,34 +3921,36 @@ pub extern "C" fn corevm_virtio_kbd_key(handle: u64, key: u16, pressed: i32) -> 
 #[no_mangle]
 pub extern "C" fn corevm_virtio_kbd_ps2(handle: u64, scancode: u8) -> i32 {
     let mut access = get_vm(handle);
-    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
-    let kbd = match vm.virtio_kbd() { Some(k) => k, None => return -1 };
-    let pressed = scancode & 0x80 == 0;
-    let raw_sc = scancode & 0x7F;
-    match crate::devices::virtio_input::ps2_to_linux_key(raw_sc) {
-        Some(key) => {
-            #[cfg(feature = "std")]
-            {
-                static mut PS2_LOG: u32 = 0;
-                unsafe { PS2_LOG += 1; if PS2_LOG <= 20 {
-                    eprintln!("[virtio-kbd-ps2] sc=0x{:02X} → key={} pressed={}", scancode, key, pressed);
-                }}
+    with_mmio(|| {
+        let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
+        let kbd = match vm.virtio_kbd() { Some(k) => k, None => return -1 };
+        let pressed = scancode & 0x80 == 0;
+        let raw_sc = scancode & 0x7F;
+        match crate::devices::virtio_input::ps2_to_linux_key(raw_sc) {
+            Some(key) => {
+                #[cfg(feature = "std")]
+                {
+                    static mut PS2_LOG: u32 = 0;
+                    unsafe { PS2_LOG += 1; if PS2_LOG <= 20 {
+                        eprintln!("[virtio-kbd-ps2] sc=0x{:02X} → key={} pressed={}", scancode, key, pressed);
+                    }}
+                }
+                kbd.inject_key(key, pressed);
+                kbd.process_eventq();
+                // notify_callback handles IRQ pulse + vCPU kick automatically
             }
-            kbd.inject_key(key, pressed);
-            kbd.process_eventq();
-            // notify_callback handles IRQ pulse + vCPU kick automatically
-        }
-        None => {
-            #[cfg(feature = "std")]
-            {
-                static mut PS2_MISS: u32 = 0;
-                unsafe { PS2_MISS += 1; if PS2_MISS <= 10 {
-                    eprintln!("[virtio-kbd-ps2] sc=0x{:02X} → NO MAPPING (raw=0x{:02X})", scancode, raw_sc);
-                }}
+            None => {
+                #[cfg(feature = "std")]
+                {
+                    static mut PS2_MISS: u32 = 0;
+                    unsafe { PS2_MISS += 1; if PS2_MISS <= 10 {
+                        eprintln!("[virtio-kbd-ps2] sc=0x{:02X} → NO MAPPING (raw=0x{:02X})", scancode, raw_sc);
+                    }}
+                }
             }
         }
-    }
-    0
+        0
+    })
 }
 
 /// Inject an absolute tablet position into the VirtIO tablet.
@@ -3972,12 +3958,14 @@ pub extern "C" fn corevm_virtio_kbd_ps2(handle: u64, scancode: u8) -> i32 {
 #[no_mangle]
 pub extern "C" fn corevm_virtio_tablet_move(handle: u64, x: u32, y: u32, buttons: u8) -> i32 {
     let mut access = get_vm(handle);
-    let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
-    let tablet = match vm.virtio_tablet() { Some(t) => t, None => return -1 };
-    tablet.inject_abs_tablet(x, y, buttons);
-    tablet.process_eventq();
-    // notify_callback handles IRQ pulse + vCPU kick automatically
-    0
+    with_mmio(|| {
+        let vm = match access.as_deref_mut() { Some(v) => v, None => return -1 };
+        let tablet = match vm.virtio_tablet() { Some(t) => t, None => return -1 };
+        tablet.inject_abs_tablet(x, y, buttons);
+        tablet.process_eventq();
+        // notify_callback handles IRQ pulse + vCPU kick automatically
+        0
+    })
 }
 
 /// Process VirtIO Input event delivery for both keyboard and tablet.
@@ -3985,17 +3973,19 @@ pub extern "C" fn corevm_virtio_tablet_move(handle: u64, x: u32, y: u32, buttons
 #[no_mangle]
 pub extern "C" fn corevm_virtio_input_process(handle: u64) -> i32 {
     let mut access = get_vm(handle);
-    let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
-    let mut irq = false;
-    if let Some(kbd) = vm.virtio_kbd() {
-        kbd.process_eventq();
-        if kbd.irq_pending { kbd.irq_pending = false; irq = true; }
-    }
-    if let Some(tablet) = vm.virtio_tablet() {
-        tablet.process_eventq();
-        if tablet.irq_pending { tablet.irq_pending = false; irq = true; }
-    }
-    if irq { 1 } else { 0 }
+    with_mmio(|| {
+        let vm = match access.as_deref_mut() { Some(v) => v, None => return 0 };
+        let mut irq = false;
+        if let Some(kbd) = vm.virtio_kbd() {
+            kbd.process_eventq();
+            if kbd.irq_pending { kbd.irq_pending = false; irq = true; }
+        }
+        if let Some(tablet) = vm.virtio_tablet() {
+            tablet.process_eventq();
+            if tablet.irq_pending { tablet.irq_pending = false; irq = true; }
+        }
+        if irq { 1 } else { 0 }
+    })
 }
 
 /// Check if VirtIO Input devices are set up.
@@ -4021,9 +4011,11 @@ pub fn corevm_set_io_activity_callbacks(
     let vm = match access.as_deref_mut() { Some(v) => v, None => return };
 
     if !vm.ahci_ptr.is_null() {
+        ahci_lock();
         let ahci = unsafe { &mut *vm.ahci_ptr };
         ahci.io_activity_cb = disk_cb;
         ahci.io_activity_ctx = disk_ctx;
+        ahci_unlock();
     }
 
     #[cfg(feature = "std")]
@@ -4040,12 +4032,17 @@ pub fn corevm_set_io_activity_callbacks(
     }
 
     if !vm.virtio_net_ptr.is_null() {
-        let vnet = unsafe { &mut *vm.virtio_net_ptr };
-        vnet.io_activity_cb = net_cb;
-        vnet.io_activity_ctx = net_ctx;
+        with_mmio(|| {
+            let vnet = unsafe { &mut *vm.virtio_net_ptr };
+            vnet.io_activity_cb = net_cb;
+            vnet.io_activity_ctx = net_ctx;
+        });
     }
 }
 
 
 #[cfg(all(test, feature = "linux"))]
 mod cvg1_pci_tests;
+
+#[cfg(all(test, feature = "linux"))]
+mod virtio_sync_tests;
