@@ -383,6 +383,8 @@ async fn stale_seal_cannot_replace_the_latest_checkpoint_even_with_identical_byt
     assert!(p.target.post("verify", &second).await.is_err());
 }
 
+#[cfg(target_os = "linux")]
+mod admission;
 mod capture;
 mod grant;
 mod races;
