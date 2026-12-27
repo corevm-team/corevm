@@ -160,6 +160,13 @@ export default function GpuAllocation({ endpoint, bdf, title, capacity }: {
   const active = snapshot?.runtime.state === 'active'
   const policy = edit && proposal(edit, capacity)
   const dirty = snapshot && (!policy || !samePolicy(policy, snapshot.policy))
+  const previous = snapshot ? draft(snapshot.policy).ids : []
+  const removed = previous.filter(id => edit?.mode === 'off' || !edit?.ids.includes(id))
+  const automatic = edit?.mode === 'vdrs' ? edit.ids.filter(id => {
+    const limit = edit.limits.get(id)
+    return limit?.time || limit?.memory || (snapshot?.policy.mode === 'fixed' && previous.includes(id))
+  }) : []
+  const preview = dirty && !locked && (removed.length > 0 || automatic.length > 0)
   function change(next: Draft) {
     setEdit(next)
     setIssue(undefined)
@@ -173,7 +180,7 @@ export default function GpuAllocation({ endpoint, bdf, title, capacity }: {
   const memory = (n: number) => (n / GiB).toLocaleString(de ? 'de' : 'en', { maximumFractionDigits: 3 }) + ' GiB'
 
   return <section lang={de ? 'de' : 'en'} aria-label={t('vGPU-Zuteilung', 'vGPU allocation') + ' · ' + bdf}
-    className="space-y-4 rounded-xl border border-vmm-border bg-vmm-surface p-4 wrap-anywhere">
+    className="space-y-4 rounded-xl border border-vmm-border bg-vmm-surface p-[min(4vw,1rem)] wrap-anywhere">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="font-semibold min-w-0">{title}</h3>
       <Button type="button" size="sm" variant="ghost" aria-disabled={!!busy} onClick={() => void exchange()}>
@@ -208,10 +215,10 @@ export default function GpuAllocation({ endpoint, bdf, title, capacity }: {
     {snapshot && edit && <>
       <fieldset disabled={!!busy || locked || active} className="min-w-0 space-y-3">
         <legend className="sr-only">{t('Modus wählen', 'Choose mode')}</legend>
-        <div className="grid grid-cols-3 gap-1 rounded-xl bg-vmm-bg p-1">
-          {modes.map(mode => <label key={mode} className={'flex items-center justify-center rounded-lg border px-1 py-2 cursor-pointer focus-within:ring-2 focus-within:ring-vmm-accent ' +
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,4.5rem),1fr))] gap-1 rounded-xl bg-vmm-bg p-1">
+          {modes.map(mode => <label key={mode} className={'relative flex items-center justify-center rounded-lg border px-1 py-2 cursor-pointer focus-within:ring-2 focus-within:ring-vmm-accent ' +
             (edit.mode === mode ? 'border-vmm-border bg-vmm-surface font-semibold shadow-sm' : 'border-transparent text-vmm-text-dim')}>
-            <input type="radio" className="sr-only" id={group + '-' + mode} name={group} checked={edit.mode === mode} onChange={() => change({ ...edit, mode })} />
+            <input type="radio" className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" id={group + '-' + mode} name={group} checked={edit.mode === mode} onChange={() => change({ ...edit, mode })} />
             {labels[mode]}
           </label>)}
         </div>
@@ -223,6 +230,9 @@ export default function GpuAllocation({ endpoint, bdf, title, capacity }: {
               'vDRS automatically shares GPU time and VRAM among the selected VMs.')
             : t('Legen Sie GPU-Zeit und VRAM je VM getrennt fest.',
               'Set GPU time and VRAM separately for each VM.')}</p>
+        {automatic.length > 0 && <p className="text-vmm-text-dim">{t(
+          'Bis zum Speichern bleiben Ihre Eingaben unter „Fest“ erhalten.',
+          'Until you save, your entries are kept under Fixed.')}</p>}
         {edit.mode !== 'off' && <>
           <p>{t('VMs ausgewählt', 'VMs selected')} · {edit.ids.length} / {maxAssignments}</p>
           {snapshot.vms.length === 0 && <p>{t('Keine berechtigten VMs gemeldet.', 'No eligible VMs reported.')}</p>}
@@ -256,12 +266,28 @@ export default function GpuAllocation({ endpoint, bdf, title, capacity }: {
               'Use 1–100% and at least 32,800 bytes of VRAM per VM. Stay within 100% total and reported VRAM.')}</p>}
         </>}
       </fieldset>
-      <div ref={saveButton} className="flex flex-wrap gap-2">
-        <Button type="button" disabled={active || !policy || !dirty || !!issue} aria-disabled={active || !!busy || !policy || !dirty || !!issue}
+      {preview && <div id={group + '-changes'} aria-live="polite" className="space-y-2 text-xs border-l-2 border-vmm-warning pl-2">
+        <p className="font-semibold">{t('Nach dem Speichern', 'After saving')}</p>
+        {removed.length > 0 && <div>
+          <p className="font-medium">{t('Ohne Zuteilung', 'No allocation')}</p>
+          <ul>{removed.map(id => <li key={id}>{name(id)}</li>)}</ul>
+        </div>}
+        {automatic.length > 0 && <div>
+          <p className="font-medium">{t('vDRS statt fester Budgets',
+            'vDRS replaces fixed budgets')}</p>
+          <ul>{automatic.map(id => <li key={id}>{name(id)}</li>)}</ul>
+        </div>}
+      </div>}
+      <div ref={saveButton} className="flex flex-wrap gap-2" onFocus={event => {
+        if (preview && event.target === event.currentTarget.firstElementChild) {
+          event.target.scrollIntoView({ block: 'end', inline: 'nearest' })
+        }
+      }}>
+        <Button className="px-2! scroll-mb-2" type="button" aria-describedby={preview ? group + '-changes' : undefined} disabled={active || !policy || !dirty || !!issue} aria-disabled={active || !!busy || !policy || !dirty || !!issue}
           onClick={() => {
             if (policy && dirty && !active && !busy && !issue) void exchange({ revision: snapshot.revision, policy })
           }}>{t('Zuteilung speichern', 'Save allocation')}</Button>
-        {dirty && !locked && <Button type="button" variant="ghost" disabled={!!busy} onClick={() => {
+        {dirty && !locked && <Button className="px-2!" type="button" variant="ghost" disabled={!!busy} onClick={() => {
           change(draft(snapshot.policy))
           document.getElementById(group + '-' + snapshot.policy.mode)?.focus()
         }}>{t('Abbrechen', 'Cancel')}</Button>}

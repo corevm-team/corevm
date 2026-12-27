@@ -5533,7 +5533,7 @@ async function exercise(page, mode) {
     assert.deepEqual(writes, [])
     return
   }
-  if (process.argv.includes('--vdrs') || process.argv.includes('--vdrs-switch')) {
+  if (process.argv.includes('--vdrs-font') || process.argv.includes('--vdrs') || process.argv.includes('--vdrs-switch')) {
     await allocationChecks(page, visit, button, overrides, gpuPath, gpuKey)
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
@@ -7176,6 +7176,13 @@ async function allocationChecks(page, visit, button, overrides, path, key) {
     console.log(width, key, 'late allocation cannot cross host or GPU, 32 VM limit')
     return
   }
+  const largeText = process.argv.includes('--vdrs-font')
+  if (largeText) {
+    snapshot = { ...snapshot, policy: fixed, runtime: pending }
+    await page.addInitScript(() => document.addEventListener('DOMContentLoaded', () => {
+      document.documentElement.style.fontSize = '200%'
+    }, { once: true }))
+  }
   const requests = []
   let respond
   await page.route(u => u.hostname === 'portal.test' && u.pathname.endsWith('/allocation'), async route => {
@@ -7205,6 +7212,65 @@ async function allocationChecks(page, visit, button, overrides, path, key) {
   const waitPending = async () => {
     await status.getByText(de ? /Laufzeit.*Ausstehend/ : /Runtime.*Pending/).waitFor()
     assert.doesNotMatch(await status.innerText(), /Aktiv|Active/)
+  }
+  if (largeText) {
+    const manual = radio(t('Fest', 'Fixed'))
+    await manual.waitFor()
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize), '32px')
+    const capture = async mode => {
+      if (process.env.PORTAL_CAPTURE) await page.screenshot({path: process.env.PORTAL_CAPTURE + '/' + mode + '-' + key.split('/')[0] + '-' + width + '.png'})
+      await checkWidth(page)
+      assert.deepEqual(await box.locator('fieldset,label,button,input[type=text]').evaluateAll(nodes =>
+        nodes.filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1).map(el => el.innerText)), [])
+    }
+    await input('Design', time).fill('33')
+    await input('Design', vram).fill('2.25')
+    await manual.focus()
+    await capture('fixed')
+    await press('ArrowRight')
+    await radio('vDRS').and(page.locator(':focus')).waitFor()
+    await capture('dynamic')
+    assert.equal(await box.getByRole('textbox').count(), 0)
+    await press('Tab')
+    await press('Tab')
+    await box.getByRole('checkbox', {name:'Rendering'}).and(page.locator(':focus')).waitFor()
+    await press('Space')
+    await press('Tab')
+    await press('Tab')
+    await save.and(page.locator(':focus')).waitFor()
+    await capture('changes')
+    assert.equal(await save.isEnabled(), true)
+    assert.match(await save.getAttribute('aria-describedby') || '', /changes/)
+    const preview = box.locator('[id$="-changes"]')
+    for (const element of [preview, save]) assert.ok(await element.evaluate(el => {
+      const area = el.closest('main').getBoundingClientRect()
+      const box = el.getBoundingClientRect()
+      return box.top >= area.top && box.bottom <= area.bottom
+    }))
+    await preview.getByText(t('Nach dem Speichern', 'After saving')).waitFor()
+    await preview.getByText(t('vDRS statt fester Budgets', 'vDRS replaces fixed budgets')).waitFor()
+    await preview.getByText(t('Ohne Zuteilung', 'No allocation')).waitFor()
+    await preview.getByText('Rendering', {exact:true}).waitFor()
+    await preview.getByText('Design', {exact:true}).waitFor()
+    await radio('vDRS').press('ArrowLeft')
+    await manual.and(page.locator(':focus')).waitFor()
+    assert.equal(await input('Design', time).inputValue(), '33')
+    assert.equal(await input('Design', vram).inputValue(), '2.25')
+    assert.equal(await input('Rendering', time).count(), 0)
+    assert.doesNotMatch(await preview.innerText(), /Design/)
+    await box.getByRole('checkbox', {name:'Rendering'}).press('Space')
+    assert.equal(await input('Rendering', time).inputValue(), '65')
+    await manual.press('ArrowLeft')
+    await preview.getByText('Rendering', {exact:true}).waitFor()
+    await preview.getByText('Design', {exact:true}).waitFor()
+    await button(t('Abbrechen', 'Cancel')).press('Enter')
+    await manual.and(page.locator(':focus')).waitFor()
+    assert.equal(await input('Design', time).inputValue(), '35')
+    assert.equal(await input('Design', vram).inputValue(), '1.5')
+    assert.equal(await preview.count(), 0)
+    assert.deepEqual(puts(), [])
+    assert.equal(get().length, 1)
+    return
   }
   await radio(t('Aus', 'Off')).waitFor()
   assert.equal(await page.getByRole('region', { name: /vGPU allocation|vGPU-Zuteilung/ }).count(), 1)
@@ -9536,6 +9602,7 @@ async function main() {
       if (process.argv.includes('--disk-font')) widths.splice(0, widths.length, 320)
       else widths.push(640)
     }
+    if (process.argv.includes('--vdrs-font')) widths.splice(0, widths.length, 320, 390)
     if (process.argv.includes('--operations-overview')) widths.splice(0, widths.length, 320, 390, 1366)
     for (const mode of modes) for (const width of widths) {
       const landscape = width === 640 && (checkFocus || process.argv.includes('--ha-readonly-disks'))

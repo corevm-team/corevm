@@ -35,7 +35,7 @@ export default function InventoryTable<T extends { id: string | number }>({ labe
   return (
     <section className="inventory">
       <div className="flex flex-wrap items-center gap-2 p-3">
-        <label className="relative flex-1 min-w-36 max-w-sm">
+        <label className="relative flex-1 min-w-[min(100%,9rem)] max-w-sm">
           <Search size={15} className="absolute top-2.5 left-3 text-vmm-text-muted" />
           <input type="search" aria-label={`Search ${label}`} placeholder={`Search ${label}…`}
             value={query} onChange={e => setQuery(e.target.value)} />
