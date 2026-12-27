@@ -184,12 +184,10 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
 
   // Add host form
   const [addHostId, setAddHostId] = useState('')
-  const [addHostError, setAddHostError] = useState('')
   const statusWarning = useRef<HTMLParagraphElement>(null)
   const addHostOpener = useRef<HTMLButtonElement | null>(null)
   function closeAddHost() {
     setAddHostId('')
-    setAddHostError('')
   }
 
   useLayoutEffect(() => {
@@ -408,19 +406,6 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
     setBackendRevision(n => n + 1)
   }
 
-  const handleAddHost = async () => {
-    setAddHostError('')
-    if (!addHostId || !selectedVolume || !sel) return
-    try {
-      // Peer registration is automatic — the volume sync happens when the SAN peer is online.
-      // No manual backend creation needed (backends = claimed disks).
-      closeAddHost()
-      refresh()
-      reloadBackends()
-    } catch (e) {
-      setAddHostError(e instanceof Error ? e.message : 'Failed to add host')
-    }
-  }
 
   const handleDeleteVolume = async () => {
     if (!deleteVolume || deleteVolume.id !== selectedVolume || !await verifySelection()) return
@@ -964,7 +949,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
           <SectionLabel>Participating Nodes</SectionLabel>
           {operator && isCluster && availableHosts.length > 0 && (
             <Button variant="primary" onClick={event => openAddHost(event.currentTarget)}>
-              <Plus size={13} /> Add Host to CoreSAN
+              <Plus size={13} /> {de ? 'CoreSAN-Aufnahme prüfen' : 'Check CoreSAN setup'}
             </Button>
           )}
         </div>
@@ -1342,7 +1327,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                     {operator && isCluster && availableHosts.length > 0 && (
                       <div className="mt-3 pt-3 border-t border-vmm-border">
                         <Button variant="outline" size="sm" onClick={event => openAddHost(event.currentTarget)}>
-                          <Plus size={13} /> Add Host
+                          <Plus size={13} /> {de ? 'CoreSAN-Aufnahme prüfen' : 'Check CoreSAN setup'}
                         </Button>
                       </div>
                     )}
@@ -1424,11 +1409,9 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
       <AddHostDialog
         open={!!addHostId && !mixedStatus}
         onClose={closeAddHost}
-        onSubmit={handleAddHost}
+        de={de}
         availableHosts={availableHosts}
-        selectedVolume={sel}
         addHostId={addHostId} setAddHostId={setAddHostId}
-        addHostError={addHostError}
       />
 
       <ClaimDiskDialog

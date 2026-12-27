@@ -518,7 +518,7 @@ async function exercise(page, mode) {
       console.log(width, 'offline and unclaimed pool entries remain visible without usable capacity')
       return
     }
-    if (process.argv.includes('--volume-return') && (process.argv.includes('--backend-status') || process.argv.includes('--add-host-status'))) {
+    if (process.argv.includes('--volume-return') && (process.argv.includes('--backend-status') || process.argv.includes('--add-host-status') || process.argv.includes('--host-guide'))) {
       const de = width === 320
       await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
       const nodes = hosts.map((h, i) => ({
@@ -536,9 +536,50 @@ async function exercise(page, mode) {
       overrides.set('san/volumes/' + id + '/backends', completePool)
       const main = page.locator('main')
       const warning = main.getByRole('status').filter({ hasText: de ? /CoreSAN-Zähler für berlin-02.*Refresh CoreSAN/ : /CoreSAN counters for berlin-02.*Refresh CoreSAN/ })
+      if (process.argv.includes('--host-guide')) {
+        const name = de ? 'CoreSAN-Aufnahme prüfen' : 'Check CoreSAN setup'
+        overrides.set('san/status', [[...nodes, remote]])
+        for (role of ['viewer', 'operator', 'admin']) {
+          await open()
+          await main.locator('#volume-heading:focus').waitFor()
+          await main.getByRole('button', { name: /Storage Backends/ }).press('Enter')
+          await main.getByText('/node2', { exact: true }).waitFor()
+          if (role === 'viewer') {
+            assert.equal(await button(name).count(), 0)
+            await button('Disks & Nodes').press('Enter')
+            await main.getByText('Participating Nodes').waitFor()
+            assert.equal(await button(name).count(), 0)
+            continue
+          }
+          await button(name).press('Enter')
+          const dialog = page.getByRole('dialog', { name })
+          await dialog.getByRole('button', { name: 'Close dialog' }).and(page.locator(':focus')).waitFor()
+          const help = await dialog.innerText()
+          assert.match(help, de ? /vmm-san.*prüfen.*starten/ : /check.*vmm-san.*start/)
+          assert.match(help, de ? /Hostmeldung.*ACTIVE.*Knoten-ID/ : /host report.*ACTIVE.*node ID/)
+          assert.doesNotMatch(help, /provisioned automatically|san-data|Backend will be created/)
+          await page.keyboard.press('Tab')
+          await page.keyboard.press('ArrowDown')
+          await page.keyboard.press('Tab')
+          const link = dialog.getByRole('link', { name: de ? 'Hoststatus prüfen · alternate' : 'Check host status · alternate' })
+          await link.and(page.locator(':focus')).waitFor()
+          assert.equal(await link.getAttribute('href'), '/cluster/hosts/h4')
+          assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth))
+          await checkWidth(page)
+          await page.keyboard.press('Enter')
+          await page.waitForURL('**/cluster/hosts/h4')
+          await main.getByRole('heading', { name: 'alternate' }).waitFor()
+          await main.getByText('NOT RUNNING', { exact: true }).waitFor()
+          await checkWidth(page)
+        }
+        assert.deepEqual(writes, [])
+        assert.deepEqual(errors, [])
+        console.log(width, 'CoreSAN setup guidance links to the selected host without changes')
+        return
+      }
       if (process.argv.includes('--add-host-status')) {
         const refresh = button('Refresh CoreSAN')
-        const dialog = page.getByRole('dialog', { name: 'Add Host to CoreSAN' })
+        const dialog = page.getByRole('dialog', { name: de ? 'CoreSAN-Aufnahme prüfen' : 'Check CoreSAN setup' })
         const choice = dialog.getByRole('combobox')
         for (role of ['operator', 'admin']) {
           overrides.set('san/status', [[...nodes, remote]])
@@ -546,7 +587,7 @@ async function exercise(page, mode) {
           await main.locator('#volume-heading:focus').waitFor()
           if (role === 'admin') await button('Disks & Nodes').press('Enter')
           else await main.getByRole('button', { name: /Storage Backends/ }).press('Enter')
-          const add = button(role === 'admin' ? 'Add Host to CoreSAN' : 'Add Host')
+          const add = button(de ? 'CoreSAN-Aufnahme prüfen' : 'Check CoreSAN setup')
           // A refresh started before opening the dialog finishes during selection.
           let finish
           overrides.set('san/status', new Promise(resolve => { finish = resolve }))
@@ -598,15 +639,15 @@ async function exercise(page, mode) {
         await main.getByRole('button', { name: /Storage Backends/ }).press('Enter')
         await main.getByText('/node2', { exact: true }).waitFor()
         assert.equal(await main.getByTitle('Remove Host').count(), 0)
-        assert.doesNotMatch(await main.innerText(), /Add Host|1\/1|pools are empty|Speicherpools sind leer/)
+        assert.doesNotMatch(await main.innerText(), /CoreSAN-Aufnahme prüfen|Check CoreSAN setup|Add Host|1\/1|pools are empty|Speicherpools sind leer/)
         await checkWidth(page)
         await button('Disks & Nodes').press('Enter')
         await main.getByText('Participating Nodes').waitFor()
-        assert.doesNotMatch(await main.innerText(), /Add Host|Single-node|Nur ein Knoten/)
+        assert.doesNotMatch(await main.innerText(), /CoreSAN-Aufnahme prüfen|Check CoreSAN setup|Add Host|Single-node|Nur ein Knoten/)
         overrides.set('san/status', [[...nodes, remote]])
         await button('Refresh CoreSAN').press('Enter')
         await warning.waitFor({ state: 'detached' })
-        await button('Add Host to CoreSAN').waitFor()
+        await button(de ? 'CoreSAN-Aufnahme prüfen' : 'Check CoreSAN setup').waitFor()
         await checkWidth(page)
       }
       assert.deepEqual(writes, [])
@@ -1035,7 +1076,7 @@ async function exercise(page, mode) {
         await main.getByText('/node2', { exact: true }).waitFor()
         assert.equal(await main.getByTitle('Remove Host').count(), admin ? 2 : 0)
         assert.equal(await main.getByTitle('Remove Backend').count(), 0)
-        assert.equal(await button('Add Host').count(), Number(admin))
+        assert.equal(await page.getByRole('button', { name: /^(CoreSAN-Aufnahme prüfen|Check CoreSAN setup)$/ }).count(), Number(admin))
         await button('Browse').press('Enter')
         const dialog = page.getByRole('dialog')
         await dialog.getByText('sample.raw', { exact: true }).waitFor()
