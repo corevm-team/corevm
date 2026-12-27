@@ -1187,9 +1187,14 @@ mod tests {
                 expected == "completed"
             );
             drop(job);
+            // The legacy script can finish after a stop, but has no typed
+            // CoreSAN CLOSE receipt. Completion alone cannot release a writer.
+            let unverified_stop =
+                expected == "completed" && steps.split_whitespace().any(|s| s == "stop");
             assert_eq!(
                 VmOperation::acquire(&state, "v").is_err(),
-                expected == "needs_review"
+                expected == "needs_review" || unverified_stop,
+                "{steps}"
             );
             let db = state.db.lock().unwrap();
             let status = |sql| db.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();

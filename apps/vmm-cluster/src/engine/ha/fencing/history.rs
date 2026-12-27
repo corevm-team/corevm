@@ -189,6 +189,63 @@ mod tests {
     }
 
     #[test]
+    fn reopened_history_rejects_one_renewed_volume_membership() {
+        let config =
+            serde_json::json!({"disk_images":["/vmm/san/demo/disk-0","/vmm/san/other/disk-1"]});
+        let request = super::super::tests::attempt(&config);
+        let now = Instant::now();
+        let db = Connection::open_in_memory().unwrap();
+        let original = authorize(&request, two_volume_fixture(&request, now), now).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        original.reserve(&tx).unwrap();
+        tx.commit().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("ha-membership-{}.sqlite", uuid::Uuid::new_v4()));
+        db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        drop(db);
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let cleanup = Cleanup(path);
+        let reopened =
+            Connection::open_with_flags(&cleanup.0, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+
+        // Same members, operation and writer epochs. Only B now certifies
+        // a newer membership epoch than the local reservation retained.
+        let old = original.pending();
+        let mut renewed = original.proof;
+        let group = renewed.memberships.get_mut(SECOND_VOLUME).unwrap();
+        group.epoch += 1;
+        let grant = renewed.grants.get_mut(SECOND_VOLUME).unwrap();
+        grant.membership = group.clone();
+        grant.grant_index += 1;
+        let current = authorize(&request, renewed, now).unwrap().pending();
+        assert_eq!(current.expected.operation, old.expected.operation);
+        assert_eq!(current.expected.epochs, old.expected.epochs);
+        let groups = &current.expected.transition.memberships;
+        assert_eq!(groups[TEST_VOLUME].members, groups[SECOND_VOLUME].members);
+        assert_eq!(
+            groups[TEST_VOLUME].epoch,
+            old.expected.transition.memberships[TEST_VOLUME].epoch
+        );
+        assert!(
+            groups[SECOND_VOLUME].epoch > old.expected.transition.memberships[SECOND_VOLUME].epoch
+        );
+        assert_eq!(
+            current.check_current(&reopened).err().as_deref(),
+            Some("Writer reservation unavailable or superseded")
+        );
+        // Local consistency of the old record alone never authorizes a start.
+        old.check_current(&reopened).unwrap();
+        assert_eq!(reopened.total_changes(), 0);
+    }
+
+    #[test]
     fn conflicting_second_domain_rolls_back_first_and_newer_fence_supersedes_ack() {
         let config =
             serde_json::json!({"disk_images":["/vmm/san/demo/disk-0","/vmm/san/demo/disk-1"]});

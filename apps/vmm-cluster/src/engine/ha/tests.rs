@@ -211,6 +211,11 @@ impl fencing::readback::Authority for &MockAgent<'_> {
         &self,
         challenge: &fencing::readback::Challenge<'_>,
     ) -> Result<fencing::readback::Observation, String> {
+        if self.fault == "ack_received" && self.phase.get() == 2 {
+            // start_once returned its matching receipt and confirmation passed.
+            self.phase.set(3);
+            std::future::pending::<()>().await;
+        }
         let lost = matches!(
             (self.fault, self.phase.get()),
             ("lost_before_provision", 0)
@@ -350,6 +355,67 @@ impl RestartAgent for &MockAgent<'_> {
             });
         }
         Ok(permit.pending().simulated_reply())
+    }
+}
+
+#[tokio::test]
+async fn cancelled_fence_observation_invalidates_all_acks_of_that_attempt() {
+    use std::time::{Duration, Instant};
+    let (state, _) = fixture();
+    let config = json!({"disk_images":["/vmm/san/demo/disk-0"]});
+    let request = fencing::Attempt {
+        cluster: "c",
+        vm: "vm",
+        source: "a",
+        target: "c",
+        source_san: "a",
+        target_san: "b",
+        operation: "waiting",
+        config: &config,
+        mode: Mode::Restart,
+    };
+    for timeout in [false, true] {
+        let now = Instant::now();
+        let permit = fencing::authorize(&request, fencing::fixture(&request, now), now).unwrap();
+        let pending = permit.pending();
+        let sibling = permit.pending();
+        let delayed = permit.pending().simulated_reply();
+        let waiting = MockAgent {
+            state: &state,
+            phase: 2.into(),
+            fault: "ack_received",
+        };
+        let agent = &waiting;
+        let mut observation = Box::pin(pending.revalidate(&agent));
+        // Poll into observe before dropping or timing out the owned future.
+        assert!(futures::poll!(&mut observation).is_pending());
+        assert_eq!(waiting.phase.get(), 3);
+        if timeout {
+            // Keep the existing observation suspended on its original await.
+            assert!(tokio::time::timeout(Duration::ZERO, observation)
+                .await
+                .is_err());
+        } else {
+            drop(observation);
+        }
+        assert_eq!(
+            sibling.confirm(delayed, Instant::now()).err().as_deref(),
+            Some("Fencing attempt already invalidated")
+        );
+        assert!(permit.check_live(Instant::now()).is_err());
+        waiting.phase.set(0);
+        assert!(pending.revalidate(&agent).await.is_err());
+
+        // Only this attempt was invalidated. A completed readback disarms
+        // its guard and leaves an independently authorized attempt usable.
+        let next = fencing::Attempt {
+            operation: "next",
+            ..request.clone()
+        };
+        let now = Instant::now();
+        let fresh = fencing::authorize(&next, fencing::fixture(&next, now), now).unwrap();
+        fresh.pending().revalidate(&agent).await.unwrap();
+        fresh.check_live(Instant::now()).unwrap();
     }
 }
 
