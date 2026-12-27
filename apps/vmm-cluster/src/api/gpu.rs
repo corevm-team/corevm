@@ -19,19 +19,7 @@ async fn forward(
     id: String,
     check: Option<GpuCheck>,
 ) -> Reply {
-    require_admin(&user)?;
-    let client = {
-        let node = state
-            .nodes
-            .get(&id)
-            .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "Host not found".into()))?;
-        NodeClient::for_migration(&node.address, &node.agent_token).map_err(|_| {
-            AppError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Cannot create agent client".into(),
-            )
-        })?
-    };
+    let client = admin_client(state, user, &id)?;
     client.gpu_probe(check).await.map(Json).map_err(|_| {
         AppError(
             StatusCode::BAD_GATEWAY,
@@ -115,4 +103,112 @@ mod tests {
         cluster.abort();
         agent.abort();
     }
+}
+
+fn admin_client(state: &ClusterState, user: AuthUser, id: &str) -> Result<NodeClient, AppError> {
+    require_admin(&user)?;
+    let client = {
+        let node = state
+            .nodes
+            .get(id)
+            .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "Host not found".into()))?;
+        NodeClient::for_migration(&node.address, &node.agent_token).map_err(|_| {
+            AppError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Cannot create agent client".into(),
+            )
+        })?
+    };
+    Ok(client)
+}
+
+use vmm_core::gpu::{Allocation, AllocationRequest};
+type AllocationReply = Result<Json<Allocation>, AppError>;
+
+pub async fn allocation(
+    State(state): State<Arc<ClusterState>>,
+    user: AuthUser,
+    Path((id, bdf)): Path<(String, String)>,
+) -> AllocationReply {
+    change(&state, user, &id, &bdf, None).await
+}
+pub async fn save(
+    State(state): State<Arc<ClusterState>>,
+    user: AuthUser,
+    Path((id, bdf)): Path<(String, String)>,
+    Json(req): Json<AllocationRequest>,
+) -> AllocationReply {
+    change(&state, user, &id, &bdf, Some(req)).await
+}
+async fn change(
+    state: &ClusterState,
+    user: AuthUser,
+    id: &str,
+    bdf: &str,
+    req: Option<AllocationRequest>,
+) -> AllocationReply {
+    let client = admin_client(state, user, id)?;
+    client
+        .gpu_allocation(bdf, req.as_ref())
+        .await
+        .map(Json)
+        .map_err(|status| {
+            let msg = match status {
+                StatusCode::CONFLICT => "Allocation conflict. Reload the selected host.",
+                StatusCode::UNPROCESSABLE_ENTITY => "Invalid VM selection or GPU budgets",
+                StatusCode::BAD_REQUEST => "Invalid GPU address",
+                StatusCode::NOT_FOUND => "GPU or allocation API not found",
+                _ => "Host did not confirm the allocation. Refresh before retrying.",
+            };
+            AppError(status, msg.into())
+        })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dynamic_policy_requires_the_matching_host_reply() {
+    use axum::{routing::put, Router};
+    use serde_json::{json, Value};
+    let address = "0000:01:00.0";
+    let agent = Router::new().route(
+        "/agent/gpus/{bdf}/allocation",
+        put(
+            |Path(bdf): Path<String>, Json(mut body): Json<Value>| async move {
+                assert_eq!(
+                    body["policy"],
+                    json!({"mode":"vdrs","vm_ids":["one","two"]})
+                );
+                let rev = body["revision"].as_u64().unwrap();
+                body["revision"] = json!(rev + 1);
+                body["bdf"] = json!(bdf);
+                body["runtime"] = json!({"state":"pending","sessions":[]});
+                body["vms"] = json!([]);
+                match rev {
+                    1 => body["revision"] = json!(1),
+                    2 => body["bdf"] = json!("0000:02:00.0"),
+                    3 => body["policy"] = json!({"mode":"off"}),
+                    _ => (),
+                }
+                Json(body)
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = NodeClient::for_migration(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "test-only",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, agent).await.unwrap() });
+    for revision in 0..4 {
+        let q = AllocationRequest {
+            revision,
+            policy: vmm_core::gpu::Policy::Vdrs {
+                vm_ids: vec!["one".into(), "two".into()],
+            },
+        };
+        let result = client.gpu_allocation(address, Some(&q)).await;
+        assert_eq!(result.is_ok(), revision == 0);
+    }
+    task.abort();
 }

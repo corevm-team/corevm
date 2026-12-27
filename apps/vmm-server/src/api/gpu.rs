@@ -3,11 +3,13 @@ use crate::{
     agent::auth::AgentAuth,
     auth::middleware::{require_admin, AppError, AuthUser},
 };
-use axum::{http::StatusCode, Json};
-use libcorevm::gpu::{self, Inventory, Mode, Request};
+use axum::Json;
+use libcorevm::gpu::{Inventory, Mode, Request};
 use serde_json::{json, Value};
 use vmm_core::gpu::GpuCheck;
 
+pub(crate) mod allocation;
+mod inventory;
 #[cfg(all(feature = "linux", target_os = "linux"))]
 mod plan;
 
@@ -62,10 +64,7 @@ fn inspect(host: &Inventory, check: Option<GpuCheck>) -> Value {
 }
 
 async fn read(check: Option<GpuCheck>) -> Reply {
-    tokio::task::spawn_blocking(move || gpu::discover().map(|host| Json(inspect(&host, check))))
-        .await
-        .map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "GPU probe failed".into()))?
-        .map_err(|e| AppError(StatusCode::SERVICE_UNAVAILABLE, e.code().into()))
+    Ok(Json(inspect(&inventory::discover().await?, check)))
 }
 
 pub async fn list(user: AuthUser) -> Reply {

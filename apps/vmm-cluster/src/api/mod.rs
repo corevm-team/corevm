@@ -120,6 +120,7 @@ pub fn router() -> Router<Arc<ClusterState>> {
         .route("/api/hosts/{id}/logs", get(logs::host_logs))
         .route("/api/hosts/{id}/gpus", get(gpu::list))
         .route("/api/hosts/{id}/gpus/check", post(gpu::check))
+        .route("/api/hosts/{id}/gpus/{bdf}/allocation", get(gpu::allocation).put(gpu::save))
         .route("/api/logs", get(logs::all_logs))
 
         // ── Events ──────────────────────────────────────

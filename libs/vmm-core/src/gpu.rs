@@ -1,8 +1,8 @@
-//! Read-only host GPU diagnostics. A check never allocates a device.
+//! GPU diagnostics and host-local virtual GPU allocation contracts.
 use serde::{Deserialize, Serialize};
 
 /// One proposed session in a single card's read-only budget plan.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuAssignment {
     pub vm_id: String,
@@ -49,4 +49,73 @@ mod tests {
         )
         .is_err());
     }
+}
+
+/// Host-local assignments. Dynamic membership deliberately has no per-VM quota.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Policy {
+    Off {},
+    Fixed { assignments: Vec<GpuAssignment> },
+    Vdrs { vm_ids: Vec<String> },
+}
+
+impl Policy {
+    pub fn ids(&self) -> Vec<&str> {
+        match self {
+            Self::Off {} => Vec::new(),
+            Self::Fixed { assignments } => assignments.iter().map(|a| a.vm_id.as_str()).collect(),
+            Self::Vdrs { vm_ids } => vm_ids.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllocationRequest {
+    pub revision: u64,
+    pub policy: Policy,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct VmChoice {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Allocation {
+    pub bdf: String,
+    pub revision: u64,
+    pub policy: Policy,
+    pub vms: Vec<VmChoice>,
+    pub runtime: Runtime,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum Runtime {
+    Inactive { sessions: [Session; 0] },
+    Pending { sessions: [Session; 0] },
+    Active { sessions: Vec<Session> },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub vm_id: String,
+    pub time_percent: u8,
+    pub vram_bytes: u64,
+    pub used_bytes: u64,
+}
+
+pub fn valid_bdf(bdf: &str) -> bool {
+    let b = bdf.as_bytes();
+    b.len() == 12
+        && b[8] <= b'1'
+        && b[11] <= b'7'
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b':',
+            10 => *c == b'.',
+            _ => c.is_ascii_hexdigit() && !c.is_ascii_uppercase(),
+        })
 }

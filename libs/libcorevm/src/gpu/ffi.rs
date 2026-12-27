@@ -54,7 +54,9 @@ impl Target {
     /// Capture immediately after creating the VM, before publishing its handle.
     ///
     /// # Safety
-    /// Serialize all registry accesses and exclude VM execution and destruction.
+    /// Own this unpublished VM exclusively. Exclude execution and destruction
+    /// of this VM. The Linux registry serializes table access internally,
+    /// so other slots can run while the owner prepares this slot.
     pub unsafe fn capture(handle: u64) -> Result<Self, Error> {
         let generation = crate::ffi::prestart_generation(handle)?;
         if generation == 0 {
@@ -207,7 +209,9 @@ impl VerifiedWorker {
     /// Attach and enable the actual runtime's BSP poll only after confirmation.
     ///
     /// # Safety
-    /// Hold exclusive access to the entire VM registry and target until return.
+    /// Hold exclusive ownership of this unpublished VM until return. The
+    /// Linux prestart lease pins its generation while device pointers are
+    /// in use and excludes setup, execution and destruction for this slot.
     /// The target must still be in setup, with no vCPU or runtime threads active.
     pub unsafe fn attach(self, config: &mut VmRuntimeConfig) -> Result<(), Error> {
         if config.handle != self.target.handle {
@@ -279,7 +283,8 @@ fn install(gpu: &mut VirtioGpu, stream: UnixStream) -> Result<(), Error> {
 }
 
 /// # Safety
-/// Same exclusive registry contract as [Target::capture]. Zero means invalid.
+/// Serialize all registry accesses and exclude VM execution and destruction.
+/// Zero means invalid.
 #[no_mangle]
 pub unsafe extern "C" fn corevm_gpu_vm_generation(handle: u64) -> u64 {
     unsafe { Target::capture(handle) }.map_or(0, |t| t.generation)

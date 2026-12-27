@@ -83,6 +83,12 @@ CREATE TABLE IF NOT EXISTS vms (
     updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS gpu_allocations (
+    bdf TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    policy TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS storage_pools (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL,

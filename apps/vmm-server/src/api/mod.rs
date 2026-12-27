@@ -26,6 +26,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/system/info", get(system::info))
         .route("/api/system/gpus", get(gpu::list))
         .route("/api/system/gpus/check", post(gpu::check))
+        .merge(gpu::allocation::routes())
         .route("/api/system/stats", get(system::stats))
         .route("/api/system/activity", get(system::activity))
         // Auth
