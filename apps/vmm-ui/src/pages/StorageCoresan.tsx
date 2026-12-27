@@ -1,3 +1,4 @@
+import { useAuthStore } from '../stores/authStore'
 import useAccess from '../hooks/useAccess'
 import ClusterIdentity from '../components/coresan/ClusterIdentity'
 import VolumeScope from '../components/coresan/VolumeScope'
@@ -5,9 +6,9 @@ import Dialog from '../components/Dialog'
 import { removalReceipt, adminVolumeUrl, pathPart, volumeUuid } from '../api/coreSan'
 import VolumeMachines from '../components/coresan/VolumeMachines'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useLocation, useNavigationType, useNavigate, useSearchParams } from 'react-router-dom'
 import { Boxes, Plus, Trash2, RefreshCw, Shield, Zap, WifiOff, HardDrive, Activity, Server, AlertTriangle, Disc, FolderOpen, Grid3x3, Pencil, X } from 'lucide-react'
-import type { CoreSanVolume, CoreSanBackend, CoreSanPeer, CoreSanStatus, CoreSanBenchmarkMatrix, DiscoveredDisk } from '../api/types'
+import type { User, CoreSanVolume, CoreSanBackend, CoreSanPeer, CoreSanStatus, CoreSanBenchmarkMatrix, DiscoveredDisk } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
 import Card from '../components/Card'
 import SectionLabel from '../components/SectionLabel'
@@ -58,6 +59,11 @@ function uniqueVolume(volumes: CoreSanVolume[], id: string | null, name: string 
   if (matches.length === 1 && matches[0].id === id && matches[0].name === name) return matches[0]
 }
 
+// One navigation hint per signed-in user object. Recheck inventory on Back.
+const guideOrigins = new WeakMap<User, {
+  key: string, cluster: string, volume: string, host: string, disks: boolean
+}>()
+
 export default function StorageCoresan() {
   const [query] = useSearchParams()
   const { operator } = useAccess()
@@ -73,6 +79,17 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const { backendMode, hosts, fetchHosts, fetchClusters } = useClusterStore()
   const isCluster = backendMode === 'cluster'
 
+  const location = useLocation()
+  const navigation = useNavigationType()
+  const user = useAuthStore(state => state.user)
+  const [guide] = useState(() => {
+    const hint = operator && user && navigation === 'POP' && guideOrigins.get(user)
+    if (hint && hint.key === location.key && hint.cluster === clusterId) return hint
+  })
+  const [guideMissing, setGuideMissing] = useState(false)
+  const missingGuide = useRef<HTMLParagraphElement>(null)
+  const restoreGuideFocus = useRef(false)
+  const guideLink = useRef<HTMLAnchorElement>(null)
   const [unreadable, setUnreadable] = useState<string[]>([])
   const mixedStatus = unreadable.length > 0
   const [status, setStatus] = useState<CoreSanStatus | null>(null)
@@ -110,7 +127,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const [claimError, setClaimError] = useState('')
   const [resetDisk, setResetDisk] = useState<DiscoveredDisk | null>(null)
   const [browseVolume, setBrowseVolume] = useState<CoreSanVolume | null>(null)
-  const [backendsExpanded, setBackendsExpanded] = useState(false)
+  const [backendsExpanded, setBackendsExpanded] = useState(!!guide && !guide.disks)
 
   // Auto-claim dialog
   const [autoClaimOpen, setAutoClaimOpen] = useState(false)
@@ -170,14 +187,14 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const [editSaving, setEditSaving] = useState(false)
 
   // Tab navigation
-  const [activeTab, setActiveTab] = useState<'volumes' | 'disks' | 'performance'>('volumes')
+  const [activeTab, setActiveTab] = useState<'volumes' | 'disks' | 'performance'>(guide?.disks ? 'disks' : 'volumes')
 
   // Create volume form
   const [newVolName, setNewVolName] = useState('')
   const [newVolSizeGb, setNewVolSizeGb] = useState(10)
   const [newVolFtt, setNewVolFtt] = useState(1)
   const [newVolRaid, setNewVolRaid] = useState('stripe')
-  const [newVolSelectedHosts, setNewVolSelectedHosts] = useState<string[]>([])
+  const [reportingNodes, setReportingNodes] = useState(0)
   const [newVolProtocols, setNewVolProtocols] = useState<string[]>(['fuse'])
   const [newVolDedup, setNewVolDedup] = useState(false)
   const [newVolError, setNewVolError] = useState('')
@@ -278,6 +295,12 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
       setUnreadable(isCluster ? members.filter(h => statusData.some(
         (row: { running: boolean, _host_id: string }) => row?.running === false && row._host_id === h.id,
       )).map(h => h.hostname || h.id) : [])
+      // Status is per host. Only count distinct nodes matching this cluster's registration.
+      const reports: { running: boolean, node_id: string, _host_id: string }[] = isCluster ? statusData : []
+      setReportingNodes(isCluster ? new Set(reports.filter(row => row?.running === true &&
+        members.some(h => h.id === row._host_id && h.status === 'online' && h.san_enabled &&
+          h.san_address && h.san_node_id?.trim() && h.san_node_id === row.node_id)
+      ).map(row => row.node_id)).size : 1)
       setStatus(node)
       setVolumes(vols)
       setPeers(Array.isArray(peersData) ? peersData.filter(p => !isCluster ||
@@ -373,14 +396,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
 
   const handleCreateVolume = async () => {
     setNewVolError('')
-    const requiredHosts = newVolFtt + 1
-    const selectedCount = newVolSelectedHosts.length + 1
-    if (selectedCount < requiredHosts) {
-      setNewVolError(`FTT=${newVolFtt} needs at least ${requiredHosts} hosts. Select ${requiredHosts - 1} more.`)
-      return
-    }
-    // Create volume — backends are automatically the claimed disks on each node.
-    // No manual backend creation needed.
+    if (reportingNodes < newVolFtt + 1) return
     try {
       const resp = await sanFetch(sanApi('/api/volumes'), {
         method: 'POST',
@@ -394,7 +410,6 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
     }
     setCreateVolumeOpen(false)
     setNewVolName('')
-    setNewVolSelectedHosts([])
     setNewVolProtocols(['fuse'])
     setNewVolError('')
     refresh()
@@ -638,7 +653,36 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const onlineNodes = 1 + peers.filter(p => p.status === 'online').length
   const availableHosts = mixedStatus ? [] : hosts.filter(h => (!isCluster || h.cluster_id === clusterId) && h.status === 'online' && !h.san_enabled)
 
+  const hostStillAvailable = guide && availableHosts.filter(h => h.id === guide.host).length === 1
+  useEffect(() => {
+    if (!guide || !user || loading || guideOrigins.get(user) !== guide) return
+    guideOrigins.delete(user)
+    if (!sanAvailable || guide.volume !== selectedVolume || (requested && !sel)) return
+    if (document.activeElement !== document.body && document.activeElement !== detail.current) return
+    if (mixedStatus) {
+      statusWarning.current?.focus()
+      return
+    }
+    const opener = document.getElementById('host-guide-opener')
+    if (!(opener instanceof HTMLButtonElement) || !hostStillAvailable) {
+      setGuideMissing(true)
+      return
+    }
+    addHostOpener.current = opener
+    restoreGuideFocus.current = true
+    setAddHostId(guide.host)
+  }, [guide, user, loading, sanAvailable, selectedVolume, requested, sel, mixedStatus, hostStillAvailable])
+
+  useEffect(() => {
+    if (guideMissing) missingGuide.current?.focus()
+    else if (restoreGuideFocus.current && addHostId) {
+      restoreGuideFocus.current = false
+      guideLink.current?.focus()
+    }
+  }, [guideMissing, addHostId])
+
   function openAddHost(opener: HTMLButtonElement) {
+    setGuideMissing(false)
     addHostOpener.current = opener
     setAddHostId(availableHosts[0].id)
   }
@@ -696,6 +740,10 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
       {mixedStatus && <p ref={statusWarning} tabIndex={-1} role="status" lang={de ? 'de' : 'en'} className="text-sm text-vmm-warning wrap-anywhere">
         {de ? `CoreSAN-Zähler für ${unreadable.join(', ')} sind nicht lesbar. Das bedeutet keinen leeren Speicherpool. Prüfen Sie die Knoten und wählen Sie „Refresh CoreSAN“, bevor Sie Hosts ändern.`
           : `Cannot read CoreSAN counters for ${unreadable.join(', ')}. This does not imply an empty storage pool. Check the nodes and select “Refresh CoreSAN” before changing hosts.`}
+      </p>}
+      {guideMissing && <p ref={missingGuide} role="alert" tabIndex={-1} lang={de ? 'de' : 'en'}>
+        {de ? 'Der vorherige Host steht für diese Prüfung nicht mehr zur Auswahl. Prüfen Sie die Hostliste.'
+          : 'The previous host is no longer available for this check. Review the host list.'}
       </p>}
       {/* Header */}
       <div className="flex flex-wrap gap-2 items-center justify-between">
@@ -948,7 +996,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
         <div className="flex items-center justify-between mb-3">
           <SectionLabel>Participating Nodes</SectionLabel>
           {operator && isCluster && availableHosts.length > 0 && (
-            <Button variant="primary" onClick={event => openAddHost(event.currentTarget)}>
+            <Button variant="primary" id="host-guide-opener" onClick={event => openAddHost(event.currentTarget)}>
               <Plus size={13} /> {de ? 'CoreSAN-Aufnahme prüfen' : 'Check CoreSAN setup'}
             </Button>
           )}
@@ -1326,7 +1374,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                     )}
                     {operator && isCluster && availableHosts.length > 0 && (
                       <div className="mt-3 pt-3 border-t border-vmm-border">
-                        <Button variant="outline" size="sm" onClick={event => openAddHost(event.currentTarget)}>
+                        <Button variant="outline" size="sm" id="host-guide-opener" onClick={event => openAddHost(event.currentTarget)}>
                           <Plus size={13} /> {de ? 'CoreSAN-Aufnahme prüfen' : 'Check CoreSAN setup'}
                         </Button>
                       </div>
@@ -1393,13 +1441,11 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
         onClose={() => { setCreateVolumeOpen(false); setNewVolError('') }}
         onSubmit={handleCreateVolume}
         status={status}
-        sanHosts={sanHosts}
-        availableHosts={availableHosts}
+        reportingNodes={reportingNodes} de={de}
         newVolName={newVolName} setNewVolName={setNewVolName}
         newVolSizeGb={newVolSizeGb} setNewVolSizeGb={setNewVolSizeGb}
         newVolFtt={newVolFtt} setNewVolFtt={setNewVolFtt}
         newVolRaid={newVolRaid} setNewVolRaid={setNewVolRaid}
-        newVolSelectedHosts={newVolSelectedHosts} setNewVolSelectedHosts={setNewVolSelectedHosts}
         newVolProtocols={newVolProtocols} setNewVolProtocols={setNewVolProtocols}
         newVolDedup={newVolDedup} setNewVolDedup={setNewVolDedup}
         newVolError={newVolError}
@@ -1409,6 +1455,11 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
       <AddHostDialog
         open={!!addHostId && !mixedStatus}
         onClose={closeAddHost}
+        linkRef={guideLink}
+        onVisit={() => {
+          if (user) guideOrigins.set(user, { key: location.key, cluster: clusterId, volume: selectedVolume,
+            host: addHostId, disks: activeTab === 'disks' })
+        }}
         de={de}
         availableHosts={availableHosts}
         addHostId={addHostId} setAddHostId={setAddHostId}

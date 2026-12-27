@@ -249,6 +249,44 @@ async function exercise(page, mode) {
       console.log(width, 'unreadable disk slots, retained match, incomplete empty result and valid unrelated paths')
       return
     }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--host-node-id')) {
+      role = 'viewer'
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      const card = page.getByRole('region', { name: 'CoreSAN' })
+      const report = { ...hosts[0], connection_state: 'connected', last_heartbeat: '2026-02-01 10:00:00',
+        san_enabled: true, san_address: '10.0.4.12:7443', san_volumes: 0, san_peers: 0 }
+      async function inspect(fields) {
+        overrides.set('hosts', [[{ ...report, ...fields }]])
+        await visit('/cluster/hosts/h0')
+        await card.waitFor()
+        await checkWidth(page)
+        assert(await card.evaluate(el => el.scrollWidth <= el.clientWidth))
+        const text = await card.innerText()
+        assert.doesNotMatch(text, /undefined|null|\.\.\.|…/)
+        return text
+      }
+      for (const id of ['n7', 'coresan-' + 'abcdef'.repeat(22) + '-end']) {
+        assert.match(await inspect({ san_node_id: id }), /ACTIVE/)
+        assert.equal(await card.locator('bdi').innerText(), id)
+        await card.getByText(de ? 'Knoten-ID' : 'Node ID', { exact: true }).waitFor()
+      }
+      for (const id of [undefined, null, '', '   ']) {
+        const text = await inspect({ san_node_id: id })
+        assert.match(text, de ? /Knoten-ID fehlt.*CoreSAN-Konfiguration/ : /node ID is missing.*CoreSAN configuration/)
+        assert.doesNotMatch(text, /ACTIVE/)
+      }
+      for (const state of [{ status: 'offline' }, { connection_state: 'disconnected' }, { last_heartbeat: null }]) {
+        const text = await inspect({ ...state, san_node_id: 'old-node' })
+        assert.match(text, de ? /Keine aktuelle Online-Meldung.*Hostverbindung/ : /No current online report.*host connection/)
+        assert.doesNotMatch(text, /ACTIVE|old-node|10\.0\.4/)
+      }
+      assert.match(await inspect({ san_enabled: false, san_node_id: '' }), de ? /keinen aktiven.*vmm-san/ : /not reported.*vmm-san/)
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'CoreSAN node identity requires a connected host report, full ID visible')
+      return
+    }
     if (process.argv.includes('--volume-return') && process.argv.includes('--volume-escape')) {
       role = 'viewer'
       assert.equal(width, 320)
@@ -483,6 +521,54 @@ async function exercise(page, mode) {
       _host_id: hosts[index].id, _host_name: hosts[index].hostname,
     }))
     const completePool = [poolRows, 200, { 'X-CoreVM-Inventory': 'complete' }]
+    if (process.argv.includes('--volume-return') && process.argv.includes('--volume-placement')) {
+      role = 'operator'
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      const members = [...hosts, { ...hosts[1], id: 'h2', hostname: 'other', cluster_id: 'c2' },
+        { ...hosts[1], id: 'h3', hostname: 'duplicate' }].map((h, i) => ({
+          ...h, san_enabled: true, san_node_id: i === 3 ? 'node1' : 'node' + (i + 1), san_address: '10.0.4.' + (10 + i) + ':7443',
+        }))
+      const reports = members.map(h => ({
+        _host_id: h.id, _host_name: h.hostname, running: true, volumes: [], node_id: h.san_node_id,
+        address: h.san_address, hostname: h.hostname, uptime_secs: 60, peer_count: 1, available_disks: 0,
+        claimed_disks: 2, storage_total_bytes: 64 * GiB, storage_free_bytes: 40 * GiB, benchmark_summary: null,
+        quorum_status: 'active', is_leader: h.id === 'h0',
+      }))
+      overrides.set('hosts', [members])
+      overrides.set('san/status', [reports])
+      const requests = []
+      await page.route(url => url.hostname === 'portal.test' && url.pathname === '/api/san/volumes', route => {
+        const req = route.request()
+        if (req.method() !== 'POST') return route.fallback()
+        requests.push([new URL(req.url()).search, req.postDataJSON()])
+        return route.fulfill({ status: 502, json: { error: 'Volume already exists' } })
+      })
+      await visit('/storage/coresan?cluster_id=c1')
+      await button('New Volume').press('Enter')
+      const dialog = page.getByRole('dialog', { name: 'Create Volume' })
+      await dialog.getByLabel('Volume name').fill('placement')
+      const ftt = dialog.getByRole('combobox', { name: de ? 'Tolerierte Knotenausfälle' : 'Host failures to tolerate' })
+      const submit = dialog.getByRole('button', { name: /^Create Volume/ })
+      assert.equal(await dialog.getByRole('checkbox').count(), 3) // Protocols only
+      assert.doesNotMatch(await dialog.innerText(), /always included|berlin-0|Hosts \(/)
+      await ftt.focus()
+      await page.keyboard.press('ArrowDown')
+      await dialog.getByRole('status').filter({ hasText: de ? /FTT=2.*3 Knoten.*2 online gemeldet.*Verteilung/ : /FTT=2.*3 node.*2 reported online.*placement/ }).waitFor()
+      assert(await submit.isDisabled())
+      assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth))
+      await checkWidth(page)
+      await page.keyboard.press('ArrowUp')
+      assert(await submit.isEnabled())
+      await submit.press('Enter')
+      await dialog.getByRole('alert').waitFor()
+      assert.deepEqual(requests, [['?cluster_id=c1', { name: 'placement', max_size_bytes: 10 * GiB,
+        ftt: 1, local_raid: 'stripe', access_protocols: ['fuse'], dedup: false }]])
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'CoreSAN placement policy without client-selected targets')
+      return
+    }
     if (process.argv.includes('--volume-return') && process.argv.includes('--pool-capacity')) {
       role = 'viewer'
       const de = width === 320
@@ -518,7 +604,7 @@ async function exercise(page, mode) {
       console.log(width, 'offline and unclaimed pool entries remain visible without usable capacity')
       return
     }
-    if (process.argv.includes('--volume-return') && (process.argv.includes('--backend-status') || process.argv.includes('--add-host-status') || process.argv.includes('--host-guide'))) {
+    if (process.argv.includes('--volume-return') && (process.argv.includes('--backend-status') || process.argv.includes('--add-host-status') || process.argv.includes('--host-guide') || process.argv.includes('--host-guide-back'))) {
       const de = width === 320
       await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
       const nodes = hosts.map((h, i) => ({
@@ -536,6 +622,64 @@ async function exercise(page, mode) {
       overrides.set('san/volumes/' + id + '/backends', completePool)
       const main = page.locator('main')
       const warning = main.getByRole('status').filter({ hasText: de ? /CoreSAN-Zähler für berlin-02.*Refresh CoreSAN/ : /CoreSAN counters for berlin-02.*Refresh CoreSAN/ })
+      if (process.argv.includes('--host-guide-back')) {
+        role = 'operator'
+        const name = de ? 'CoreSAN-Aufnahme prüfen' : 'Check CoreSAN setup'
+        const dialog = page.getByRole('dialog', { name })
+        const choice = dialog.getByRole('combobox')
+        const link = dialog.locator('a[href="/cluster/hosts/h4"]')
+        const all = overrides.get('hosts')[0]
+        const remaining = all.filter(h => h.id !== 'h4')
+        overrides.set('san/status', [[...nodes, remote]])
+        overrides.set('clusters', [[datasets.clusters[0], { ...datasets.clusters[0], id: 'c2', name: 'Other' }]])
+        for (const entry of ['volume', 'nodes', 'removed']) {
+          await open()
+          await main.locator('#volume-heading:focus').waitFor()
+          const fromNodes = entry === 'nodes'
+          if (fromNodes) await button('Disks & Nodes').press('Enter')
+          else await main.getByRole('button', { name: /Storage Backends/ }).press('Enter')
+          const originUrl = page.url()
+          await button(name).press('Enter')
+          await dialog.getByRole('button', { name: 'Close dialog' }).and(page.locator(':focus')).waitFor()
+          await page.keyboard.press('Tab')
+          await page.keyboard.press('ArrowDown')
+          await page.keyboard.press('Tab')
+          await link.and(page.locator(':focus')).waitFor()
+          await page.keyboard.press('Enter')
+          await main.getByRole('heading', { name: 'alternate' }).waitFor()
+          overrides.set('hosts', [entry === 'removed' ? remaining : [all[1], all[0], ...all.slice(2)]])
+          await page.goBack()
+          await page.waitForURL(originUrl)
+          await main.getByText('CoreSAN', { exact: true }).first().waitFor()
+          assert.equal(await page.getByLabel('CoreSAN cluster', { exact: true }).inputValue(), 'c1')
+          if (entry === 'removed') {
+            await main.getByRole('alert').filter({ hasText: de ? /vorherige Host/ : /previous host/ }).and(page.locator(':focus')).waitFor()
+            assert.equal(await dialog.count(), 0)
+          } else {
+            await link.and(page.locator(':focus')).waitFor()
+            assert.equal(await choice.inputValue(), 'h4')
+            assert(await link.evaluate(el => {
+              const r = el.getBoundingClientRect()
+              return r.left >= 0 && r.right <= innerWidth && el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))
+            }))
+            await page.keyboard.press('Escape')
+            await button(name).and(page.locator(':focus')).waitFor()
+            if (fromNodes) await main.getByText('Participating Nodes').waitFor()
+            else await main.getByText('/node2', { exact: true }).waitFor()
+          }
+          await checkWidth(page)
+          overrides.set('hosts', [all])
+        }
+        overrides.set('hosts', [remaining])
+        await visit('/cluster/hosts/h4')
+        await main.getByRole('alert').filter({ hasText: /Host not found/ }).waitFor()
+        assert.equal(await main.getByRole('heading').count(), 0)
+        assert.equal(new URL(page.url()).pathname, '/cluster/hosts/h4')
+        assert.deepEqual(writes, [])
+        assert.deepEqual(errors, [])
+        console.log(width, 'host guide returns to exact host or explains missing selection')
+        return
+      }
       if (process.argv.includes('--host-guide')) {
         const name = de ? 'CoreSAN-Aufnahme prüfen' : 'Check CoreSAN setup'
         overrides.set('san/status', [[...nodes, remote]])
@@ -569,7 +713,7 @@ async function exercise(page, mode) {
           await page.keyboard.press('Enter')
           await page.waitForURL('**/cluster/hosts/h4')
           await main.getByRole('heading', { name: 'alternate' }).waitFor()
-          await main.getByText('NOT RUNNING', { exact: true }).waitFor()
+          await main.getByRole('region', { name: 'CoreSAN' }).getByText(de ? 'Nicht bestätigt' : 'Unconfirmed', { exact: true }).waitFor()
           await checkWidth(page)
         }
         assert.deepEqual(writes, [])

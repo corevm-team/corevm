@@ -5,7 +5,7 @@ import useAccess from '../hooks/useAccess'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
 import { useCallback, useState } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
-import { Server, Cpu, Circle, Wrench, ArrowLeft, Trash2, Boxes, Check, X, Pencil } from 'lucide-react'
+import { Server, Cpu, Circle, Wrench, ArrowLeft, Trash2, Boxes, Check, Pencil } from 'lucide-react'
 import HostEditDialog from '../components/HostEditDialog'
 import HostLogs from '../components/HostLogs'
 import EventFeed from '../components/EventFeed'
@@ -59,6 +59,12 @@ export default function HostDetail() {
     <Link className="text-vmm-accent" to={denied ? '/' : '/cluster/hosts'}>{denied ? 'Return to overview' : 'Back to hosts'}</Link>
   </div>
 
+  const de = navigator.language.startsWith('de')
+  // An offline host can retain its last reported CoreSAN fields.
+  const reporting = host.status === 'online' && host.connection_state === 'connected' &&
+    typeof host.last_heartbeat === 'string' && !!host.last_heartbeat.trim()
+  const nodeId = typeof host.san_node_id === 'string' ? host.san_node_id.trim() : ''
+  const active = reporting && host.san_enabled === true && !!nodeId
   const hostVms = vms.filter(v => v.host_id === id)
   const ramPct = host.total_ram_mb > 0 && Number.isFinite(host.free_ram_mb) && host.free_ram_mb >= 0 && host.free_ram_mb <= host.total_ram_mb
     ? Math.round(((host.total_ram_mb - host.free_ram_mb) / host.total_ram_mb) * 100) : null
@@ -170,33 +176,39 @@ export default function HostDetail() {
 
       {/* CoreSAN Status */}
       <Card padding={false}>
-        <div className="p-4">
-          <div className="flex items-center gap-2 mb-3">
-            <Boxes size={16} className={host.san_enabled ? 'text-vmm-accent' : 'text-vmm-text-muted'} />
+        <section aria-label="CoreSAN" lang={de ? 'de' : 'en'} className="p-4 wrap-anywhere">
+          <div className="flex flex-wrap items-center gap-2 mb-3">
+            <Boxes size={16} className={active ? 'text-vmm-accent' : 'text-vmm-text-muted'} />
             <h3 className="text-sm font-semibold text-vmm-text">CoreSAN</h3>
-            {host.san_enabled ? (
+            {active ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-vmm-success/20 text-vmm-success border border-vmm-success/30">
                 <Check size={8} /> ACTIVE
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-vmm-text-muted/20 text-vmm-text-muted border border-vmm-border">
-                <X size={8} /> NOT RUNNING
-              </span>
+              <span className="text-xs text-vmm-warning">{de ? 'Nicht bestätigt' : 'Unconfirmed'}</span>
             )}
           </div>
-          {host.san_enabled ? (
+          {active ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-              <SpecRow label="Node ID" value={host.san_node_id?.slice(0, 12) + '...'} />
-              <SpecRow label="API Address" value={host.san_address || 'N/A'} />
-              <SpecRow label="Volumes" value={`${host.san_volumes}`} />
-              <SpecRow label="Peers" value={`${host.san_peers}`} />
+              <SpecRow label={de ? 'Knoten-ID' : 'Node ID'} value={<bdi>{nodeId}</bdi>} />
+              <SpecRow label={de ? 'API-Adresse' : 'API Address'} value={host.san_address || '—'} />
+              <SpecRow label="Volumes" value={host.san_volumes ?? '—'} />
+              <SpecRow label="Peers" value={host.san_peers ?? '—'} />
             </div>
           ) : (
-            <p className="text-xs text-vmm-text-muted">
-              CoreSAN (vmm-san) is not running on this host. Start it to enable software-defined storage.
+            <p className="text-sm text-vmm-text-dim">
+              {!reporting ? (de
+                ? 'Keine aktuelle Online-Meldung. Prüfen Sie die Hostverbindung und warten Sie auf die nächste Meldung.'
+                : 'No current online report. Check the host connection and wait for the next report.')
+                : host.san_enabled === true ? (de
+                  ? 'Die Knoten-ID fehlt. Prüfen Sie die CoreSAN-Konfiguration auf dem Host und warten Sie auf die nächste Meldung.'
+                  : 'The node ID is missing. Check the CoreSAN configuration on the host and wait for the next report.')
+                  : (de
+                    ? 'Der Host meldet keinen aktiven CoreSAN-Dienst. Lassen Sie vmm-san auf dem Host prüfen.'
+                    : 'The host has not reported an active CoreSAN service. Ask an administrator to check vmm-san on the host.')}
             </p>
           )}
-        </div>
+        </section>
       </Card>
 
       {vmState === 'ready' && hostVms.length > 0 && (

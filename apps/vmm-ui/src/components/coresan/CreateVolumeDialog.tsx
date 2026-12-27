@@ -1,6 +1,6 @@
 import ClusterIdentity from './ClusterIdentity'
-import { Server, AlertTriangle } from 'lucide-react'
-import type { CoreSanStatus, CoreSanVolume, Host } from '../../api/types'
+import { AlertTriangle } from 'lucide-react'
+import type { CoreSanStatus, CoreSanVolume } from '../../api/types'
 import { formatBytes } from '../../utils/format'
 import Dialog from '../Dialog'
 import FormField from '../FormField'
@@ -14,8 +14,8 @@ interface Props {
   onClose: () => void
   onSubmit: () => void
   status: CoreSanStatus | null
-  sanHosts: Host[]
-  availableHosts: Host[]
+  reportingNodes: number
+  de: boolean
   newVolName: string
   setNewVolName: (v: string) => void
   newVolSizeGb: number
@@ -24,8 +24,6 @@ interface Props {
   setNewVolFtt: (v: number) => void
   newVolRaid: string
   setNewVolRaid: (v: string) => void
-  newVolSelectedHosts: string[]
-  setNewVolSelectedHosts: (v: string[] | ((prev: string[]) => string[])) => void
   newVolProtocols: string[]
   setNewVolProtocols: (v: string[]) => void
   newVolDedup: boolean
@@ -35,9 +33,9 @@ interface Props {
 }
 
 export default function CreateVolumeDialog({
-  clusterId, open, onClose, onSubmit, status, sanHosts, availableHosts,
+  clusterId, open, onClose, onSubmit, status, reportingNodes, de,
   newVolName, setNewVolName, newVolSizeGb, setNewVolSizeGb, newVolFtt, setNewVolFtt, newVolRaid, setNewVolRaid,
-  newVolSelectedHosts, setNewVolSelectedHosts, newVolProtocols, setNewVolProtocols, newVolDedup, setNewVolDedup, newVolError, volumes,
+  newVolProtocols, setNewVolProtocols, newVolDedup, setNewVolDedup, newVolError, volumes,
 }: Props) {
   // RAID disk requirements
   const claimedDisks = status?.claimed_disks || 0
@@ -99,12 +97,18 @@ export default function CreateVolumeDialog({
             </p>
           )}
         </FormField>
-        <FormField label="Failures To Tolerate (FTT)">
-          <Select aria-label="Host failures to tolerate" value={String(newVolFtt)} onChange={(e) => setNewVolFtt(Number(e.target.value))} options={[
-            { value: '0', label: 'FTT=0 — No protection (data on 1 host only)' },
-            { value: '1', label: 'FTT=1 — Tolerates 1 host failure (2 copies)' },
-            { value: '2', label: 'FTT=2 — Tolerates 2 host failures (3 copies)' },
-          ]} />
+        <FormField label={de ? 'Tolerierte Knotenausfälle (FTT)' : 'Failures to tolerate (FTT)'}>
+          <Select aria-label={de ? 'Tolerierte Knotenausfälle' : 'Host failures to tolerate'} aria-describedby="volume-placement"
+            value={String(newVolFtt)} onChange={e => setNewVolFtt(Number(e.target.value))} options={[
+              { value: '0', label: de ? 'FTT=0 — keine Redundanz zwischen Knoten' : 'FTT=0 — no cross-node redundancy' },
+              { value: '1', label: de ? 'FTT=1 — Ziel sind 2 Kopien' : 'FTT=1 — target of 2 copies' },
+              { value: '2', label: de ? 'FTT=2 — Ziel sind 3 Kopien' : 'FTT=2 — target of 3 copies' },
+            ]} />
+          <p id="volume-placement" role="status" lang={de ? 'de' : 'en'}
+            className={reportingNodes < newVolFtt + 1 ? 'mt-2 text-sm text-vmm-warning' : 'mt-2 text-sm text-vmm-text-dim'}>
+            {de ? `FTT=${newVolFtt} benötigt mindestens ${newVolFtt + 1} Knoten. ${reportingNodes} online gemeldet. CoreSAN prüft die Verbindung und bestimmt die Verteilung. Prüfen Sie danach die Replikate.`
+              : `FTT=${newVolFtt} requires at least ${newVolFtt + 1} node${newVolFtt ? 's' : ''}. ${reportingNodes} reported online. CoreSAN checks connectivity and chooses placement. Verify replicas afterwards.`}
+          </p>
         </FormField>
         <FormField label="Local RAID (per host)">
           <Select aria-label="Local RAID" value={newVolRaid} onChange={(e) => setNewVolRaid(e.target.value)} options={[
@@ -139,7 +143,7 @@ export default function CreateVolumeDialog({
 
         {/* Access Protocols */}
         <FormField label="Access Protocols">
-          <div className="flex gap-4">
+          <div className="flex flex-wrap gap-4">
             <label className="flex items-center gap-2 text-sm text-vmm-text cursor-pointer">
               <input type="checkbox" checked={newVolProtocols.includes('fuse')}
                 onChange={e => {
@@ -180,62 +184,18 @@ export default function CreateVolumeDialog({
           )}
         </FormField>
 
-        {/* Host Selection */}
-        <div>
-          <label className="block text-[11px] font-semibold tracking-widest text-vmm-text-muted uppercase mb-2">
-            Hosts ({1 + newVolSelectedHosts.length} selected — {newVolFtt + 1} required for FTT={newVolFtt})
-          </label>
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-3 p-2.5 rounded-lg bg-vmm-accent/5 border border-vmm-accent/30">
-              <input type="checkbox" checked disabled className="accent-vmm-accent" />
-              <Server size={14} className="text-vmm-success" />
-              <span className="text-sm text-vmm-text">{status?.hostname}</span>
-              <span className="text-[10px] text-vmm-text-muted">(this node — always included)</span>
-            </div>
-
-            {sanHosts.filter(h => h.san_node_id && h.san_node_id !== status?.node_id).map(h => {
-              const checked = newVolSelectedHosts.includes(h.id)
-              return (
-                <label key={h.id} className={`flex items-center gap-3 p-2.5 rounded-lg border cursor-pointer transition-colors
-                  ${checked ? 'bg-vmm-accent/5 border-vmm-accent/30' : 'border-vmm-border hover:border-vmm-accent/20'}`}>
-                  <input type="checkbox" checked={checked} onChange={() => {
-                    setNewVolSelectedHosts(prev => checked ? prev.filter(id => id !== h.id) : [...prev, h.id])
-                  }} className="accent-vmm-accent" />
-                  <Server size={14} className={h.status === 'online' ? 'text-vmm-success' : 'text-vmm-text-muted'} />
-                  <span className="text-sm text-vmm-text">{h.hostname}</span>
-                  <span className="text-[10px] text-vmm-text-muted">{h.address}</span>
-                </label>
-              )
-            })}
-
-            {availableHosts.length > 0 && (
-              <p className="text-[10px] text-vmm-text-muted pt-1">
-                {availableHosts.length} host{availableHosts.length !== 1 ? 's' : ''} without CoreSAN not shown.
-                Enable CoreSAN on them first.
-              </p>
-            )}
-
-            {newVolFtt > 0 && (1 + newVolSelectedHosts.length) < (newVolFtt + 1) && (
-              <div className="flex items-center gap-2 p-2.5 rounded-lg bg-vmm-warning/10 border border-vmm-warning/30 text-xs text-vmm-warning">
-                <AlertTriangle size={14} />
-                FTT={newVolFtt} requires {newVolFtt + 1} hosts. Select {newVolFtt - newVolSelectedHosts.length} more.
-              </div>
-            )}
-          </div>
-        </div>
-
         <p className="text-[10px] text-vmm-text-muted">
           CoreSAN inventory path <code className="text-vmm-accent">/vmm/san/{newVolName || '<name>'}</code>. Verify the volume on each host before registration. A path alone cannot confirm migration readiness.
         </p>
 
-        <div className="flex justify-end gap-2 pt-2">
+        <div className="flex flex-wrap justify-end gap-2 pt-2">
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button variant="primary" onClick={onSubmit}
             disabled={
               !newVolName.trim() ||
               !raidDiskOk ||
               (maxSizeGb > 0 && newVolSizeGb > maxSizeGb) ||
-              (newVolFtt > 0 && (1 + newVolSelectedHosts.length) < (newVolFtt + 1))
+              reportingNodes < newVolFtt + 1
             }>
             Create Volume ({newVolSizeGb} GB, {newVolRaid}, FTT={newVolFtt})
           </Button>

@@ -1,3 +1,4 @@
+import type { Ref } from 'react'
 import { Link } from 'react-router-dom'
 import { pathPart } from '../../api/coreSan'
 import type { Host } from '../../api/types'
@@ -9,13 +10,15 @@ import Button from '../Button'
 interface Props {
   open: boolean
   onClose: () => void
+  linkRef: Ref<HTMLAnchorElement>
+  onVisit: () => void
   availableHosts: Host[]
   addHostId: string
   setAddHostId: (v: string) => void
   de: boolean
 }
 
-export default function AddHostDialog({ open, onClose, availableHosts, addHostId, setAddHostId, de }: Props) {
+export default function AddHostDialog({ open, onClose, linkRef, onVisit, availableHosts, addHostId, setAddHostId, de }: Props) {
   const matches = availableHosts.filter(h => h.id === addHostId)
   const host = matches.length === 1 && pathPart(addHostId) ? matches[0] : undefined
   return (
@@ -35,7 +38,9 @@ export default function AddHostDialog({ open, onClose, availableHosts, addHostId
             <li>{de ? 'Prüfen Sie danach unter „Disks & Nodes“ die Verbindung und die Datenträger. Ein aktiver Dienst allein bestätigt keine Replikate.'
               : 'Then review connectivity and disks under Disks & Nodes. An active service alone does not confirm replicas.'}</li>
           </ol>
-          <Link className="block text-vmm-accent underline wrap-anywhere" to={'/cluster/hosts/' + encodeURIComponent(host.id)}>
+          <Link ref={linkRef} onClick={event => {
+            if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.button === 0) onVisit()
+          }} className="block text-vmm-accent underline wrap-anywhere" to={'/cluster/hosts/' + encodeURIComponent(host.id)}>
             {de ? 'Hoststatus prüfen' : 'Check host status'} · <bdi>{host.hostname}</bdi>
           </Link>
         </> : <p role="alert">{de ? 'Hostauswahl nicht eindeutig. Aktualisieren Sie CoreSAN.'
