@@ -64,6 +64,7 @@ pub(crate) struct Policy {
     pub(super) close_hold: Option<super::close::Hold>,
     pub recovery_needs_review: bool,
     pub orphaned_restart: bool,
+    pub activation_review: bool,
     pub config: Value,
     pub source_host: Option<String>,
     pub target_host: Option<String>,
@@ -75,7 +76,9 @@ impl Policy {
         let durable = durable(db)?;
         let close_hold = super::close::hold(db, id)?;
         let orphaned_restart = super::fencing::orphaned_restart(db, id)?;
-        let orphaned = orphaned_restart || super::fencing::orphaned_generation(db, id)?;
+        // A restart hold must not suppress a separate activation warning.
+        let orphaned_generation = super::fencing::orphaned_generation(db, id)?;
+        let orphaned = orphaned_restart || orphaned_generation;
         db.query_row(
             "SELECT p.mode,p.updated_at,v.ha_protected,v.config_json,
                 c.ha_enabled IS 1,c.ha_host_monitoring IS 1,
@@ -113,6 +116,7 @@ impl Policy {
                 let target_host = super::diagnostics::task_target(
                     db,id,source_host.as_deref(),row.get::<_,Option<String>>(9)?.as_deref()
                 )?;
+                let activation_review = orphaned_generation || row.get(7)?;
                 Ok(Self {
                     source_inventory:super::inventory::Inventory::load(db,&config,source_host.as_deref())?,
                     durable,
@@ -127,7 +131,8 @@ impl Policy {
                     busy: orphaned || close_hold.is_some() || row.get(6)?,
                     close_hold,
                     orphaned_restart,
-                    recovery_needs_review: orphaned || row.get(7)?,
+                    activation_review,
+                    recovery_needs_review: activation_review || orphaned_restart,
                     config,
                 })
             },

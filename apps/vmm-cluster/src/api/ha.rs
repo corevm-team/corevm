@@ -83,12 +83,13 @@ fn status(id: &str, p: &Policy) -> Json<Value> {
             "Restart reservation unresolved. Verify the activation and storage ownership before retrying."
                 .into(),
         );
-    } else if p.recovery_needs_review {
+    }
+    if p.activation_review {
         blockers.push(
             "HA activation uncertain. Verify both hosts and storage ownership before retrying."
                 .into(),
         );
-    } else if p.busy {
+    } else if p.busy && !p.orphaned_restart {
         blockers.push("VM operation pending, running or awaiting review".into())
     }
     Json(json!({
@@ -111,6 +112,7 @@ pub async fn get(
     let db = state.db.lock().map_err(database_error)?;
     let mut policy = read(&db, &id)?;
     if policy.recovery_running && !state.active_vms.contains(&id) {
+        policy.activation_review = true;
         policy.recovery_needs_review = true;
     }
     Ok(status(&id, &policy))
@@ -658,5 +660,68 @@ mod tests {
             }
         }
         assert_eq!(state.db.lock().unwrap().total_changes(), before);
+    }
+
+    #[tokio::test]
+    async fn restart_hold_preserves_independent_activation_warning() {
+        for activation in [
+            "INSERT INTO tasks(id,task_type,target_type,target_id,status,details_json)
+             VALUES('private-ram','vm.ha_restore','vm','vm','needs_review',
+             '{\"target_hostname\":\"private-host\"}')",
+            "CREATE TABLE ha_generation_history(volume TEXT,object_id TEXT,operation TEXT);
+             INSERT INTO ha_generation_history VALUES('','vm','private-ram')",
+        ] {
+            let state = Arc::new(fixture().0);
+            let before = {
+                let db = state.db.lock().unwrap();
+                db.execute_batch("CREATE TABLE ha_restart_reservations(
+                     operation TEXT PRIMARY KEY,vm_id TEXT,target_host_id TEXT,completed INTEGER);
+                     INSERT INTO ha_restart_reservations VALUES('private-op','vm','private-host',0);").unwrap();
+                db.execute_batch(activation).unwrap();
+                db.execute_batch("PRAGMA query_only=ON").unwrap();
+                db.total_changes()
+            };
+            let status = read_status(&state).await;
+            assert_eq!(status["recovery_needs_review"], true);
+            let reasons = status["blockers"].to_string();
+            assert!(reasons.contains("Restart reservation unresolved"));
+            assert!(reasons.contains("HA activation uncertain"));
+            assert!(!status.to_string().contains("private-"));
+            assert_eq!(state.db.lock().unwrap().total_changes(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn reassigned_running_operation_cannot_cover_restart_hold() {
+        for (kind, target) in [
+            ("vm.ha_restart", "other"),
+            ("vm.migrate", "vm"),
+            ("vm.ha_restore", "vm"),
+        ] {
+            let state = Arc::new(fixture().0);
+            let before = {
+                let db = state.db.lock().unwrap();
+                db.execute_batch("CREATE TABLE ha_restart_reservations(
+                     operation TEXT PRIMARY KEY,vm_id TEXT,target_host_id TEXT,completed INTEGER);
+                     INSERT INTO ha_restart_reservations VALUES('private-op','vm','private-host',0);").unwrap();
+                db.execute(
+                    "INSERT INTO tasks(id,task_type,target_type,target_id,status)
+                     VALUES('private-op',?1,'vm',?2,'running')",
+                    params![kind, target],
+                )
+                .unwrap();
+                db.execute_batch("PRAGMA query_only=ON").unwrap();
+                assert!(crate::engine::ha::orphaned_reservation(&db, "vm").unwrap());
+                db.total_changes()
+            };
+            let status = read_status(&state).await;
+            assert_eq!(status["recovery_needs_review"], true);
+            assert!(status["missing_evidence"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"code":"unresolved_restart_reservation","role":"cluster"})));
+            assert!(!status.to_string().contains("private-"));
+            assert_eq!(state.db.lock().unwrap().total_changes(), before);
+        }
     }
 }
