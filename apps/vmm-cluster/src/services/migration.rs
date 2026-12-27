@@ -807,6 +807,16 @@ impl Remote {
             && status.writer_handoff_pending == Some(false)
     }
 
+    fn require_empty_target(status: &ColdStatus) -> Result<(), String> {
+        if status.defined || status.runtime != ColdRuntime::Absent {
+            return Err("Target VM definition or runtime not confirmed absent".into());
+        }
+        if status.fence != ColdFence::Clear || status.writer_handoff_pending != Some(false) {
+            return Err("Target fence and writer handoff must both be confirmed clear".into());
+        }
+        Ok(())
+    }
+
     fn require_stopped(status: &ColdStatus) -> Result<(), String> {
         if !status.defined || status.runtime != ColdRuntime::Stopped {
             return Err(format!("Source must be stopped before migration (defined={}, runtime={:?}). Task-bound STOP unavailable", status.defined, status.runtime));
@@ -876,6 +886,16 @@ impl Agent for Remote {
         }
         if self.node_id == job.source.node_id && value.as_deref() != Some("stopped") {
             return Err("Source no longer confirmed stopped after preflight".into());
+        }
+        if self.node_id == job.target.node_id && value.is_none() {
+            // An empty host list cannot establish absence of a persistent
+            // definition or a writer hold. Keep review set on any ambiguity.
+            let target = self
+                .client
+                .cold_status(&self.node_id, &job.vm, None)
+                .await
+                .map_err(|e| format!("Target migration status unavailable: {e}"))?;
+            Self::require_empty_target(&target)?;
         }
         Ok(value)
     }
@@ -1075,6 +1095,124 @@ mod tests {
         assert!(Remote::require_stopped(&status).is_err());
     }
 
+    fn remote_fixture(base: &str) -> ClusterState {
+        let state = fixture();
+        for id in ["a", "b"] {
+            let address = format!("{base}/{id}");
+            state.nodes.get_mut(id).unwrap().address = address.clone();
+            state
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE hosts SET address=?1 WHERE id=?2",
+                    params![address, id],
+                )
+                .unwrap();
+        }
+        state
+    }
+
+    #[test]
+    fn remote_requires_explicitly_empty_clear_target() {
+        let mut status: ColdStatus = serde_json::from_value(json!({
+            "node":"b","vm":"v","defined":false,"runtime":"absent","fence":{"state":"clear"}
+        }))
+        .unwrap();
+        assert!(Remote::require_empty_target(&status).is_err());
+        status.writer_handoff_pending = Some(false);
+        Remote::require_empty_target(&status).unwrap();
+        status.defined = true;
+        assert!(Remote::require_empty_target(&status).is_err());
+        status.defined = false;
+        for runtime in [
+            ColdRuntime::Stopped,
+            ColdRuntime::Running,
+            ColdRuntime::Paused,
+            ColdRuntime::Stopping,
+            ColdRuntime::Unknown,
+        ] {
+            status.runtime = runtime;
+            assert!(Remote::require_empty_target(&status).is_err());
+        }
+        status.runtime = ColdRuntime::Absent;
+        status.writer_handoff_pending = Some(true);
+        assert!(Remote::require_empty_target(&status).is_err());
+        status.writer_handoff_pending = Some(false);
+        for fence in [ColdFence::Unknown, ColdFence::Held { task: "old".into() }] {
+            status.fence = fence;
+            assert!(Remote::require_empty_target(&status).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_unclear_target_keeps_review_before_check_target() {
+        use axum::{extract::Request, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let app = Router::new().fallback(move |req: Request| {
+            seen.lock()
+                .unwrap()
+                .push(format!("{} {}", req.method(), req.uri()));
+            async move {
+                axum::Json(match req.uri().path() {
+                    "/a/agent/vms/v/migration/status" => json!({
+                        "node":"a","vm":"v","defined":true,"runtime":"stopped",
+                        "fence":{"state":"clear"},"writer_handoff_pending":false
+                    }),
+                    "/b/agent/status" => json!({
+                        "node_id":"b","hostname":"b","version":"test","uptime_secs":1,
+                        "hardware":{"cpu_model":"test","cpu_cores":4,"cpu_threads":4,
+                            "total_ram_mb":8000,"hw_virtualization":true},
+                        "free_ram_mb":4000,"cpu_usage_pct":0.0,"vms":[],"datastores":[]
+                    }),
+                    "/b/agent/vms/v/migration/status" => json!({
+                        "node":"b","vm":"v","defined":false,"runtime":"absent",
+                        "fence":{"state":"clear"}
+                    }),
+                    _ => json!(null),
+                })
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = remote_fixture(&base);
+        let mut job = reserve_test(&state, "v", Some("b"), None, None, None).unwrap();
+        let result = job.transfer(&state).await;
+        server.abort();
+        assert!(result
+            .as_ref()
+            .unwrap_err()
+            .contains("Target fence and writer handoff"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "GET /a/agent/vms/v/migration/status?receipt=v1&slots=v1",
+                "GET /b/agent/status",
+                "GET /b/agent/vms/v/migration/status?receipt=v1&slots=v1",
+            ]
+        );
+        assert!(job.finalize(&state, result).is_err());
+        let db = state.db.lock().unwrap();
+        let history = job.history(&db).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].step, "reserved");
+        assert_eq!(
+            db.query_row("SELECT status FROM migrations WHERE id=?1", [job.id], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "needs_review"
+        );
+        assert_eq!(
+            VmService::get(&db, "v").unwrap().host_id.as_deref(),
+            Some("a")
+        );
+        drop(db);
+        drop(job);
+        assert!(VmOperation::acquire(&state, "v").is_err());
+    }
+
     #[tokio::test]
     async fn remote_running_source_only_receives_read_only_probe() {
         use axum::{extract::Request, Router};
@@ -1097,20 +1235,7 @@ mod tests {
             }
         });
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let state = fixture();
-        for id in ["a", "b"] {
-            let address = format!("{base}/{id}");
-            state.nodes.get_mut(id).unwrap().address = address.clone();
-            state
-                .db
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE hosts SET address=?1 WHERE id=?2",
-                    params![address, id],
-                )
-                .unwrap();
-        }
+        let state = remote_fixture(&base);
         let mut job = reserve_test(&state, "v", Some("b"), None, None, None).unwrap();
         state
             .db
