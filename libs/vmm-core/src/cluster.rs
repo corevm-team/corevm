@@ -628,35 +628,65 @@ struct ColdSanRequest {
 }
 
 impl ColdSanReceipt {
-    fn matches(&self, proof: &ColdSanProof, grant: &ColdSanGrant) -> bool {
-        let m = &self.manifest;
-        let r = &m.request;
-        let open = &proof.source_open;
-        let file = &proof.pinned;
-        self == &proof.verified
-            && self.target_epoch >= 0
-            && self.target_tick >= 0
-            && m.format == 1
-            && r.checkpoint_id == grant.checkpoint_id
-            && uuid::Uuid::parse_str(&r.checkpoint_id).is_ok_and(|id| !id.is_nil())
-            && r.source_node == grant.san_nodes.0
-            && r.target_node == grant.san_nodes.1
-            && r.volume_id == file.volume_id
-            && r.rel_path == file.rel_path
-            && r.file_id == file.file_id
-            && m.version > 0
-            && m.version == open.version
-            && m.writer_epoch > 0
-            && m.writer_epoch == open.writer_epoch
-            && m.flush_id == open.flush_id
-            && m.size_bytes > 0
-            && m.size_bytes == file.size_bytes
-            && m.chunk_size > 0
-            && m.size_bytes.div_ceil(m.chunk_size) == u64::from(m.chunk_count)
-            && m.manifest_sha256.len() == 64
-            && m.manifest_sha256
+    /// Bind an already confirmed receipt to the independent target inventory.
+    /// The returned UUIDs are for batch uniqueness only. Preserve the wire values.
+    pub fn check_target(
+        &self,
+        slot: &ColdSanIdentity,
+        source: &str,
+        target: &str,
+        checkpoint: &str,
+    ) -> Result<(uuid::Uuid, uuid::Uuid), &'static str> {
+        let manifest = &self.manifest;
+        let request = &manifest.request;
+        slot.check_backend()?;
+        ColdSanGrant::proof_uuid(checkpoint)?;
+        if [source, target]
+            .iter()
+            .any(|id| id.is_empty() || id.trim() != *id || id.chars().any(char::is_control))
+            || source == target
+            || self.target_epoch < 0
+            || self.target_tick < 0
+            || manifest.version <= 0
+            || manifest.writer_epoch <= 0
+            || manifest.chunk_size == 0
+            || manifest.size_bytes.div_ceil(manifest.chunk_size) != u64::from(manifest.chunk_count)
+            || manifest.manifest_sha256.len() != 64
+            || !manifest
+                .manifest_sha256
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || request.source_node != source
+            || request.target_node != target
+            || request.checkpoint_id != checkpoint
+            || request.volume_id != slot.volume_id
+            || request.rel_path != slot.rel_path
+            || request.file_id != slot.file_id
+            || manifest.size_bytes != slot.size_bytes
+            || manifest.format != 1
+        {
+            return Err("CoreSAN receipt does not match target slot or checkpoint");
+        }
+        Ok((
+            ColdSanGrant::proof_uuid(&self.receipt_id)?,
+            ColdSanGrant::proof_uuid(&manifest.flush_id)?,
+        ))
+    }
+
+    fn matches(&self, proof: &ColdSanProof, grant: &ColdSanGrant) -> bool {
+        let open = &proof.source_open;
+        self == &proof.verified
+            && self.manifest.version == open.version
+            && self.manifest.writer_epoch == open.writer_epoch
+            && self.manifest.flush_id == open.flush_id
+            && self
+                .check_target(
+                    &proof.pinned,
+                    &grant.san_nodes.0,
+                    &grant.san_nodes.1,
+                    &grant.checkpoint_id,
+                )
+                .is_ok()
     }
 }
 

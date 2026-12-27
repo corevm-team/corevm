@@ -1,8 +1,8 @@
-//! Read existing CoreSAN UDS sessions while the provider holds ColdUdsCapture.
-//! A source observation alone confers no writer or migration authority.
+//! Local CoreSAN observations only. Neither an existing source OPEN nor
+//! a verified target receipt confers writer or migration authority.
 use reqwest::{header::HeaderValue, redirect::Policy, Client, StatusCode};
 use std::{net::SocketAddr, time::Duration};
-use vmm_core::cluster::{ColdSanIdentity, ColdSanOpen};
+use vmm_core::cluster::{ColdSanIdentity, ColdSanOpen, ColdSanReceipt};
 
 const DEADLINE: Duration = Duration::from_secs(2);
 const MAX_BODY: usize = 32 * 1024;
@@ -61,18 +61,7 @@ impl LocalOpenReader {
     where
         F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
     {
-        if !(1..=6).contains(&slots.len()) {
-            return Err("Invalid CoreSAN capture size".into());
-        }
-        for (i, slot) in slots.iter().enumerate() {
-            if slots[..i].iter().any(|other| {
-                other.slot == slot.slot
-                    || (other.volume_id == slot.volume_id
-                        && (other.file_id == slot.file_id || other.rel_path == slot.rel_path))
-            }) {
-                return Err(format!("CoreSAN {:?}: duplicate slot or disk", slot.slot));
-            }
-        }
+        Self::check_slots(slots)?;
         tokio::time::timeout(DEADLINE, async {
             let mut opens = Vec::with_capacity(slots.len());
             let mut sessions = std::collections::HashSet::new();
@@ -94,6 +83,110 @@ impl LocalOpenReader {
         .map_err(|_| "CoreSAN OPEN deadline exceeded".to_owned())?
     }
 
+    fn check_slots(slots: &[ColdSanIdentity]) -> Result<(), String> {
+        // Native AHCI reserves port 1 for the ISO. Disk indices 0..5 map
+        // to ports 0, 2, 3, 4, 5 in the paused capture.
+        const DISK_PORTS: usize = 5;
+        if !(1..=DISK_PORTS + 1).contains(&slots.len()) {
+            return Err("Invalid CoreSAN capture size".into());
+        }
+        for (i, slot) in slots.iter().enumerate() {
+            if matches!(slot.slot, vmm_core::cluster::ColdImageSlot::Disk(index) if index >= DISK_PORTS)
+            {
+                return Err(format!(
+                    "CoreSAN {:?}: invalid native AHCI disk index",
+                    slot.slot
+                ));
+            }
+            if slots[..i].iter().any(|other| {
+                other.slot == slot.slot
+                    || (other.volume_id == slot.volume_id
+                        && (other.file_id == slot.file_id || other.rel_path == slot.rel_path))
+            }) {
+                return Err(format!("CoreSAN {:?}: duplicate slot or disk", slot.slot));
+            }
+        }
+        Ok(())
+    }
+
+    /// The trusted provider supplies the original slot order and the matching
+    /// /confirm responses. No target session or new receipt is created here.
+    pub(crate) async fn verify_slots(
+        &self,
+        source: &str,
+        checkpoint: &str,
+        slots: &[ColdSanIdentity],
+        confirmed: &[ColdSanReceipt],
+    ) -> Result<Vec<ColdSanReceipt>, String> {
+        self.verify_with(source, checkpoint, slots, confirmed, |req| {
+            self.client.execute(req)
+        })
+        .await
+    }
+
+    async fn verify_with<F>(
+        &self,
+        source: &str,
+        checkpoint: &str,
+        slots: &[ColdSanIdentity],
+        confirmed: &[ColdSanReceipt],
+        mut send: impl FnMut(reqwest::Request) -> F,
+    ) -> Result<Vec<ColdSanReceipt>, String>
+    where
+        F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+    {
+        Self::check_slots(slots)?;
+        if confirmed.len() != slots.len() {
+            return Err("Incomplete CoreSAN receipt list".into());
+        }
+        let mut receipts = std::collections::HashSet::new();
+        let mut flushes = std::collections::HashSet::new();
+        for (slot, pinned) in slots.iter().zip(confirmed) {
+            let (id, flush) = pinned
+                .check_target(slot, source, &self.node, checkpoint)
+                .map_err(|e| format!("CoreSAN {:?}: {e}", slot.slot))?;
+            if !receipts.insert(id) || !flushes.insert(flush) {
+                return Err(format!("CoreSAN {:?}: reused receipt or FLUSH", slot.slot));
+            }
+        }
+
+        tokio::time::timeout(DEADLINE, async {
+            let mut verified = Vec::with_capacity(slots.len());
+            for (slot, pinned) in slots.iter().zip(confirmed) {
+                let error = |reason: &str| format!("CoreSAN {:?}: {reason}", slot.slot);
+                let request = self
+                    .client
+                    .post(format!("http://{}/api/replication/v1/verify", self.address))
+                    .header("X-CoreSAN-Secret", self.secret.clone())
+                    .json(pinned)
+                    .build()
+                    .map_err(|_| error("Invalid local verify request"))?;
+                let response = send(request)
+                    .await
+                    .map_err(|_| error("Local verify query failed"))?;
+                if response.status() != StatusCode::OK {
+                    return Err(error("Target did not verify the pinned receipt"));
+                }
+                let body = Self::object_body(response).await.map_err(error)?;
+                let invalid = || error("Invalid or changed CoreSAN target receipt");
+                // Typed decoding rejects duplicate keys. Comparing JSON shapes also
+                // rejects positional arrays nested inside the receipt.
+                let current: ColdSanReceipt =
+                    serde_json::from_slice(&body).map_err(|_| invalid())?;
+                if &current != pinned
+                    || serde_json::from_slice::<serde_json::Value>(&body).map_err(|_| invalid())?
+                        != serde_json::to_value(pinned).map_err(|_| invalid())?
+                {
+                    return Err(invalid());
+                }
+                verified.push(current);
+            }
+            Ok(verified)
+        })
+        .await
+        .map_err(|_| "CoreSAN verify deadline exceeded".to_owned())?
+    }
+
     fn request(&self, slot: &ColdSanIdentity) -> Result<reqwest::Request, &'static str> {
         let volume = uuid::Uuid::parse_str(&slot.volume_id).map_err(|_| "Invalid volume UUID")?;
         if volume.is_nil() || volume.to_string() != slot.volume_id || slot.file_id <= 0 {
@@ -109,10 +202,30 @@ impl LocalOpenReader {
             .map_err(|_| "Invalid local OPEN request")
     }
 
+    async fn object_body(mut response: reqwest::Response) -> Result<Vec<u8>, &'static str> {
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "Incomplete CoreSAN response")?
+        {
+            if chunk.len() > MAX_BODY - body.len() {
+                return Err("Oversized CoreSAN response");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        // A positional array can deserialize as a Serde struct but is not
+        // a CoreSAN response. Preserve the original bytes for duplicate checks.
+        if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err("Invalid CoreSAN response shape");
+        }
+        Ok(body)
+    }
+
     async fn decode(
         &self,
         slot: &ColdSanIdentity,
-        mut response: reqwest::Response,
+        response: reqwest::Response,
     ) -> Result<(ColdSanOpen, uuid::Uuid), &'static str> {
         match response.status() {
             StatusCode::OK => {}
@@ -122,22 +235,7 @@ impl LocalOpenReader {
             }
             _ => return Err("Unexpected local OPEN response status"),
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "Incomplete OPEN response")?
-        {
-            if chunk.len() > MAX_BODY - body.len() {
-                return Err("Oversized OPEN response");
-            }
-            body.extend_from_slice(&chunk);
-        }
-        // A positional array can deserialize as a Serde struct but is not
-        // an OPEN response. Preserve the original bytes for duplicate checks.
-        if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-            return Err("Invalid OPEN response shape");
-        }
+        let body = Self::object_body(response).await?;
         let open: ColdSanOpen =
             serde_json::from_slice(&body).map_err(|_| "Invalid OPEN or missing FLUSH")?;
         open.check_source(slot, &self.node, std::process::id())?;
@@ -189,6 +287,185 @@ mod tests {
             .body(body.into())
             .unwrap()
             .into()
+    }
+
+    fn confirmed(slot: &ColdSanIdentity, checkpoint: &str) -> ColdSanReceipt {
+        serde_json::from_value(json!({
+            "manifest": {
+                "format": 1,
+                "request": {
+                    "source_node":"source", "target_node":"local","checkpoint_id":checkpoint,
+                    "volume_id":slot.volume_id,"file_id":slot.file_id,"rel_path":slot.rel_path
+                },
+                "version":3,"writer_epoch":1,"flush_id":Uuid::new_v4(),
+                "size_bytes":slot.size_bytes,"chunk_size":4096,"chunk_count":1,
+                "manifest_sha256":"ab".repeat(32)
+            },
+            "receipt_id":Uuid::new_v4(),"target_epoch":1,"target_tick":0
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_verify_posts_only_pinned_receipts_in_slot_order() {
+        let reader = reader();
+        let checkpoint = Uuid::new_v4().to_string();
+        let slots = [disk(0), disk(2)];
+        let pinned = slots.each_ref().map(|s| confirmed(s, &checkpoint));
+        let mut calls = 0;
+        let result = reader
+            .verify_with("source", &checkpoint, &slots, &pinned, |req| {
+                assert_eq!(req.method(), reqwest::Method::POST);
+                assert_eq!(
+                    req.url().as_str(),
+                    "http://127.0.0.1:8081/api/replication/v1/verify"
+                );
+                assert_eq!(req.headers()["content-type"], "application/json");
+                assert!(req.headers()["X-CoreSAN-Secret"].is_sensitive());
+                assert_eq!(req.headers()["X-CoreSAN-Secret"], reader.secret);
+                let expected = &pinned[calls];
+                assert_eq!(
+                    req.body().unwrap().as_bytes().unwrap(),
+                    serde_json::to_vec(expected).unwrap()
+                );
+                calls += 1;
+                std::future::ready(Ok(reply(
+                    200,
+                    serde_json::to_string_pretty(expected).unwrap(),
+                )))
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(result, pinned);
+    }
+
+    #[tokio::test]
+    async fn local_verify_rejects_foreign_or_incomplete_pins_before_post() {
+        let reader = reader();
+        let checkpoint = Uuid::new_v4().to_string();
+        let slots = [disk(0), disk(2)];
+        let first = confirmed(&slots[0], &checkpoint);
+        for case in [
+            "target_node",
+            "source_node",
+            "checkpoint_id",
+            "file_id",
+            "rel_path",
+            "missing",
+            "reused",
+            "swapped",
+            "target_epoch",
+            "target_tick",
+            "version",
+            "writer_epoch",
+            "chunk_size",
+            "chunk_count",
+            "manifest_sha256",
+        ] {
+            let mut last = serde_json::to_value(confirmed(&slots[1], &checkpoint)).unwrap();
+            let mut pins = vec![first.clone()];
+            match case {
+                "reused" => {
+                    last["receipt_id"] = serde_json::to_value(&first).unwrap()["receipt_id"].clone()
+                }
+                "file_id" => last["manifest"]["request"][case] = json!(slots[0].file_id),
+                "target_epoch" | "target_tick" => last[case] = json!(-1),
+                "version" | "writer_epoch" | "chunk_size" | "chunk_count" => {
+                    last["manifest"][case] = json!(0)
+                }
+                "manifest_sha256" => last["manifest"][case] = json!("AA".repeat(32)),
+                "missing" | "swapped" => {}
+                _ => last["manifest"]["request"][case] = json!("foreign"),
+            }
+            if case != "missing" {
+                pins.push(serde_json::from_value(last).unwrap());
+            }
+            if case == "swapped" {
+                pins.swap(0, 1);
+            }
+            let mut calls = 0;
+            let result = reader
+                .verify_with("source", &checkpoint, &slots, &pins, |_| {
+                    calls += 1;
+                    std::future::ready(Ok(reply(409, "")))
+                })
+                .await;
+            assert!(result.is_err(), "{case}");
+            assert_eq!(calls, 0, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_verify_discards_batch_on_changed_or_invalid_last_reply() {
+        let reader = reader();
+        let checkpoint = Uuid::new_v4().to_string();
+        let slots = [disk(0), disk(2)];
+        let pinned = slots.each_ref().map(|s| confirmed(s, &checkpoint));
+        let first = serde_json::to_string(&pinned[0]).unwrap();
+        let last = serde_json::to_string(&pinned[1]).unwrap();
+        let mut nested = serde_json::to_value(&pinned[1]).unwrap();
+        let request = &nested["manifest"]["request"];
+        let positional = [
+            "checkpoint_id",
+            "source_node",
+            "target_node",
+            "volume_id",
+            "rel_path",
+            "file_id",
+        ]
+        .map(|field| request[field].clone());
+        nested["manifest"]["request"] = json!(positional);
+        let object = serde_json::to_value(&pinned[1]).unwrap();
+        let array = ["manifest", "receipt_id", "target_epoch", "target_tick"]
+            .map(|field| object[field].clone());
+        for (status, body) in [
+            (201, last.clone()),
+            (307, last.clone()),
+            (409, last.clone()),
+            (503, last.clone()),
+            (200, first.clone()),
+            (200, last.replace("local", "other")),
+            (
+                200,
+                last.replace(r#""target_tick":0"#, r#""target_tick":1"#),
+            ),
+            (200, last.replacen('{', r#"{"target_tick":0,"#, 1)),
+            (200, nested.to_string()),
+            (200, json!(array).to_string()),
+            (200, format!("{last}{}", " ".repeat(MAX_BODY))),
+            (200, "{".into()),
+        ] {
+            let mut replies = [reply(200, first.clone()), reply(status, body)].into_iter();
+            let result = reader
+                .verify_with("source", &checkpoint, &slots, &pinned, |_| {
+                    std::future::ready(Ok(replies.next().unwrap()))
+                })
+                .await;
+            assert!(result.unwrap_err().contains("Disk(2)"));
+            assert!(replies.next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn local_verify_shares_one_deadline_for_all_slots() {
+        let reader = reader();
+        let checkpoint = Uuid::new_v4().to_string();
+        let slots = [disk(0), disk(2)];
+        let pinned = slots.each_ref().map(|s| confirmed(s, &checkpoint));
+        let mut calls = 0;
+        let result = reader
+            .verify_with("source", &checkpoint, &slots, &pinned, |_| {
+                let body = serde_json::to_string(&pinned[calls]).unwrap();
+                calls += 1;
+                async move {
+                    tokio::time::sleep(DEADLINE * 3 / 5).await;
+                    Ok(reply(200, body))
+                }
+            })
+            .await;
+        assert_eq!(calls, 2);
+        assert_eq!(result.unwrap_err(), "CoreSAN verify deadline exceeded");
     }
 
     #[tokio::test]
@@ -289,6 +566,31 @@ mod tests {
         body.as_object_mut().unwrap().remove("flush_id");
         for invalid in [body.to_string(), "{".into(), oversized] {
             assert!(reader.decode(&slot, reply(200, invalid)).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn local_open_checks_native_ahci_capacity_before_queries() {
+        let reader = reader();
+        let mut slots: Vec<_> = (0..5).map(disk).collect();
+        let mut iso = disk(6);
+        iso.slot = ColdImageSlot::Iso;
+        slots.push(iso);
+        assert!(LocalOpenReader::check_slots(&slots).is_ok());
+
+        let mut seventh = slots.clone();
+        seventh.push(disk(5));
+        slots[4] = disk(5);
+        for invalid in [slots, seventh] {
+            let mut calls = 0;
+            let result = reader
+                .read_with(&invalid, |_| {
+                    calls += 1;
+                    std::future::ready(Ok(reply(409, "")))
+                })
+                .await;
+            assert!(result.is_err());
+            assert_eq!(calls, 0);
         }
     }
 
