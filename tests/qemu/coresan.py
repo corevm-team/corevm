@@ -43,8 +43,8 @@ def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
 
-def file_id(volume):
-    digest = hashlib.sha256(f'{volume}/{DISK}'.encode()).digest()
+def file_id(volume, path=DISK):
+    digest = hashlib.sha256(f'{volume}/{path}'.encode()).digest()
     return int.from_bytes(digest[:8], 'little') & ((1 << 63) - 1)
 
 
@@ -66,7 +66,7 @@ def manifest_hash(fid, version, data):
 def validate_open(proof, request, pid, version=1):
     expected = dict(format=1, transport='coresan-uds', client_pid=pid,
                     node_id=request['source_node'], volume_id=request['volume_id'],
-                    rel_path=DISK, file_id=str(request['file_id']), version=version)
+                    rel_path=request['rel_path'], file_id=str(request['file_id']), version=version)
     for key in ('local_instance_id', 'session_id', 'flush_id'):
         expected[key] = identifier(proof[key])
     epoch = proof['writer_epoch']
@@ -105,7 +105,7 @@ class Guest:
         except (RuntimeError, OSError):
             raise RuntimeError('Private guest command failed') from None
 
-    def start(self, key, cleanup, agent_hashes=None):
+    def start(self, key, cleanup, agent_hashes=None, pair=False):
         out = self.shell('umask 077; mkdir /lab && cd /lab && tar xf /dev/vdb && '
                          'mktemp -d /var/tmp/coresan.XXXXXXXX', 30)
         self.root = re.search(r'/var/tmp/coresan\.[a-zA-Z0-9]{8}\b', out)[0]
@@ -115,8 +115,8 @@ class Guest:
         bind = self.ip
         if agent_hashes:
             coresan_agent.check_binaries(self, agent_hashes)
-            if self.index == 1:
-                # node2 has only lo and the private QEMU stream. The agent requires 127.0.0.1.
+            if self.index == 1 or pair:
+                # Only lo and the private QEMU stream exist. The agent requires 127.0.0.1.
                 self.run('test "$(ls /sys/class/net | wc -l)" = 2 && ip link set lo up')
                 bind = '0.0.0.0'
         config = (f'[server]\nbind="{bind}"\nport=17443\n[data]\ndata_dir="{self.root}/data"\n'
@@ -126,6 +126,9 @@ class Guest:
         escaped = shlex.quote(config.replace('\n', r'\n'))
         self.run(f"umask 077; mkdir data sock chunks mounts && printf %b {escaped} >san.toml && "
                  f"printf 'X-CoreSAN-Secret: %s' {key} >header")
+        if pair:
+            # Use the normal agent UDS path inside this disposable guest only.
+            self.run('test ! -e /run/vmm-san && ln -s "$PWD/sock" /run/vmm-san')
         self.running = False
         cleanup.callback(self.stop)
         self.launch()
@@ -294,10 +297,10 @@ def outage_rejection(guests, request, data):
         check_transfers(guests, volume, data, 'stale')
 
 
-def confirm_generation(guests, request, path, proof, data, series=False):
+def confirm_generation(guests, request, path, proof, data, series=False, slot_suffix=None):
     a, b = guests
     version = proof['version']
-    suffix = '' if version == 1 else f'_{version}'
+    suffix = slot_suffix if slot_suffix is not None else ('' if version == 1 else f'_{version}')
     with phase('replication_confirm'+suffix, a.name, peer=b.name):
         deadline = time.monotonic() + 60
         while time.monotonic() + 5 <= deadline:
@@ -518,6 +521,7 @@ def pack(root, binary, agent=None):
 
 def run(root, stack, args, qemu, shell):
     from iso_metrics import identify
+    pair = getattr(args, 'coresan_pair', False)
     with phase('coresan_payload'):
         agent = getattr(args, 'coresan_agent', None)
         pack(root, args.coresan, agent)
@@ -549,9 +553,13 @@ def run(root, stack, args, qemu, shell):
                 qemu['login'](console)
                 console.sendall(b"stty -echo; PS1=''; echo SHELL-$$\r")
                 qemu['expect'](console, rb'SHELL-\d+', 15)
-                guest.start(key, cleanup, agent_hashes)
+                guest.start(key, cleanup, agent_hashes, pair=pair)
         provision(guests, key, volume)
-        replicate(guests, volume, args.interrupt_before_put, args.restart_target, args.generations, agent_hashes)
+        if pair:
+            from coresan_pair import replicate_pair
+            replicate_pair(guests, volume, agent_hashes)
+        else:
+            replicate(guests, volume, args.interrupt_before_put, args.restart_target, args.generations, agent_hashes)
         if args.interrupt_link:
             interrupt_link(guests)
     for guest in guests:

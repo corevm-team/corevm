@@ -63,12 +63,21 @@ impl LocalOpenReader {
     {
         Self::check_slots(slots)?;
         tokio::time::timeout(DEADLINE, async {
+            // Build every request first so a malformed late slot cannot
+            // cause even a partial read of the source sessions.
+            let mut requests = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let request = self
+                    .request(slot)
+                    .map_err(|e| format!("CoreSAN {:?}: {e}", slot.slot))?;
+                requests.push(request);
+            }
             let mut opens = Vec::with_capacity(slots.len());
             let mut sessions = std::collections::HashSet::new();
             let mut flushes = std::collections::HashSet::new();
-            for slot in slots {
+            for (slot, request) in slots.iter().zip(requests) {
                 let error = |reason: &str| format!("CoreSAN {:?}: {reason}", slot.slot);
-                let response = send(self.request(slot).map_err(error)?)
+                let response = send(request)
                     .await
                     .map_err(|_| error("Local OPEN query failed"))?;
                 let (open, session) = self.decode(slot, response).await.map_err(error)?;
@@ -106,7 +115,7 @@ impl LocalOpenReader {
                 return Err(format!("CoreSAN {:?}: duplicate slot or disk", slot.slot));
             }
         }
-        Ok(())
+        vmm_core::cluster::ColdImageSlot::check_order(slots.iter().map(|slot| slot.slot))
     }
 
     /// The trusted provider supplies the original slot order and the matching
@@ -188,6 +197,7 @@ impl LocalOpenReader {
     }
 
     fn request(&self, slot: &ColdSanIdentity) -> Result<reqwest::Request, &'static str> {
+        slot.check_backend()?;
         let volume = uuid::Uuid::parse_str(&slot.volume_id).map_err(|_| "Invalid volume UUID")?;
         if volume.is_nil() || volume.to_string() != slot.volume_id || slot.file_id <= 0 {
             return Err("Invalid CoreSAN disk identity");
@@ -310,7 +320,9 @@ mod tests {
     async fn local_verify_posts_only_pinned_receipts_in_slot_order() {
         let reader = reader();
         let checkpoint = Uuid::new_v4().to_string();
-        let slots = [disk(0), disk(2)];
+        let mut iso = disk(3);
+        iso.slot = ColdImageSlot::Iso;
+        let slots = [disk(0), disk(2), iso];
         let pinned = slots.each_ref().map(|s| confirmed(s, &checkpoint));
         let mut calls = 0;
         let result = reader
@@ -336,8 +348,25 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(calls, 2);
+        assert_eq!(calls, 3);
         assert_eq!(result, pinned);
+
+        // Whole pairs still match individually when both lists are permuted.
+        for pair in [(0, 1), (1, 2)] {
+            let mut reordered = slots.clone();
+            let mut receipts = pinned.clone();
+            reordered.swap(pair.0, pair.1);
+            receipts.swap(pair.0, pair.1);
+            let mut sent = 0;
+            let result = reader
+                .verify_with("source", &checkpoint, &reordered, &receipts, |_| {
+                    sent += 1;
+                    std::future::ready(Ok(reply(409, "")))
+                })
+                .await;
+            assert_eq!(sent, 0, "{pair:?}");
+            assert!(result.is_err());
+        }
     }
 
     #[tokio::test]
@@ -566,6 +595,36 @@ mod tests {
         body.as_object_mut().unwrap().remove("flush_id");
         for invalid in [body.to_string(), "{".into(), oversized] {
             assert!(reader.decode(&slot, reply(200, invalid)).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn local_open_rejects_bad_last_identity_before_any_get() {
+        let reader = reader();
+        for case in ["volume", "socket", "missing socket", "path", "size", "file"] {
+            let mut last = disk(2);
+            match case {
+                "volume" => {
+                    last.volume_id = "invalid".into();
+                    last.uds_socket = Some("/run/vmm-san/invalid.sock".into());
+                }
+                "socket" => last.uds_socket = Some("/run/vmm-san/other.sock".into()),
+                "missing socket" => last.uds_socket = None,
+                "path" => last.rel_path = "vm/../disk-2".into(),
+                "size" => last.size_bytes = 0,
+                _ => last.file_id = 0,
+            }
+            let slots = [disk(0), last];
+            let mut calls = 0;
+            let result = reader
+                .read_with(&slots, |_| {
+                    let body = proof(&slots[calls]);
+                    calls += 1;
+                    std::future::ready(Ok(reply(200, body.to_string())))
+                })
+                .await;
+            assert_eq!(calls, 0, "{case}");
+            assert!(result.unwrap_err().contains("Disk(2)"), "{case}");
         }
     }
 

@@ -102,6 +102,8 @@ On the destination, the trusted adapter supplies the expected source, checkpoint
 
 The [shared checkpoint verifier](../libs/vmm-core/src/cluster.rs) compares each slot’s live UDS OPEN with the source CONFIRM receipt and the result of a separate target VERIFY. One checkpoint covers all attached disks. Each disk needs its own session, FLUSH and receipt, all from one source process. After draining the VM, repeat verification with a new checkpoint and fresh FLUSH and receipt IDs on the same connections. Compare identifiers across slots and across both checkpoints. These checks establish storage evidence only. A writer transfer still requires independent authority and a confirmed source CLOSE.
 
+The [two-disk lab](../tests/qemu/coresan.md#verify-two-disks-across-a-target-service-restart) exercises this ordering across two Debian nodes. It keeps both source files open through confirmation, restarts the destination service and checks both files against one common checkpoint before target OPEN. This covers replacement of receipts on the same FLUSH. A live handover still needs fresh FLUSH results after draining the guest.
+
 At handover, the [native CoreSAN client](../libs/libcorevm/src/san_disk.rs) consumes its connection on the first explicit CLOSE attempt. Only an empty success reply confirms that session. An incomplete frame invalidates the connection. Keep the source fenced after an uncertain CLOSE and require a separate writer and replica check before activating the target. Automatic cleanup on drop supplies no handover evidence.
 
 Even a confirmed CLOSE releases only one session. The source can open a fresh session and write again. Before the target starts, verify that the old writer has lost access across reconnects and restarts. Bind the new writer epoch to the VM, both hosts, checkpoint and complete ordered disk set. During acceptance, attempt a fresh write from the old source on the disposable CoreSAN volume after revocation. Any accepted write or unknown outcome blocks takeover. Preserve both copies and the operation journal for review.
@@ -111,6 +113,8 @@ The [CoreSAN disk service](../apps/vmm-san/src/engine/disk_server.rs) can apply 
 Loss of heartbeats identifies a suspected failure. Restart HA boots a guest from disk and loses volatile state. A partition can leave the old writer operational. Do not rely on heartbeat loss for exclusion. The admin policy endpoint `GET /api/vms/{id}/ha` reports blockers. A request to change policy uses PUT and a mode of `off`, `restart` or `ram_mirror`. Rejection must preserve the previous setting.
 
 When an operator edits a stopped VM, the controller preserves the previous HA choice from legacy configuration before replacing that configuration. The policy, configuration and optional rename commit together. An unknown legacy choice blocks the edit until an administrator resolves the policy through the HA endpoint. Retaining a mirror policy does not grant permission to resume.
+
+When the controller records an uncertain RAM activation, the policy response can include `ram_review_phase: "activation_sent"`. This means the controller reached the send phase. Delivery, acknowledgement and the runtime state of the guest remain unknown. The phase belongs to the selected review task, VM and destination. Treat a missing phase as unknown. Use the current HA policy to check the latest decision and inspect both runtimes and CoreSAN write authority before retrying.
 
 **RAM takeover remains unavailable** until the following are enforced together.
 

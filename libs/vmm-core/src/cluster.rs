@@ -421,7 +421,8 @@ impl ColdSanOpen {
 }
 
 impl ColdSanIdentity {
-    fn check_backend(&self) -> Result<(), &'static str> {
+    /// Check local slot metadata without querying the UDS session.
+    pub fn check_backend(&self) -> Result<(), &'static str> {
         let valid = |part: &str| {
             !matches!(part, "" | "." | "..")
                 && !part.contains('/')
@@ -445,6 +446,23 @@ impl ColdSanIdentity {
 }
 
 impl ColdImageSlot {
+    /// Follow cold_images: ascending occupied disks (gaps allowed), then optional ISO.
+    pub fn check_order(slots: impl IntoIterator<Item = Self>) -> Result<(), String> {
+        let mut slots = slots.into_iter();
+        let Some(mut previous @ Self::Disk(_)) = slots.next() else {
+            return Err("CoreSAN inventory must start with a VM disk".into());
+        };
+        for next in slots {
+            match (previous, next) {
+                (Self::Disk(a), Self::Disk(b)) if a < b => {}
+                (Self::Disk(_), Self::Iso) => {}
+                _ => return Err(format!("CoreSAN {next:?}: invalid slot after {previous:?}")),
+            }
+            previous = next;
+        }
+        Ok(())
+    }
+
     pub fn uses_coresan(image: &str) -> bool {
         image.starts_with("/vmm/san/")
     }
@@ -788,20 +806,7 @@ impl ColdSanGrant {
         {
             return Err("Missing or mismatched CoreSAN handoff binding".into());
         }
-        // Direct inventories must follow cold_images: ascending occupied
-        // disk slots (gaps allowed), then at most one optional ISO.
-        if images[0].slot == ColdImageSlot::Iso {
-            return Err("CoreSAN inventory must start with a VM disk".into());
-        }
-        for pair in images.windows(2) {
-            match (pair[0].slot, pair[1].slot) {
-                (ColdImageSlot::Disk(a), ColdImageSlot::Disk(b)) if a < b => {}
-                (ColdImageSlot::Disk(_), ColdImageSlot::Iso) => {}
-                (previous, next) => {
-                    return Err(format!("CoreSAN {next:?}: invalid slot after {previous:?}"));
-                }
-            }
-        }
+        ColdImageSlot::check_order(images.iter().map(|image| image.slot))?;
         let mut files = std::collections::BTreeSet::new();
         let mut paths = std::collections::BTreeMap::new();
         let mut sessions = std::collections::BTreeSet::new();

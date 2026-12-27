@@ -61,6 +61,25 @@ python3 -B tests/qemu/iso_metrics.py --require-accel kvm --require-scenario rest
 
 Only the isolated target guest binds the test service to both loopback and its private link. The agent always contacts loopback. The lab checks both executable hashes, rejects the superseded receipt and a foreign volume, and verifies the current receipt again before opening the target disk. Require the single `AGENT_VERIFY_OK slots=1` marker in the agent phase, independent target readback, both service stops and successful cleanup. This scenario covers one replicated image. It cannot prove exclusive ownership or safe activation of a VM.
 
+### Verify two disks across a target service restart
+
+For a two-disk run, use the build steps above through the creation of the output directory. Reserve the lab for one exclusive run and use a new metrics file. Both Debian guests use disposable overlays and a private link. Both services must be reachable over loopback inside their own guest.
+
+```bash
+for role in source target; do
+  name="agent::open_guest::guest_coresan_pair_$role"
+  "$agent" --exact "$name" --ignored --list | grep -Fx "$name: test"
+done
+run="dist/qemu-lab/QEMU/pair-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+python3 -B tests/qemu/lab.py --accel kvm --coresan "${CARGO_TARGET_DIR:-target}/debug/vmm-san" \
+  --restart-target --coresan-agent "$agent" --coresan-pair --metrics "$run"
+python3 -B tests/qemu/iso_metrics.py --require-accel kvm --require-scenario restart_target_pair "$run"
+```
+
+One source agent writes distinct data across a 4 KiB boundary on `Disk(0)` and `Disk(2)` in the same volume. The lab checks both OPEN sessions, replaces the two initial receipts with a common checkpoint and requires a confirmed CLOSE on each connection. After the target service restarts and regains quorum, both superseded receipts must yield HTTP 409. The target agent verifies the complete current set before opening either file and compares both contents.
+
+Require both `AGENT_PAIR_SOURCE_OK slots=2` and `AGENT_PAIR_TARGET_OK slots=2`, the ordered per-slot digests, both service stops and successful cleanup. This scenario checks replication and the agent's read path. It leaves the source writer's authority unchanged. VM migration and RAM takeover remain blocked.
+
 ## AHCI reset during a CoreSAN read
 
 The [guest test](../../libs/libcorevm/src/devices/ahci/coresan_reset.rs) writes two different sectors across a chunk boundary and flushes them. A local relay holds the first read reply from the real service until after controller reset and slot reuse. The test checks guest memory, completion state and interrupt delivery before accepting the second read and confirming CLOSE. All data lives in one disposable Debian guest. This exercises the AHCI device model inside the guest, without a nested VM or a cluster.

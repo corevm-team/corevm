@@ -689,6 +689,8 @@ def main():
                        help='Two Debian overlays, native CoreSAN binary, UDS and peer replication only')
     parser.add_argument('--coresan-agent', type=Path, metavar='AGENT_TESTS',
                         help='Only with --coresan --restart-target: verify the current receipt on node2')
+    parser.add_argument('--coresan-pair', action='store_true',
+                        help='Use the Linux agent for two sparse slots on both isolated nodes')
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument('--generations', action='store_true',
                           help='CoreSAN: verify three different write sizes on a single open disk')
@@ -730,6 +732,8 @@ def main():
         parser.error('CoreSAN scenarios require --coresan')
     if args.coresan_agent and not (args.coresan and args.restart_target):
         parser.error('--coresan-agent requires --coresan and --restart-target')
+    if args.coresan_pair and not args.coresan_agent:
+        parser.error('--coresan-pair requires --coresan-agent')
     if args.metrics and not (args.iso or args.coresan):
         parser.error('--metrics requires --iso or --coresan')
     if not args.iso and (args.diagnose_network or args.no_slirp):

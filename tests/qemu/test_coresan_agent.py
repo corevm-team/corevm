@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from pathlib import Path
 import hashlib
+import re
 import subprocess
 import sys
 import tarfile
@@ -12,6 +13,11 @@ from unittest.mock import Mock, patch
 import coresan
 import coresan_agent as agent
 import lab
+
+
+SUCCESS = ('\nrunning 1 test\ntest agent::open_guest::guest_coresan_verify ... \n'
+           'AGENT_VERIFY_OK slots=1\nok\n\ntest result: ok. 1 passed; 0 failed; '
+           '0 ignored; 0 measured; 8 filtered out; finished in 0.02s\n\n')
 
 
 class TargetAgent(unittest.TestCase):
@@ -55,9 +61,7 @@ class TargetAgent(unittest.TestCase):
                              tuple(hashlib.sha256(v).hexdigest() for v in (b'service', b'agent')))
 
     def test_serial_filter_only_emits_exact_proof(self):
-        good = ('\nrunning 1 test\ntest agent::open_guest::guest_coresan_verify ... \n'
-                'AGENT_VERIFY_OK slots=1\nok\n\ntest result: ok. 1 passed; 0 failed; '
-                '0 ignored; 0 measured; 8 filtered out; finished in 0.02s\n\n')
+        good = SUCCESS
         with tempfile.TemporaryDirectory() as tmp:
             for output in (good, good*2, good.replace('slots=1', 'slots=2'), good.replace('1 passed', '0 passed'),
                            good.replace('slots=1', 'slots=1 '), good.replace('verify', 'other'),
@@ -67,3 +71,50 @@ class TargetAgent(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, output == good)
                 self.assertEqual(result.stdout, b'AGENT_VERIFY_OK slots=1\n' if output == good else b'')
                 self.assertFalse(result.stderr)
+
+    def test_serial_agent_command_requires_marker_and_zero_exit(self):
+        # Exercise Guest.run, the real shell framing and expect loop, including
+        # timeout, redirections and the status of the entire command chain.
+        root = '/var/tmp/coresan.abcdefgh'
+        loader = '/lab/ld-linux-x86-64.so.2 --library-path /lab /lab/agent-tests'
+        marker = 'AGENT_VERIFY_OK slots=1'
+        for status in (0, 17):
+            for line, err in ((marker, 'private'), ('', 'private'), (marker[:-1], 'private'),
+                              (marker + '\n' + marker, 'private'), (marker, marker)):
+                with self.subTest(status=status, line=line, err=err), tempfile.TemporaryDirectory(
+                        dir=Path(__file__).parent) as tmp:
+                    path = Path(tmp)
+                    (path/'header').write_text('fixture')
+                    (path/'output').write_text(SUCCESS.replace(marker, line))
+                    (path/'errors').write_text(err + '\n')
+                    (path/'fixture.sh').write_text(f'cat output\ncat errors >&2\nexit {status}\n')
+                    replies = []
+
+                    def sendall(frame):
+                        self.assertLess(len(frame), 4096)
+                        script = frame.decode().removesuffix('\r').replace('cd ' + root, 'cd .')
+                        script = script.replace(loader, 'bash fixture.sh')
+                        self.assertNotIn('/lab/', script)
+                        self.assertNotIn('/var/tmp/', script)
+                        proc = subprocess.run(['bash', '-c', script], cwd=tmp, timeout=5,
+                                              capture_output=True, check=True)
+                        self.assertEqual(proc.stderr, b'')
+                        replies.append(proc.stdout)
+                        console.recv.side_effect = [proc.stdout[:-2], proc.stdout[-2:]]
+
+                    console = Mock(sendall=sendall)
+                    guest = coresan.Guest(1, None, console, lab.shell)
+                    guest.root = root
+                    accepted = status == 0 and line == marker and err != marker
+                    with patch.object(agent, 'check_binaries'):
+                        if accepted:
+                            self.assertEqual(agent.verify(guest, (), b'{}'), hashlib.sha256(b'{}').hexdigest())
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, '^Private guest command failed$'):
+                                agent.verify(guest, (), b'{}')
+                    self.assertEqual((path/'agent.err').read_text(), err + '\n')
+                    self.assertEqual(len(replies), 2)
+                    body = marker.encode() + b'\n' if accepted else b''
+                    code = status or int(not accepted)
+                    self.assertRegex(replies[-1], rb'^\nLAB-([0-9a-f]{24})-BEGIN\n' + re.escape(body)
+                                     + rb'\nLAB-\1-END-' + str(code).encode() + rb'\n\Z')

@@ -168,3 +168,207 @@ async fn guest_coresan_verify() {
     assert!(verified == pinned);
     println!("\nAGENT_VERIFY_OK slots=1");
 }
+
+const PAIR_OFFSET: u64 = 4093;
+const PAIR_BYTES: usize = 48;
+const PAIR_SIZE: u64 = PAIR_OFFSET + PAIR_BYTES as u64;
+const PAIR_FILES: [(usize, &str); 2] = [(0, "probe.raw"), (2, "second.raw")];
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PairInput {
+    source: String,
+    target: String,
+    volume: String,
+    checkpoint: String,
+    data: [String; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slots: Option<[PairSlot; 2]>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PairSlot {
+    slot: usize,
+    source: String,
+    target: String,
+    checkpoint: String,
+    volume: String,
+    rel_path: String,
+    file_id: i64,
+    size_bytes: u64,
+    receipt: vmm_core::cluster::ColdSanReceipt,
+}
+
+fn pair_lab(target: bool) -> (PairInput, LocalOpenReader) {
+    let (host, mac) = if target {
+        ("node2", "52:54:00:77:00:12")
+    } else {
+        ("node1", "52:54:00:77:00:11")
+    };
+    let cwd = env::current_dir().unwrap();
+    let suffix = cwd
+        .to_str()
+        .and_then(|p| p.strip_prefix("/var/tmp/coresan."))
+        .expect("Expected private CoreSAN lab directory");
+    assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()));
+    assert_eq!(
+        fs::read_to_string("/proc/sys/kernel/hostname")
+            .unwrap()
+            .trim(),
+        host
+    );
+    assert_eq!(fs::read_to_string("/sys/block/vdb/ro").unwrap().trim(), "1");
+    let mut interfaces = fs::read_dir("/sys/class/net")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path != Path::new("/sys/class/net/lo"));
+    assert!(Path::new("/sys/class/net/lo").is_dir());
+    let private = interfaces.next().expect("Missing private CoreSAN link");
+    assert!(interfaces.next().is_none());
+    assert_eq!(
+        fs::read_to_string(private.join("address")).unwrap().trim(),
+        mac
+    );
+
+    for name in ["pair.json", "header"] {
+        let metadata = fs::symlink_metadata(name).unwrap();
+        assert!(metadata.is_file() && metadata.len() <= 32 * 1024);
+    }
+    let bytes = fs::read("pair.json").unwrap();
+    let input: PairInput = serde_json::from_slice(&bytes).expect("Invalid CoreSAN pair input");
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            == serde_json::to_value(&input).unwrap()
+    );
+    assert_eq!(input.slots.is_some(), target);
+    for id in [
+        &input.source,
+        &input.target,
+        &input.volume,
+        &input.checkpoint,
+    ] {
+        let parsed = uuid::Uuid::parse_str(id).unwrap();
+        assert!(!parsed.is_nil() && parsed.to_string() == *id);
+    }
+    assert!(input.source != input.target && input.data[0] != input.data[1]);
+    for data in &input.data {
+        assert!(data.len() == PAIR_BYTES && data.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    let header = fs::read_to_string("header").expect("Missing CoreSAN header");
+    let secret = header
+        .strip_prefix("X-CoreSAN-Secret: ")
+        .expect("Invalid CoreSAN header");
+    let node = if target { &input.target } else { &input.source };
+    let reader = LocalOpenReader::new((Ipv4Addr::LOCALHOST, 17443).into(), node, secret)
+        .expect("Invalid local CoreSAN configuration");
+    (input, reader)
+}
+
+fn pair_identity(volume: &str, index: usize, file_id: i64) -> ColdSanIdentity {
+    let (slot, path) = PAIR_FILES[index];
+    assert!(file_id > 0);
+    ColdSanIdentity {
+        slot: ColdImageSlot::Disk(slot),
+        volume_id: volume.to_owned(),
+        rel_path: path.into(),
+        file_id,
+        size_bytes: PAIR_SIZE,
+        uds_socket: Some(format!("/run/vmm-san/{volume}.sock")),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CoreSAN pair lab on node1"]
+async fn guest_coresan_pair_source() {
+    use std::{io::ErrorKind, time::Duration};
+    let (input, reader) = pair_lab(false);
+    for path in ["ready.json", "release"] {
+        assert_eq!(
+            fs::symlink_metadata(path).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+    }
+    let mut disks =
+        PAIR_FILES.map(|(_, path)| SanDiskConnection::open(&input.volume, path).unwrap());
+    assert_ne!(disks[0].file_id, disks[1].file_id);
+    assert!(disks.iter().all(|disk| disk.disk_size == 0));
+    let slots =
+        [0, 1].map(|i| pair_identity(&input.volume, i, disks[i].file_id.try_into().unwrap()));
+    for (disk, payload) in disks.iter().zip(&input.data) {
+        disk.pwrite(payload.as_bytes(), PAIR_OFFSET).unwrap();
+        disk.flush().unwrap();
+    }
+    let ready = reader.read_slots(&slots).await.unwrap();
+    assert_eq!(ready.len(), 2);
+    {
+        let file = fs::File::create_new("ready.tmp").unwrap();
+        serde_json::to_writer(&file, &ready).unwrap();
+        file.sync_all().unwrap();
+    }
+    fs::rename("ready.tmp", "ready.json").unwrap();
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            match fs::symlink_metadata("release") {
+                Ok(metadata) => {
+                    assert!(metadata.is_file());
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                Err(_) => panic!("Cannot inspect CoreSAN release marker"),
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for CoreSAN release");
+    let latest = reader.read_slots(&slots).await.unwrap();
+    assert_eq!(latest.len(), ready.len());
+    for (pinned, current) in ready.iter().zip(&latest) {
+        pinned.recheck(current).unwrap();
+    }
+    for disk in &mut disks {
+        disk.close_confirmed().unwrap();
+    }
+    println!("\nAGENT_PAIR_SOURCE_OK slots=2");
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CoreSAN pair lab on node2 after restart"]
+async fn guest_coresan_pair_target() {
+    let (input, reader) = pair_lab(true);
+    let expected = input.slots.expect("Missing target receipts");
+    let slots = [0, 1].map(|i| {
+        let entry = &expected[i];
+        assert_eq!((entry.slot, entry.rel_path.as_str()), PAIR_FILES[i]);
+        assert!(entry.source == input.source && entry.target == input.target);
+        assert!(entry.checkpoint == input.checkpoint && entry.volume == input.volume);
+        assert_eq!(entry.size_bytes, PAIR_SIZE);
+        pair_identity(&input.volume, i, entry.file_id)
+    });
+    let pinned = expected.map(|entry| entry.receipt);
+    let verified = reader
+        .verify_slots(&input.source, &input.checkpoint, &slots, &pinned)
+        .await
+        .unwrap();
+    assert!(verified == pinned);
+
+    // OPEN acquires a local lease. Verify the entire pair before either OPEN.
+    for (slot, payload) in slots.iter().zip(&input.data) {
+        let mut disk = SanDiskConnection::open(&slot.volume_id, &slot.rel_path).unwrap();
+        assert_eq!(disk.file_id, slot.file_id as u64);
+        assert_eq!(disk.disk_size, PAIR_SIZE);
+        let mut bytes = [0xff; PAIR_BYTES + 1];
+        assert_eq!(
+            disk.pread(&mut bytes, PAIR_OFFSET - 1).unwrap(),
+            bytes.len()
+        );
+        assert_eq!(bytes[0], 0);
+        assert!(&bytes[1..] == payload.as_bytes());
+        disk.close_confirmed().unwrap();
+    }
+    println!("\nAGENT_PAIR_TARGET_OK slots=2");
+}
