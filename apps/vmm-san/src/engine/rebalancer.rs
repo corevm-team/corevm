@@ -66,7 +66,8 @@ pub(super) fn run_rebalance(state: &CoreSanState) {
     for ctm in &chunks_to_move {
         let target=db.query_row(
             "SELECT id FROM backends WHERE node_id=?1 AND status='online' AND id<>?2
-             ORDER BY EXISTS(SELECT 1 FROM chunk_replicas cr WHERE cr.backend_id=backends.id AND cr.chunk_id=?3),
+             ORDER BY EXISTS(SELECT 1 FROM chunk_replicas cr WHERE cr.backend_id=backends.id
+                             AND cr.node_id=backends.node_id AND cr.chunk_id=?3),
                       free_bytes DESC LIMIT 1",
             rusqlite::params![state.node_id,ctm.backend_id,ctm.chunk_id],|r|r.get::<_,String>(0));
         let Ok(target) = target else {

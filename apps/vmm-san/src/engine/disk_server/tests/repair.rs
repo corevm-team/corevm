@@ -311,6 +311,60 @@ async fn write_during_peer_fetch_preserves_new_generation() {
     assert_eq!(Generation::load(&state.db.read(), g.id).unwrap().version, 2);
 }
 
+#[test]
+fn evacuation_ranks_reused_backend_by_current_node() {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    let existing = dir.0.join("existing");
+    let spare = dir.0.join("spare");
+    let foreign = dir.0.join("foreign");
+    {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path,free_bytes) VALUES
+             ('existing','local',?1,200),('spare','old',?2,100),('foreign','old',?3,300)",
+            params![
+                existing.to_str().unwrap(),
+                spare.to_str().unwrap(),
+                foreign.to_str().unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO chunk_replicas(chunk_id,node_id,backend_id,state)
+                    VALUES (?1,'old','spare','stale')",
+            [g.id],
+        )
+        .unwrap();
+        db.execute_batch(
+            "UPDATE backends SET node_id='local' WHERE id='spare';
+                          UPDATE backends SET status='draining' WHERE id='b';",
+        )
+        .unwrap();
+    }
+    // A verified local copy already exists on the larger backend.
+    g.install(&state, "existing", b"original").unwrap();
+    rebalancer::run_rebalance(&state);
+    assert!(!foreign.exists());
+    assert!(!g
+        .path(dir.0.to_str().unwrap())
+        .unwrap()
+        .try_exists()
+        .unwrap());
+    let local: i64 = state.db.read().query_row(
+        "SELECT COUNT(*) FROM chunk_replicas WHERE chunk_id=?1 AND node_id='local' AND state='synced'",
+        [g.id], |r|r.get(0)).unwrap();
+    assert_eq!(local, 2);
+    for root in [&existing, &spare] {
+        g.verify(&fs::read(g.path(root.to_str().unwrap()).unwrap()).unwrap())
+            .unwrap();
+    }
+    let old: String = state.db.read().query_row(
+        "SELECT state FROM chunk_replicas WHERE chunk_id=?1 AND node_id='old' AND backend_id='spare'",
+        [g.id],|r|r.get(0)).unwrap();
+    assert_eq!(old, "stale");
+}
+
 #[tokio::test]
 async fn evacuation_keeps_shared_content_until_last_reference_moves() {
     let (dir, state, _rx) = fixture();

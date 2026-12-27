@@ -67,27 +67,57 @@ pub struct DashboardResponse {
 pub async fn status(
     State(state): State<Arc<CoreSanState>>,
 ) -> Result<Json<StatusResponse>, StatusCode> {
-    let db = state.db.read();
-    let (volumes, storage_total_bytes, storage_free_bytes) = query_volume_summaries(&db)?;
+    let mut db = state.db.read();
+    let tx = db
+        .transaction()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (volumes, storage_total_bytes, storage_free_bytes) = query_volume_summaries(&tx)?;
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(node_status(
+        &state,
+        &db,
+        volumes,
+        storage_total_bytes,
+        storage_free_bytes,
+    )))
+}
+
+fn node_status(
+    state: &CoreSanState,
+    db: &rusqlite::Connection,
+    volumes: Vec<VolumeStatusSummary>,
+    storage_total_bytes: u64,
+    storage_free_bytes: u64,
+) -> StatusResponse {
     let peer_count = state.peers.len() as u32;
-    let benchmark_summary = query_benchmark_summary(&db);
-
+    let benchmark_summary = query_benchmark_summary(db);
     // Count disks via discover_disks (now correctly reads claimed_disks table)
-    let disks = crate::storage::disk::discover_disks(&db);
-    let available_disks = disks.iter().filter(|d| matches!(d.status,
-        crate::storage::disk::DiskStatus::Available | crate::storage::disk::DiskStatus::HasData { .. }
-    )).count() as u32;
-    let claimed_disks = disks.iter().filter(|d| matches!(d.status,
-        crate::storage::disk::DiskStatus::Claimed { .. }
-    )).count() as u32;
+    let disks = crate::storage::disk::discover_disks(db);
+    let available_disks = disks
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.status,
+                crate::storage::disk::DiskStatus::Available
+                    | crate::storage::disk::DiskStatus::HasData { .. }
+            )
+        })
+        .count() as u32;
+    let claimed_disks = disks
+        .iter()
+        .filter(|d| matches!(d.status, crate::storage::disk::DiskStatus::Claimed { .. }))
+        .count() as u32;
 
-    let local_addr = format!("http://{}:{}",
-        crate::engine::discovery::get_local_ip_cached(), state.config.server.port);
+    let local_addr = format!(
+        "http://{}:{}",
+        crate::engine::discovery::get_local_ip_cached(),
+        state.config.server.port
+    );
 
     let quorum_status = format!("{:?}", *state.quorum_status.read().unwrap()).to_lowercase();
     let is_leader = state.is_leader.load(std::sync::atomic::Ordering::Relaxed);
 
-    Ok(Json(StatusResponse {
+    StatusResponse {
         running: true,
         node_id: state.node_id.clone(),
         address: local_addr,
@@ -102,7 +132,7 @@ pub async fn status(
         benchmark_summary,
         quorum_status,
         is_leader,
-    }))
+    }
 }
 
 /// GET /api/health — minimal health check.
@@ -114,52 +144,25 @@ pub async fn health() -> StatusCode {
 pub async fn dashboard(
     State(state): State<Arc<CoreSanState>>,
 ) -> Result<Json<DashboardResponse>, StatusCode> {
-    let db = state.db.read();
-    let (volumes, storage_total_bytes, storage_free_bytes) = query_volume_summaries(&db)?;
-    let benchmark_summary = query_benchmark_summary(&db);
+    let mut db = state.db.read();
+    // Read pool capacity, redundancy and outstanding work from one snapshot.
+    let tx = db
+        .transaction()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (volumes, storage_total_bytes, storage_free_bytes) = query_volume_summaries(&tx)?;
+    let (total_files, replication_pending, integrity_errors) = dashboard_counts(&tx)?;
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let total_capacity_bytes = checked_sum(volumes.iter().map(|v| v.total_bytes))?;
     let free_bytes = checked_sum(volumes.iter().map(|v| v.free_bytes))?;
     let used_capacity_bytes = total_capacity_bytes.saturating_sub(free_bytes);
-
-    let total_files: u64 = db.query_row(
-        "SELECT COUNT(*) FROM file_map", [], |row| row.get(0),
-    ).unwrap_or(0);
-
-    let replication_pending: u64 = db.query_row(
-        "SELECT COUNT(*) FROM chunk_replicas WHERE state != 'synced'", [], |row| row.get(0),
-    ).unwrap_or(0);
-
-    let integrity_errors: u64 = db.query_row(
-        "SELECT COUNT(*) FROM integrity_log WHERE passed = 0", [], |row| row.get(0),
-    ).unwrap_or(0);
-
-    let disks2 = crate::storage::disk::discover_disks(&db);
-    let local_addr2 = format!("http://{}:{}",
-        crate::engine::discovery::get_local_ip_cached(), state.config.server.port);
-    let quorum_status2 = format!("{:?}", *state.quorum_status.read().unwrap()).to_lowercase();
-    let is_leader2 = state.is_leader.load(std::sync::atomic::Ordering::Relaxed);
-
-    let status = StatusResponse {
-        running: true,
-        node_id: state.node_id.clone(),
-        address: local_addr2,
-        hostname: state.hostname.clone(),
-        uptime_secs: state.started_at.elapsed().as_secs(),
+    let status = node_status(
+        &state,
+        &db,
         volumes,
-        peer_count: state.peers.len() as u32,
-        available_disks: disks2.iter().filter(|d| matches!(d.status,
-            crate::storage::disk::DiskStatus::Available | crate::storage::disk::DiskStatus::HasData { .. }
-        )).count() as u32,
-        claimed_disks: disks2.iter().filter(|d| matches!(d.status,
-            crate::storage::disk::DiskStatus::Claimed { .. }
-        )).count() as u32,
         storage_total_bytes,
         storage_free_bytes,
-        benchmark_summary,
-        quorum_status: quorum_status2,
-        is_leader: is_leader2,
-    };
+    );
 
     Ok(Json(DashboardResponse {
         status,
@@ -171,8 +174,21 @@ pub async fn dashboard(
     }))
 }
 
+fn dashboard_counts(db: &rusqlite::Connection) -> Result<(u64, u64, u64), StatusCode> {
+    db.query_row(
+        "SELECT (SELECT COUNT(*) FROM file_map),
+                (SELECT COUNT(*) FROM chunk_replicas WHERE state != 'synced'),
+                (SELECT COUNT(*) FROM integrity_log WHERE passed = 0)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 fn checked_sum(mut bytes: impl Iterator<Item = u64>) -> Result<u64, StatusCode> {
-    bytes.try_fold(0u64, u64::checked_add).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+    bytes
+        .try_fold(0u64, u64::checked_add)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 fn query_volume_summaries(
@@ -197,8 +213,8 @@ fn query_volume_summaries(
     for row in rows {
         let (vol_id, name, ftt, local_raid, chunk_size, status) = row.map_err(db_error)?;
         let (total, free) = super::volumes::compute_raid_capacity(&backends, &local_raid);
-        let (total_chunks, synced_chunks, stale_chunks) = query_chunk_counts(db, &vol_id);
-        let (protected_files, degraded_files) = query_protection_counts(db, &vol_id, ftt);
+        let (total_chunks, synced_chunks, stale_chunks) = query_chunk_counts(db, &vol_id).map_err(db_error)?;
+        let (protected_files, degraded_files) = query_protection_counts(db, &vol_id, ftt).map_err(db_error)?;
         volumes.push(VolumeStatusSummary {
             volume_id: vol_id,
             volume_name: name,
@@ -246,26 +262,6 @@ fn heartbeat_uses_claimed_online_inventory_for_thin_volumes() {
     }
 }
 
-fn query_file_sync_counts(db: &rusqlite::Connection, volume_id: &str) -> (u64, u64) {
-    let synced: u64 = db.query_row(
-        "SELECT COUNT(DISTINCT fm.id) FROM file_map fm
-         JOIN file_chunks fc ON fc.file_id = fm.id
-         JOIN chunk_replicas cr ON cr.chunk_id = fc.id
-         WHERE fm.volume_id = ?1 AND cr.state = 'synced'",
-        rusqlite::params![volume_id], |row| row.get(0),
-    ).unwrap_or(0);
-
-    let syncing: u64 = db.query_row(
-        "SELECT COUNT(DISTINCT fm.id) FROM file_map fm
-         JOIN file_chunks fc ON fc.file_id = fm.id
-         JOIN chunk_replicas cr ON cr.chunk_id = fc.id
-         WHERE fm.volume_id = ?1 AND cr.state IN ('syncing', 'stale')",
-        rusqlite::params![volume_id], |row| row.get(0),
-    ).unwrap_or(0);
-
-    (synced, syncing)
-}
-
 fn query_benchmark_summary(db: &rusqlite::Connection) -> Option<BenchmarkSummary> {
     let row = db.query_row(
         "SELECT AVG(bandwidth_mbps), AVG(latency_us), MAX(measured_at)
@@ -300,19 +296,11 @@ fn query_benchmark_summary(db: &rusqlite::Connection) -> Option<BenchmarkSummary
     })
 }
 
-fn query_volume_raid_info(db: &rusqlite::Connection, volume_id: &str) -> (u32, String, u64) {
-    db.query_row(
-        "SELECT ftt, local_raid, chunk_size_bytes FROM volumes WHERE id = ?1",
-        rusqlite::params![volume_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).unwrap_or((1, "stripe".into(), 4194304))
-}
-
-fn query_chunk_counts(db: &rusqlite::Connection, volume_id: &str) -> (u64, u64, u64) {
+fn query_chunk_counts(db: &rusqlite::Connection, volume_id: &str) -> rusqlite::Result<(u64, u64, u64)> {
     let total: u64 = db.query_row(
         "SELECT COUNT(*) FROM file_chunks fc JOIN file_map fm ON fm.id = fc.file_id WHERE fm.volume_id = ?1",
         rusqlite::params![volume_id], |row| row.get(0),
-    ).unwrap_or(0);
+    )?;
 
     let synced: u64 = db.query_row(
         "SELECT COUNT(DISTINCT fc.id) FROM file_chunks fc
@@ -320,7 +308,7 @@ fn query_chunk_counts(db: &rusqlite::Connection, volume_id: &str) -> (u64, u64, 
          JOIN chunk_replicas cr ON cr.chunk_id = fc.id
          WHERE fm.volume_id = ?1 AND cr.state = 'synced'",
         rusqlite::params![volume_id], |row| row.get(0),
-    ).unwrap_or(0);
+    )?;
 
     let stale: u64 = db.query_row(
         "SELECT COUNT(DISTINCT fc.id) FROM file_chunks fc
@@ -328,29 +316,29 @@ fn query_chunk_counts(db: &rusqlite::Connection, volume_id: &str) -> (u64, u64, 
          JOIN chunk_replicas cr ON cr.chunk_id = fc.id
          WHERE fm.volume_id = ?1 AND cr.state IN ('stale', 'syncing')",
         rusqlite::params![volume_id], |row| row.get(0),
-    ).unwrap_or(0);
+    )?;
 
-    (total, synced, stale)
+    Ok((total, synced, stale))
 }
 
-fn query_protection_counts(db: &rusqlite::Connection, volume_id: &str, ftt: u32) -> (u64, u64) {
+fn query_protection_counts(db: &rusqlite::Connection, volume_id: &str, ftt: u32) -> rusqlite::Result<(u64, u64)> {
     if ftt == 0 {
-        return (0, 0);
+        return Ok((0, 0));
     }
 
     let protected: u64 = db.query_row(
         "SELECT COUNT(*) FROM file_map fm
          WHERE fm.volume_id = ?1 AND fm.protection_status = 'protected'",
         rusqlite::params![volume_id], |row| row.get(0),
-    ).unwrap_or(0);
+    )?;
 
     let degraded: u64 = db.query_row(
         "SELECT COUNT(*) FROM file_map fm
          WHERE fm.volume_id = ?1 AND fm.protection_status = 'degraded'",
         rusqlite::params![volume_id], |row| row.get(0),
-    ).unwrap_or(0);
+    )?;
 
-    (protected, degraded)
+    Ok((protected, degraded))
 }
 
 // ── Network Configuration ────────────────────────────────────────────
@@ -525,4 +513,54 @@ fn status_pool_read_failure_is_not_empty_capacity() {
         query_volume_summaries(&db),
         Err(StatusCode::INTERNAL_SERVER_ERROR)
     ));
+}
+
+#[test]
+fn status_counter_read_errors_are_not_healthy_zeroes() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::init(&db).unwrap();
+    db.execute_batch("INSERT INTO volumes(id,name,status,ftt) VALUES('v','v','online',1);
+        INSERT INTO file_map(id,volume_id,rel_path,protection_status) VALUES(1,'v','disk','degraded');
+        INSERT INTO file_chunks(id,file_id,chunk_index,offset_bytes,size_bytes) VALUES(2,1,0,0,8);
+        INSERT INTO chunk_replicas(chunk_id,node_id,backend_id,state) VALUES(2,'local','b','stale');").unwrap();
+    let counts = || {
+        query_volume_summaries(&db).map(|(mut volumes, _, _)| {
+            let v = volumes.pop().unwrap();
+            (
+                v.total_chunks,
+                v.synced_chunks,
+                v.stale_chunks,
+                v.protected_files,
+                v.degraded_files,
+            )
+        })
+    };
+    let expected = Ok((1, 0, 1, 0, 1));
+    assert_eq!(counts(), expected);
+    db.execute_batch("CREATE TEMP VIEW chunk_replicas AS SELECT chunk_id,abs(-9223372036854775808) AS state FROM main.chunk_replicas").unwrap();
+    let chunks = counts();
+    db.execute_batch("DROP VIEW temp.chunk_replicas;
+        CREATE TEMP VIEW file_map AS SELECT id,volume_id,abs(-9223372036854775808) AS protection_status FROM main.file_map").unwrap();
+    let protection = counts();
+    db.execute_batch("DROP VIEW temp.file_map").unwrap();
+    assert_eq!(counts(), expected);
+    assert_eq!(
+        [chunks, protection],
+        [Err(StatusCode::INTERNAL_SERVER_ERROR); 2]
+    );
+}
+
+#[test]
+fn dashboard_count_failure_never_reports_zero_pending_work() {
+    for missing in ["integrity_log", "chunk_replicas", "file_map"] {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        assert_eq!(dashboard_counts(&db), Ok((0, 0, 0)));
+        db.execute_batch(&format!("ALTER TABLE {missing} RENAME TO missing"))
+            .unwrap();
+        assert_eq!(
+            dashboard_counts(&db),
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+    }
 }
