@@ -1,4 +1,4 @@
-import { checkMigration } from '../api/migrationCheck'
+import { checkMigration, checkStoppedSource } from '../api/migrationCheck'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigationType } from 'react-router-dom'
 import axios from 'axios'
@@ -88,7 +88,10 @@ function Recommendation({ rec, status, admin, operator }: {
           setUncertain(true)
           return false
         }
-        const reason = await checkMigration(vm, rec.source_host_id, controller.signal)
+        let reason = await checkMigration(vm, rec.source_host_id, controller.signal)
+        if (!reason && !controller.signal.aborted) {
+          reason = await checkStoppedSource({ vm, source: rec.source_host_id, cluster: rec.cluster_id, target: rec.target_host_id }, controller.signal)
+        }
         if (controller.signal.aborted) return false
         if (reason) {
           setRisk(reason)
@@ -119,6 +122,7 @@ function Recommendation({ rec, status, admin, operator }: {
       <h3 className="font-semibold">Move {rec.vm_name} · {vm}</h3>
       <p className="text-vmm-text-dim">Source · {rec.source_host_name} ({rec.source_host_id})</p>
       <p id={'destination-' + rec.id} className="text-vmm-text-dim">Destination · {rec.target_host_name} ({rec.target_host_id})</p>
+      <p id={'requirement-' + rec.id}>Apply requires a confirmed stopped source. It does not stop or restart the VM.</p>
       <p>{rec.priority} · {rec.reason}</p>
       {!admin ? <p>Ask an administrator to check HA and manage this recommendation.</p>
         : !status ? <p role="status">Checking VM recovery status…</p>
@@ -152,7 +156,7 @@ function Recommendation({ rec, status, admin, operator }: {
         {!historyBlocked && <Link ref={diagnosis} onClick={remember} to={href + '?tab=migration'}>Migration diagnosis</Link>}
       </div>}
       {admin && <div className="flex flex-wrap gap-2">
-        <Button size="sm" aria-describedby={'destination-' + rec.id} disabled={busy || disabled} onClick={() => act(true)}>Apply</Button>
+        <Button size="sm" aria-describedby={'destination-' + rec.id + ' requirement-' + rec.id} disabled={busy || disabled} onClick={() => act(true)}>Apply</Button>
         <Button size="sm" aria-describedby={'destination-' + rec.id} variant="outline" disabled={busy || uncertain} onClick={() => act(false)}>Dismiss</Button>
       </div>}
     </article>

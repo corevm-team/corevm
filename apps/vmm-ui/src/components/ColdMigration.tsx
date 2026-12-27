@@ -1,4 +1,5 @@
-import { checkMigration } from '../api/migrationCheck'
+import { migrationSelection, sourceIdentity, stoppedSource, stopRequirement } from '../api/coldSource'
+import { checkMigration, checkStoppedSource } from '../api/migrationCheck'
 import { CpuProfile } from './CpuProfile'
 import { cvgHelp } from '../api/haPlacement'
 import { coldBlocker } from '../api/coreSan'
@@ -19,8 +20,9 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   const [expert, setExpert] = useState(false)
   const [review, setReview] = useState(false)
   const [approval, setApproval] = useState<string | null>('')
-  const fingerprint = JSON.stringify([vm.id, vm.state, vm.vm_start_id, vm.host_id, vm.cluster_id,
-    vm.config.cpu_cores, vm.config.ram_mb, vm.config.disk_images, vm.config.iso_image, vm.config.bios_type, targetId])
+  const [original] = useState(() => sourceIdentity(vm))
+  const [invalidated, setInvalidated] = useState(false)
+  const fingerprint = migrationSelection(vm, targetId)
   const confirmed = approval === fingerprint
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -36,13 +38,29 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
     if (uncertain || risk) diagnosis.current?.focus()
     else if (error && !busy) rejection.current?.focus()
   }, [uncertain, risk, error, busy])
-  const source = hosts.find(host => host.id === vm.host_id)
+  const sources = hosts.filter(host => host.id === vm.host_id)
+  const source = sources.length === 1 ? sources[0] : undefined
   const candidates = hosts.filter(h => h.id !== vm.host_id && h.cluster_id === vm.cluster_id &&
-    h.status === 'online' && !h.maintenance_mode && h.free_ram_mb >= vm.config.ram_mb && h.cpu_cores >= vm.config.cpu_cores)
+    h.status === 'online' && h.connection_state !== 'disconnected' && !h.maintenance_mode && h.free_ram_mb >= vm.config.ram_mb && h.cpu_cores >= vm.config.cpu_cores)
   const target = candidates.find(host => host.id === targetId)
   const blocker = coldBlocker(vm.config)
-  const valid = !blocker && !stale && state === 'ready' && source && ['online', 'maintenance'].includes(source.status) &&
-    source.cluster_id === vm.cluster_id && ['running', 'stopped'].includes(vm.state)
+  const hostIdentity = source && JSON.stringify([source.id, source.cluster_id, source.address, source.registered_at, source.san_node_id])
+  const [originalHost, setOriginalHost] = useState(hostIdentity)
+  if (!originalHost && hostIdentity) setOriginalHost(hostIdentity)
+  const sourceOnline = !!source && ['online', 'maintenance'].includes(source.status) &&
+    source.connection_state !== 'disconnected' && source.cluster_id === vm.cluster_id
+  const changed = invalidated || original !== sourceIdentity(vm) || stale ||
+    (!!originalHost && originalHost !== hostIdentity) ||
+    state === 'error' || (state === 'ready' && !sourceOnline)
+  if (changed && !invalidated) setInvalidated(true)
+  const eligible = !changed && !blocker && state === 'ready' && sourceOnline
+  const valid = eligible && stoppedSource(vm)
+  const compareOnly = eligible && (vm.state === 'running' || vm.state === 'paused')
+  const sourceWarning = changed ? 'The source changed or could not be verified. Close this dialog and check the current VM and host.'
+    : !stoppedSource(vm) ? 'Source state · ' + (vm.state || 'unknown') + '. Verify shutdown on the source host before opening a new request.' : ''
+  useEffect(() => {
+    if (changed && !busy && !task && !uncertain) diagnosis.current?.focus()
+  }, [changed, busy, task, uncertain])
   // Expire approval even if a later poll restores the exact earlier values.
   if (approval && (!confirmed || !valid || !target)) setApproval(null)
   const summary = review || expert
@@ -58,7 +76,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   }, [])
 
   async function submit() {
-    if (!valid || !source || busy || task || submitted.current) return
+    if (!valid || !source || !vm.cluster_id || busy || task || submitted.current) return
     if (!target) return setError('Select an eligible destination host.')
     if (!summary) {
       setError('')
@@ -74,7 +92,11 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
       const controller = new AbortController()
       check.current = controller
       setChecking(true)
-      const reason = await checkMigration(vm.id, source.id, controller.signal)
+      let reason = await checkMigration(vm.id, source.id, controller.signal)
+      if (!reason && !controller.signal.aborted) {
+        reason = await checkStoppedSource({ vm: vm.id, target: target.id, source: source.id,
+          cluster: vm.cluster_id, selection: fingerprint }, controller.signal)
+      }
       check.current = null
       setChecking(false)
       if (controller.signal.aborted) {
@@ -135,13 +157,18 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
       {!expert && <StepHeading steps={['Choose destination', 'Review migration']} index={review ? 1 : 0}>
         {review ? 'Verify both hosts and plan for downtime.' : 'Only online hosts in this cluster with enough reported CPU and free memory are listed.'}
       </StepHeading>}
-      <p className="text-sm text-vmm-warning">{vm.state === 'stopped' ? 'A stopped VM stays stopped on the destination.' : 'A running VM must stop. In-memory state is lost.'} Cold migration does not transfer live memory. Selecting a destination confirms neither quorum nor active RAM mirroring. Verify the CoreSAN volume identity of every disk slot, exclusive write access and target availability. A mount alone is insufficient.</p>
+      {sourceWarning && !busy && <div className="space-y-2 wrap-anywhere">
+        <p id="migration-source-warning" role="alert" className="text-sm text-vmm-warning">{sourceWarning} {compareOnly && 'Destination selection is for read-only CPU comparison. Migration is blocked.'}</p>
+        <Link ref={diagnosis} aria-describedby="migration-source-warning" className="text-vmm-accent underline"
+          to={'/vms/' + encodeURIComponent(vm.id) + '?tab=migration'} onClick={onClose}>Migration diagnosis</Link>
+      </div>}
+      <p className="text-sm text-vmm-warning">{stopRequirement} The controller must verify the source and destination. Selecting a destination confirms neither quorum nor active RAM mirroring. Verify the CoreSAN volume identity of every disk slot, exclusive write access and target availability. A mount alone is insufficient.</p>
       <p className="text-sm text-vmm-text-muted">External TPM state cannot be verified or transferred. If this guest relies on an external TPM, cancel and keep it on the source host.</p>
       {expert && !busy && <nav aria-label="Review this VM" className="flex flex-wrap gap-3 text-sm text-vmm-accent wrap-anywhere">
         <Link onClick={onClose} to={'/vms/' + encodeURIComponent(vm.id) + '?tab=ha'}>Review HA · {vm.id}</Link>
         <Link to={'/operations/tasks?vm=' + encodeURIComponent(vm.id)}>Recent VM tasks</Link>
       </nav>}
-      {expert && <p className="text-sm text-vmm-text-dim">CVG1 checkpoint · {cvgHelp} Cold migration discards live memory and does not establish this proof.</p>}
+      {expert && <p className="text-sm text-vmm-text-dim">CVG1 checkpoint · {cvgHelp} A stopped source does not establish this proof.</p>}
       {state === 'loading' ? <p role="status">Loading hosts…</p>
         : blocker ? <div className="space-y-2 wrap-anywhere">
           <p role="alert">{blocker}</p>
@@ -149,7 +176,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
             ? <Link className="text-vmm-accent underline" to={`/vms/${encodeURIComponent(vm.id)}/settings`}>Open VM settings</Link>
             : <p className="text-sm">Edit settings from the VM overview once the VM is confirmed stopped.</p>}
         </div>
-        : !valid ? <p role="alert">Cannot verify the source host or VM state. Check host connectivity and wait for pending operations.</p>
+        : !valid && !compareOnly ? null
         : !candidates.length ? <p role="status">No eligible target. Check host capacity, maintenance mode and cluster membership.</p>
         : !review && <label className="block text-sm">Destination host
           <select className="block w-full mt-2 rounded-md p-2 bg-vmm-bg border border-vmm-border" disabled={busy}
@@ -158,7 +185,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
             {candidates.map(h => <option key={h.id} value={h.id}>{h.hostname} · {h.id} · {formatRam(h.free_ram_mb)} free</option>)}
           </select>
         </label>}
-      {target && valid && !busy && <CpuProfile vm={vm} target={target} />}
+      {target && compareOnly && !busy && <CpuProfile vm={vm} target={target} />}
       {summary && <Review rows={[
         ['Machine', vm.name], ['Current state', vm.state], ['Source', source?.hostname || 'Unavailable'],
         ['Destination', target?.hostname || 'Select a destination'], ['Resources', `${vm.config.cpu_cores} vCPU · ${formatRam(vm.config.ram_mb)}`],
@@ -168,14 +195,14 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
       </p>}
       {summary && target && valid && <label className="flex gap-2 items-center text-sm">
         <input type="checkbox" checked={confirmed} disabled={busy} onChange={e => setApproval(e.target.checked ? fingerprint : '')} />
-        {vm.state === 'stopped' ? 'I confirm the VM should remain stopped.' : 'I accept downtime and loss of in-memory state.'}
+        I confirm the VM should remain stopped and request the controller checks.
       </label>}
       {error && <p ref={rejection} tabIndex={-1} role="alert" className="text-sm text-vmm-danger wrap-anywhere">{error}</p>}
       <div className="flex flex-wrap gap-2 justify-end">
         <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
         {review && <Button variant="outline" disabled={busy} onClick={() => { setReview(false); setApproval(''); setError('') }}>Back</Button>}
         <Button disabled={busy || !valid || !candidates.length || (summary && (!confirmed || !target))} onClick={submit}>
-          {checking ? 'Checking migration…' : busy ? 'Starting…' : summary ? 'Start cold migration' : 'Next'}
+          {checking ? 'Checking migration…' : busy ? 'Submitting…' : summary ? 'Start cold migration' : 'Next'}
         </Button>
       </div>
     </>}

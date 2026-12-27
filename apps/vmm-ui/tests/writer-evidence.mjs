@@ -60,3 +60,12 @@ test('destination generation checks are separate from a writer hold and scoped t
   assert.equal(targetStartStatus('unconfirmed', true, undefined, undefined, true), 'generation_unconfirmed')
   assert.equal(targetStartStatus(null, false, true, false, false), 'unknown')
 })
+
+test('source generation checks only identify the source host without a slot', () => {
+  for (const code of ['source_start_generation_changed', 'missing_source_start_generation']) {
+    assert(writerScope(code, 'a', undefined, 'a', 'b'))
+    assert(!writerScope(code, 'b', undefined, 'a', 'b'))
+    assert(!writerScope(code, null, undefined, 'a', 'b'))
+    assert(!writerScope(code, 'a', { disk: 0 }, 'a', 'b'))
+  }
+})

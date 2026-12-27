@@ -67,7 +67,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--console-retry', '--console-auth', '--console-fullscreen', '--console-session', '--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -713,6 +713,178 @@ async function exercise(page, mode) {
     assert.deepEqual(writes, [])
     assert.deepEqual(errors, [])
     console.log(width, 'completed task and separate CLOSE hold, exact VM, dashboard and task links, read only')
+    return
+  }
+  if (cluster && process.argv.includes('--cold-source')) {
+    await page.clock.install()
+    const inputs = []
+    await page.routeWebSocket('**/*', socket => socket.onMessage(msg => inputs.push(JSON.parse(msg).type)))
+    const key = 'vms/vm0'
+    const status = key + '/migration/status'
+    const dialog = page.getByRole('dialog', { name: 'Cold migration' })
+    const approval = dialog.getByRole('checkbox')
+    const start = button('Start cold migration')
+    const select = dialog.getByLabel('Destination host')
+    const diagnosis = dialog.getByRole('link', { name: 'Migration diagnosis' })
+    function machine(change = {}) {
+      const vm = { ...vms[0], ...change }
+      overrides.set(key, [{ vm, config: { ...vm, disk_images: ['/vmm/san/archive/billing.raw'] } }])
+    }
+    async function open(state) {
+      machine({ state })
+      await visit('/vms/vm0')
+      await button('Cold migrate').press('Enter')
+      await dialog.getByText(/Remote cold migration requires a confirmed stopped source/).waitFor()
+    }
+    async function approve(expert) {
+      await open('stopped')
+      if (expert) await button('Expert mode').press('Enter')
+      await select.selectOption('h1')
+      if (!expert) await button('Next').press('Enter')
+      await approval.press('Space')
+      assert(await start.isEnabled())
+    }
+    async function poll(change) {
+      machine(change)
+      const refreshed = page.waitForResponse(res => res.url() === origin + '/api/' + key)
+      await page.clock.fastForward(3500)
+      await refreshed
+    }
+    for (const state of ['running', 'paused', 'unknown']) {
+      await open(state)
+      await dialog.getByText('Source state · ' + state, { exact: false }).waitFor()
+      if (state !== 'unknown') {
+        await select.selectOption('h1')
+        await dialog.getByRole('button', { name: 'Check CPU profile' }).waitFor()
+      }
+      assert(await button('Next').isDisabled())
+      await button('Expert mode').press('Enter')
+      assert(await start.isDisabled())
+      assert.equal(await approval.count(), 0)
+      await checkWidth(page)
+      await page.keyboard.press('Tab')
+      await diagnosis.and(page.locator(':focus')).waitFor()
+      await page.keyboard.press('Enter')
+      await page.locator('#migration-diagnosis:focus').waitFor()
+      await page.getByText('No cold migration found for this VM.').waitFor()
+    }
+    await approve(false)
+    await poll({ host_id: 'h1' })
+    await diagnosis.and(page.locator(':focus')).waitFor()
+    await poll({})
+    await dialog.getByText(/source changed or could not be verified/).waitFor()
+    assert.equal(await approval.count(), 0)
+    assert(await start.isDisabled())
+    await page.keyboard.press('Escape')
+
+    await approve(true)
+    let release
+    overrides.set(status, new Promise(resolve => { release = resolve }))
+    const pending = page.waitForRequest(req => req.url() === origin + '/api/' + status)
+    await start.press('Enter')
+    await pending
+    await poll({ state: 'paused' })
+    await diagnosis.and(page.locator(':focus')).waitFor()
+    release(noMigration)
+    overrides.set(status, noMigration)
+    assert(await start.isDisabled())
+    assert.equal(await approval.count(), 0)
+    await page.keyboard.press('Escape')
+
+    // The source can change between inventory polls, after the last approval.
+    await approve(false)
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)))
+    await page.route(origin + '/api/' + key, route => {
+      if (route.request().method() !== 'GET' || route.request().headers()['cache-control'] !== 'no-cache') return route.fallback()
+      return route.fulfill({ json: { vm: { ...vms[0], state: 'running' }, config: overrides.get(key)[0].config } })
+    })
+    await start.press('Enter')
+    await dialog.getByText(/Cannot confirm a stopped VM.*No migration was requested/).waitFor()
+    await diagnosis.and(page.locator(':focus')).waitFor()
+    assert.equal(await start.count(), 0)
+    await checkWidth(page)
+    assert.deepEqual(inputs, [])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'stopped source required, read-only CPU, changed owner, aborted check and fresh inventory veto')
+    return
+  }
+  if (cluster && process.argv.includes('--cold-guidance')) {
+    const main = page.locator('main')
+    const dialog = page.getByRole('dialog', { name: 'Maintenance impact' })
+    overrides.set('vms', [['running', 'paused', 'unknown', 'stopped'].map((state, i) => ({ ...vms[i], state, host_id: 'h0' }))])
+    await visit('/cluster/hosts/h0')
+    await button('Enter Maintenance').press('Enter')
+    const cold = dialog.getByRole('radio', { name: 'Cold migration' })
+    const shutdown = dialog.getByRole('radio', { name: 'Shut down running VMs' })
+    await dialog.getByText(/Running, paused or unverified VMs can remain/).waitFor()
+    assert(await cold.isChecked())
+    await dialog.getByRole('checkbox').press('Space')
+    await shutdown.press('Space')
+    await dialog.getByText(/Only running VMs receive a stop request/).waitFor()
+    assert(await button('Confirm maintenance').isDisabled())
+    await cold.press('Space')
+    assert(await button('Confirm maintenance').isDisabled())
+    await checkWidth(page)
+    await page.keyboard.press('Escape')
+    overrides.set('drs/recommendations', [[{ id: 1, cluster_id: 'c1', vm_id: 'vm0', vm_name: 'billing-db',
+      source_host_id: 'h0', source_host_name: 'source', target_host_id: 'h1', target_host_name: 'backup',
+      priority: 'high', reason: 'Load', status: 'pending', created_at: '2026-04-04' }]])
+    overrides.set('vms/vm0/ha', [{ ...policy, missing_evidence: [], ram_mirror: { ...policy.ram_mirror, missing_evidence: [] } }])
+    overrides.set('vms/vm0', [{ vm: { ...vms[0], state: 'paused' }, config: { ...vms[0], disk_images: ['/vmm/san/archive/a.raw'] } }])
+    await visit('/')
+    await main.getByText(/Proposed moves only.*confirmed stopped source/).waitFor()
+    await main.getByRole('link', { name: /DRS Recommendations/ }).press('Enter')
+    const row = main.getByRole('article', { name: 'Recommendation 1' })
+    await row.getByText(/Apply requires a confirmed stopped source/).waitFor()
+    await row.getByText(/Checking VM recovery/).waitFor({ state: 'hidden' })
+    await row.getByRole('button', { name: 'Apply' }).press('Enter')
+    await row.getByText(/Cannot confirm a stopped VM/).waitFor()
+    await row.getByRole('link', { name: 'Migration diagnosis' }).and(page.locator(':focus')).waitFor()
+    await checkWidth(page)
+    await page.keyboard.press('Enter')
+    await page.locator('#migration-diagnosis:focus').waitFor()
+    await main.getByText(/A stopped state alone does not authorize/).waitFor()
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'separate maintenance modes, stopped-only DRS, dashboard and keyboard diagnosis')
+    return
+  }
+  if (cluster && process.argv.includes('--source-generation')) {
+    const key = 'vms/vm0/migration/status'
+    const data = installedSnapshot()
+    const main = page.locator('main')
+    const refresh = button('Refresh diagnosis')
+    function status(code, runtime, host_id = 'h0') {
+      const side = (node, defined) => ({ host_id: node, local_start: defined ? 'active' : 'undefined', error: null,
+        fence_matches_task: null, observation: { node, vm: 'vm0', defined, runtime: defined ? runtime : 'absent',
+          fence: { state: 'clear' }, writer_handoff_pending: false } })
+      overrides.set(key, [{ ...data, last_confirmed_step: 'target_checked', pending_step: 'check_source',
+        ack_journal: { format: 'v1', entries: data.ack_journal.entries.slice(0, 5) },
+        source: side('h0', true), target: side('h1', false), recovery: { cluster_start_blocked: true,
+          ha_blocked: false, target_start: null, next_checks: [{ code, host_id }] } }])
+    }
+    status('source_start_generation_changed', 'running')
+    await visit('/vms/vm0?tab=migration')
+    const changed = main.getByText(/active source instance has changed since CheckSource/)
+    await changed.waitFor()
+    await main.getByText(/Handover is unverified/).waitFor()
+    await checkWidth(page)
+    status('missing_source_start_generation', 'paused')
+    await refresh.press('Enter')
+    await main.getByText(/source instance cannot be identified reliably.*Shutdown is unconfirmed/).waitFor()
+    assert.equal(await changed.count(), 0)
+    assert.equal(await main.getByText(/current destination start ID/).count(), 0)
+    assert.equal(await main.getByRole('button', { name: /retry|start|power on/i }).count(), 0)
+    await checkWidth(page)
+    status('source_start_generation_changed', 'running', 'h1')
+    await refresh.press('Enter')
+    await main.getByText(/Controller checks unavailable or inconsistent/).waitFor()
+    assert.equal(await changed.count(), 0)
+    assert(await refresh.evaluate(el => el === document.activeElement))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'source generation changed, missing and wrong host without restart or migration request')
     return
   }
   if (process.argv.includes('--migration-session')) {
@@ -1763,7 +1935,8 @@ async function exercise(page, mode) {
         await row(id).getByText('Destination · backup (h' + id + ')').waitFor()
         await row(id).getByText(/Checking VM recovery/).waitFor({ state: 'hidden' })
         assert(await apply(id).isEnabled())
-        assert.equal(await apply(id).getAttribute('aria-describedby'), 'destination-' + id)
+        assert.equal(await apply(id).getAttribute('aria-describedby'), 'destination-' + id + ' requirement-' + id)
+        await row(id).locator('#requirement-' + id).filter({ hasText: /requires a confirmed stopped source/ }).waitFor()
       }
       const sent = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/api/drs/1/apply'))
       await apply(1).press('Enter')
@@ -4617,6 +4790,10 @@ async function closeChecks(page, visit, button, overrides) {
     await checkWidth(page)
   }
   await button('General').press('Enter')
+  // The diagnosis tab also hides power controls. Wait for the general
+  // view to render its actual hold before testing it and switching back.
+  await main.getByRole('heading', { name: 'Recent Activity' }).waitFor()
+  await button('Review HA · CoreSAN handover unresolved').waitFor()
   assert.equal(await button('Power On').count(), 0)
   await button('HA policy').press('Enter')
   await hold.waitFor()
@@ -4722,7 +4899,7 @@ async function protectionChecks(page, visit, button, overrides, requests, setRol
   await visit(host)
   const enter = button('Enter Maintenance')
   await enter.press('Enter')
-  await dialog.getByText(/including stopped VMs/).waitFor()
+  await dialog.getByText(/Remote cold migration requires confirmed stopped VMs/).waitFor()
   const confirm = button('Confirm maintenance')
   assert(await confirm.isDisabled())
   await dialog.getByRole('checkbox').check()
@@ -4992,7 +5169,7 @@ async function migrationPolling(page, visit, button, overrides) {
     await visit('/vms/vm0')
     await button('Cold migrate').press('Enter')
     await page.getByText(text).waitFor()
-    await page.getByText(/A stopped VM stays stopped/).waitFor()
+    await page.getByText(/Remote cold migration requires a confirmed stopped source/).waitFor()
     assert(await button('Next').isDisabled())
     await page.getByText(/External TPM state cannot be verified/).waitFor()
     await button('Expert mode').press('Enter')
@@ -5749,7 +5926,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--cold-source', '--cold-guidance', '--source-generation', '--ha-activation-compat', '--ha-activation', '--start-generation', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-retry') || process.argv.includes('--console-auth') || process.argv.includes('--console-fullscreen') || process.argv.includes('--console-session') || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]

@@ -2,7 +2,9 @@ export const pendingWriter = 'verify_coresan_writer_handoff'
 export const missingWriter = 'missing_writer_handoff_status'
 export const writerWarning = 'CoreSAN writer handoff unverified. Keep both copies stopped. Review migration diagnosis before any further operation.'
 
-const sourceChecks = ['missing_source_fence_slots', 'verify_source_fence_slots']
+export const changedSource = 'source_start_generation_changed'
+export const missingSource = 'missing_source_start_generation'
+const sourceChecks = [changedSource, missingSource, 'missing_source_fence_slots', 'verify_source_fence_slots']
 export const changedGeneration = 'target_start_generation_changed'
 export const missingGeneration = 'missing_target_start_generation'
 const targetChecks = [changedGeneration, missingGeneration, 'verify_target_definition', 'verify_target_runtime', 'missing_target_install_slots', 'verify_target_install_slots', 'verify_target_checkpoint_binding']

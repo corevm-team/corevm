@@ -1,6 +1,7 @@
+import { stopRequirement } from '../api/coldSource'
 import { emptyMigrationHistory } from '../api/migrationReceipt'
 import { canonicalUuid } from '../api/coreSan'
-import { changedGeneration, missingGeneration, missingWriter, pendingWriter, targetStartStatus, writerScope, writerState } from '../api/writerEvidence'
+import { changedSource, missingSource, changedGeneration, missingGeneration, missingWriter, pendingWriter, targetStartStatus, writerScope, writerState } from '../api/writerEvidence'
 import { useVmStore } from '../stores/vmStore'
 import { cvgCode, cvgHelp } from '../api/haPlacement'
 import { firmwareCode } from '../api/firmwareEvidence'
@@ -152,6 +153,8 @@ const checkLabels: Record<string, string> = {
   verify_install_receipt: 'Check the agent receipt for installation of the VM definition.',
   verify_retire_receipt: 'Check the agent receipt for retirement of the source definition.',
   verify_fence_receipt: 'Check the agent receipt for the source start lock.',
+  [changedSource]: 'The active source instance has changed since CheckSource. The earlier check does not confirm that this instance stopped. Verify the source runtime and exclusive CoreSAN write access. Do not start either copy or repeat the migration.',
+  [missingSource]: 'The source instance cannot be identified reliably. The original or current source start ID is missing. Shutdown is unconfirmed. Verify the source agent and runtime. Do not start either copy or repeat the migration.',
   [changedGeneration]: 'The current destination start ID differs from the original start receipt. Check which instance is running and verify exclusive CoreSAN write access. Do not start either copy or repeat the migration.',
   [missingGeneration]: 'The current destination start ID could not be verified. Check the destination agent and obtain a fresh start ID before comparing it with the original receipt. Do not start either copy or repeat the migration.',
   verify_target_runtime: 'Confirm the destination runtime directly on the host.',
@@ -418,7 +421,7 @@ export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, h
       {' '}{cvgHelp} This HA check is separate from the last cold migration.</p>}
     {haTarget !== undefined && <p className="text-vmm-warning">HA firmware destination · {haTarget ? <HostName id={haTarget} /> : 'Host unknown'}.
       The latest migration may have a different destination. Verify the firmware state for the HA request separately.</p>}
-    <p>Cold migration stops a running VM and leaves an already stopped VM stopped. Live memory is never transferred. Verify every disk and attached ISO through CoreSAN.</p>
+    <p>{stopRequirement} A stopped state alone does not authorize a transfer. Verify every disk and attached ISO through CoreSAN.</p>
     <Diagnosis currentHost={currentHost} key={JSON.stringify([vm, task, taskStatus, revision])} vm={vm} task={task} taskStatus={taskStatus} />
   </Card>
 }
