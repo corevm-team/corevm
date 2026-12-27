@@ -2854,27 +2854,39 @@ async function exercise(page, mode) {
     overrides.set('tasks/0', [task])
     overrides.set(key, [{ ...policy, missing_evidence: [], activation_review: true, recovery_needs_review: true,
       ram_review_phase: 'activation_sent', blockers: ['RAM resume may have reached the target. Check the target before retrying.'] }])
-    await page.addInitScript(() => Object.defineProperty(navigator, 'language', { value: 'en-US' }))
+    await page.addInitScript(() => Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' }))
     const current = main.getByRole('region', { name: 'Current HA check' })
     const review = current.getByRole('link', { name: 'Review current HA for VM vm0' })
     const back = main.getByRole('link', { name: 'Back to HA task · 0' })
     await visit('/operations/tasks?vm=vm0')
     await main.locator('a[href="/operations/tasks?id=0"]').press('Enter')
     for (const changed of [false, true]) {
-      await current.getByText(/Activation is uncertain/).waitFor()
-      assert.equal(await current.getByText(/send phase|ACK|RAM resume may/).count(), 0)
+      // A needs_review task can show an English fallback before the HA GET finishes.
+      const lang = changed ? 'de' : 'en'
+      const warning = current.getByRole('region', { name: 'RAM activation' }).getByRole('alert')
+      await warning.getByText(changed
+        ? 'Die Aktivierung ist ungeklärt. Prüfen Sie auf beiden Hosts, ob die VM aktiv ist und wer die exklusiven CoreSAN-Schreibrechte besitzt.'
+        : 'Activation is uncertain. Check both hosts for an active VM and verify exclusive CoreSAN write access.',
+        { exact: true }).waitFor()
+      assert.equal(await warning.getAttribute('lang'), lang)
+      assert.equal(await current.getByText(/send phase|Versandphase|ACK|RAM resume may|before the VM resumed|vor dem Fortsetzen/).count(), 0)
       assert.equal(await main.locator('a[href="/vms/vm0?tab=ha"]').count(), 1)
       await checkWidth(page)
       await review.press('Enter')
       await page.waitForURL(origin + '/vms/vm0?tab=ha')
       await main.locator('#ha-heading:focus').waitFor()
-      await main.getByText(/send phase.*neither delivery nor acknowledgement/).waitFor()
+      const phase = main.getByRole('region', { name: 'RAM activation' }).getByRole('alert')
+      await phase.getByText(changed
+        ? /Versandphase.*Weder Zustellung noch Bestätigung .*ACK.*beiden Hosts.*CoreSAN-Schreibrechte/
+        : /send phase.*neither delivery nor acknowledgement .*ACK.*both hosts.*CoreSAN write access/).waitFor()
+      assert.equal(await phase.getAttribute('lang'), lang)
       await page.keyboard.press('Tab')
       await button('Refresh HA').and(page.locator(':focus')).waitFor()
       await page.keyboard.press('Tab')
       await back.and(page.locator(':focus')).waitFor()
       await checkWidth(page)
       if (changed) overrides.set('tasks/0', [{ ...task, target_id: 'vm1' }])
+      else await page.evaluate(() => { Object.defineProperty(navigator, 'language', { configurable: true, value: 'de-DE' }) })
       await page.keyboard.press('Enter')
       await page.waitForURL(origin + '/operations/tasks?id=0')
       await main.getByRole('heading', { name: 'Tasks', exact: true }).and(page.locator(':focus')).waitFor()
