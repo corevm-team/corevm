@@ -165,6 +165,28 @@ Vor der ersten Änderung der Partitionstabelle liest der Installer das komprimie
 | Anmeldung oder Registrierung schlägt fehl | Schema, Port, Firewall, Dienststatus über F5 und Logs über F7 prüfen. F9 betrifft den Server-CLI-Zugang. Bei verwaltetem Host erst Controller-Inventar und Systeminfo abgleichen. Keine Registrierung wiederholen, solange die Zuordnung unklar ist. |
 | Registrierung nur auf einer Seite sichtbar | Die Datenbank des Controllers und die bestehende Zuordnung erhalten. Keine manuelle Löschung von cluster.json und kein erzwungener Reset. Betriebszustand klären, geordnet über den zuständigen Controller abmelden und erst nach bestätigtem Standalone-Status neu aufnehmen. |
 
+### vDRS – Vulkan-Loader verfügbar, GPU-Nutzung ungeklärt
+
+`vmm-server active` in F12 bestätigt den laufenden Managementdienst. Der Server startet `/opt/vmm/vmm-vgpu` erst bei Bedarf für eine geteilte GPU. Auch bei fehlendem Vulkan-Treiber kann der Server aktiv und der Loader verfügbar sein.
+
+Auf der installierten Appliance prüft dieser Befehl denselben Loader-Einstiegspunkt wie der Bookworm-Builder. Er startet keinen Worker und fragt keine Adapter ab.
+
+```bash
+python3 -IB - <<'PY'
+import ctypes
+ctypes.CDLL("libvulkan.so.1").vkGetInstanceProcAddr
+print("Vulkan-Loader verfügbar. GPU-Nutzbarkeit ungeprüft.")
+PY
+```
+
+| Beobachtung | Bedeutung und nächster Schritt |
+| --- | --- |
+| `OSError` oder `AttributeError` bei der Loader-Prüfung | Bibliothek, Abhängigkeit oder Einstiegspunkt fehlt oder ist nicht ladbar. Paketstand von `libvulkan1` und Herkunft des Images prüfen. |
+| Loader verfügbar, aber kein passender Vulkan-Treiber (ICD) | Der Worker kann diese GPU nicht nutzen. Die freigegebene Treiberinstallation und die Zuordnung zur vorgesehenen PCI-Adresse durch den Betreiber prüfen lassen. |
+| `Shared vGPU worker exited` | Der Worker wurde beendet. Die Meldung allein belegt keinen Treiberfehler. Auch Gerätezugriff, eindeutige PCI-Zuordnung und Unterstützung für Vulkan-Zeitstempel prüfen lassen. |
+
+Erst eine erfolgreiche Verarbeitung auf der vorgesehenen geteilten Hardware bestätigt die Funktion. Ein Software-Renderer genügt dafür nicht. Keine Hostgeräte umhängen oder zurücksetzen.
+
 ### CoreSAN startet nicht
 
 F12 zeigt das konfigurierte Datenverzeichnis und den Listener für den Management-Socket getrennt an. Bei gestopptem Dienst führt `/opt/vmm/vmm-appliance --mode check-san` die rein lesende Startprüfung aus. Ein bereits aktiver Listener verhindert einen zweiten Start.
