@@ -481,3 +481,93 @@ async fn uds_fence_rejects_late_replication_before_local_commit() {
     );
     assert_eq!(fs::read(path).unwrap(), b"baseline");
 }
+
+#[tokio::test]
+async fn uds_fence_set_rolls_back_both_disks_before_publishing_a_partial_result() {
+    use SanCommand::*;
+    let (dir, mut state, _rx) = fixture();
+    identify(&mut state, "source");
+    link(&state, "target", "http://target.invalid");
+    let first = chunk::deterministic_file_id("v", "disk");
+    let second = chunk::deterministic_file_id("v", "data");
+    state
+        .db
+        .write()
+        .execute(
+            "INSERT INTO file_map(id,volume_id,rel_path) VALUES (?1,'v','data')",
+            [second],
+        )
+        .unwrap();
+    let (mut a, worker_a) = connect(&state, b"disk").await;
+    let (mut b, worker_b) = connect(&state, b"data").await;
+    for socket in [&mut a, &mut b] {
+        request(socket, Write, 0, b"baseline", SanStatus::Ok).await;
+        request(socket, Flush, 0, b"", SanStatus::Ok).await;
+    }
+    let mut batch = [decision(&state, first), decision(&state, second)];
+    let pinned = [
+        proof(&state, first).await.unwrap(),
+        proof(&state, second).await.unwrap(),
+    ];
+    assert!(apply_uds_revocations(&state, &[]).is_err());
+    let original = batch[1].decision_id;
+    batch[1].decision_id = batch[0].decision_id;
+    assert!(apply_uds_revocations(&state, &batch).is_err());
+    batch[1].decision_id = original;
+    let session = batch[1].session;
+    batch[1].session = batch[0].session;
+    assert!(apply_uds_revocations(&state, &batch).is_err());
+    batch[1].session = session;
+
+    // The first update reaches the database. A stale second slot must undo
+    // the epoch change and trigger effects as well as both decision records.
+    batch[1].version += 1;
+    assert!(apply_uds_revocations(&state, &batch).is_err());
+    batch[1].version -= 1;
+    assert_eq!(
+        state
+            .db
+            .read()
+            .query_row("SELECT COUNT(*) FROM uds_fences_v1", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    for (before, d) in pinned.iter().zip(&batch) {
+        before
+            .recheck(&proof(&state, d.file_id).await.unwrap())
+            .unwrap();
+    }
+    apply_uds_revocations(&state, &batch).unwrap();
+    for d in &batch {
+        assert_eq!(proof(&state, d.file_id).await, Err(StatusCode::CONFLICT));
+    }
+    for socket in [&mut a, &mut b] {
+        request(socket, Write, 0, b"too late", SanStatus::ErrIo).await;
+    }
+    drop((a, b));
+    assert!(worker_a.await.unwrap().is_err());
+    assert!(worker_b.await.unwrap().is_err());
+    drop(state);
+
+    let (_other, mut fresh, _rx) = fixture();
+    let s = Arc::get_mut(&mut fresh).unwrap();
+    s.db = crate::state::DbPool::new(&dir.0.join("test.sqlite")).unwrap();
+    crate::db::init(&s.db.write()).unwrap();
+    s.node_id = crate::load_or_create_node_id(&s.db.write());
+    batch.reverse();
+    apply_uds_revocations(s, &batch).unwrap();
+    for path in ["disk", "data"] {
+        assert!(matches!(
+            DiskSession::open(s, "v", path.into()),
+            Err(SanStatus::ErrLeaseDenied)
+        ));
+    }
+    assert_eq!(
+        s.db.read()
+            .query_row("SELECT COUNT(*) FROM uds_fences_v1", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}

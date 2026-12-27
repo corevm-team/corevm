@@ -373,19 +373,57 @@ pub(crate) struct UdsRevocation {
 /// Local enforcement only. A replay acknowledges exactly the same decision,
 /// even if the original file has since disappeared. This grants no new lease.
 pub(crate) fn apply_uds_revocation(state: &CoreSanState, d: &UdsRevocation) -> Result<(), String> {
-    if d.decision_id.is_nil()
-        || d.session.is_nil()
-        || d.node_id != state.node_id
-        || d.node_id.is_empty()
-        || d.previous_epoch <= 0
-        || d.fence_epoch <= d.previous_epoch
-    {
-        return Err("invalid UDS revocation".into());
+    apply_uds_revocations(state, std::slice::from_ref(d))
+}
+
+/// Apply the per-file decisions for one node together. The caller supplies
+/// the complete local set and is responsible for authority and membership.
+/// This transaction cannot give a destination permission to write.
+pub(crate) fn apply_uds_revocations(
+    state: &CoreSanState,
+    decisions: &[UdsRevocation],
+) -> Result<(), String> {
+    use std::collections::HashSet;
+    if decisions.is_empty() {
+        return Err("empty UDS revocation set".into());
     }
+    let mut files = HashSet::new();
+    let mut sessions = HashSet::new();
+    let mut ids = HashSet::new();
+    for d in decisions {
+        if d.decision_id.is_nil()
+            || d.session.is_nil()
+            || d.node_id != state.node_id
+            || d.node_id.is_empty()
+            || d.previous_epoch <= 0
+            || d.fence_epoch <= d.previous_epoch
+            || !files.insert(d.file_id)
+            || !sessions.insert(d.session)
+            || !ids.insert(d.decision_id)
+        {
+            return Err("invalid or duplicate UDS revocation".into());
+        }
+    }
+
     let mut db = state.db.write();
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    for decision in decisions {
+        record_uds_revocation(&tx, decision)?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    // Only invalidate after the entire set commits. Retain the writer lock
+    // through invalidation and keep connection slots occupied until Drop.
+    for file in files {
+        if let Some(mut slot) = state.disk_writers.get_mut(&file) {
+            *slot = None;
+        }
+    }
+    Ok(())
+}
+
+fn record_uds_revocation(tx: &rusqlite::Transaction<'_>, d: &UdsRevocation) -> Result<(), String> {
     let fields = params![
         d.file_id,
         d.decision_id.to_string(),
@@ -442,11 +480,6 @@ pub(crate) fn apply_uds_revocation(state: &CoreSanState, d: &UdsRevocation) -> R
         if changed != 1 {
             return Err("UDS binding or generation changed".into());
         }
-    }
-    tx.commit().map_err(|e| e.to_string())?;
-    // Keep the connection slot occupied until Drop. Never republish its proof.
-    if let Some(mut slot) = state.disk_writers.get_mut(&d.file_id) {
-        *slot = None;
     }
     Ok(())
 }
