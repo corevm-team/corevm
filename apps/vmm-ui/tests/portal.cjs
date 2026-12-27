@@ -919,8 +919,12 @@ async function exercise(page, mode) {
       const side = (node, defined) => ({ host_id: node, local_start: defined ? 'active' : 'undefined', error: null,
         fence_matches_task: null, observation: { node, vm: 'vm0', defined, runtime: defined ? runtime : 'absent',
           fence: { state: 'clear' }, writer_handoff_pending: false } })
-      overrides.set(key, [{ ...data, last_confirmed_step: 'target_checked', pending_step: 'check_source',
-        ack_journal: { format: 'v1', entries: data.ack_journal.entries.slice(0, 5) },
+      const journal = code === 'invalid_source_start_generation'
+        ? { last_confirmed_step: null, pending_step: null, stop_checkpoint: null,
+            task: { ...data.task, target_vm_start_id: null }, ack_journal: { format: 'unavailable' } }
+        : { last_confirmed_step: 'target_checked', pending_step: 'check_source',
+            ack_journal: { format: 'v1', entries: data.ack_journal.entries.slice(0, 5) } }
+      overrides.set(key, [{ ...data, ...journal,
         source: side('h0', true), target: side('h1', false), recovery: { cluster_start_blocked: true,
           ha_blocked: false, target_start: null, next_checks: [{ code, host_id }] } }])
     }
@@ -937,14 +941,32 @@ async function exercise(page, mode) {
     assert.equal(await main.getByText(/current destination start ID/).count(), 0)
     assert.equal(await main.getByRole('button', { name: /retry|start|power on/i }).count(), 0)
     await checkWidth(page)
-    status('source_start_generation_changed', 'running', 'h1')
+    status('invalid_source_start_generation', 'paused')
     await refresh.press('Enter')
-    await main.getByText(/Controller checks unavailable or inconsistent/).waitFor()
-    assert.equal(await changed.count(), 0)
+    const damaged = main.getByRole('listitem').filter({ hasText: /source start record is damaged, unreadable or bound to the wrong migration.*Shutdown is unconfirmed/ })
+    await damaged.waitFor()
+    await damaged.filter({ hasText: /berlin-01 \(h0\)/ }).waitFor()
+    assert.equal(await main.getByText(/source instance cannot be identified reliably/).count(), 0)
+    await main.getByText(/Journal unavailable or inconsistent/).waitFor()
+    await main.getByText('Destination start · Status unknown', { exact: true }).waitFor()
+    await main.getByRole('region', { name: 'Historical destination start' }).getByText(/Unknown. No matching start receipt/).waitFor()
+    assert.equal(await main.getByRole('region', { name: 'CoreSAN stop checkpoint' }).count(), 0)
+    assert.doesNotMatch(await main.innerText(), /[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/i)
+    assert.equal(await main.getByRole('button', { name: /retry|start|power on/i }).count(), 0)
+    await checkWidth(page)
+    for (const code of ['invalid_source_start_generation', 'source_start_generation_changed']) {
+      status(code, 'running', 'h1')
+      const response = page.waitForResponse(r => r.url().endsWith('/api/' + key))
+      await refresh.press('Enter')
+      await response
+      await main.getByText(/Controller checks unavailable or inconsistent/).waitFor()
+      assert.equal(await changed.count(), 0)
+      assert.equal(await damaged.count(), 0)
+    }
     assert(await refresh.evaluate(el => el === document.activeElement))
     assert.deepEqual(writes, [])
     assert.deepEqual(errors, [])
-    console.log(width, 'source generation changed, missing and wrong host without restart or migration request')
+    console.log(width, 'source generation changed, missing, damaged and wrong host without restart or migration request')
     return
   }
   if (process.argv.includes('--migration-session')) {

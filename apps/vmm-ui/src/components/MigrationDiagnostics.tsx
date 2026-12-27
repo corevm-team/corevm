@@ -1,7 +1,7 @@
 import { stopRequirement } from '../api/coldSource'
 import { emptyMigrationHistory } from '../api/migrationReceipt'
 import { canonicalUuid } from '../api/coreSan'
-import { changedSource, missingSource, changedGeneration, missingGeneration, missingWriter, pendingWriter, targetStartStatus, writerScope, writerState } from '../api/writerEvidence'
+import { changedSource, missingSource, invalidSource, changedGeneration, missingGeneration, missingWriter, pendingWriter, targetStartStatus, writerScope, writerState } from '../api/writerEvidence'
 import { useVmStore } from '../stores/vmStore'
 import { cvgCode, cvgHelp } from '../api/haPlacement'
 import { firmwareCode } from '../api/firmwareEvidence'
@@ -154,6 +154,7 @@ const checkLabels: Record<string, string> = {
   verify_retire_receipt: 'Check the agent receipt for retirement of the source definition.',
   verify_fence_receipt: 'Check the agent receipt for the source start lock.',
   [changedSource]: 'The active source instance has changed since CheckSource. The earlier check does not confirm that this instance stopped. Verify the source runtime and exclusive CoreSAN write access. Do not start either copy or repeat the migration.',
+  [invalidSource]: 'The source start record is damaged, unreadable or bound to the wrong migration. Shutdown is unconfirmed. Verify the source runtime, task journal and exclusive CoreSAN write access. Do not start either copy or repeat the migration.',
   [missingSource]: 'The source instance cannot be identified reliably. The original or current source start ID is missing. Shutdown is unconfirmed. Verify the source agent and runtime. Do not start either copy or repeat the migration.',
   [changedGeneration]: 'The current destination start ID differs from the original start receipt. Check which instance is running and verify exclusive CoreSAN write access. Do not start either copy or repeat the migration.',
   [missingGeneration]: 'The current destination start ID could not be verified. Check the destination agent and obtain a fresh start ID before comparing it with the original receipt. Do not start either copy or repeat the migration.',
@@ -181,6 +182,7 @@ function nextChecks(s: Snapshot) {
     [r.firmware_blocker, r.storage_blocker].some(value => value != null && !validId(value)) ||
     !Array.isArray(r.next_checks) || r.next_checks.some(check => !validId(check?.code) ||
       !writerScope(check.code, check.host_id, check.slot, s.source.host_id, s.target.host_id) ||
+      (check.code === invalidSource && check.role !== undefined && check.role !== 'source') ||
       (check.code === cvgCode && (check.slot !== undefined || (check.role !== undefined && check.role !== 'source') ||
         (check.host_id !== null && check.host_id !== s.source.host_id))) ||
       (check.code === firmwareCode && (check.slot !== undefined || (check.host_id !== null && check.host_id !== s.target.host_id))) ||
@@ -326,8 +328,11 @@ function Report({ data: s, vm, task, hold }: { data: Snapshot, hold?: MigrationH
   if (task && s.task?.task_id !== task) return <>
     <p>The current VM diagnosis cannot be matched to this task. Open the VM to inspect its latest migration.</p><Warning />
   </>
-  const steps = readSteps(s)
-  const checkpoint = readCheckpoint(s.stop_checkpoint, steps && !steps.legacy ? s.ack_journal.entries : undefined)
+  // A damaged source binding invalidates even a seemingly complete journal.
+  const checks = s.recovery?.next_checks
+  const damaged = Array.isArray(checks) && checks.some(c => c?.code === invalidSource)
+  const steps = damaged ? null : readSteps(s)
+  const checkpoint = damaged ? undefined : readCheckpoint(s.stop_checkpoint, steps && !steps.legacy ? s.ack_journal.entries : undefined)
   // Only the original start acknowledgement is bound to this task. A later
   // host observation can describe a different boot, even on the same VM.
   const recordedStart = s.task?.target_vm_start_id
@@ -346,7 +351,6 @@ function Report({ data: s, vm, task, hold }: { data: Snapshot, hold?: MigrationH
     s.target.observation?.writer_handoff_pending, recovery?.next_checks.some(c =>
       c.code === changedGeneration || c.code === missingGeneration))
   const bothActive = source && target && [source, target].every(info => ['running', 'paused', 'stopping'].includes(info.runtime))
-  const checks = s.recovery?.next_checks
   const writerBlocked = s.recovery?.target_start != null || !!source?.hold || !!target?.hold || [s.source, s.target].some(side => side.observation?.writer_handoff_pending === true ||
     side.local_start === 'blocked') || (Array.isArray(checks) && checks.some(c => [pendingWriter, missingWriter].includes(c?.code)))
   const uncertain = writerBlocked || checkpoint === null || !recovery || recovery.cluster_start_blocked || recovery.next_checks.length > 0 ||

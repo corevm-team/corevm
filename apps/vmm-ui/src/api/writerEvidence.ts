@@ -4,7 +4,8 @@ export const writerWarning = 'CoreSAN writer handoff unverified. Keep both copie
 
 export const changedSource = 'source_start_generation_changed'
 export const missingSource = 'missing_source_start_generation'
-const sourceChecks = [changedSource, missingSource, 'missing_source_fence_slots', 'verify_source_fence_slots']
+export const invalidSource = 'invalid_source_start_generation'
+const sourceChecks = [changedSource, missingSource, invalidSource, 'missing_source_fence_slots', 'verify_source_fence_slots']
 export const changedGeneration = 'target_start_generation_changed'
 export const missingGeneration = 'missing_target_start_generation'
 const targetChecks = [changedGeneration, missingGeneration, 'verify_target_definition', 'verify_target_runtime', 'missing_target_install_slots', 'verify_target_install_slots', 'verify_target_checkpoint_binding']
