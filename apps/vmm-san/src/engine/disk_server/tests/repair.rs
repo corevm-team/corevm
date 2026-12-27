@@ -1423,3 +1423,168 @@ fn online_return_new_content_keeps_only_current_intent() {
             current.verify(&fs::read(target).unwrap()).unwrap();
         });
 }
+
+fn queue_page_repair(state: &CoreSanState, g: &Generation, backend: &str) {
+    chunk::FAIL_SYNC.with(|f| f.set(Some("space")));
+    let err = g.install(state, backend, b"original").unwrap_err();
+    assert!(err.contains("os error 28"), "{err}");
+}
+
+#[tokio::test]
+async fn online_return_page_boundary_removal_rebind_and_reentry() {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    let path = |name: &str| g.path(dir.0.join(name).to_str().unwrap()).unwrap();
+    let register = |id: &str, name: &str| {
+        state
+            .db
+            .write()
+            .execute(
+                "INSERT INTO backends(id,node_id,path) VALUES (?1,'local',?2)",
+                params![id, dir.0.join(name).to_str().unwrap()],
+            )
+            .unwrap();
+    };
+    for n in 0..11 {
+        let id = format!("a{n:02}");
+        register(&id, &id);
+    }
+    for id in ["a08", "a09", "a10"] {
+        queue_page_repair(&state, &g, id);
+    }
+    let pending = || {
+        state.db.read().query_row(
+        "SELECT group_concat(backend_id) FROM (SELECT backend_id FROM repair_intents_v1 ORDER BY backend_id)",
+        [], |r|r.get::<_,String>(0)).unwrap()
+    };
+    let client = crate::peer::client::PeerClient::new("");
+    let mut cursor = crate::engine::verified::RepairCursor::default();
+    // a00..a07 are empty. The ninth ID is lookahead only.
+    cursor.retry(&state, &client).await.unwrap();
+    assert_eq!(pending(), "a08,a09,a10");
+    for (name, bytes) in [
+        ("a07", b"retired!"),
+        ("a08", b"old root"),
+        ("new08", b"new root"),
+    ] {
+        let dest = path(name);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(dest, bytes).unwrap();
+    }
+    {
+        let db = state.db.write();
+        db.execute_batch(
+            "DELETE FROM backends WHERE id='a07';
+                          UPDATE backends SET status='offline' WHERE id='a09';",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE backends SET path=?1 WHERE id='a08'",
+            [dir.0.join("new08").to_str().unwrap()],
+        )
+        .unwrap();
+    }
+    cursor.retry(&state, &client).await.unwrap();
+    assert_eq!(pending(), "a08,a09");
+    assert_eq!(status(&state, g.id, "a10"), "synced");
+    g.verify(&fs::read(path("a10")).unwrap()).unwrap();
+    assert!(!path("a09").try_exists().unwrap());
+
+    register("a07", "new07");
+    queue_page_repair(&state, &g, "a07");
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='online' WHERE id='a09'", [])
+        .unwrap();
+    cursor.retry(&state, &client).await.unwrap();
+    assert_eq!(pending(), "a08,a09");
+    g.verify(&fs::read(path("new07")).unwrap()).unwrap();
+    cursor.retry(&state, &client).await.unwrap();
+    assert_eq!(pending(), "a08");
+    assert_eq!(status(&state, g.id, "a09"), "synced");
+    g.verify(&fs::read(path("a09")).unwrap()).unwrap();
+    assert_eq!(fs::read(path("a07")).unwrap(), b"retired!");
+    assert_eq!(fs::read(path("a08")).unwrap(), b"old root");
+    assert_eq!(fs::read(path("new08")).unwrap(), b"new root");
+    let invalid: (String, i64) = state
+        .db
+        .read()
+        .query_row(
+            "SELECT root,(SELECT COUNT(*) FROM chunk_replicas WHERE backend_id='a08')
+         FROM repair_intents_v1 WHERE backend_id='a08'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(invalid, (dir.0.join("a08").to_str().unwrap().into(), 0));
+}
+
+#[tokio::test]
+async fn online_return_low_chunk_retries_under_same_target_inflow() {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, &b"original".repeat(14));
+    let mut ids: Vec<_> = (0..14)
+        .map(|i| chunk::deterministic_chunk_id(g.file, i))
+        .collect();
+    ids.sort_unstable();
+    let root = dir.0.join("target");
+    let root = root.to_str().unwrap();
+    state
+        .db
+        .write()
+        .execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('m','local',?1)",
+            [root],
+        )
+        .unwrap();
+    let low = Generation::load(&state.db.read(), ids[0]).unwrap();
+    state
+        .db
+        .write()
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER reject_low BEFORE INSERT ON chunk_replicas
+         WHEN NEW.backend_id='m' AND NEW.chunk_id={} BEGIN SELECT RAISE(IGNORE); END;",
+            low.id
+        ))
+        .unwrap();
+    let mut cursor = crate::engine::verified::RepairCursor::default();
+    let client = crate::peer::client::PeerClient::new("");
+    let enqueue = |id| {
+        let job = Generation::load(&state.db.read(), id).unwrap();
+        queue_page_repair(&state, &job, "m");
+    };
+    enqueue(ids[0]);
+    enqueue(ids[1]);
+    for round in 0..6 {
+        for &id in &ids[2 + round * 2..4 + round * 2] {
+            enqueue(id);
+        }
+        if round == 3 {
+            state
+                .db
+                .write()
+                .execute_batch("DROP TRIGGER reject_low")
+                .unwrap();
+        }
+        cursor.retry(&state, &client).await.unwrap();
+        let counts:(i64,i64)=state.db.read().query_row(
+            "SELECT (SELECT COUNT(*) FROM repair_intents_v1 WHERE backend_id='m' AND chunk_id=?1),
+                    (SELECT COUNT(*) FROM chunk_replicas WHERE backend_id='m' AND chunk_id=?1 AND state='synced')",
+            [low.id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        // Frozen ranges end at ids[3] and ids[7]. Retry low in rounds 1,3,6.
+        assert_eq!(
+            counts,
+            if round < 5 { (1, 0) } else { (0, 1) },
+            "round {}",
+            round + 1
+        );
+        if round == 0 || round == 2 {
+            let path = low.path(root).unwrap();
+            low.verify(&fs::read(&path).unwrap()).unwrap();
+            fs::write(path, b"damaged!").unwrap();
+        }
+    }
+    low.verify(&fs::read(low.path(root).unwrap()).unwrap())
+        .unwrap();
+}

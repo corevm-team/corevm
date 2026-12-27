@@ -1214,3 +1214,56 @@ fn destination_report_collected_before_assignment_is_not_current_evidence() {
         2
     );
 }
+
+#[test]
+fn raw_upgrade_across_dst_keeps_distinct_utc_hours_and_rejects_late_gap_fill() {
+    // Europe/Berlin spring forward and fall back. The two local 02:00
+    // hours in October must have different UTC keys.
+    for boundary in [1_743_296_400, 1_761_440_400] {
+        let db = setup();
+        db.execute_batch("DROP TABLE ops_hourly").unwrap();
+        db.execute(
+            "INSERT INTO ops_series(scope,target,metric,unit,seen)
+            VALUES('corenet','link','link_used_pct','%',?)",
+            [boundary],
+        )
+        .unwrap();
+        for (dt, value) in [(-720 * 3600, 77.), (-1, 15.), (0, 20.), (10, 30.)] {
+            db.execute(
+                "INSERT INTO ops_points VALUES(1,?,?)",
+                params![boundary + dt, value],
+            )
+            .unwrap();
+        }
+        // The last timestamp and analysis are populated as in an existing raw database.
+        let a = analyze(
+            &[(boundary - 1, 15.), (boundary, 20.), (boundary + 10, 30.)],
+            true,
+            None,
+        );
+        db.execute(
+            "UPDATE ops_series SET last_ts=?,value=30,analysis=?",
+            params![boundary + 10, serde_json::to_string(&a).unwrap()],
+        )
+        .unwrap();
+        hourly::install(&db, boundary + 20).unwrap();
+        let now = boundary + 7205;
+        link_utilization(&db, now, "link", boundary + 3601, 99.).unwrap();
+        add(&db, now, 40.);
+        hourly::install(&db, now).unwrap();
+        assert_eq!(
+            hours(&db, 1, now, 720),
+            json!([
+                {"ts":boundary-3600,"min":15.,"max":15.,"avg":15.,"count":1},
+                {"ts":boundary,"min":20.,"max":30.,"avg":25.,"count":2},
+                {"ts":boundary+7200,"min":40.,"max":40.,"avg":40.,"count":1}
+            ])
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM ops_hourly", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            3
+        );
+    }
+}
