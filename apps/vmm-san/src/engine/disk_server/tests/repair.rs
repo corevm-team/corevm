@@ -777,3 +777,87 @@ fn publish_guard_ignored_intent_cannot_start_copy() {
     assert!(!other.try_exists().unwrap());
     assert_eq!(status(&state, g.id, "b"), "synced");
 }
+
+async fn shared_repair_restart(fault: &str) {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"originaloriginal");
+    age(&state);
+    dedup::consolidate_sha256(&state, "v", &g.sha)
+        .await
+        .unwrap();
+    let mirror = dir.0.join("mirror");
+    let root = mirror.to_str().unwrap();
+    let (first, second) = {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('m','local',?1)",
+            [root],
+        )
+        .unwrap();
+        let load = |i| Generation::load(&db, chunk::deterministic_chunk_id(g.file, i)).unwrap();
+        (load(0), load(1))
+    };
+    assert_eq!(first.dedup.as_ref(), Some(&g.sha));
+    assert_eq!(second.dedup, first.dedup);
+    first.install(&state, "m", b"original").unwrap();
+    let check = |s: &CoreSanState, mirror_refs: i64, pending: i64| {
+        let db = s.db.read();
+        for (backend, expected) in [("b", 2), ("m", mirror_refs)] {
+            let counts: (i64, i64) = db
+                .query_row(
+                    "SELECT ref_count,(SELECT COUNT(*) FROM chunk_replicas
+                 WHERE backend_id=?1 AND node_id='local' AND state='synced' AND chunk_id IN (?3,?4))
+                 FROM dedup_store WHERE volume_id='v' AND backend_id=?1 AND sha256=?2",
+                    params![backend, g.sha, first.id, second.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(counts, (expected, expected), "{backend}");
+        }
+        let intents: i64=db.query_row(
+            "SELECT COUNT(*) FROM repair_intents_v1 WHERE chunk_id=?1 AND backend_id='m' AND sha256=?2",
+            params![second.id,g.sha],|r|r.get(0)).unwrap();
+        assert_eq!(intents, pending);
+        assert_eq!(
+            chunk::read_chunk_data(&db, g.file, 0, 16, "v", "local", 8).unwrap(),
+            b"originaloriginal"
+        );
+        first
+            .verify(&fs::read(first.path(root).unwrap()).unwrap())
+            .unwrap();
+    };
+    check(&state, 1, 0);
+    state.db.write().execute_batch(fault).unwrap();
+    let result = second.install(&state, "m", b"original");
+    check(&state, 1, 1);
+    assert!(result.is_err());
+    drop(state);
+    let next = restart_repair_state(&dir);
+    check(&next, 1, 1);
+    sanitize::run_startup_sanitize(&next).await;
+    check(&next, 2, 0);
+    // Force both logical reads through the recovered mirror.
+    next.db
+        .write()
+        .execute("UPDATE backends SET status='offline' WHERE id='b'", [])
+        .unwrap();
+    check(&next, 2, 0);
+}
+
+#[tokio::test]
+async fn shared_repair_rollback_after_recount() {
+    shared_repair_restart(
+        "CREATE TEMP TRIGGER keep_intent BEFORE DELETE ON repair_intents_v1
+        WHEN OLD.backend_id='m' BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn shared_repair_ignored_recount() {
+    shared_repair_restart(
+        "CREATE TEMP TRIGGER skip_count BEFORE UPDATE OF ref_count ON dedup_store
+        WHEN NEW.backend_id='m' BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .await;
+}

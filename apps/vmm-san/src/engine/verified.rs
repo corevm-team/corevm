@@ -266,12 +266,15 @@ pub(super) fn recount(
     node: &str,
     size: usize,
 ) -> Result<(), String> {
-    db.execute("INSERT INTO dedup_store(sha256,volume_id,backend_id,size_bytes,ref_count)
+    let changed = db.execute("INSERT INTO dedup_store(sha256,volume_id,backend_id,size_bytes,ref_count)
         SELECT ?1,?2,?3,?4,COUNT(*) FROM file_chunks fc JOIN file_map f ON f.id=fc.file_id
         JOIN chunk_replicas cr ON cr.chunk_id=fc.id
         WHERE fc.dedup_sha256=?1 AND f.volume_id=?2 AND cr.backend_id=?3 AND cr.node_id=?5
         ON CONFLICT(sha256,volume_id,backend_id) DO UPDATE SET ref_count=excluded.ref_count,size_bytes=excluded.size_bytes",
         params![sha,volume,backend,size,node]).map_err(|e|e.to_string())?;
+    if changed != 1 {
+        return Err("dedup reference count unconfirmed".into());
+    }
     Ok(())
 }
 
