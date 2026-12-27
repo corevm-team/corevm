@@ -4,9 +4,10 @@ import { closeCode } from '../api/stopEvidence'
 import { Link } from 'react-router-dom'
 import { useClusterStore } from '../stores/clusterStore'
 import type { VmDetail } from '../api/types'
-import { datastoreForSlot, evidence, matchesVm, type Gap } from '../api/haEvidence'
+import { datastoreForSlot, evidence, matchesVm, restartCode, type Gap } from '../api/haEvidence'
 
 const reasons: Record<string, string> = {
+  [restartCode]: 'A prior HA restart lacked confirmation at this check. Verify the current HA status before any action.',
   [cvgCode]: cvgHelp,
   [unavailableCode]: 'The selected destination is unavailable. Recheck maintenance, heartbeat, capacity and CoreSAN identity.',
   [firmwareCode]: 'Verify persistent firmware variables on the destination. A local UEFI variable store may be stale.',

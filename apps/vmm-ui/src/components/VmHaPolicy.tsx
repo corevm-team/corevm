@@ -1,3 +1,4 @@
+import RestartNotice from './RestartNotice'
 import { Link } from 'react-router-dom'
 import MirrorStatus from './MirrorStatus'
 import { currentTarget, cvgCode, cvgHelp, cvgSource } from '../api/haPlacement'
@@ -12,7 +13,7 @@ import { Review } from './Guide'
 import Button from './Button'
 
 import type { VmDetail } from '../api/types'
-import { evidence, matchesVm, type Gap, type MirrorReport } from '../api/haEvidence'
+import { evidence, matchesVm, restartCode, restartPending, type Gap, type MirrorReport } from '../api/haEvidence'
 import Evidence from './HaEvidence'
 
 interface Policy extends MirrorReport {
@@ -38,7 +39,7 @@ function policyHold(p: Policy) {
 }
 
 function editable(p: Policy, vm: Pick<VmDetail, 'host_id'>) {
-  if (policyHold(p)) return false
+  if (policyHold(p) || restartPending(p.missing_evidence, p.ram_mirror?.missing_evidence)) return false
   const gaps = [p.missing_evidence, p.ram_mirror?.missing_evidence].filter(list => list !== undefined)
   if (!gaps.every(evidence) || !matchesVm(gaps.flat(), vm)) return false
   if (p.ha_protected !== undefined && p.ha_protected !== (p.mode !== 'off')) return false
@@ -88,7 +89,7 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
         matchesVm([...gaps, ...(ram ?? [])], { host_id: hostId })
       updateHaHolds(id, {
         close: policyHold(data) ? true : consistent && evidence(ram) ? false : undefined,
-        review: data.recovery_needs_review === true ? true
+        review: data.recovery_needs_review === true || restartPending(gaps, ram) ? true
           : data.recovery_needs_review === false && (consistent || (!stale && editable(data, { host_id: hostId }))) ? false : undefined,
       })
       setPolicy(data)
@@ -98,6 +99,9 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
 
   const hold = closeHold(policy?.missing_evidence, policy?.ram_mirror?.missing_evidence, rejected)
   const lists = [policy?.missing_evidence, policy?.ram_mirror?.missing_evidence, rejected]
+  const restart = restartPending(...lists)
+  const blockers = policy && messages(policy.blockers) ? policy.blockers.filter(reason => !restart ||
+    reason !== 'Restart reservation unresolved. Verify the activation and storage ownership before retrying.') : []
   const cvg = cvgSource(hostId, ...lists)
   const cvgHosts = cvg ? hosts.filter(h => h.id === cvg && h.cluster_id === vm.cluster_id) : []
   const reported = firmwareTarget(hostId, ...lists)
@@ -105,17 +109,17 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
   const firmware = reported && target !== reported ? null : reported
   function remaining(gaps?: Gap[], historical = false) {
     return Array.isArray(gaps) ? gaps.filter(g => ![closeCode, firmwareCode, cvgCode].includes(g?.code) &&
-      (historical || g?.code !== 'quorum' || !evidence([g])))
+      (g?.code !== restartCode || !evidence([g])) && (historical || g?.code !== 'quorum' || !evidence([g])))
       .map(g => target === null && g?.role === 'target' ? { ...g, host_id: null } : g) : gaps
   }
   const specialized = !!hold || firmware !== undefined || cvg !== undefined
   function showEvidence(gaps?: Gap[]) {
-    return !!remaining(gaps)?.length || (!specialized && !gaps?.length)
+    return !!remaining(gaps)?.length || (!specialized && !restart && !gaps?.length)
   }
   const destinations = firmware ? hosts.filter(h => h.id === firmware && h.cluster_id === vm.cluster_id) : []
   const source = hold?.source
   const matching = source ? hosts.filter(h => h.id === source && h.cluster_id === vm.cluster_id) : []
-  const blocked = !!remembered || !!hold || stale || !policy || !editable(policy, vm) || uncertain || busy
+  const blocked = restart || !!remembered || !!hold || stale || !policy || !editable(policy, vm) || uncertain || busy
   async function save() {
     if (blocked || !choice || choice === policy.mode) return
     setBusy(true)
@@ -132,6 +136,7 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
       if (response?.status === 409 && body?.vm_id === id && body.requested_mode === choice && body.mode === policy.mode) {
         setMessage(messages(body.blockers) && body.blockers.length ? body.blockers.join(' · ') : 'Policy change blocked.')
         if (closeHold(body.missing_evidence)) updateHaHolds(id, { close: true })
+        if (restartPending(body.missing_evidence)) updateHaHolds(id, { review: true })
         if (evidence(body.missing_evidence) || closeHold(body.missing_evidence) || cvgSource(hostId, body.missing_evidence) !== undefined) setRejected(body.missing_evidence)
       } else {
         setUncertain(true)
@@ -146,7 +151,8 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
       <Button size="sm" variant="outline" aria-disabled={busy} onClick={() => { if (!busy) reload() }}>Refresh HA</Button>
     </div>
     <Link className="inline-block text-vmm-accent" to={'/operations/tasks?vm=' + encodeURIComponent(id)}>Recent VM tasks</Link>
-    {remembered?.review && <p role="alert" className="text-vmm-warning">Activation is uncertain. HA may have changed write ownership before sending a start request.
+    {restart && <RestartNotice />}
+    {remembered?.review && !restart && <p role="alert" className="text-vmm-warning">Activation is uncertain. HA may have changed write ownership before sending a start request.
       Verify both hosts and exclusive storage ownership. Do not retry recovery or start either copy.</p>}
     {remembered?.close && !hold && <p role="alert">The last CoreSAN handover check is unresolved. Refresh HA to verify source FLUSH and CLOSE.</p>}
     {stale ? <p role="alert">VM inventory is out of date. Wait for the VM to refresh.</p> : failed ? <p role="alert">Cannot read HA policy. Check administrator access and refresh.</p>
@@ -178,11 +184,11 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
       </section>}
       {specialized && <Button size="sm" variant="outline" onClick={() => onDiagnosis(firmware, cvg)}>Open migration diagnosis</Button>}
       {!remembered && !hold && !editable(policy, vm) && <p role="alert">Incomplete policy or conflicting recovery status. Changes are disabled. Check current operations and refresh HA.</p>}
-      {messages(policy.blockers) && !!policy.blockers.length &&
-        <ul className="list-disc pl-5 text-vmm-warning">{policy.blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
+      {!!blockers.length &&
+        <ul className="list-disc pl-5 text-vmm-warning">{blockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
       {policy.mode !== 'off' && showEvidence(policy.missing_evidence) &&
         <Evidence vm={vm} gaps={remaining(policy.missing_evidence)} />}
-      {!hold && <>
+      {!hold && !restart && <>
         <div className="flex flex-wrap gap-3 items-end">
           <label>Change policy
             <select className="block mt-1 p-2 rounded-md bg-vmm-surface border border-vmm-border" disabled={blocked}
@@ -197,7 +203,7 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
         {choice && choice !== policy.mode && <p>{choice === 'off' ? 'Saving disables automatic HA recovery for this VM.' : 'Saving requests restart protection. Missing isolation or disk evidence still blocks failover.'}</p>}
       </>}
       {message && <p role="status">{message}</p>}
-      {rejected && !hold && (!specialized || !!remaining(rejected, true)?.length) && <section aria-label="Rejected policy"><h3>Requested policy blocked</h3><Evidence vm={vm} gaps={remaining(rejected, true)} /></section>}
+      {rejected && !hold && ((!specialized && !restart) || !!remaining(rejected, true)?.length) && <section aria-label="Rejected policy"><h3>Requested policy blocked</h3><Evidence vm={vm} gaps={remaining(rejected, true)} /></section>}
       <details className="text-vmm-text-dim"><summary className="cursor-pointer">RAM mirroring prerequisites</summary>
         <p className="my-2">This portal does not enable RAM mirroring.</p>
         <p>How to interpret RAM checkpoint errors when reported</p>

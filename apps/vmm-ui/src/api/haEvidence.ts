@@ -11,8 +11,15 @@ export interface Gap {
   slot?: number
 }
 
+export const restartCode = 'unresolved_restart_reservation'
+
+export function restartPending(...lists: unknown[]) {
+  return lists.some(list => Array.isArray(list) && list.some(gap =>
+    gap?.code === restartCode && gap.role === 'cluster' && gap.host_id == null && gap.slot === undefined))
+}
+
 const scopes: Record<string, Gap['role']> = {
-  [cvgCode]: 'source', [unavailableCode]: 'target',
+  [restartCode]: 'cluster', [cvgCode]: 'source', [unavailableCode]: 'target',
   [firmwareCode]: 'target', [closeCode]: 'source', quorum: 'cluster', host_fence: 'source', atomic_activation: 'target', consistent_checkpoint: 'source',
   disk_inventory: 'source', exclusive_writer: 'target', coresan_identity: 'source',
   remote_generation: 'target', receipt_verify: 'target',
@@ -100,7 +107,7 @@ export function drsStatus(vmId: string, data: unknown) {
   const ram = p.ram_mirror?.missing_evidence
   return {
     complete: typeof p.recovery_needs_review === 'boolean' && evidence(current) && evidence(ram),
-    review: p.recovery_needs_review === true,
+    review: p.recovery_needs_review === true || restartPending(current, ram),
     close: [current, ram].some(list => Array.isArray(list) && list.some(g => g?.code === closeCode)),
   }
 }

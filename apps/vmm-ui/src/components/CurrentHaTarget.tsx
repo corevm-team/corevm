@@ -1,9 +1,10 @@
+import RestartNotice from './RestartNotice'
 import { useVmStore } from '../stores/vmStore'
 import { closeHold } from '../api/stopEvidence'
 import MirrorStatus from './MirrorStatus'
 import { useEffect, useState } from 'react'
 import api from '../api/client'
-import { evidence, verifiedCloseClear, type Gap, type MirrorReport } from '../api/haEvidence'
+import { evidence, restartPending, verifiedCloseClear, type Gap, type MirrorReport } from '../api/haEvidence'
 import { currentTarget, unavailableCode } from '../api/haPlacement'
 import type { Task } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
@@ -39,7 +40,7 @@ export default function CurrentHaTarget({ task }: { task: Task }) {
         useVmStore.getState().updateHaHolds(id, {
           close: closeHold(gaps, ram) ? true
             : previous?.close && previous === useVmStore.getState().haHolds.get(id) && verifiedCloseClear(id, data) ? false : undefined,
-          review: data.recovery_needs_review === true ? true : undefined,
+          review: data.recovery_needs_review === true || restartPending(gaps, ram) ? true : undefined,
         })
         const all = [...gaps, ...(ram ?? [])]
         setResult({ task, revision, gaps: all, report: data,
@@ -50,17 +51,19 @@ export default function CurrentHaTarget({ task }: { task: Task }) {
     return () => controller.abort()
   }, [task, revision])
   const active = result?.task === task && result.revision === revision ? result : undefined
+  const restart = restartPending(active?.gaps)
   const target = active && currentTarget(hosts, active.gaps)
   const host = target && hosts.find(h => h.id === target)
   return <section aria-label="Current HA check" className="space-y-1">
     <h3 className="font-semibold">Current HA check</h3>
     <p role="status">Current destination · {!active ? 'Checking…' : !host ? 'Host unknown'
       : host.hostname + ' (' + host.id + ')'}</p>
+    {restart && <RestartNotice />}
     {active?.report && <MirrorStatus report={active.report} />}
     {active?.failed && <p>Cannot verify current HA evidence. Check access and refresh the task.</p>}
     {active?.unavailable && <p>The selected destination is unavailable. Check maintenance, host connectivity and CoreSAN.</p>}
     {holds?.close && <p role="alert">CoreSAN handover unresolved. Verify source FLUSH and CLOSE separately from HA activation.</p>}
-    {holds?.review && task.status !== 'needs_review' && <p role="alert">Activation is uncertain. Check both hosts and exclusive ownership. Refresh the VM’s HA policy before any action.</p>}
+    {holds?.review && !restart && task.status !== 'needs_review' && <p role="alert">Activation is uncertain. Check both hosts and exclusive ownership. Refresh the VM’s HA policy before any action.</p>}
     <p>A candidate for verification does not confirm activation or permission to start.</p>
   </section>
 }

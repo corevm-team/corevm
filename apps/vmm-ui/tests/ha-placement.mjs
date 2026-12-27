@@ -11,7 +11,7 @@ for (const name of ['coreSan', 'cpuProfile', 'firmwareEvidence', 'stopEvidence',
   urls.set(name, 'data:text/javascript,' + encodeURIComponent(code))
 }
 const { currentTarget, cvgSource, placementKey } = await import(urls.get('haPlacement'))
-const { evidence, taskSelection, mirrorSummary, drsStatus, verifiedCloseClear } = await import(urls.get('haEvidence'))
+const { evidence, taskSelection, mirrorSummary, drsStatus, verifiedCloseClear, restartPending } = await import(urls.get('haEvidence'))
 const gap = { code: 'verify_cvg1_quiescence', role: 'source', host_id: 'a' }
 const target = { code: 'atomic_activation', role: 'target', host_id: 'c' }
 const host = { id: 'c', status: 'online', cluster_id: 'production' }
@@ -172,4 +172,23 @@ test('retiring a remembered CLOSE hold requires complete current evidence for th
     { missing_evidence: [close] }, { ram_mirror: { missing_evidence: [close] } },
     { missing_evidence: null }, { ram_mirror: {} }])
     assert.equal(verifiedCloseClear('vm0', { ...base, ...change }), false)
+})
+
+test('unconfirmed restart is cluster-scoped and independent of CLOSE and destination evidence', () => {
+  const restart = { code: 'unresolved_restart_reservation', role: 'cluster' }
+  const close = { code: 'verify_coresan_flush_and_close', role: 'source', host_id: 'a' }
+  assert(evidence([restart]))
+  assert(restartPending([], [restart]))
+  assert(restartPending([restart], []))
+  assert.equal(currentTarget([host], [restart, close]), undefined)
+  assert.equal(currentTarget([host], [restart, close, target]), 'c')
+  for (const change of [{ role: 'source' }, { host_id: 'c' }, { slot: 0 }]) {
+    const invalid = [{ ...restart, ...change }]
+    assert(!evidence(invalid))
+    assert(!restartPending(invalid))
+  }
+  const report = { vm_id: 'vm0', recovery_needs_review: false, missing_evidence: [close], ram_mirror: { missing_evidence: [restart] } }
+  assert.deepEqual(drsStatus('vm0', report), { complete: true, review: true, close: true })
+  assert.equal(drsStatus('vm01', report).review, false)
+  assert(!verifiedCloseClear('vm0', { ...report, missing_evidence: [] }))
 })
