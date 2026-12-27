@@ -752,7 +752,96 @@ pub struct ColdSanGrant {
     pub slots: Vec<ColdSanProof>,
 }
 
+/// Batch captured by a trusted provider, in the original VM inventory order.
+/// Named fields keep the source and destination observations distinct at the call site.
+pub struct ColdSanObservations<'a> {
+    pub pinned: &'a [ColdSanIdentity],
+    pub source_pid: u32,
+    pub source: &'a [ColdSanIdentity],
+    pub opens: &'a [ColdSanOpen],
+    pub confirmed: &'a [ColdSanReceipt],
+    pub target: &'a [ColdSanIdentity],
+    pub verified: &'a [ColdSanReceipt],
+}
+
 impl ColdSanGrant {
+    /// Trusted provider only. Pass the original reserved commands and pins, the
+    /// source process's OPEN and CONFIRM results, and the target's independently
+    /// resolved identities and VERIFY results in VM order. Never derive target
+    /// evidence from the source. Receipts do not authenticate task or VM IDs.
+    /// This checks consistency, not provenance, drain freshness or writer authority.
+    pub fn from_observations<S: Serialize, T: Serialize>(
+        source_cmd: &ColdCommand<S>,
+        target_cmd: &ColdCommand<T>,
+        san_nodes: (&str, &str),
+        checkpoint: &str,
+        observations: ColdSanObservations<'_>,
+    ) -> Result<Self, String> {
+        let ColdSanObservations {
+            pinned,
+            source_pid,
+            source,
+            opens,
+            confirmed,
+            target,
+            verified,
+        } = observations;
+        if source_cmd.action != ColdAction::CheckSource
+            || target_cmd.action != ColdAction::CheckTarget
+            || source_cmd.task != target_cmd.task
+            || source_cmd.vm != target_cmd.vm
+            || source_cmd.node == target_cmd.node
+        {
+            return Err("Mismatched CoreSAN preflight commands".into());
+        }
+        let images = source_cmd.storage_inventory()?;
+        if images != target_cmd.storage_inventory()? {
+            return Err("CoreSAN preflight inventories differ".into());
+        }
+        let count = images.len();
+        if count == 0
+            || [
+                pinned.len(),
+                source.len(),
+                opens.len(),
+                confirmed.len(),
+                target.len(),
+                verified.len(),
+            ]
+            .into_iter()
+            .any(|len| len != count)
+        {
+            return Err("Incomplete or unexpected CoreSAN slot evidence".into());
+        }
+        let grant = Self {
+            task: source_cmd.task.clone(),
+            vm: source_cmd.vm.clone(),
+            source: source_cmd.node.clone(),
+            target: target_cmd.node.clone(),
+            san_nodes: (san_nodes.0.into(), san_nodes.1.into()),
+            checkpoint_id: checkpoint.into(),
+            slots: (0..count)
+                .map(|i| ColdSanProof {
+                    pinned: pinned[i].clone(),
+                    source: source[i].clone(),
+                    source_pid,
+                    source_open: opens[i].clone(),
+                    confirmed: confirmed[i].clone(),
+                    target: target[i].clone(),
+                    verified: verified[i].clone(),
+                })
+                .collect(),
+        };
+        grant.verify(
+            &source_cmd.task,
+            &source_cmd.vm,
+            &source_cmd.node,
+            &target_cmd.node,
+            &images,
+        )?;
+        Ok(grant)
+    }
+
     fn proof_uuid(value: &str) -> Result<uuid::Uuid, &'static str> {
         uuid::Uuid::parse_str(value)
             .ok()
@@ -1607,6 +1696,121 @@ mod cold_v1_tests {
             });
         }
         (grant, images)
+    }
+
+    #[test]
+    fn cold_grant_from_observations_requires_both_hosts_and_complete_ordered_evidence() {
+        let (original, images) = two_slot_grant(1);
+        let mut src = request().cold_v1;
+        src.action = ColdAction::CheckSource;
+        src.task = original.task.clone();
+        src.vm = original.vm.clone();
+        src.node = original.source.clone();
+        src.config.disk_images = images.iter().map(|img| img.path.clone()).collect();
+        src.roots = images
+            .iter()
+            .map(|img| {
+                (
+                    "/vmm/san/demo".into(),
+                    format!("coresan://{}", img.volume_id),
+                    "coresan".into(),
+                )
+            })
+            .collect();
+        let mut dst = src.clone();
+        dst.action = ColdAction::CheckTarget;
+        dst.node = original.target.clone();
+
+        let assemble = |src: &ColdCommand,
+                        dst: &ColdCommand,
+                        evidence: &ColdSanGrant,
+                        truncate: &str,
+                        checkpoint: &str| {
+            let pinned: Vec<_> = evidence.slots.iter().map(|s| s.pinned.clone()).collect();
+            let source: Vec<_> = evidence.slots.iter().map(|s| s.source.clone()).collect();
+            let opens: Vec<_> = evidence
+                .slots
+                .iter()
+                .map(|s| s.source_open.clone())
+                .collect();
+            let confirmed: Vec<_> = evidence.slots.iter().map(|s| s.confirmed.clone()).collect();
+            let target: Vec<_> = evidence.slots.iter().map(|s| s.target.clone()).collect();
+            let verified: Vec<_> = evidence.slots.iter().map(|s| s.verified.clone()).collect();
+            let len = |key| if truncate == key { 1 } else { 2 };
+            ColdSanGrant::from_observations(
+                src,
+                dst,
+                (&original.san_nodes.0, &original.san_nodes.1),
+                checkpoint,
+                ColdSanObservations {
+                    pinned: &pinned[..len("pins")],
+                    source_pid: 42,
+                    source: &source[..len("source")],
+                    opens: &opens[..len("opens")],
+                    confirmed: &confirmed[..len("confirmed")],
+                    target: &target[..len("target")],
+                    verified: &verified[..len("verified")],
+                },
+            )
+        };
+        let grant = assemble(&src, &dst, &original, "", &original.checkpoint_id).unwrap();
+        assert_eq!(grant, original);
+        src.verify_storage(Some(&grant)).unwrap();
+        dst.verify_storage(Some(&grant)).unwrap();
+        for list in ["pins", "source", "opens", "confirmed", "target", "verified"] {
+            assert!(
+                assemble(&src, &dst, &original, list, &original.checkpoint_id).is_err(),
+                "{list}"
+            );
+        }
+        let (other, _) = two_slot_grant(2);
+        let drained = assemble(&src, &dst, &other, "", &other.checkpoint_id).unwrap();
+        grant.verify_drain(&drained).unwrap();
+        // All observations agree with one another, but not with the reservation.
+        assert!(assemble(&src, &dst, &other, "", &original.checkpoint_id).is_err());
+        for case in ["vm", "task", "host", "action", "order", "short", "root"] {
+            let mut changed = dst.clone();
+            match case {
+                "vm" => changed.vm.push('x'),
+                "task" => changed.task.push('x'),
+                "host" => changed.node = src.node.clone(),
+                "action" => changed.action = ColdAction::Install,
+                "order" => changed.config.disk_images.swap(0, 1),
+                "short" => {
+                    changed.config.disk_images.pop();
+                    changed.roots.pop();
+                }
+                _ => changed.roots[1].1 = "coresan://11223344-1122-4334-8112-123456789012".into(),
+            }
+            assert!(
+                assemble(&src, &changed, &original, "", &original.checkpoint_id).is_err(),
+                "{case}"
+            );
+        }
+        for case in [
+            "pin", "source", "pid", "open", "confirm", "target", "verify", "node", "swapped",
+        ] {
+            let mut changed = original.clone();
+            let slot = &mut changed.slots[1];
+            match case {
+                "pin" => slot.pinned.file_id += 1,
+                "source" => slot.source.size_bytes += 1,
+                "pid" => slot.source_open.client_pid += 1,
+                "open" => slot.source_open.version += 1,
+                "confirm" => slot.confirmed = other.slots[1].confirmed.clone(),
+                "target" => slot.target.file_id += 1,
+                "verify" => slot.verified = other.slots[1].verified.clone(),
+                "node" => {
+                    slot.confirmed.manifest.request.target_node = "new".into();
+                    slot.verified.manifest.request.target_node = "new".into();
+                }
+                _ => changed.slots.swap(0, 1),
+            }
+            assert!(
+                assemble(&src, &dst, &changed, "", &original.checkpoint_id).is_err(),
+                "{case}"
+            );
+        }
     }
 
     fn set_flush(slot: &mut ColdSanProof, flush: String) {
