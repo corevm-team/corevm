@@ -753,7 +753,22 @@ impl ColdSanGrant {
         {
             return Err("Missing or mismatched CoreSAN handoff binding".into());
         }
+        // Direct inventories must follow cold_images: ascending occupied
+        // disk slots (gaps allowed), then at most one optional ISO.
+        if images[0].slot == ColdImageSlot::Iso {
+            return Err("CoreSAN inventory must start with a VM disk".into());
+        }
+        for pair in images.windows(2) {
+            match (pair[0].slot, pair[1].slot) {
+                (ColdImageSlot::Disk(a), ColdImageSlot::Disk(b)) if a < b => {}
+                (ColdImageSlot::Disk(_), ColdImageSlot::Iso) => {}
+                (previous, next) => {
+                    return Err(format!("CoreSAN {next:?}: invalid slot after {previous:?}"));
+                }
+            }
+        }
         let mut files = std::collections::BTreeSet::new();
+        let mut paths = std::collections::BTreeMap::new();
         let mut sessions = std::collections::BTreeSet::new();
         let mut flushes = std::collections::BTreeSet::new();
         let mut receipts = std::collections::BTreeSet::new();
@@ -801,6 +816,17 @@ impl ColdSanGrant {
                     &binding.target,
                 )
                 .map_err(|e| format!("{e} for {:?}", image.slot))?;
+            // Direct callers can bypass cold_inventory. Recreating a file may
+            // change its ID while both OPENs still refer to the same path.
+            let volume = uuid::Uuid::parse_str(&image.volume_id)
+                .map(|id| id.to_string())
+                .unwrap_or_else(|_| image.volume_id.clone());
+            if let Some(first) = paths.insert((volume, &binding.pinned.rel_path), image.slot) {
+                return Err(format!(
+                    "CoreSAN {:?}: volume file already attached as {first:?}",
+                    image.slot
+                ));
+            }
         }
         Ok(())
     }
@@ -1123,6 +1149,10 @@ mod cold_v1_tests {
     }
 
     fn two_slot_grant(stage: u128) -> (ColdSanGrant, Vec<ColdSanImage>) {
+        slot_grant(stage, 2)
+    }
+
+    fn slot_grant(stage: u128, count: usize) -> (ColdSanGrant, Vec<ColdSanImage>) {
         let id = |n: u128| uuid::Uuid::from_u128(0xabc000 + n).to_string();
         let checkpoint = id(stage * 100 + 1);
         let mut grant = ColdSanGrant {
@@ -1135,7 +1165,7 @@ mod cold_v1_tests {
             slots: Vec::new(),
         };
         let mut images = Vec::new();
-        for index in 0..2 {
+        for index in 0..count {
             let slot = ColdImageSlot::Disk(index);
             let name = format!("disk-{index}");
             let volume = id(2);
@@ -1213,6 +1243,60 @@ mod cold_v1_tests {
                 .is_err());
             assert!(open.after_drain(&alias.source_open).is_err());
         }
+    }
+
+    #[test]
+    fn cold_direct_inventory_requires_ordered_disks_and_optional_trailing_iso() {
+        use ColdImageSlot::{Disk, Iso};
+        let check = |slots: &[ColdImageSlot]| {
+            let (mut grant, mut images) = slot_grant(0, slots.len());
+            for ((proof, image), &slot) in grant.slots.iter_mut().zip(&mut images).zip(slots) {
+                image.slot = slot;
+                proof.pinned.slot = slot;
+                proof.source.slot = slot;
+                proof.target.slot = slot;
+            }
+            grant.verify("task", "vm", "src", "dst", &images)
+        };
+        check(&[Disk(4)]).unwrap();
+        check(&[Disk(1), Disk(4), Iso]).unwrap();
+        check(&[Disk(0), Disk(1), Disk(2), Disk(3), Disk(4), Iso]).unwrap();
+        for slots in [
+            &[Disk(2), Disk(2)][..],
+            &[Disk(4), Disk(1)],
+            &[Disk(5)],
+            &[Iso],
+            &[Iso, Disk(0)],
+            &[Disk(1), Iso, Iso],
+            &[Disk(0), Iso, Disk(2)],
+        ] {
+            assert!(check(slots).is_err(), "{slots:?}");
+        }
+    }
+
+    #[test]
+    fn cold_multislot_rejects_recreated_file_under_volume_alias() {
+        let (mut grant, mut images) = two_slot_grant(0);
+        images[1].path = "/vmm/san/alias/disk-1".into();
+        grant.verify("task", "vm", "src", "dst", &images).unwrap();
+
+        // Keep both independent OPENs and file IDs. Only the path coincides.
+        let path = grant.slots[0].pinned.rel_path.clone();
+        let second = &mut grant.slots[1];
+        images[1].path = format!("/vmm/san/alias/{path}");
+        second.pinned.rel_path = path.clone();
+        second.source = second.pinned.clone();
+        second.target = second.pinned.clone();
+        second.source_open.rel_path = path.clone();
+        second.confirmed.manifest.request.rel_path = path;
+        second.verified = second.confirmed.clone();
+        let error = grant
+            .verify("task", "vm", "src", "dst", &images)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "CoreSAN Disk(1): volume file already attached as Disk(0)"
+        );
     }
 
     #[test]
