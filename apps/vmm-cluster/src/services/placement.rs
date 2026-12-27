@@ -12,6 +12,79 @@ pub(crate) fn check_firmware(config: &serde_json::Value) -> Result<(), &'static 
     vmm_core::cluster::check_cold_firmware(&bios, config["uuid"].as_str().unwrap_or_default())
 }
 
+/// Cluster image rows are optional and use datastore-relative paths.
+/// A known attachment must not disappear when only VmConfig is forwarded.
+pub(crate) fn check_disk_assignments(
+    db: &Connection,
+    cluster: &str,
+    vm: &str,
+    config: &serde_json::Value,
+) -> Result<(), String> {
+    use vmm_core::cluster::ColdImageSlot;
+    let images = cold_images(config)?;
+    // Keep mount and relative path separate. A different datastore name can
+    // refer to the same CoreSAN file, even after the old store went offline.
+    let mut paths = Vec::new();
+    for &(slot, path) in &images {
+        let (name, rel) = slot.split(path)?;
+        paths.push((format!("/vmm/san/{name}"), rel));
+    }
+    let paths = serde_json::json!(paths).to_string();
+    let unavailable = |_: rusqlite::Error| "Disk inventory unavailable".to_string();
+    let mut stmt = db
+        .prepare(
+            "WITH slots AS (
+                 SELECT value->>0 AS root, value->>1 AS rel FROM json_each(?3)
+             )
+             SELECT i.vm_id, d.cluster_id, d.store_type, d.mount_path || '/' || i.path, i.format
+             FROM disk_images i LEFT JOIN datastores d ON d.id = i.datastore_id
+             WHERE i.vm_id = ?1 OR (d.cluster_id = ?2 AND
+                 d.mount_path || '/' || i.path IN (SELECT root || '/' || rel FROM slots))
+             UNION ALL
+             SELECT i.vm_id, d.cluster_id, d.store_type, s.root || '/' || s.rel, i.format
+             FROM slots s
+             JOIN datastores configured ON configured.cluster_id = ?2 AND configured.mount_path = s.root
+             JOIN datastores d ON d.cluster_id = ?2 AND d.mount_path <> s.root
+                  AND d.mount_source = configured.mount_source COLLATE NOCASE
+             JOIN disk_images i ON i.datastore_id = d.id AND i.path = s.rel
+             WHERE configured.store_type = 'coresan' AND d.store_type = 'coresan' AND i.vm_id IS NOT ?1",
+        )
+        .map_err(unavailable)?;
+    let mut rows = stmt
+        .query(rusqlite::params![vm, cluster, paths])
+        .map_err(unavailable)?;
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(row) = rows.next().map_err(unavailable)? {
+        let owner: Option<String> = row.get(0).map_err(unavailable)?;
+        let path: String = row.get(3).map_err(unavailable)?;
+        let Some((slot, _)) = images.iter().find(|(_, p)| *p == path) else {
+            return Err("Disk inventory: assigned disk missing from the VM slots".into());
+        };
+        if row.get::<_, String>(1).map_err(unavailable)? != cluster
+            || row.get::<_, String>(2).map_err(unavailable)? != "coresan"
+        {
+            return Err(format!(
+                "{slot:?}: assigned disk is outside the cluster CoreSAN inventory"
+            ));
+        }
+        if owner.as_deref().is_some_and(|id| id != vm) {
+            return Err(format!("{slot:?}: disk assigned to another VM"));
+        }
+        if *slot == ColdImageSlot::Iso && owner.is_some() {
+            return Err("Iso: image registered as a writable VM disk".into());
+        }
+        if row.get::<_, String>(4).map_err(unavailable)? != "raw" {
+            return Err(format!(
+                "{slot:?}: only raw CoreSAN images have a verified direct UDS backend"
+            ));
+        }
+        if !seen.insert(path) {
+            return Err(format!("{slot:?}: ambiguous disk inventory"));
+        }
+    }
+    Ok(())
+}
+
 pub fn shared_storage(
     db: &Connection,
     cluster: &str,
@@ -189,4 +262,58 @@ fn rejects_local_mixed_and_foreign_storage_even_with_forged_evidence() {
     db.execute_batch("UPDATE datastores SET mount_source='coresan://localhost:7443'")
         .unwrap();
     assert!(image_mounts(&db, "c", "a", "b", &config).is_err());
+}
+
+#[test]
+fn foreign_disk_assignment_follows_coresan_volume_across_mount_names() {
+    let db = Connection::open_in_memory().unwrap();
+    crate::db::init(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO clusters(id,name) VALUES('c','test');
+         INSERT INTO vms(id,name,cluster_id,config_json) VALUES
+            ('v','current','c','{}'),('other','other','c','{}');
+         INSERT INTO datastores(id,name,cluster_id,mount_path,store_type,mount_source,status) VALUES
+            ('d','current','c','/vmm/san/current','coresan','coresan://abcdef01-1122-4334-8112-123456789012','online'),
+            ('old','previous','c','/vmm/san/previous','coresan','coresan://abcdef01-1122-4334-8112-123456789012','offline');
+         INSERT INTO disk_images(id,name,datastore_id,path,vm_id)
+            VALUES('disk','foreign','old','dir/root.raw','other');",
+    ).unwrap();
+    let config = serde_json::json!({"disk_images":["","","/vmm/san/current/dir/root.raw"]});
+    let check = || check_disk_assignments(&db, "c", "v", &config);
+    let conflict = || assert_eq!(check().unwrap_err(), "Disk(2): disk assigned to another VM");
+    conflict();
+    db.execute(
+        "UPDATE datastores SET mount_source='coresan://ABCDEF01-1122-4334-8112-123456789012'
+         WHERE id='old'",
+        [],
+    )
+    .unwrap();
+    conflict();
+    // ON DELETE SET NULL can leave a registered image without a VM.
+    // Its format still matters if a new name points to the same file.
+    db.execute("UPDATE disk_images SET vm_id=NULL,format='qcow2'", [])
+        .unwrap();
+    assert!(check().unwrap_err().contains("only raw CoreSAN images"));
+    db.execute("UPDATE disk_images SET format='raw'", [])
+        .unwrap();
+    check().unwrap();
+    db.execute("UPDATE disk_images SET vm_id='other'", [])
+        .unwrap();
+    for path in ["elsewhere/root.raw", "dir/Root.raw"] {
+        db.execute("UPDATE disk_images SET path=?1", [path])
+            .unwrap();
+        check().unwrap();
+    }
+    db.execute_batch(
+        "UPDATE disk_images SET path='dir/root.raw';
+         UPDATE datastores SET mount_source='coresan://abcdef02-1122-4334-8112-123456789012'
+         WHERE id='old';",
+    )
+    .unwrap();
+    check().unwrap();
+    db.execute("UPDATE disk_images SET datastore_id='d'", [])
+        .unwrap();
+    conflict();
+    db.execute("UPDATE disk_images SET vm_id='v'", []).unwrap();
+    check().unwrap();
 }

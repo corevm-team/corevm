@@ -240,7 +240,7 @@ impl MigrationService {
             return Err("Source connection stale".into());
         }
         let config = VmService::get_config(&tx, vm_id)?;
-        super::placement::check_firmware(&config)?;
+        super::placement::check_disk_assignments(&tx, &vm.cluster_id, vm_id, &config)?;
         let mut hosts = HostService::list(&tx)?;
         hosts.sort_by_key(|h| std::cmp::Reverse(h.free_ram_mb));
         let mut error = "No eligible online target with sufficient RAM and CPU".to_string();
@@ -574,6 +574,7 @@ impl Migration {
         {
             return Err("Host or capacity changed".into());
         }
+        super::placement::check_disk_assignments(db, &self.cluster, &self.vm, &self.config)?;
         let owner = if assigned { &self.target } else { &self.source };
         if vm.host_id.as_deref() != Some(&owner.node_id)
             || vm.cluster_id != self.cluster
@@ -950,6 +951,92 @@ mod tests {
         drs: Option<i64>,
     ) -> Result<Migration, String> {
         MigrationService::reserve_with_proof(state, vm, requested, evacuate, user, drs, test_proof)
+    }
+
+    #[test]
+    fn disk_assignments_cannot_hide_local_or_unmapped_devices() {
+        let state = fixture();
+        let db = state.db.lock().unwrap();
+        let config = VmService::get_config(&db, "v").unwrap();
+        let check = || super::super::placement::check_disk_assignments(&db, "c", "v", &config);
+        db.execute_batch("INSERT INTO disk_images(id,name,datastore_id,path,vm_id) VALUES('disk','test','d','1','v');").unwrap();
+        assert!(check().is_ok());
+        for (change, reason) in [
+            ("UPDATE disk_images SET path='extra'", "missing"),
+            ("UPDATE disk_images SET path='boot'", "Iso"),
+            ("UPDATE disk_images SET path='2',format='qcow2'", "Disk(1)"),
+            (
+                "UPDATE disk_images SET format='raw'; UPDATE datastores SET store_type='local'",
+                "CoreSAN",
+            ),
+        ] {
+            db.execute_batch(change).unwrap();
+            assert!(check().unwrap_err().contains(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn late_unmapped_disk_preserves_ownership_and_stops_before_retirement() {
+        let state = fixture();
+        let mut job = reserve_test(&state, "v", Some("b"), None, None, None).unwrap();
+        state.db.lock().unwrap().execute_batch("CREATE TEMP TRIGGER attach_disk AFTER INSERT ON migration_ack_journal WHEN NEW.step='target_installed' BEGIN INSERT INTO disk_images(id,name,datastore_id,path,vm_id) VALUES('extra','late','d','additional','v'); END;").unwrap();
+        let script = Script(RefCell::new(
+            "absent check_target check_source stopped fence install fenced stopped"
+                .split_whitespace()
+                .collect(),
+        ));
+        let result = job.handoff(&state, &script, &script).await;
+        assert!(result
+            .as_ref()
+            .unwrap_err()
+            .contains("assigned disk missing"));
+        assert!(job.finalize(&state, result).is_err());
+        let db = state.db.lock().unwrap();
+        assert_eq!(
+            VmService::get(&db, "v").unwrap().host_id.as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            job.history(&db).unwrap().last().unwrap().step,
+            "target_installed"
+        );
+    }
+
+    #[test]
+    fn assignment_conflict_blocks_every_entry_point_before_creating_a_task() {
+        for (requested, evacuate, drs) in [
+            (Some("b"), None, None),
+            (None, Some("a"), None),
+            (Some("b"), None, Some(1)),
+        ] {
+            let state = fixture();
+            if evacuate.is_some() {
+                state
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute_batch("UPDATE hosts SET maintenance_mode=1 WHERE id='a'")
+                    .unwrap();
+            }
+            state.db.lock().unwrap().execute_batch(
+                "INSERT INTO vms(id,name,cluster_id,host_id,config_json) VALUES('w','other','c','a','{}');
+                 INSERT INTO disk_images(id,name,datastore_id,path,vm_id) VALUES('disk','test','d','1','w');",
+            ).unwrap();
+            let error = reserve_test(&state, "v", requested, evacuate, None, drs)
+                .err()
+                .unwrap();
+            assert!(error.contains("disk assigned to another VM"), "{error}");
+            let db = state.db.lock().unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM tasks) + (SELECT COUNT(*) FROM migrations)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+                0
+            );
+        }
     }
 
     #[test]

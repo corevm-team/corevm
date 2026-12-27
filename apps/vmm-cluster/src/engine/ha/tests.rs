@@ -86,6 +86,72 @@ fn selects_connected_same_cluster_host_with_all_images() {
     assert_eq!(target(), None);
 }
 
+#[tokio::test]
+async fn disk_assignments_veto_ha_plan_and_status() {
+    use crate::auth::middleware::AuthUser;
+    use axum::extract::{Path, State};
+
+    for (owner, path, error) in [
+        ("", "", None), // Empty inventory is legitimate.
+        ("vm", "disk-1", None),
+        (
+            "other",
+            "disk-1",
+            Some("Disk(1): disk assigned to another VM"),
+        ),
+        (
+            "vm",
+            "missing",
+            Some("Disk inventory: assigned disk missing from the VM slots"),
+        ),
+    ] {
+        let (state, vm) = fixture();
+        let state = Arc::new(state);
+        {
+            let db = state.db.lock().unwrap();
+            if !owner.is_empty() {
+                db.execute_batch(
+                    "INSERT INTO vms(id,name,cluster_id,host_id,state,config_json)
+                VALUES('other','other','c','a','stopped','{}')",
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO disk_images(id,name,datastore_id,path,vm_id)
+                VALUES('disk','disk','ds',?1,?2)",
+                    params![path, owner],
+                )
+                .unwrap();
+            }
+            db.execute_batch("PRAGMA query_only=ON").unwrap();
+            assert_eq!(
+                plan(&state, &db, &vm, "a", Stage::Select).err().as_deref(),
+                error
+            );
+        }
+        let admin = AuthUser {
+            id: 1,
+            username: "test".into(),
+            role: "admin".into(),
+        };
+        let status = crate::api::ha::get(State(state), admin, Path("vm".into()))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.1))
+            .0;
+        assert_eq!(status["mode"], "restart");
+        for view in [&status, &status["ram_mirror"]] {
+            let reasons = view["blockers"].as_array().unwrap();
+            if let Some(reason) = error {
+                assert!(reasons.contains(&json!(reason)));
+            } else {
+                assert!(!reasons
+                    .iter()
+                    .any(|r| r.as_str().unwrap().contains("assigned")));
+            }
+        }
+        assert_eq!(status["ram_mirror"]["available"], false);
+    }
+}
+
 #[test]
 fn rechecks_source_policy_storage_and_active_task() {
     let (state, vm) = fixture();

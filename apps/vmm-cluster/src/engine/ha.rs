@@ -168,6 +168,9 @@ fn plan(
     if let Some((slot, reason)) = policy.source_inventory.blocked.first_key_value() {
         return Err(format!("Disk slot {slot}: {reason}"));
     }
+    if let Some(error) = policy.assignment_error {
+        return Err(error);
+    }
     let images = policy.source_inventory.images;
     if expected.is_some_and(|(p, _)| p.images != images) {
         return Err("CoreSAN inventory changed".into());

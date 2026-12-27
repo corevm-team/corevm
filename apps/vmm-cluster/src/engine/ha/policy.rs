@@ -61,6 +61,7 @@ pub(crate) struct Policy {
     pub cluster_enabled: bool,
     pub monitoring: bool,
     pub busy: bool,
+    pub(super) assignment_error: Option<String>,
     pub(super) close_hold: Option<super::close::Hold>,
     pub recovery_needs_review: bool,
     pub orphaned_restart: bool,
@@ -94,7 +95,7 @@ impl Policy {
                    WHERE target_type='vm' AND target_id=v.id AND task_type IN ('vm.ha_restart','vm.ha_restore')
                    AND status IN ('running','needs_review')),
                 EXISTS(SELECT 1 FROM tasks WHERE target_type='vm' AND target_id=v.id
-                    AND task_type IN ('vm.ha_restart','vm.ha_restore') AND status='running')
+                    AND task_type IN ('vm.ha_restart','vm.ha_restore') AND status='running'),v.cluster_id
              FROM vms v LEFT JOIN vm_ha_policy p ON p.vm_id=v.id
              LEFT JOIN clusters c ON c.id=v.cluster_id WHERE v.id=?1",
             [id],
@@ -103,6 +104,12 @@ impl Policy {
                 let protected: i64 = row.get(2)?;
                 let config: Value =
                     serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or(Value::Null);
+                // Optional inventory rows can veto a conflicting attachment.
+                // Absence of rows never confirms an actual CoreSAN OPEN.
+                let cluster: String = row.get(11)?;
+                let assignment_error = crate::services::placement::check_disk_assignments(
+                    db, &cluster, id, &config,
+                ).err();
                 let mode = match stored {
                     Some(raw) => Mode::try_from(raw).ok(),
                     None if protected == 0 => Some(Mode::Off),
@@ -129,6 +136,7 @@ impl Policy {
                     cluster_enabled: row.get(4)?,
                     monitoring: row.get(5)?,
                     busy: orphaned || close_hold.is_some() || row.get(6)?,
+                    assignment_error,
                     close_hold,
                     orphaned_restart,
                     activation_review,
@@ -172,6 +180,9 @@ impl Policy {
         }
         if mode == Mode::Off {
             return errors;
+        }
+        if let Some(error) = &self.assignment_error {
+            errors.push(error.clone());
         }
         for (slot, why) in &self.source_inventory.blocked {
             errors.push(format!("Disk slot {slot}: {why}"));
