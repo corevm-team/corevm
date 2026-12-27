@@ -848,6 +848,136 @@ async fn socket_restart_preserves_regular_file_and_live_listener() {
     assert!(bind_disk_socket(&path).await.is_ok());
 }
 
+#[test]
+fn socket_restart_offline_second_volume_denies_open() {
+    use tokio::net::UnixStream;
+    use tokio::time::{sleep, timeout, Duration};
+    use SanCommand::*;
+
+    // Keep the socket-directory override private to the child test process.
+    const CHILD: &str = "CORESAN_TEST_OFFLINE_RESTART";
+    if std::env::var_os(CHILD).is_none() {
+        let root = TempDir(
+            std::env::current_dir()
+                .unwrap()
+                .join(uuid::Uuid::new_v4().to_string()),
+        );
+        std::fs::create_dir(&root.0).unwrap();
+        let name = concat!(
+            module_path!(),
+            "::socket_restart_offline_second_volume_denies_open"
+        );
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(&root.0)
+            .env(CHILD, "1")
+            .env("VMM_SAN_SOCK_DIR", "sockets")
+            .arg("--exact")
+            .arg(name.split_once("::").unwrap().1)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(root.0.join("sockets/v.sock").exists());
+        return;
+    }
+    assert_eq!(socket_dir(), "sockets");
+    async fn connect(id: &str) -> UnixStream {
+        loop {
+            match UnixStream::connect(socket_path(id)).await {
+                Ok(stream) => return stream,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    sleep(Duration::from_millis(5)).await
+                }
+                Err(e) => panic!("connect: {e}"),
+            }
+        }
+    }
+
+    let (dir, state, _rx) = fixture();
+    let second = uuid::Uuid::new_v4().to_string();
+    let id = chunk::deterministic_file_id(&second, "disk");
+    {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO volumes(id,name,status) VALUES(?1,'second','online')",
+            [&second],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO file_map(id,volume_id,rel_path) VALUES(?1,?2,'disk')",
+            params![id, second],
+        )
+        .unwrap();
+    }
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    runtime().block_on(async {
+        spawn_all(state.clone());
+        timeout(Duration::from_secs(3), async {
+            let mut b = connect(&second).await;
+            assert_eq!(
+                request(&mut b, Open, 0, b"disk", SanStatus::Ok).await,
+                id.to_le_bytes()
+            );
+            request(&mut b, Close, 0, b"", SanStatus::Ok).await;
+            assert_eq!(
+                state
+                    .db
+                    .write()
+                    .execute("UPDATE volumes SET status='offline' WHERE id=?1", [&second])
+                    .unwrap(),
+                1
+            );
+        })
+        .await
+        .unwrap();
+    });
+    drop(state);
+
+    let (_unused, mut fresh, _rx2) = fixture();
+    Arc::get_mut(&mut fresh).unwrap().db =
+        crate::state::DbPool::new(&dir.0.join("test.sqlite")).unwrap();
+    crate::db::init(&fresh.db.write()).unwrap();
+    runtime().block_on(async {
+        spawn_all(fresh.clone());
+        timeout(Duration::from_secs(3), async {
+            let mut a = connect("v").await;
+            request(&mut a, Open, 0, b"disk", SanStatus::Ok).await;
+            assert_eq!(
+                UnixStream::connect(socket_path(&second)).await.unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
+            let status: String = fresh.db.read().query_row(
+                "SELECT v.status FROM volumes v JOIN file_map f ON f.volume_id=v.id WHERE v.id=?1 AND f.id=?2 AND f.rel_path='disk'",
+                params![second, id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(status, "offline");
+
+            // Exercise the independent OPEN check even with a reachable listener.
+            spawn_volume_listener(fresh.clone(), second.clone(), "second".into());
+            let mut b = connect(&second).await;
+            let before = fresh.db.write().total_changes();
+            assert!(request(&mut b, Open, 0, b"disk", SanStatus::ErrNotFound)
+                .await
+                .is_empty());
+            assert_eq!(fresh.db.write().total_changes(), before);
+            assert!(!fresh.disk_writers.contains_key(&id));
+            request(&mut a, Flush, 0, b"", SanStatus::Ok).await;
+            request(&mut a, Close, 0, b"", SanStatus::Ok).await;
+        })
+        .await
+        .unwrap();
+    });
+}
+
 #[tokio::test]
 async fn socket_restart_reopens_sqlite_and_reads_flushed_bytes() {
     use SanCommand::*;
