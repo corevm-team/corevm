@@ -7,6 +7,18 @@ use vmm_core::cluster::{ColdSanIdentity, ColdSanOpen, ColdSanReceipt};
 const DEADLINE: Duration = Duration::from_secs(2);
 const MAX_BODY: usize = 32 * 1024;
 
+/// Supplied only by the trusted local provider, never decoded from a command
+/// or receipt. The socket path comes from local backend resolution.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalTargetDisk<'a> {
+    pub node_id: &'a str,
+    pub volume_id: &'a str,
+    pub rel_path: &'a str,
+    pub file_id: i64,
+    pub size_bytes: u64,
+    pub socket: &'a std::path::Path,
+}
+
 pub(crate) struct LocalOpenReader {
     client: Client,
     address: SocketAddr,
@@ -257,6 +269,75 @@ impl LocalOpenReader {
         Ok(receipt)
     }
 
+    /// Bind independent target measurements before VERIFY or OPEN. A socket
+    /// filesystem entry alone cannot establish peer identity or writer rights.
+    pub(crate) fn check_target_slots(
+        &self,
+        expected_node: &str,
+        images: &[vmm_core::cluster::ColdSanImage],
+        pinned: &[ColdSanIdentity],
+        measured: &[LocalTargetDisk<'_>],
+    ) -> Result<Vec<ColdSanIdentity>, String> {
+        self.target_slots_with(expected_node, images, pinned, measured, |path| {
+            std::fs::symlink_metadata(path)
+        })
+    }
+
+    fn target_slots_with(
+        &self,
+        expected_node: &str,
+        images: &[vmm_core::cluster::ColdSanImage],
+        pinned: &[ColdSanIdentity],
+        measured: &[LocalTargetDisk<'_>],
+        stat: impl Fn(&std::path::Path) -> std::io::Result<std::fs::Metadata>,
+    ) -> Result<Vec<ColdSanIdentity>, String> {
+        use std::os::unix::fs::FileTypeExt;
+        if expected_node != self.node
+            || !uuid::Uuid::parse_str(expected_node)
+                .is_ok_and(|id| !id.is_nil() && id.to_string() == expected_node)
+        {
+            return Err("Wrong local CoreSAN target node".into());
+        }
+        Self::check_slots(pinned)?;
+        if images.len() != pinned.len() || measured.len() != pinned.len() {
+            return Err("Incomplete or unexpected CoreSAN target inventory".into());
+        }
+        let mut targets = Vec::with_capacity(images.len());
+        for ((image, pin), disk) in images.iter().zip(pinned).zip(measured) {
+            let error = |why: &str| format!("CoreSAN {:?}: {why}", image.slot);
+            let (_, rel) = image.slot.split(&image.path)?;
+            if disk.node_id != expected_node
+                || disk.volume_id != image.volume_id
+                || disk.rel_path != rel
+            {
+                return Err(error("Local target node, volume or path differs"));
+            }
+            let target = ColdSanIdentity {
+                slot: image.slot,
+                volume_id: disk.volume_id.into(),
+                rel_path: disk.rel_path.into(),
+                file_id: disk.file_id,
+                size_bytes: disk.size_bytes,
+                uds_socket: disk.socket.to_str().map(str::to_owned),
+            };
+            Self::check_file(&target).map_err(error)?;
+            if &target != pin {
+                return Err(error("Local target differs from reserved slot"));
+            }
+            targets.push(target);
+        }
+        // Only inspect paths after validating the whole batch. Never connect.
+        for (target, disk) in targets.iter().zip(measured) {
+            if !stat(disk.socket).is_ok_and(|m| m.file_type().is_socket()) {
+                return Err(format!(
+                    "CoreSAN {:?}: missing or invalid local target socket",
+                    target.slot
+                ));
+            }
+        }
+        Ok(targets)
+    }
+
     /// The trusted provider supplies the original slot order and the matching
     /// /confirm responses. No target session or new receipt is created here.
     pub(crate) async fn verify_slots(
@@ -454,6 +535,131 @@ mod tests {
 
     const SOURCE: &str = "31000000-0000-4000-8000-000000000001";
     const TARGET: &str = "31000000-0000-4000-8000-000000000002";
+
+    fn target_fixture() -> (
+        LocalOpenReader,
+        [vmm_core::cluster::ColdSanImage; 2],
+        [ColdSanIdentity; 2],
+        [LocalTargetDisk<'static>; 2],
+    ) {
+        let reader = LocalOpenReader::new(
+            "127.0.0.1:8081".parse().unwrap(),
+            TARGET,
+            &Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+        let pins = [disk(0), disk(2)];
+        let images = pins.each_ref().map(|pin| vmm_core::cluster::ColdSanImage {
+            slot: pin.slot,
+            path: format!("/vmm/san/demo/{}", pin.rel_path),
+            volume_id: pin.volume_id.clone(),
+        });
+        let first = LocalTargetDisk {
+            node_id: TARGET,
+            volume_id: "11223344-1122-4334-8112-123456789012",
+            rel_path: "vm/disk-0",
+            file_id: 42,
+            size_bytes: 4096,
+            socket: std::path::Path::new("/run/vmm-san/11223344-1122-4334-8112-123456789012.sock"),
+        };
+        let second = LocalTargetDisk {
+            rel_path: "vm/disk-2",
+            file_id: 44,
+            ..first
+        };
+        (reader, images, pins, [first, second])
+    }
+
+    #[test]
+    fn local_target_checks_node_and_every_measurement_before_socket_lookup() {
+        let (reader, images, pins, measured) = target_fixture();
+        let reject = |node: &str,
+                      images: &[vmm_core::cluster::ColdSanImage],
+                      pins: &[ColdSanIdentity],
+                      disks: &[LocalTargetDisk<'_>]| {
+            reader
+                .target_slots_with(node, images, pins, disks, |_| {
+                    panic!("Unexpected target socket lookup")
+                })
+                .unwrap_err()
+        };
+        reject(TARGET, &images, &pins, &measured[..1]);
+        reject(TARGET, &images, &pins, &[measured[1], measured[0]]);
+        reject(TARGET, &images, &pins, &[measured[0], measured[0]]);
+        let mut foreign = measured;
+        for disk in &mut foreign {
+            disk.node_id = SOURCE;
+        }
+        reject(SOURCE, &images, &pins, &foreign);
+        reject(TARGET, &images, &pins, &foreign);
+        let mut swapped = images.clone();
+        swapped.reverse();
+        reject(TARGET, &swapped, &pins, &measured);
+        let mut wrong_pin = pins.clone();
+        wrong_pin[1].size_bytes += 1;
+        reject(TARGET, &images, &wrong_pin, &measured);
+        let last = measured[1];
+        for bad in [
+            LocalTargetDisk {
+                node_id: SOURCE,
+                ..last
+            },
+            LocalTargetDisk {
+                volume_id: SOURCE,
+                ..last
+            },
+            LocalTargetDisk {
+                rel_path: "vm/other",
+                ..last
+            },
+            LocalTargetDisk {
+                file_id: 42,
+                ..last
+            },
+            LocalTargetDisk {
+                size_bytes: 4097,
+                ..last
+            },
+            LocalTargetDisk {
+                socket: std::path::Path::new(""),
+                ..last
+            },
+            LocalTargetDisk {
+                socket: std::path::Path::new("/run/vmm-san/other.sock"),
+                ..last
+            },
+        ] {
+            assert!(reject(TARGET, &images, &pins, &[measured[0], bad]).contains("Disk(2)"));
+        }
+    }
+
+    #[test]
+    fn local_target_requires_socket_for_every_slot_without_connecting() {
+        use std::{cell::Cell, fs::File, os::fd::OwnedFd, os::unix::net::UnixStream};
+        let (reader, images, pins, measured) = target_fixture();
+        // Anonymous socket pair supplies real socket metadata without a listener.
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let file = File::from(OwnedFd::from(socket));
+        for mode in ["ok", "missing", "regular"] {
+            let calls = Cell::new(0);
+            let result = reader.target_slots_with(TARGET, &images, &pins, &measured, |path| {
+                let i = calls.get();
+                assert_eq!(path, measured[i].socket);
+                calls.set(i + 1);
+                match (i, mode) {
+                    (1, "missing") => Err(std::io::ErrorKind::NotFound.into()),
+                    (1, "regular") => std::fs::metadata(std::env::current_exe()?),
+                    _ => file.metadata(),
+                }
+            });
+            assert_eq!(calls.get(), 2);
+            if mode == "ok" {
+                assert_eq!(result.unwrap(), pins);
+            } else {
+                assert!(result.unwrap_err().contains("Disk(2)"));
+            }
+        }
+    }
 
     fn confirm_pair() -> (
         LocalOpenReader,
@@ -825,6 +1031,27 @@ mod tests {
             assert!(result.is_err(), "{case}");
             assert_eq!(calls, 0, "{case}");
         }
+    }
+
+    #[tokio::test]
+    async fn local_verify_stops_on_first_conflict_without_retry() {
+        let reader = reader();
+        let checkpoint = Uuid::new_v4().to_string();
+        let slots = [disk(0), disk(2)];
+        let pinned = slots.each_ref().map(|slot| confirmed(slot, &checkpoint));
+        let mut calls = 0;
+        let result = reader
+            .verify_with("source", &checkpoint, &slots, &pinned, |req| {
+                calls += 1;
+                assert_eq!(
+                    req.body().unwrap().as_bytes().unwrap(),
+                    serde_json::to_vec(&pinned[0]).unwrap()
+                );
+                std::future::ready(Ok(reply(409, "missing or superseded receipt")))
+            })
+            .await;
+        assert_eq!(calls, 1);
+        assert!(result.unwrap_err().contains("Disk(0)"));
     }
 
     #[tokio::test]

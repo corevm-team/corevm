@@ -7,6 +7,7 @@ pub mod volume;
 pub mod chunk;
 pub mod backend;
 pub mod file;
+pub mod local_disk;
 pub mod peer;
 pub mod disk;
 pub mod benchmark;

@@ -1,0 +1,160 @@
+//! Local metadata before target OPEN. No lease, data read or peer fallback.
+use crate::storage::chunk::deterministic_file_id;
+use rusqlite::{params, Connection, OptionalExtension};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LocalDisk {
+    pub node_id: String,
+    pub volume_id: String,
+    pub rel_path: String,
+    pub file_id: i64,
+    pub size_bytes: u64,
+}
+
+/// Pass the local read connection and the independently expected target node.
+/// None means there is no exact usable binding. Database errors propagate.
+pub(crate) fn lookup(
+    db: &Connection,
+    expected_node: &str,
+    volume_id: &str,
+    rel_path: &str,
+) -> rusqlite::Result<Option<LocalDisk>> {
+    if expected_node.trim().is_empty()
+        || !uuid::Uuid::parse_str(volume_id)
+            .is_ok_and(|v| !v.is_nil() && v.to_string() == volume_id)
+        || rel_path.len() > 4096
+        || rel_path.split('/').any(|p| {
+            matches!(p, "" | "." | "..") || p.trim() != p || p.chars().any(char::is_control)
+        })
+    {
+        return Ok(None);
+    }
+    // One statement keeps registration, online status and file in one snapshot.
+    // The volume and path are unique together, even without any chunk rows.
+    db.query_row(
+        "SELECT n.value, v.id, f.rel_path, f.id, f.size_bytes
+         FROM node_settings n JOIN volumes v ON v.id=?2
+         JOIN file_map f ON f.volume_id=v.id AND f.rel_path=?3
+         WHERE n.key='node_id' AND n.value=?1 AND v.status='online'
+           AND f.id=?4 AND f.id>0 AND f.size_bytes>0",
+        params![
+            expected_node,
+            volume_id,
+            rel_path,
+            deterministic_file_id(volume_id, rel_path)
+        ],
+        |row| {
+            Ok(LocalDisk {
+                node_id: row.get(0)?,
+                volume_id: row.get(1)?,
+                rel_path: row.get(2)?,
+                file_id: row.get(3)?,
+                size_bytes: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const NODE: &str = "11111111-2222-4333-8444-555555555555";
+    const VOL: &str = "abcdef01-2222-4333-8444-555555555555";
+    const PATH: &str = "vm/ä.raw";
+
+    fn fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        db.execute_batch("CREATE TABLE node_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            .unwrap();
+        db.execute("INSERT INTO node_settings VALUES('node_id',?1)", [NODE])
+            .unwrap();
+        db.execute(
+            "INSERT INTO volumes(id,name,status) VALUES(?1,'alias','online')",
+            [VOL],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO file_map(id,volume_id,rel_path,size_bytes,protection_status)
+            VALUES(?1,?2,?3,9007199254740993,'protected')",
+            params![deterministic_file_id(VOL, PATH), VOL, PATH],
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn protected_and_thin_use_exact_logical_size() {
+        let db = fixture();
+        let thin = "vm/thin.raw";
+        let id = deterministic_file_id(VOL, thin);
+        db.execute(
+            "INSERT INTO file_map(id,volume_id,rel_path,size_bytes,chunk_count)
+            VALUES(?1,?2,?3,1073741824,256)",
+            params![id, VOL, thin],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO thin_allocations_v1(file_id,allocation_id,origin) VALUES(?1,?2,0)",
+            params![id, "22222222-2222-4333-8444-555555555555"],
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA query_only=ON").unwrap();
+        let before = db.total_changes();
+        for (path, size) in [(PATH, 9007199254740993u64), (thin, 1073741824)] {
+            assert_eq!(
+                lookup(&db, NODE, VOL, path).unwrap(),
+                Some(LocalDisk {
+                    node_id: NODE.into(),
+                    volume_id: VOL.into(),
+                    rel_path: path.into(),
+                    file_id: deterministic_file_id(VOL, path),
+                    size_bytes: size,
+                })
+            );
+        }
+        assert_eq!(db.total_changes(), before);
+    }
+
+    #[test]
+    fn offline_replaced_or_unregistered_node_has_no_binding() {
+        let db = fixture();
+        db.execute_batch("UPDATE volumes SET status='offline'")
+            .unwrap();
+        assert_eq!(lookup(&db, NODE, VOL, PATH).unwrap(), None);
+        db.execute_batch(
+            "UPDATE volumes SET status='online'; UPDATE node_settings SET value='replacement'",
+        )
+        .unwrap();
+        assert_eq!(lookup(&db, NODE, VOL, PATH).unwrap(), None);
+        db.execute_batch("DELETE FROM node_settings").unwrap();
+        assert_eq!(lookup(&db, NODE, VOL, PATH).unwrap(), None);
+    }
+
+    #[test]
+    fn missing_path_wrong_volume_or_inconsistent_file_is_rejected() {
+        let db = fixture();
+        for (vol, path) in [
+            (VOL, "vm/missing.raw"),
+            (VOL, "vm//ä.raw"),
+            (VOL, "/vm/ä.raw"),
+            ("alias", PATH),
+            (NODE, PATH),
+        ] {
+            assert_eq!(lookup(&db, NODE, vol, path).unwrap(), None);
+        }
+        db.execute("UPDATE file_map SET size_bytes=0", []).unwrap();
+        assert_eq!(lookup(&db, NODE, VOL, PATH).unwrap(), None);
+        db.execute("DELETE FROM file_map", []).unwrap();
+        assert_eq!(lookup(&db, NODE, VOL, PATH).unwrap(), None);
+        db.execute(
+            "INSERT INTO file_map(id,volume_id,rel_path,size_bytes) VALUES(?1,?2,?3,1)",
+            params![deterministic_file_id(VOL, "another"), VOL, PATH],
+        )
+        .unwrap();
+        assert_eq!(lookup(&db, NODE, VOL, PATH).unwrap(), None);
+        db.execute_batch("DROP TABLE node_settings").unwrap();
+        assert!(lookup(&db, NODE, VOL, PATH).is_err());
+    }
+}
