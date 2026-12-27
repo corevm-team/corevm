@@ -187,17 +187,27 @@ fn snapshot(db: &Connection, state: &CoreSanState, r: &Request, source: bool) ->
     hash.update(size.to_le_bytes());
     hash.update(capacity.to_le_bytes());
     hash.update(count.to_le_bytes());
+    // Keep holes and missing copies visible. The replica key orders backend_id
+    // exactly like the joined b.id, without sorting mirrors for every chunk.
     let mut chunks = db
         .prepare(
             "SELECT fc.id,fc.chunk_index,fc.offset_bytes,fc.sha256,fc.dedup_sha256,
-         EXISTS(SELECT 1 FROM chunk_replicas cr WHERE cr.chunk_id=fc.id)
-         FROM file_chunks fc WHERE file_id=?1 ORDER BY chunk_index",
+                CASE WHEN fc.sha256='' AND fc.dedup_sha256 IS NULL THEN
+                    EXISTS(SELECT 1 FROM chunk_replicas WHERE chunk_id=fc.id)
+                ELSE 0 END,local.path,chosen.synced_at
+             FROM file_chunks fc
+             LEFT JOIN chunk_replicas chosen ON chosen.rowid=(
+                 SELECT cr.rowid FROM chunk_replicas cr JOIN backends b ON b.id=cr.backend_id
+                 WHERE fc.sha256<>'' AND cr.chunk_id=fc.id AND cr.state='synced' AND cr.node_id=?2
+                   AND b.node_id=?2 AND b.status='online'
+                 ORDER BY cr.backend_id LIMIT 1)
+             LEFT JOIN backends local ON local.id=chosen.backend_id
+             WHERE fc.file_id=?1 ORDER BY fc.chunk_index",
         )
         .map_err(failure)?;
-    let mut local=db.prepare("SELECT b.path,cr.synced_at FROM chunk_replicas cr JOIN backends b ON b.id=cr.backend_id
-        WHERE cr.chunk_id=?1 AND cr.state='synced' AND cr.node_id=?2 AND b.node_id=?2 AND b.status='online'
-        ORDER BY b.id LIMIT 1").map_err(failure)?;
-    let mut rows = chunks.query([r.file_id]).map_err(failure)?;
+    let mut rows = chunks
+        .query(params![r.file_id, state.node_id])
+        .map_err(failure)?;
     let mut copies = Vec::new();
     let mut next = 0;
     while let Some(row) = rows.next().map_err(failure)? {
@@ -232,10 +242,11 @@ fn snapshot(db: &Connection, state: &CoreSanState, r: &Request, source: bool) ->
         hash.update(idx.to_le_bytes());
         hash.update([1]);
         hash.update(sha.as_bytes());
-        let (root, synced_at): (String, Option<String>) = local
-            .query_row(params![id, state.node_id], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+        let root: String = row
+            .get(6)
+            .map_err(|_| reject("missing local synced replica"))?;
+        let synced_at: Option<String> = row
+            .get(7)
             .map_err(|_| reject("missing local synced replica"))?;
         if !source {
             let path = if dedup.is_some() {
@@ -470,17 +481,39 @@ pub(crate) struct Scan {
     stamps: Vec<FileStamp>,
 }
 
-pub(crate) fn scan(state: &CoreSanState, m: &Manifest, online: bool) -> Result<Scan> {
+pub(crate) enum ScanRequest<'a> {
+    Seal(&'a Manifest),
+    Verify(&'a Receipt),
+}
+
+pub(crate) fn scan(state: &CoreSanState, request: ScanRequest<'_>) -> Result<Scan> {
+    let (m, expected) = match request {
+        ScanRequest::Seal(m) => (m, None),
+        ScanRequest::Verify(receipt) => (&receipt.manifest, Some(receipt)),
+    };
     let r = &m.request;
     let (before, address, previous) = {
         let mut db = state.db.read();
         let tx = db.transaction().map_err(failure)?;
-        let address = identity(&tx, state, r, false, online)?;
+        let address = identity(&tx, state, r, false, expected.is_none())?;
+        let previous = stored_receipt(&tx, r.file_id)?;
+        // Reject stale pins before walking the chunk map or syncing any files.
+        // A match here never authorizes reuse: finish rechecks after the scan.
+        if let Some(pin) = expected {
+            let saved = previous
+                .as_deref()
+                .map(serde_json::from_str::<Receipt>)
+                .transpose()
+                .map_err(failure)?;
+            if saved.as_ref() != Some(pin) {
+                return Err(reject("missing or superseded receipt"));
+            }
+        }
         let s = snapshot(&tx, state, r, false)?;
         if !s.matches(m) {
             return Err(reject("manifest mismatch"));
         }
-        (s, address, stored_receipt(&tx, r.file_id)?)
+        (s, address, previous)
     };
     // Never hold the global SQLite writer lock during the disk scan.
     let stamps = before.check_bytes()?;
@@ -560,7 +593,7 @@ pub(crate) async fn seal(
     authorize(&state, &headers)?;
     let dst = state.clone();
     let check = m.clone();
-    let scanned = tokio::task::spawn_blocking(move || scan(&dst, &check, true))
+    let scanned = tokio::task::spawn_blocking(move || scan(&dst, ScanRequest::Seal(&check)))
         .await
         .map_err(failure)??;
     let current: Manifest = peer_request(&state, &scanned.address, "validate", &m).await?;
@@ -579,7 +612,7 @@ pub(crate) async fn verify(
 ) -> Result<Json<Receipt>> {
     authorize(&state, &headers)?;
     tokio::task::spawn_blocking(move || {
-        let scanned = scan(&state, &receipt.manifest, false)?;
+        let scanned = scan(&state, ScanRequest::Verify(&receipt))?;
         finish(&state, receipt.manifest.clone(), Some(receipt), scanned)
     })
     .await

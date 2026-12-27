@@ -594,7 +594,7 @@ class Replication(unittest.TestCase):
                 self.assertEqual(expected, 200)
                 return self.target(path, receipt)
             self.assertIn(receipt, receipts[:-1])
-            self.assertEqual((expected, reasons), (409, (b'manifest mismatch',)))
+            self.assertEqual((expected, reasons), (409, (b'missing or superseded receipt',)))
             self.events.append(('rejected', receipt['manifest']['version']))
             iso_metrics.http_status(200 if stale_accepted else 409)
             return receipt if stale_accepted else None

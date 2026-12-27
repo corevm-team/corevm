@@ -155,6 +155,73 @@ impl Pair {
 }
 
 #[tokio::test]
+async fn verify_selects_the_first_synced_online_local_copy_per_chunk() {
+    let mut p = Pair::new().await;
+    let pin = p.seed().await;
+    // Insert a second replica for just the last chunk. Its backend sorts
+    // before b but lacks the file, so an attempted read must fail.
+    {
+        let db = p.dst.db.write();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('a','target',?1)",
+            [p.target_dir.0.join("missing").to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO chunk_replicas(chunk_id,backend_id,node_id,state)
+             VALUES (?1,'a','target','synced')",
+            [chunk::deterministic_chunk_id(p.disk.file_id, 1)],
+        )
+        .unwrap();
+    }
+    assert_eq!(p.target.post("verify", &pin).await, Err(503));
+    p.dst
+        .db
+        .write()
+        .execute("UPDATE backends SET status='offline' WHERE id='a'", [])
+        .unwrap();
+    assert_eq!(p.target.post("verify", &pin).await.unwrap(), pin);
+    p.dst
+        .db
+        .write()
+        .execute_batch(
+            "UPDATE backends SET status='online' WHERE id='a';
+         UPDATE chunk_replicas SET state='stale' WHERE backend_id='a';",
+        )
+        .unwrap();
+    assert_eq!(p.target.post("verify", &pin).await.unwrap(), pin);
+    p.dst
+        .db
+        .write()
+        .execute("UPDATE backends SET status='offline' WHERE id='b'", [])
+        .unwrap();
+    assert_eq!(p.target.post("verify", &pin).await, Err(409));
+}
+
+#[tokio::test]
+async fn stale_or_missing_pin_is_rejected_before_target_io() {
+    let mut p = Pair::new().await;
+    let old = p.seed().await;
+    p.disk.flush(&p.src).unwrap();
+    let current = p.source.post("confirm", &p.query).await.unwrap();
+    assert_ne!(old, current);
+    // Missing bytes would produce an I/O failure if VERIFY reached check_bytes.
+    fs::remove_file(p.path(0)).unwrap();
+    assert_eq!(p.target.post("verify", &old).await, Err(409));
+    let mut other = current.clone();
+    other["receipt_id"] = old["receipt_id"].clone();
+    assert_eq!(p.target.post("verify", &other).await, Err(409));
+    assert_eq!(p.target.post("verify", &current).await, Err(503));
+    p.dst
+        .db
+        .write()
+        .execute("DELETE FROM replication_receipts_v1", [])
+        .unwrap();
+    assert_eq!(p.target.post("verify", &current).await, Err(409));
+    assert_eq!(p.count(), 0);
+}
+
+#[tokio::test]
 async fn incomplete_transfer_and_dirty_cache_cannot_confirm() {
     let mut p = Pair::new().await;
     p.disk.write(&p.src, 0, b"abcdefghABCDEFGH").unwrap();
@@ -318,8 +385,8 @@ async fn stale_seal_cannot_replace_the_latest_checkpoint_even_with_identical_byt
 
 mod capture;
 mod grant;
-mod thin;
 mod races;
+mod thin;
 
 #[tokio::test]
 async fn stalled_peer_bounded_backlog_recovers_latest_after_restart() {

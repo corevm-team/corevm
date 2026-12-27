@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::receipts::{finish, scan, source_manifest, Request};
+use crate::api::receipts::{finish, scan, source_manifest, Request, ScanRequest};
 use crate::engine::verified::Generation;
 use std::sync::Barrier;
 
@@ -56,21 +56,43 @@ fn delayed_seal_cannot_replace_newer_flush() {
         let old = source_manifest(src, request.clone()).unwrap().0;
         let mut newer = None;
         let late = interleave(
-            || scan(dst, &old, true),
+            || scan(dst, ScanRequest::Seal(&old)),
             || {
                 disk.flush(src).unwrap();
                 let m = source_manifest(src, request).unwrap().0;
-                let receipt = finish(dst, m.clone(), None, scan(dst, &m, true).unwrap())
-                    .unwrap()
-                    .0;
+                let initial = scan(dst, ScanRequest::Seal(&m)).unwrap();
+                let receipt = finish(dst, m.clone(), None, initial).unwrap().0;
                 newer = Some((m, receipt));
             },
             |s| finish(dst, old.clone(), None, s.unwrap()),
         );
         assert!(late.is_err());
         let (m, r) = newer.unwrap();
-        assert!(finish(dst, m.clone(), Some(r), scan(dst, &m, false).unwrap()).is_ok());
+        let checked = scan(dst, ScanRequest::Verify(&r)).unwrap();
+        assert!(finish(dst, m, Some(r), checked).is_ok());
     })
+}
+
+#[test]
+fn verify_rechecks_the_receipt_after_scanning_unchanged_bytes() {
+    disks(|src, dst, disk, request| {
+        let m = source_manifest(src, request.clone()).unwrap().0;
+        let first = scan(dst, ScanRequest::Seal(&m)).unwrap();
+        let old = finish(dst, m.clone(), None, first).unwrap().0;
+        let checked = scan(dst, ScanRequest::Verify(&old)).unwrap();
+        disk.flush(src).unwrap();
+        let fresh = source_manifest(src, request).unwrap().0;
+        let second = scan(dst, ScanRequest::Seal(&fresh)).unwrap();
+        let current = finish(dst, fresh.clone(), None, second).unwrap().0;
+        assert!(finish(dst, m, Some(old), checked).is_err());
+        let checked = scan(dst, ScanRequest::Verify(&current)).unwrap();
+        assert_eq!(
+            finish(dst, fresh, Some(current.clone()), checked)
+                .unwrap()
+                .0,
+            current
+        );
+    });
 }
 
 fn shrink_restore(state: &CoreSanState) {
@@ -88,16 +110,15 @@ fn shrink_restore(state: &CoreSanState) {
 fn truncate_restore_invalidates_pinned_receipt_and_scan() {
     disks(|src, dst, _, request| {
         let m = source_manifest(src, request).unwrap().0;
-        let r = finish(dst, m.clone(), None, scan(dst, &m, true).unwrap())
-            .unwrap()
-            .0;
+        let initial = scan(dst, ScanRequest::Seal(&m)).unwrap();
+        let r = finish(dst, m.clone(), None, initial).unwrap().0;
         let late = interleave(
-            || scan(dst, &m, true),
+            || scan(dst, ScanRequest::Seal(&m)),
             || shrink_restore(dst),
             |s| finish(dst, m.clone(), None, s.unwrap()),
         );
         assert!(late.is_err());
-        assert!(finish(dst, m.clone(), Some(r), scan(dst, &m, false).unwrap()).is_err());
+        assert!(scan(dst, ScanRequest::Verify(&r)).is_err());
     })
 }
 
@@ -157,11 +178,10 @@ fn same_content_repair_requires_fresh_scan() {
     disks(|src, dst, disk, request| {
         let id = chunk::deterministic_chunk_id(disk.file_id, 0);
         let m = source_manifest(src, request).unwrap().0;
-        let r = finish(dst, m.clone(), None, scan(dst, &m, true).unwrap())
-            .unwrap()
-            .0;
+        let initial = scan(dst, ScanRequest::Seal(&m)).unwrap();
+        let r = finish(dst, m.clone(), None, initial).unwrap().0;
         let late = interleave(
-            || scan(dst, &m, false),
+            || scan(dst, ScanRequest::Verify(&r)),
             || {
                 let g = Generation::load(&dst.db.read(), id).unwrap();
                 g.install(dst, "b", b"original").unwrap();
@@ -169,7 +189,8 @@ fn same_content_repair_requires_fresh_scan() {
             |s| finish(dst, m.clone(), Some(r.clone()), s.unwrap()),
         );
         assert!(late.is_err());
-        assert!(finish(dst, m.clone(), Some(r), scan(dst, &m, false).unwrap()).is_ok());
+        let checked = scan(dst, ScanRequest::Verify(&r)).unwrap();
+        assert!(finish(dst, m, Some(r), checked).is_ok());
     })
 }
 
@@ -177,25 +198,26 @@ fn same_content_repair_requires_fresh_scan() {
 fn same_version_metadata_cannot_redirect_confirmed_repair() {
     disks(|src, dst, _, request| {
         let m = source_manifest(src, request).unwrap().0;
-        let r = finish(dst, m.clone(), None, scan(dst, &m, true).unwrap())
-            .unwrap()
-            .0;
-        let result =
-            interleave(
-                || scan(dst, &m, false),
-                || {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .build()
-                        .unwrap();
-                    let changed = runtime.block_on(crate::api::chunks::sync_file_meta(
-                source_headers(dst),                axum::extract::State(dst.clone()), axum::Json(json!({
-                    "volume_id":"v","rel_path":"disk","size_bytes":8,"version":1,
-                    "chunk_count":1,"chunk_size_bytes":8,"pending_chunks":[[0,"0".repeat(64)]]
-                }))));
-                    assert_eq!(changed.unwrap_err().0, axum::http::StatusCode::CONFLICT);
-                },
-                |s| finish(dst, m.clone(), Some(r.clone()), s.unwrap()),
-            );
+        let initial = scan(dst, ScanRequest::Seal(&m)).unwrap();
+        let r = finish(dst, m.clone(), None, initial).unwrap().0;
+        let result = interleave(
+            || scan(dst, ScanRequest::Verify(&r)),
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let changed = runtime.block_on(crate::api::chunks::sync_file_meta(
+                    source_headers(dst),
+                    axum::extract::State(dst.clone()),
+                    axum::Json(json!({
+                        "volume_id":"v","rel_path":"disk","size_bytes":8,"version":1,
+                        "chunk_count":1,"chunk_size_bytes":8,"pending_chunks":[[0,"0".repeat(64)]]
+                    })),
+                ));
+                assert_eq!(changed.unwrap_err().0, axum::http::StatusCode::CONFLICT);
+            },
+            |s| finish(dst, m.clone(), Some(r.clone()), s.unwrap()),
+        );
         assert!(result.is_ok());
     })
 }

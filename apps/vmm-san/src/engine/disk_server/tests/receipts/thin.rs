@@ -139,7 +139,7 @@ async fn thin_create_without_receiver_survives_restart_and_lost_ack() {
 
     // The first real write must carry its declaration even for a sparse tail.
     let mut disk = DiskSession::open(s, "v", "thin.raw".into()).unwrap();
-    use crate::api::receipts::{scan, source_manifest};
+    use crate::api::receipts::{scan, source_manifest, ScanRequest};
     let manifest = || {
         let request = serde_json::from_value(json!({"checkpoint_id":"thin-check",
             "source_node":"source","target_node":"target","volume_id":"v",
@@ -149,7 +149,7 @@ async fn thin_create_without_receiver_survives_restart_and_lost_ack() {
     };
     disk.flush(s).unwrap();
     let empty = manifest();
-    scan(&dst, &empty, true).unwrap();
+    scan(&dst, ScanRequest::Seal(&empty)).unwrap();
     disk.write(s, SIZE - 1, b"x").unwrap();
     disk.flush(s).unwrap();
     // Metadata must still declare the tail if the bytes cannot yet be read.
@@ -188,17 +188,17 @@ async fn thin_create_without_receiver_survives_restart_and_lost_ack() {
         SIZE % CHUNK
     );
     let written = manifest();
-    scan(&dst, &written, true).unwrap();
-    assert!(scan(&dst, &empty, true).is_err());
+    scan(&dst, ScanRequest::Seal(&written)).unwrap();
+    assert!(scan(&dst, ScanRequest::Seal(&empty)).is_err());
     fs::remove_file(&path).unwrap();
     assert!(read(SIZE - 2).is_err());
-    assert!(scan(&dst, &written, true).is_err());
+    assert!(scan(&dst, ScanRequest::Seal(&written)).is_err());
     dst.db
         .write()
         .execute("DELETE FROM file_chunks WHERE file_id=?1", [id])
         .unwrap();
     assert!(read(SIZE - 2).is_err());
-    assert!(scan(&dst, &written, true).is_err());
+    assert!(scan(&dst, ScanRequest::Seal(&written)).is_err());
     assert_eq!(read(0).unwrap(), [0, 0]);
     disk.release(s);
     drop(disk);

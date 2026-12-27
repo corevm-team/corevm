@@ -344,7 +344,9 @@ def more_generations(guests, request, path, initial, pid, first):
                 require(receipt['receipt_id'] != old['receipt_id']
                         and old['manifest']['request']['checkpoint_id'] != request['checkpoint_id'],
                         'Reused receipt or checkpoint')
-                require(b.api(API+'verify', old, expected=409, reasons=(b'manifest mismatch',)) is None,
+                # VERIFY rejects a superseded pin before rebuilding the manifest.
+                require(b.api(API+'verify', old, expected=409,
+                              reasons=(b'missing or superseded receipt',)) is None,
                         'Superseded generation accepted')
             history.append(receipt)
     return receipt, data
