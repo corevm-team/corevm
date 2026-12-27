@@ -2,7 +2,7 @@
 
 ## Inspect a series
 
-In the cluster portal, open **Operations → Operations overview**. Select a warning to focus its series and expand the history for five-minute buckets. Refresh manually or enable the 15-second interval. The next interval starts when the last request finishes. A failed refresh marks the snapshot stale and hides its forecast. The displayed age belongs to the retrieved snapshot. Reopen an expanded history to fetch newer buckets.
+In the cluster portal, open **Operations → Operations overview**. Select a warning to focus its series and expand the history for five-minute buckets. Refresh manually or enable the 15-second interval. The next interval starts when the last request finishes. A failed refresh marks the snapshot stale and hides its forecast. The displayed age belongs to the retrieved snapshot. Reopen an expanded history to fetch newer buckets. Move the interval slider with the arrow keys to inspect minimum, mean and maximum values. The text view lists every interval. A break in the chart marks a missing bucket.
 
 Use the authenticated cluster API. Read `GET /api/operations` for the controller clock, available sources and series. Match a series by `scope`, `target_id` and `metric`. Use its numeric `id` with `GET /api/operations/history?id=1&bucket_s=300&limit=144`. The ID can change after retention expires. Rediscover it on 404. Invalid ranges return 400.
 
@@ -29,6 +29,8 @@ For an in-range sample, forecasting needs at least 12 observations spanning 110 
 ## Handle an incident
 
 Three consecutive abnormal or imminent readings open one alarm per series. A single spike can be visible in status without a triggered alarm. A gap of 15 seconds or more interrupts confirmation. An operator or admin can use `POST /api/alarms/{id}/acknowledge` with the alarm ID. Acknowledgement persists through restart. Three subsequent normal readings clear the alarm. Missing data cannot clear it. A recurrence reuses the alarm ID and resets acknowledgement.
+
+The [heartbeat cycle guide](operations-cycle.md) explains how to distinguish the reason an alarm opened from the current condition.
 
 Each transition writes one local operations event and a completed operations.evaluate task with the observation and analysis. No webhook, email or remediation is issued. Review the existing alarms, events and tasks APIs for the history of transitions. A failed transition rolls back the sample transaction. Check the controller log for Operations sample failures.
 
