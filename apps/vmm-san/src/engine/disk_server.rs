@@ -140,10 +140,11 @@ pub fn spawn_volume_listener(state: Arc<CoreSanState>, volume_id: String, volume
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    let deadline = tokio::time::Instant::now() + FIRST_HEADER_TIMEOUT;
                     let state = state.clone();
                     let vid = volume_id.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle_connection(state, vid, stream).await {
+                        if let Err(e) = handle_accepted(state, vid, stream, deadline).await {
                             tracing::warn!("Disk server: connection error: {}", e);
                         }
                     });
@@ -163,29 +164,50 @@ use rusqlite::params;
 
 mod inspect;
 
+const FIRST_HEADER_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(2);
+
+#[cfg(test)]
 async fn handle_connection(
     state: Arc<CoreSanState>,
     volume_id: String,
+    stream: tokio::net::UnixStream,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + FIRST_HEADER_TIMEOUT;
+    handle_accepted(state, volume_id, stream, deadline).await
+}
+
+async fn handle_accepted(
+    state: Arc<CoreSanState>,
+    volume_id: String,
     mut stream: tokio::net::UnixStream,
+    deadline: tokio::time::Instant,
 ) -> Result<(), String> {
     // Only the first command on a real Unix socket may inspect metadata.
     let mut header = [0; SanRequestHeader::SIZE];
-    if stream.read_exact(&mut header[..8]).await.is_err() {
+    if !matches!(
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut header[..8])).await,
+        Ok(Ok(_))
+    ) || tokio::time::Instant::now() >= deadline
+    {
         return Ok(());
     }
     let prefix = SanRequestHeader::from_bytes(&header);
     if prefix.magic == REQUEST_MAGIC && prefix.cmd == SanCommand::Inspect as u32 {
-        inspect::serve(state, &volume_id, &mut stream, header).await;
+        inspect::serve(state, &volume_id, &mut stream, header, deadline).await;
         return Ok(());
     }
-    if stream.read_exact(&mut header[8..]).await.is_err() {
+    if !matches!(
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut header[8..])).await,
+        Ok(Ok(_))
+    ) || tokio::time::Instant::now() >= deadline
+    {
         return Ok(());
     }
     let pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
     handle_stream(
         state,
         volume_id,
-        Some((SanRequestHeader::from_bytes(&header), pid)),
+        Some((SanRequestHeader::from_bytes(&header), pid, deadline)),
         stream,
     )
     .await
@@ -194,21 +216,21 @@ async fn handle_connection(
 async fn handle_stream(
     state: Arc<CoreSanState>,
     volume_id: String,
-    mut first: Option<(SanRequestHeader, Option<i32>)>,
+    mut first: Option<(SanRequestHeader, Option<i32>, tokio::time::Instant)>,
     mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 ) -> Result<(), String> {
     let mut session: Option<DiskSession> = None;
     let mut req_buf = [0u8; SanRequestHeader::SIZE];
 
-    let client_pid = first.as_ref().and_then(|(_, pid)| *pid);
+    let client_pid = first.as_ref().and_then(|(_, pid, _)| *pid);
     loop {
-        let req = if let Some((header, _)) = first.take() {
-            header
+        let (req, first_deadline) = if let Some((header, _, deadline)) = first.take() {
+            (header, Some(deadline))
         } else {
             if stream.read_exact(&mut req_buf).await.is_err() {
                 break;
             }
-            SanRequestHeader::from_bytes(&req_buf)
+            (SanRequestHeader::from_bytes(&req_buf), None)
         };
         if req.magic != REQUEST_MAGIC {
             send_response(
@@ -255,7 +277,16 @@ async fn handle_stream(
             SanCommand::Open => {
                 // Read rel_path from payload
                 let mut path_buf = vec![0u8; req.size as usize];
-                if stream.read_exact(&mut path_buf).await.is_err() {
+                if let Some(deadline) = first_deadline {
+                    // A ready read can win timeout_at even after the deadline.
+                    if !matches!(
+                        tokio::time::timeout_at(deadline, stream.read_exact(&mut path_buf)).await,
+                        Ok(Ok(_))
+                    ) || tokio::time::Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                } else if stream.read_exact(&mut path_buf).await.is_err() {
                     break;
                 }
                 let result = if session.is_some() {

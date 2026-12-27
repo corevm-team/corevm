@@ -3,8 +3,6 @@ use super::*;
 use tokio::net::UnixStream;
 use tokio::time::{Duration, Instant};
 
-const DEADLINE: Duration = Duration::from_secs(2);
-
 fn allowed(uid: u32, pid: Option<i32>) -> bool {
     // SAFETY: geteuid takes no arguments and cannot fail.
     uid == unsafe { libc::geteuid() } && pid.is_some_and(|p| p > 0)
@@ -15,9 +13,9 @@ pub(super) async fn serve(
     volume: &str,
     stream: &mut UnixStream,
     mut header: [u8; SanRequestHeader::SIZE],
+    deadline: Instant,
 ) {
     // One deadline for the rest of the header, body, lookup and response.
-    let deadline = Instant::now() + DEADLINE;
     let lookup_deadline = deadline - Duration::from_millis(100);
     let result = tokio::time::timeout_at(lookup_deadline, async {
         let cred = stream.peer_cred().map_err(|_| SanStatus::ErrLeaseDenied)?;
@@ -201,7 +199,7 @@ mod tests {
         let task = tokio::spawn(handle_connection(s.clone(), A.into(), server));
         let mut bytes = Vec::new();
         timeout(
-            DEADLINE + Duration::from_secs(1),
+            FIRST_HEADER_TIMEOUT + Duration::from_secs(1),
             client.read_to_end(&mut bytes),
         )
         .await
@@ -422,6 +420,120 @@ mod tests {
         let data = serde_json::to_vec(&req).unwrap();
         assert!(data.len() <= INSPECT_LIMIT);
         call(&s, header(data.len()), &data, SanStatus::ErrProtocol).await;
+    }
+
+    #[tokio::test]
+    async fn first_header_deadline_closes_partial_frames_but_preserves_idle_writer() {
+        let (_dir, s) = fixture();
+        let open = SanRequestHeader {
+            cmd: SanCommand::Open as u32,
+            ..header(5)
+        };
+        let (mut writer, server) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_connection(s.clone(), A.into(), server));
+        writer.write_all(&open.to_bytes()).await.unwrap();
+        writer.write_all(b"image").await.unwrap();
+        let mut raw = [0; SanResponseHeader::SIZE];
+        writer.read_exact(&mut raw).await.unwrap();
+        assert_eq!(raw, SanResponseHeader::ok(8).to_bytes());
+        let file_id = writer.read_i64_le().await.unwrap();
+        assert_eq!(file_id, chunk::deterministic_file_id(A, "image"));
+
+        let mut pending = Vec::new();
+        for (frame, len) in [(header(1), 7), (open, SanRequestHeader::SIZE - 1)] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let worker = tokio::spawn(handle_connection(s.clone(), B.into(), server));
+            client.write_all(&frame.to_bytes()[..len]).await.unwrap();
+            pending.push((client, worker));
+        }
+        tokio::time::sleep(FIRST_HEADER_TIMEOUT + Duration::from_millis(50)).await;
+        timeout(Duration::from_secs(1), async {
+            for (mut client, worker) in pending {
+                worker.await.unwrap().unwrap();
+                assert_eq!(client.read(&mut raw).await.unwrap(), 0);
+            }
+            assert_eq!(s.disk_writers.len(), 1);
+            for cmd in [SanCommand::Flush, SanCommand::Close] {
+                let frame = SanRequestHeader {
+                    cmd: cmd as u32,
+                    file_id: file_id as u64,
+                    ..header(0)
+                };
+                writer.write_all(&frame.to_bytes()).await.unwrap();
+                writer.read_exact(&mut raw).await.unwrap();
+                assert_eq!(raw, SanResponseHeader::ok(0).to_bytes());
+            }
+            drop(writer);
+            task.await.unwrap().unwrap();
+            assert!(s.disk_writers.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_open_deadline_rejects_partial_path_and_late_remainder() {
+        let (_dir, s) = fixture();
+        let before = s.db.write().total_changes();
+        let open = SanRequestHeader {
+            cmd: SanCommand::Open as u32,
+            ..header(5)
+        };
+        for late in [false, true] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.write_all(&open.to_bytes()).await.unwrap();
+            client.write_all(b"im").await.unwrap();
+            server.readable().await.unwrap();
+            // The first header has already used most of the accept budget.
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let worker = handle_accepted(s.clone(), A.into(), server, deadline);
+            tokio::pin!(worker);
+            if late {
+                // Suspend the handler mid-path until the remaining bytes are
+                // readable but expired. No race between two scheduled tasks.
+                tokio::select! {
+                    biased;
+                    result = &mut worker => panic!("premature close: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                tokio::time::sleep_until(deadline).await;
+                client.write_all(b"age").await.unwrap();
+            }
+            timeout(Duration::from_secs(1), worker)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut raw = [0; SanResponseHeader::SIZE];
+            match client.read(&mut raw).await {
+                Ok(0) => {}
+                // Closing with unread late bytes can reset the socket.
+                Err(e) if late && e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("unexpected OPEN response: {other:?}"),
+            }
+            assert!(s.disk_writers.is_empty());
+            assert_eq!(s.db.write().total_changes(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn first_header_deadline_is_shared_with_inspect() {
+        let (_dir, s) = fixture();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        // Model a prefix that used most of the time since accept.
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let worker = tokio::spawn(handle_accepted(s.clone(), A.into(), server, deadline));
+        client.write_all(&header(1).to_bytes()[..8]).await.unwrap();
+        let mut reply = Vec::new();
+        timeout(Duration::from_secs(1), client.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(
+            reply,
+            SanResponseHeader::err(SanStatus::ErrProtocol).to_bytes()
+        );
+        assert!(s.disk_writers.is_empty());
     }
 
     #[tokio::test]
