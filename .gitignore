@@ -2,6 +2,7 @@
 target/
 dist/
 Cargo.lock
+!/apps/vmm-vgpu/Cargo.lock
 
 # BIOS build output (binary, generated from .asm sources)
 libs/libcorevm/bios/bios

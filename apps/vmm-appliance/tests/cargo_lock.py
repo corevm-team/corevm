@@ -19,7 +19,7 @@ PREFLIGHT = BUILDER[:BUILDER.index("SCRIPT_DIR=")]
 INNER = """
 env -u COREVM_ISO_JOBS bash -eo pipefail -c '
     cargo() {
-        echo "fixture cargo $*"
+        [[ "$1" == locate-project ]] || echo "fixture cargo $*"
         command cargo "$@"
     }
 """
@@ -42,11 +42,12 @@ class CargoLock(unittest.TestCase):
                         TMPDIR=tmp.name)
         self.env.pop("COREVM_ISO_JOBS", None)
         self.lock = self.root / "Cargo.lock"
-        (self.root / "tools").mkdir()
+        (self.root / "tools/iso").mkdir(parents=True)
+        shutil.copy2(TOOLS / "iso/bump-worker-lock.py", self.root / "tools/iso")
         shutil.copy2(TOOLS / "bump-version.sh", self.root / "tools")
         (self.root / "VERSION").write_text("0.2.72\n")
         (self.root / "Cargo.toml").write_text(
-            '[workspace]\nmembers = ["apps/*"]\nexclude = ["libs/libcorevm"]\nresolver = "2"\n'
+            '[workspace]\nmembers = ["apps/*"]\nexclude = ["libs/libcorevm", "apps/vmm-vgpu"]\nresolver = "2"\n'
             '[workspace.package]\nversion = "0.2.72"\n')
         for app in APPS:
             self.crate("apps/" + app, app, "version.workspace = true")
@@ -62,6 +63,15 @@ foreign = "1"
         (self.root / ".cargo/config.toml").write_text(
             '[source.crates-io]\nreplace-with = "fixture"\n[source.fixture]\ndirectory = "vendor"\n')
         self.foreign("1.0.0")
+        self.worker = self.crate("apps/vmm-vgpu", "vmm-vgpu", 'version = "0.1.0"')
+        (self.worker / "src/main.rs").write_text("fn main() {}")
+        self.manifest = self.worker / "Cargo.toml"
+        with self.manifest.open("a") as out:
+            out.write('[workspace]\n[dependencies]\nlibcorevm = { path = "../../libs/libcorevm" }\nforeign = "1"\n')
+        self.worker_lock = self.worker / "Cargo.lock"
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=self.worker,
+                       env=self.env, check=True, capture_output=True)
+        self.worker_pin = self.worker_lock.read_bytes()
 
     def crate(self, path, name, version):
         directory = self.root / path
@@ -99,6 +109,41 @@ foreign = "1"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.lock.read_bytes(), saved)
         self.assertIn("fixture cargo build --locked -j 1 --release", result.stdout)
+
+        self.assertIn("fixture cargo build --locked -j 1 --release --bin vmm-vgpu", result.stdout)
+        self.assertEqual(self.worker_lock.read_bytes(), self.worker_pin)
+        self.assertTrue((self.root / "target/release/vmm-vgpu").is_file())
+        self.assertNotIn("vmm-vgpu", self.packages())
+
+    def test_worker_must_have_own_pin_before_bump(self):
+        self.worker_lock.unlink()
+        for state in ("missing", "empty", "link"):
+            with self.subTest(state=state):
+                if state == "empty":
+                    self.worker_lock.touch()
+                if state == "link":
+                    self.worker_lock.unlink()
+                    self.worker_lock.symlink_to(self.manifest)
+                result = self.run_builder()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("apps/vmm-vgpu/Cargo.lock", result.stderr)
+                self.assertEqual((self.root / "VERSION").read_text().strip(), "0.2.72")
+                self.assertFalse(self.lock.exists())
+
+    def test_worker_no_bump_rejects_stale_pin(self):
+        self.foreign("1.1.0")
+        self.manifest.write_text(self.manifest.read_text().replace('foreign = "1"', 'foreign = "=1.1.0"'))
+        result = self.run_builder("--no-bump")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--locked", result.stderr)
+        self.assertEqual(self.worker_lock.read_bytes(), self.worker_pin)
+
+    def test_worker_bump_refuses_foreign_change(self):
+        self.foreign("1.1.0")
+        self.manifest.write_text(self.manifest.read_text().replace('foreign = "1"', 'foreign = "=1.1.0"'))
+        result = self.run_builder()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.worker_lock.read_bytes(), self.worker_pin)
 
     def test_job_limits_before_any_build_writes(self):
         # Stop just before the builder would resolve paths. No build or sudo.
@@ -148,6 +193,10 @@ foreign = "1"
         for name in (*APPS, "libcorevm"):
             self.assertEqual(packages[name]["version"], "0.2.73")
         self.assertEqual(packages["foreign"], pinned)
+        worker = {p["name"]: p for p in tomllib.loads(self.worker_lock.read_text())["package"]}
+        self.assertEqual(worker["libcorevm"]["version"], "0.2.73")
+        self.assertEqual(worker["foreign"], pinned)
+        self.assertEqual(worker["vmm-vgpu"]["version"], "0.1.0")
         self.assertFalse((self.root / "libs/libcorevm/Cargo.lock").exists())
 
     def test_no_bump_rejects_stale_lock_unchanged(self):

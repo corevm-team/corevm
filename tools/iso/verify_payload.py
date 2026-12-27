@@ -1,4 +1,4 @@
-"""Compare four installed CoreVM files inside a finished ISO with its build copy."""
+"""Compare installed CoreVM files inside a finished ISO with its build copy."""
 
 import argparse
 import gzip
@@ -62,10 +62,13 @@ def verify_archive(stream, expected):
         raise ValueError("Missing: " + ", ".join(sorted(missing)))
 
 
-def verify_iso(iso, build):
+def verify_iso(iso, build, *, with_vgpu=False):
     require_file(iso)
     expected = {}
-    for name, reference in FILES.items():
+    references = FILES.copy()
+    if with_vgpu:
+        references["opt/vmm/vmm-vgpu"] = "target/release/vmm-vgpu"
+    for name, reference in references.items():
         path = build / reference
         require_file(path)
         with path.open("rb") as data:
@@ -91,9 +94,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iso", required=True, type=Path)
     parser.add_argument("--build-copy", required=True, type=Path)
+    parser.add_argument("--with-vgpu", action="store_true", help="Also require the vDRS worker")
     args = parser.parse_args()
     try:
-        hashes = verify_iso(args.iso, args.build_copy)
+        hashes = verify_iso(args.iso, args.build_copy, with_vgpu=args.with_vgpu)
     except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error,
             subprocess.CalledProcessError) as error:
         parser.exit(1, f"Payload verification failed: {error}\n")

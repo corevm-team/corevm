@@ -69,11 +69,11 @@ exit "${SQUASH_EXIT:-0}"
                     entry.name = name
                     archive.addfile(entry, BytesIO(data))
 
-    def check_cli(self, error=None, **options):
+    def check_cli(self, error=None, *, vgpu=False, **options):
         before = {p: p.read_bytes() for p in self.work.rglob("*") if p.is_file()}
         result = subprocess.run(
             [sys.executable, "-B", ROOT / "tools/iso/verify_payload.py",
-             "--iso", self.image, "--build-copy", self.work],
+             "--iso", self.image, "--build-copy", self.work] + (["--with-vgpu"] if vgpu else []),
             env=dict(os.environ, PATH=f"{self.work}:/usr/bin:/bin", TMPDIR=str(self.work),
                      ISO_EXIT="0", SQUASH_EXIT="0") | options,
             text=True, capture_output=True, timeout=10)
@@ -86,6 +86,17 @@ exit "${SQUASH_EXIT:-0}"
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertCountEqual([line.split()[1] for line in result.stdout.splitlines()], self.files)
+
+    def test_require_worker(self):
+        name = "opt/vmm/vmm-vgpu"
+        self.files[name] = b"worker"
+        (self.work / "target/release/vmm-vgpu").write_bytes(self.files[name])
+        self.pack()
+        self.check_cli(vgpu=True)
+        self.pack(skip=name)
+        self.check_cli("Missing: " + name, vgpu=True)
+        self.pack(change=name)
+        self.check_cli("SHA256 mismatch: " + name, vgpu=True)
 
     def test_exact(self):
         self.pack()

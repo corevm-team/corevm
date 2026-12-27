@@ -51,13 +51,52 @@ class Builder(unittest.TestCase):
                 lines = run.stdout.splitlines()
                 manual = next(line for line in lines if line.startswith('apt-mark manual'))
                 self.assertLess(lines.index(manual), lines.index('apt-get autoremove -y'))
-                for package in ('python3', 'iproute2', 'libfuse3-3', 'fuse3', 'systemd-resolved'):
+                for package in ('python3', 'iproute2', 'libfuse3-3', 'fuse3', 'systemd-resolved', 'libvulkan1', 'libgcc-s1'):
                     self.assertIn(package, manual.split())
                     self.assertTrue(any('--no-download' in line and package in line.split() for line in lines))
                 for service in ('vmm-server.service', 'vmm-san.service'):
                     self.assertEqual((system / service).read_bytes(), (ISO / service).read_bytes())
                 self.assertFalse((etc / 'resolv.conf.bak').exists())
                 self.assertEqual(str((etc / 'resolv.conf').readlink()), '/run/systemd/resolve/stub-resolv.conf')
+
+    def test_worker_delivery_and_dependency_failures(self):
+        def section(start, end):
+            begin = BUILDER.index(start)
+            return BUILDER[begin:BUILDER.index(end, begin)]
+        copy = section("appliance_bins=(", "# Unmount source")
+        install = section("# Copy CoreVM binaries", "# Clean old UI")
+        check = section("# ash opens", "cleanup_mounts")
+        script = """
+            ROOT=$1
+            CHROOT_TARGET_DIR=$1/target-src
+            ROOTFS_DIR=$1/image
+            BUILD_DIR=$1
+            chroot() {
+                shift
+                case "$1" in
+                    python3) [[ "$*" == *libvulkan.so.1* && "$2" == -IB && "$FAIL" != loader ]] ;;
+                    ldd) if [[ "$2" == /opt/vmm/vmm-vgpu && "$FAIL" == worker ]]; then
+                             echo "libgcc_s.so.1 => not found"
+                         fi ;;
+                    *) exit 2 ;;
+                esac
+            }
+        """ + copy + install + check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            release = root / "target-src/release"
+            release.mkdir(parents=True)
+            for binary in ("appliance", "server", "cluster", "san", "s3gw", "vgpu"):
+                (release / f"vmm-{binary}").write_text(binary)
+            for failure in ("", "loader", "worker"):
+                result = subprocess.run(["bash", "-ec", 'FAIL=$2\n' + script, "test", root, failure],
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, not failure, result.stderr)
+                worker = root / "image/opt/vmm/vmm-vgpu"
+                self.assertEqual(worker.read_text(), "vgpu")
+                self.assertEqual(worker.stat().st_mode & 0o777, 0o755)
+                if failure == "worker":
+                    self.assertIn("Missing runtime library for vmm-vgpu", result.stdout)
 
     @unittest.skipUnless(shutil.which('systemctl'), 'systemctl --root required')
     def test_cached_install_links_follow_current_units(self):

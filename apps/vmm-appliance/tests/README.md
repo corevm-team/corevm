@@ -122,3 +122,17 @@ Der isolierte Regressionstest verwendet kleine echte gzip-Tar-Archive und simuli
 ```bash
 python3 -B apps/vmm-appliance/tests/packed_payload.py -v
 ```
+
+## vDRS-Worker im Bookworm-Image
+
+Für neue Builds muss die isolierte Kopie das eigenständige Workspace-Verzeichnis `apps/vmm-vgpu` einschließlich der zum Stand gehörenden `Cargo.lock` enthalten. Die Sperrdatei des Hauptprojekts ersetzt sie nicht. Der Builder baut den Worker im selben Debian-Chroot mit der gleichen Jobgrenze und `--locked`. Bei `--no-bump` bleibt der Worker-Lock unverändert. Beim automatischen Versionssprung akzeptiert der Builder nur die neue lokale libcorevm-Version.
+
+Der Builder installiert `/opt/vmm/vmm-vgpu` ausführbar und hält `libgcc-s1` und `libvulkan1` auch bei Cache-Wiederverwendung vor. Er prüft nach autoremove die dynamischen Bibliotheken mit ldd und das Loader-Symbol vkGetInstanceProcAddr separat. Es werden weder Treiber eingerichtet noch Adapter abgefragt. Die Prüfung belegt keine GPU-Funktion.
+
+Für die ISO-Abnahme des neuen Stands oben `--with-vgpu` ergänzen. Erwartet werden fünf passende SHA256-Zeilen. Die vier bisherigen Dateien lassen sich für ältere Images weiterhin ohne diese Option prüfen.
+
+```bash
+python3 -B apps/vmm-appliance/tests/cargo_lock.py -v
+python3 -B apps/vmm-appliance/tests/builder.py Builder.test_reused_cache_refreshes_units_and_runtime_packages Builder.test_worker_delivery_and_dependency_failures -v
+python3 -B apps/vmm-appliance/tests/packed_payload.py -v
+```

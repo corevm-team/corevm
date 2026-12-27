@@ -169,7 +169,15 @@ trap cleanup_mounts EXIT
 # Decide before bump-version.sh touches manifests. Never silently recreate
 # a supplied lock that disappears before the chroot build.
 lock_action=keep
+vgpu_action=keep
 if (( ! resume_iso )); then
+    for file in Cargo.toml Cargo.lock; do
+        worker_file="$ROOT/apps/vmm-vgpu/$file"
+        if [[ ! -f "$worker_file" || -L "$worker_file" || ! -s "$worker_file" ]]; then
+            echo "Missing or invalid apps/vmm-vgpu/$file. Supply the pinned worker workspace in the build copy." >&2
+            exit 1
+        fi
+    done
     if [[ -L "$ROOT/Cargo.lock" || ( -e "$ROOT/Cargo.lock" && ! -f "$ROOT/Cargo.lock" ) ]]; then
         echo "Expected a regular workspace Cargo.lock in the build copy." >&2
         exit 1
@@ -186,6 +194,7 @@ if (( ! resume_iso )) && [[ " $* " != *" --no-bump "* ]]; then
     NEW_VERSION="${MAJOR}.${MINOR}.${NEW_PATCH}"
     echo "Auto-bumping version: $OLD_VERSION → $NEW_VERSION (use --no-bump to skip)"
     "$SCRIPT_DIR/bump-version.sh" "$NEW_VERSION"
+    vgpu_action=workspace
     if [[ "$lock_action" == keep ]]; then lock_action=workspace; fi
 fi
 
@@ -439,11 +448,24 @@ chroot "$ROOTFS_DIR" bash -eo pipefail -c '
     esac
     echo "Building Rust packages with $2 Cargo job(s)."
     cargo build --locked -j "$2" --release -p vmm-appliance -p vmm-server -p vmm-cluster -p vmm-san -p vmm-s3gw
-' corevm-cargo "$lock_action" "$iso_jobs"
+    # This independent workspace shares only the Debian target directory.
+    cd apps/vmm-vgpu
+    if [[ ! -s Cargo.lock || -L Cargo.lock || ! -f Cargo.lock ||
+          $(cargo locate-project --workspace --message-format plain) != "$PWD/Cargo.toml" ]]; then
+        echo "Expected a standalone vmm-vgpu workspace with its own Cargo.lock." >&2
+        exit 1
+    fi
+    if [[ "$3" == workspace ]]; then
+        # Only the local libcorevm version may follow bump-version.sh.
+        python3 -IB ../../tools/iso/bump-worker-lock.py
+    fi
+    cargo build --locked -j "$2" --release --bin vmm-vgpu
+' corevm-cargo "$lock_action" "$iso_jobs" "$vgpu_action"
 
 # Copy chroot-built binaries to where the rest of the script expects them
+appliance_bins=(vmm-appliance vmm-server vmm-cluster vmm-san vmm-s3gw vmm-vgpu)
 mkdir -p "$ROOT/target/release"
-for bin in vmm-appliance vmm-server vmm-cluster vmm-san vmm-s3gw; do
+for bin in "${appliance_bins[@]}"; do
     cp "$CHROOT_TARGET_DIR/release/$bin" "$ROOT/target/release/"
 done
 
@@ -455,11 +477,9 @@ chroot "$ROOTFS_DIR" bash -c 'rm -rf /root/.cargo /root/.rustup'
 
 # Copy CoreVM binaries (now built for Debian 12 glibc)
 mkdir -p "$ROOTFS_DIR/opt/vmm"
-cp "$ROOT/target/release/vmm-appliance" "$ROOTFS_DIR/opt/vmm/"
-cp "$ROOT/target/release/vmm-server" "$ROOTFS_DIR/opt/vmm/"
-cp "$ROOT/target/release/vmm-cluster" "$ROOTFS_DIR/opt/vmm/"
-cp "$ROOT/target/release/vmm-san" "$ROOTFS_DIR/opt/vmm/"
-cp "$ROOT/target/release/vmm-s3gw" "$ROOTFS_DIR/opt/vmm/"
+for bin in "${appliance_bins[@]}"; do
+    install -m 0755 "$ROOT/target/release/$bin" "$ROOTFS_DIR/opt/vmm/$bin"
+done
 # Clean old UI build and copy fresh (hashed filenames change between builds)
 rm -rf "$ROOTFS_DIR/opt/vmm/ui"
 cp -r "$ROOT/apps/vmm-ui/dist" "$ROOTFS_DIR/opt/vmm/ui"
@@ -688,7 +708,7 @@ bind_system "$ROOTFS_DIR"
 # Install after the build so the stub cannot interrupt downloads in the chroot.
 # Refresh runtime dependencies even for a reused rootfs. Mark them as
 # explicit installs so autoremove cannot drop the FUSE ABI with libfuse3-dev.
-runtime_packages=(systemd-resolved tzdata chrony python3 fuse3 libfuse3-3 iproute2 curl)
+runtime_packages=(systemd-resolved tzdata chrony python3 fuse3 libfuse3-3 iproute2 curl libgcc-s1 libvulkan1)
 chroot "$ROOTFS_DIR" apt-get --download-only install -y --no-install-recommends "${runtime_packages[@]}"
 # Keep the host resolver out of any package-generated backup.
 rm -f "$ROOTFS_DIR/etc/resolv.conf"
@@ -699,7 +719,10 @@ chroot "$ROOTFS_DIR" apt-get autoremove -y
 chroot "$ROOTFS_DIR" apt-get clean
 chroot "$ROOTFS_DIR" python3 -IB -c 'import sqlite3, uuid'
 chroot "$ROOTFS_DIR" sh -ec 'command -v ss && command -v fusermount3 && command -v resolvectl && command -v curl'
-for bin in vmm-appliance vmm-server vmm-cluster vmm-san vmm-s3gw; do
+# ash opens the Vulkan loader dynamically. ldd alone cannot detect its absence.
+# Resolve the loader without creating a Vulkan instance or probing any adapter.
+chroot "$ROOTFS_DIR" python3 -IB -c 'import ctypes; ctypes.CDLL("libvulkan.so.1").vkGetInstanceProcAddr'
+for bin in "${appliance_bins[@]}"; do
     chroot "$ROOTFS_DIR" ldd "/opt/vmm/$bin" > "$BUILD_DIR/$bin.ldd"
     if grep -F 'not found' "$BUILD_DIR/$bin.ldd"; then
         echo "Missing runtime library for $bin"
