@@ -711,7 +711,7 @@ async fn heartbeat_loss_with_coresan_path_and_local_fence_never_grants_write_acc
 }
 
 #[tokio::test]
-async fn restarted_controller_rejects_reissued_epoch_even_after_task_cleanup() {
+async fn restarted_controller_blocks_before_provider_after_restart_task_cleanup() {
     let (state, vm) = fixture();
     let agent = MockAgent {
         state: &state,
@@ -730,16 +730,11 @@ async fn restarted_controller_rejects_reissued_epoch_even_after_task_cleanup() {
         .unwrap();
     let (mut fresh, _) = fixture();
     fresh.db = state.db;
-    let retry = MockAgent {
-        state: &fresh,
-        phase: 0.into(),
-        fault: "",
-    };
-    let error = recover_with(&fresh, &vm, "a", |_| Ok(&retry))
-        .await
-        .unwrap_err();
-    assert!(error.contains("writer transition"), "{error}");
-    assert_eq!(retry.phase.get(), 0);
+    let error =
+        recover_with::<NodeClient>(&fresh, &vm, "a", |_| panic!("unexpected provider contact"))
+            .await
+            .unwrap_err();
+    assert!(error.contains("requires manual review"), "{error}");
 }
 
 #[tokio::test]
@@ -904,4 +899,89 @@ async fn volume_replacement_with_same_display_name_rejects_the_original_grant() 
         VmService::get(&db, "vm").unwrap().host_id.as_deref(),
         Some("a")
     );
+}
+
+#[tokio::test]
+async fn restart_assignment_and_binding_commit_together() {
+    let (state, _) = fixture();
+    let agent = MockAgent {
+        state: &state,
+        phase: 2.into(),
+        fault: "",
+    };
+    let config = json!({"disk_images":["/vmm/san/demo/disk-0"]});
+    let request = fencing::Attempt {
+        cluster: "c",
+        vm: "vm",
+        source: "a",
+        target: "c",
+        source_san: "a",
+        target_san: "b",
+        operation: "restart",
+        config: &config,
+        mode: Mode::Restart,
+    };
+    let now = std::time::Instant::now();
+    let permit = fencing::authorize(&request, fencing::fixture(&request, now), now).unwrap();
+    {
+        let db = state.db.lock().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; INSERT INTO tasks(id,task_type,target_type,target_id,status)
+           VALUES('restart','vm.ha_restart','vm','vm','running')",
+        )
+        .unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        permit.reserve(&tx).unwrap();
+        tx.commit().unwrap();
+    }
+    for phase in ["wrong_target", "commit_error", "commit"] {
+        let confirmed = permit
+            .pending()
+            .confirm_activation(permit.pending().simulated_reply(), &&agent)
+            .await
+            .unwrap();
+        let db = state.db.lock().unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        tx.execute_batch("UPDATE tasks SET status='completed',progress_pct=100")
+            .unwrap();
+        if phase == "wrong_target" {
+            assert!(confirmed.finish(&tx).is_err());
+            tx.rollback().unwrap();
+            continue;
+        }
+        tx.execute_batch("UPDATE vms SET host_id='c' WHERE id='vm'")
+            .unwrap();
+        confirmed.finish(&tx).unwrap();
+        if phase == "commit_error" {
+            // Deferred foreign-key failure occurs at COMMIT, after finish.
+            tx.execute_batch(
+                "PRAGMA defer_foreign_keys=ON;
+                INSERT INTO vm_ha_policy(vm_id,mode) VALUES('missing-vm','off')",
+            )
+            .unwrap();
+            assert_eq!(
+                tx.commit().unwrap_err().sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation)
+            );
+            permit.pending().check_current(&db).unwrap();
+            assert_eq!(
+                VmService::get(&db, "vm").unwrap().host_id.as_deref(),
+                Some("a")
+            );
+        } else {
+            tx.commit().unwrap();
+            assert!(permit.pending().check_current(&db).is_err());
+            db.execute_batch("DELETE FROM tasks").unwrap();
+            assert!(!fencing::orphaned_reservation(&db, "vm").unwrap());
+            assert_eq!(
+                db.query_row(
+                    "SELECT completed FROM ha_restart_reservations WHERE operation='restart'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
 }

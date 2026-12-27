@@ -10,20 +10,23 @@ pub(in crate::engine::ha) fn orphaned_reservation(
     db: &Connection,
     vm: &str,
 ) -> rusqlite::Result<bool> {
-    // The table is created on the first reservation. Cache statements,
-    // never results: the caller may still be inside a write transaction.
-    use rusqlite::OptionalExtension;
-    let table = db
-        .prepare_cached(
-            "SELECT type FROM main.sqlite_schema
-         WHERE name='ha_generation_history' COLLATE NOCASE AND type IN ('table','view')",
-        )?
-        .query_row([], |r| r.get::<_, String>(0))
-        .optional()?;
-    match table.as_deref() {
-        None => return Ok(false),
-        Some("table") => (),
-        _ => return Err(rusqlite::Error::InvalidQuery),
+    // Running and review tasks have their own interlock. A terminal task,
+    // even one marked completed by hand, cannot close a reservation.
+    if history_exists(db, "ha_restart_reservations")?
+        && db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM main.ha_restart_reservations r
+         WHERE r.vm_id=?1 AND r.completed=0 AND NOT EXISTS(
+           SELECT 1 FROM main.tasks t WHERE t.id=r.operation AND t.target_id=r.vm_id
+           AND t.target_type='vm' AND t.task_type='vm.ha_restart'
+           AND t.status IN ('running','needs_review')))",
+            )?
+            .query_row([vm], |row| row.get::<_, bool>(0))?
+    {
+        return Ok(true);
+    }
+    if !history_exists(db, "ha_generation_history")? {
+        return Ok(false);
     }
     db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM main.ha_generation_history h
@@ -32,6 +35,24 @@ pub(in crate::engine::ha) fn orphaned_reservation(
            AND t.task_type IN ('vm.ha_restore','vm.ha_restart')
            AND (t.status IN ('running','needs_review') OR (t.status='completed' AND t.progress_pct=100))))"
     )?.query_row([vm], |row| row.get(0))
+}
+
+fn history_exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    // The table is created on the first reservation. Cache statements,
+    // never results: the caller may still be inside a write transaction.
+    use rusqlite::OptionalExtension;
+    let table = db
+        .prepare_cached(
+            "SELECT type FROM main.sqlite_schema
+         WHERE name=?1 COLLATE NOCASE AND type IN ('table','view')",
+        )?
+        .query_row([name], |r| r.get::<_, String>(0))
+        .optional()?;
+    match table.as_deref() {
+        None => Ok(false),
+        Some("table") => Ok(true),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
 }
 
 impl Permit<'_> {
@@ -83,7 +104,32 @@ impl Permit<'_> {
             }
         }
         match (proof.attempt.mode, &self.checkpoint) {
-            (super::Mode::Restart, None) => Ok(()),
+            (super::Mode::Restart, None) => {
+                // Keep completed operation IDs as tombstones. No foreign keys
+                // to prunable tasks or to replaceable per-volume writer rows.
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS main.ha_restart_reservations (
+                     operation TEXT PRIMARY KEY NOT NULL, vm_id TEXT NOT NULL,
+                     target_host_id TEXT NOT NULL,
+                     completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0,1))
+                     ) STRICT;
+                     CREATE UNIQUE INDEX IF NOT EXISTS main.ha_restart_open_vm
+                     ON ha_restart_reservations(vm_id) WHERE completed=0;",
+                )
+                .map_err(|e| e.to_string())?;
+                let attempt = &proof.attempt;
+                let inserted = tx
+                    .execute(
+                        "INSERT INTO main.ha_restart_reservations(operation,vm_id,target_host_id)
+                     VALUES (?1,?2,?3)",
+                        params![attempt.operation, attempt.vm, attempt.target],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if inserted != 1 {
+                    return Err("Missing HA restart reservation".into());
+                }
+                Ok(())
+            }
             (super::Mode::RamMirror, Some(point)) => {
                 point.reserve(tx, proof.attempt.vm, proof.attempt.operation)
             }
@@ -160,8 +206,46 @@ impl Pending {
                 )
                 .map_err(|_| "Checkpoint reservation unavailable or superseded")?;
             }
+        } else {
+            db.query_row(
+                "SELECT 1 FROM main.ha_restart_reservations
+                 WHERE operation=?1 AND vm_id=?2 AND target_host_id=?3 AND completed=0",
+                params![
+                    self.expected.operation,
+                    self.expected.vm,
+                    self.expected.target
+                ],
+                |_| Ok(()),
+            )
+            .map_err(|_| "Restart reservation unavailable or superseded")?;
         }
         self.validity.check(std::time::Instant::now())
+    }
+}
+
+impl super::Confirmed {
+    // Only called after confirm and the final authority readback, inside
+    // the transaction that assigns the VM and completes the matching task.
+    pub(in crate::engine::ha) fn finish(self, tx: &Transaction<'_>) -> Result<(), String> {
+        self.0.check_current(tx)?;
+        let ack = &self.0.expected;
+        if ack.checkpoint.is_none() {
+            let changed = tx
+                .execute(
+                    "UPDATE main.ha_restart_reservations SET completed=1
+                 WHERE operation=?1 AND vm_id=?2 AND target_host_id=?3 AND completed=0
+                 AND EXISTS(SELECT 1 FROM main.vms WHERE id=?2 AND host_id=?3 AND state='running')
+                 AND EXISTS(SELECT 1 FROM main.tasks WHERE id=?1 AND target_id=?2
+                   AND task_type='vm.ha_restart' AND target_type='vm'
+                   AND status='completed' AND progress_pct=100)",
+                    params![ack.operation, ack.vm, ack.target],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed != 1 {
+                return Err("Restart assignment or task not confirmed".into());
+            }
+        }
+        self.0.validity.check(std::time::Instant::now())
     }
 }
 
@@ -273,6 +357,7 @@ mod tests {
                 .unwrap();
         }
         let new = Attempt {
+            vm: "other",
             operation: "next",
             ..request.clone()
         };
@@ -316,6 +401,115 @@ mod tests {
         }
         save(&authorize(&new, transition(), now).unwrap()).unwrap();
         assert!(pending.check_current(&db).is_err());
+    }
+
+    #[test]
+    fn restart_hold_survives_task_loss_and_volume_reuse() {
+        let config = serde_json::json!({"disk_images":["/vmm/san/demo/disk-0"]});
+        let request = super::super::tests::attempt(&config);
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path =
+            Cleanup(std::env::temp_dir().join(format!("ha-restart-{}.db", uuid::Uuid::new_v4())));
+        let db = Connection::open(&path.0).unwrap();
+        crate::db::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO tasks(id,task_type,target_type,target_id,status)
+            VALUES('op','vm.ha_restart','vm','vm','running')",
+        )
+        .unwrap();
+        let competing = Connection::open(&path.0).unwrap();
+        let save = |attempt: &Attempt<'_>, fresh: bool| -> Result<(), String> {
+            let now = Instant::now();
+            let proof = fixture(attempt, now);
+            let permit = authorize(
+                attempt,
+                if fresh { after_new_fence(proof) } else { proof },
+                now,
+            )?;
+            let tx = competing.unchecked_transaction().unwrap();
+            permit.reserve(&tx)?;
+            tx.commit().unwrap();
+            Ok(())
+        };
+        competing.busy_timeout(Duration::ZERO).unwrap();
+        let now = Instant::now();
+        let first = authorize(&request, fixture(&request, now), now).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        first.reserve(&tx).unwrap();
+        let other_tx = competing.unchecked_transaction().unwrap();
+        let busy = other_tx
+            .execute("UPDATE tasks SET status='failed' WHERE id='op'", [])
+            .unwrap_err();
+        assert_eq!(
+            busy.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        other_tx.rollback().unwrap();
+        tx.commit().unwrap();
+        assert!(!orphaned_reservation(&db, "vm").unwrap());
+        db.execute_batch("UPDATE tasks SET status='completed',progress_pct=100")
+            .unwrap();
+        assert!(orphaned_reservation(&db, "vm").unwrap());
+        db.execute_batch("DELETE FROM tasks").unwrap();
+        // Writer update succeeds first. The VM uniqueness violation must
+        // roll the entire transition back so another VM can reserve epoch 7.
+        let next = Attempt {
+            operation: "next",
+            ..request.clone()
+        };
+        assert!(save(&next, true)
+            .unwrap_err()
+            .contains("ha_restart_reservations.vm_id"));
+        let other = Attempt {
+            vm: "other",
+            ..next
+        };
+        save(&other, true).unwrap();
+        let reused = Attempt {
+            vm: "third",
+            ..request
+        };
+        let now = Instant::now();
+        let mut proof = after_new_fence(fixture(&reused, now));
+        proof.bindings[0].previous_epoch = 8;
+        let grant = proof.grants.get_mut(TEST_VOLUME).unwrap();
+        grant.revoked_through = 8;
+        grant.fence_index = 19;
+        grant.grant_index = 20;
+        grant.writers[0].epoch = 9;
+        let permit = authorize(&reused, proof, now).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        assert!(permit
+            .reserve(&tx)
+            .unwrap_err()
+            .contains("ha_restart_reservations.operation"));
+        tx.rollback().unwrap();
+
+        drop(competing);
+        drop(db);
+        let reopened =
+            Connection::open_with_flags(&path.0, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+
+        assert!(orphaned_reservation(&reopened, "vm").unwrap());
+        assert!(orphaned_reservation(&reopened, "other").unwrap());
+        assert!(!orphaned_reservation(&reopened, "third").unwrap());
+        assert_eq!(
+            reopened
+                .query_row(
+                    "SELECT operation FROM ha_writer_history WHERE epoch=7",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "next"
+        );
+        assert_eq!(reopened.total_changes(), 0);
     }
 
     #[test]

@@ -209,7 +209,7 @@ pub(super) async fn takeover(
     reserve: impl FnOnce(&Permit<'_>) -> Result<(), String>,
     recheck: impl Fn(&fencing::Pending) -> Result<(), String>,
     sent: &mut bool,
-) -> Result<fencing::Pending, String> {
+) -> Result<fencing::Confirmed, String> {
     images(request.config)?;
     let (proof, target) = prepare(request).await?;
     let (permit, restore) = verify_takeover(request, proof, &target, reserve).await?;
@@ -220,9 +220,7 @@ pub(super) async fn takeover(
     permit.check_live(Instant::now())?;
     *sent = true;
     let receipt = resume_once(permit, restore).await?;
-    let pending = pending.confirm(receipt, Instant::now())?;
-    pending.revalidate(&target).await?;
-    Ok(pending)
+    pending.confirm_activation(receipt, &target).await
 }
 
 #[cfg(test)]

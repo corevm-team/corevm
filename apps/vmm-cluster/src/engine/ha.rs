@@ -350,7 +350,7 @@ async fn recover_with<A: RestartAgent>(
             Some(&vm.id),
             Some(&p.node.node_id),
         );
-        pending.check_current(&tx)?;
+        pending.finish(&tx)?;
         tx.commit().map_err(|e| e.to_string())
     });
     if let Err(e) = result {
@@ -438,7 +438,7 @@ async fn restart(
     reserve: impl FnOnce(&fencing::Permit<'_>) -> Result<(), String>,
     recheck: impl Fn(&fencing::Pending) -> Result<(), String>,
     sent: &mut bool,
-) -> Result<fencing::Pending, String> {
+) -> Result<fencing::Confirmed, String> {
     let client = client?;
     let proof = client.writer_proof(request).await?;
     let permit = fencing::authorize(request, proof, std::time::Instant::now())?;
@@ -482,7 +482,5 @@ async fn restart(
     {
         return Err("Running status predates this activation or agent restarted".into());
     }
-    let pending = pending.confirm(receipt, std::time::Instant::now())?;
-    pending.revalidate(&client).await?;
-    Ok(pending)
+    pending.confirm_activation(receipt, &client).await
 }

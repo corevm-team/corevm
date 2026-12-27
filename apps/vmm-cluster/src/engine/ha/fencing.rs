@@ -131,7 +131,21 @@ pub(super) struct Pending {
     validity: std::sync::Arc<Validity>,
 }
 
+// Only a matching activation receipt followed by a fresh readback can
+// enter the transaction that finalizes ownership.
+pub(super) struct Confirmed(Pending);
+
 impl Pending {
+    pub(super) async fn confirm_activation(
+        self,
+        receipt: Receipt,
+        authority: &impl readback::Authority,
+    ) -> Result<Confirmed, String> {
+        let pending = self.confirm(receipt, Instant::now())?;
+        pending.revalidate(authority).await?;
+        Ok(Confirmed(pending))
+    }
+
     pub(super) fn confirm(self, receipt: Receipt, now: Instant) -> Result<Self, String> {
         self.validity.check(now)?;
         if receipt != self.expected {

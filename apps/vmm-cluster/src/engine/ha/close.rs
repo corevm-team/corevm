@@ -151,3 +151,67 @@ pub(super) fn hold(db: &Connection, vm: &str) -> rusqlite::Result<Option<Hold>> 
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PREVIOUS: &str = "SELECT DISTINCT j.migration_id,j.task_id,j.source_host_id,j.target_host_id,
+        COALESCE(m.status='completed' AND t.target_id=?1 AND t.target_type='vm'
+         AND t.task_type='vm.migrate' AND t.status='completed' AND t.progress_pct=100,0),
+        COALESCE(m.vm_id=?1 AND m.source_host_id=j.source_host_id AND m.target_host_id=j.target_host_id,0)
+        FROM migration_ack_journal j LEFT JOIN migrations m ON m.id=j.migration_id
+        LEFT JOIN tasks t ON t.id=j.task_id WHERE j.vm_id=?1 OR m.vm_id=?1";
+
+    #[test]
+    fn union_preserves_both_vm_associations_and_conflicting_identities() -> rusqlite::Result<()> {
+        let (state, _) = crate::engine::ha::tests::fixture();
+        let db = state.db.lock().unwrap();
+        // Keep orphaned rows possible in this isolated fixture. Production
+        // columns are NOT NULL, but also exercise damaged legacy VM IDs.
+        db.execute_batch(
+            "CREATE TABLE migration_ack_journal(
+                migration_id INTEGER,seq INTEGER,vm_id TEXT,task_id TEXT,
+                source_host_id TEXT,target_host_id TEXT,step TEXT,recorded_at TEXT,
+                PRIMARY KEY(migration_id,seq), UNIQUE(migration_id,step));
+             INSERT INTO migrations(id,vm_id,vm_name,source_host_id,target_host_id,status)
+             VALUES(1,'vm','guest','a','c','completed'),(2,'other','guest','a','c','completed'),
+                   (3,'vm','guest','a','c','failed'),(4,'vm','guest','a','c','completed');
+             INSERT INTO tasks(id,task_type,target_type,target_id,status,progress_pct)
+             VALUES('t','vm.migrate','vm','vm','completed',100);
+             INSERT INTO migration_ack_journal
+               (migration_id,seq,vm_id,task_id,source_host_id,target_host_id) VALUES
+               (1,1,'vm','t','a','c'),(1,2,'vm','t','a','c'),
+               (1,3,'vm','missing','a','c'),(1,4,'vm','t','a','b'),
+               (2,1,'vm','t','a','c'),(3,1,'other','t','a','c'),
+               (4,1,NULL,'t','a','c'),(5,1,'vm','t','a','c'),
+               (6,1,'other','t','a','c');",
+        )?;
+        let rows = |sql: &str, vm: &str| -> rusqlite::Result<_> {
+            let mut stmt = db.prepare(sql)?;
+            let mut rows = stmt
+                .query_map([vm], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, bool>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.sort();
+            Ok(rows)
+        };
+        for (vm, count) in [("vm", 7), ("other", 3), ("absent", 0)] {
+            let actual = rows(HISTORIES, vm)?;
+            assert_eq!(actual, rows(PREVIOUS, vm)?, "{vm}");
+            assert_eq!(actual.len(), count);
+        }
+        assert!(hold(&db, "vm")?.is_some());
+        assert!(hold(&db, "other")?.is_some());
+        assert!(hold(&db, "absent")?.is_none());
+        Ok(())
+    }
+}

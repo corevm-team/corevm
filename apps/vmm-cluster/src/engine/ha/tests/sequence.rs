@@ -96,72 +96,46 @@ async fn quorum_restart_and_old_writer() {
         state.nodes.get_mut("a").unwrap().agent_token = "rotated".into();
     }
     let uncertain = variant == "uncertain";
+    // A new fence on the volume cannot settle either an unfinished
+    // restart before activation or an uncertain activation afterwards.
+    let epoch = if uncertain { 7 } else { 5 };
     match phase.as_str() {
+        "loss" if uncertain => {
+            attempt(
+                &state,
+                &vm,
+                "fresh_lost_after_start",
+                2,
+                Some("fresh quorum"),
+            )
+            .await;
+        }
         "loss" => {
             attempt(&state, &vm, "lost_before_start", 1, Some("fresh quorum")).await;
-            owner_and_history(&state, "a", 1, 5);
         }
         "rejoin" => {
-            owner_and_history(&state, "a", 1, 5);
             reregister(&state);
-            attempt(&state, &vm, "", 0, Some("Source no longer offline")).await;
-            owner_and_history(&state, "a", 1, 5);
+            attempt(&state, &vm, "", 0, Some("requires manual review")).await;
             crate::services::host::HostService::mark_offline(&state.db.lock().unwrap(), "a")
                 .unwrap();
-            {
-                let mut a = state.nodes.get_mut("a").unwrap();
-                a.status = NodeStatus::Offline;
-                a.missed_heartbeats = 3;
-            }
-            // Fresh operation and renewed timestamps cannot revive epoch 5.
-            attempt(&state, &vm, "", 0, Some("Stale or conflicting writer")).await;
-            owner_and_history(&state, "a", 2, 5);
         }
         "fresh" => {
-            owner_and_history(&state, "a", 2, 5);
-            if uncertain {
-                attempt(
-                    &state,
-                    &vm,
-                    "fresh_lost_after_start",
-                    2,
-                    Some("fresh quorum"),
-                )
-                .await;
-            } else {
-                attempt(&state, &vm, "fresh", 2, None).await;
-            }
-            owner_and_history(&state, if uncertain { "a" } else { "c" }, 3, 7);
+            attempt(&state, &vm, "fresh", 0, Some("requires manual review")).await;
         }
         "late" => {
-            let owner = if uncertain { "a" } else { "c" };
-            owner_and_history(&state, owner, 3, 7);
-            let retry = MockAgent {
-                state: &state,
-                phase: 0.into(),
-                fault: "fresh",
-            };
-            assert!(recover_with(&state, &vm, "a", |_| Ok(&retry))
-                .await
-                .is_err());
-            assert_eq!(retry.phase.get(), 0);
             reregister(&state);
             assert_eq!(heartbeat(&state, "a", "stopped"), 0);
             assert_eq!(heartbeat(&state, "a", "running"), 0);
-            assert_eq!(
-                crate::operations::VmOperation::acquire(&state, "vm").is_err(),
-                uncertain
-            );
-            assert_eq!(
-                Policy::load(&state.db.lock().unwrap(), "vm")
-                    .unwrap()
-                    .unwrap()
-                    .recovery_needs_review,
-                uncertain
-            );
-            owner_and_history(&state, owner, 3, 7);
+            assert!(crate::operations::VmOperation::acquire(&state, "vm").is_err());
         }
         _ => panic!("invalid phase"),
     }
+    owner_and_history(&state, "a", 1, epoch);
+    assert!(
+        Policy::load(&state.db.lock().unwrap(), "vm")
+            .unwrap()
+            .unwrap()
+            .recovery_needs_review
+    );
     println!("HA sequence {variant} {phase} checked");
 }
