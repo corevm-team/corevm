@@ -49,3 +49,6 @@ gethostname = "0.5"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 base64 = "0.22"
 libc = "0.2"
+
+[dev-dependencies]
+rusqlite = { version = "0.33", features = ["trace"] }

@@ -62,6 +62,43 @@ fn trend_time_units_outlier_robustness_and_uncertainty() {
     assert!(analyze(&p, false, None).baseline.is_none());
 }
 #[test]
+fn forecast_to_saturation_preserves_opening_cause_without_realerting() {
+    let db = setup();
+    for i in 0..14 {
+        add(&db, i * 10, 50. + i as f64)
+    }
+    let opening = alarm(&db);
+    assert!(opening.name.ends_with("forecast"));
+    AlarmService::acknowledge(&db, opening.id).unwrap();
+    let check = |t, expected: &str| {
+        let s = series(&db, t);
+        assert_eq!(s["alarm"]["id"], opening.id);
+        assert_eq!(s["alarm"]["reason"], opening.name);
+        assert_eq!(s["alarm"]["current_condition"], expected);
+        assert_eq!(s["alarm"]["acknowledged"], true);
+        assert_eq!(s["alarm"]["triggered"], true);
+        assert_eq!(TaskService::list(&db, 10).unwrap().len(), 1);
+        assert_eq!(EventService::recent(&db, 10, None).unwrap().len(), 1);
+    };
+    check(130, "forecast");
+    add(&db, 140, 95.);
+    check(140, "anomaly");
+    feed(&db, 15, 56, 100.);
+    check(550, "saturation");
+    assert!(series(&db, 550)["forecast"].is_null());
+    check(590, "stale");
+    feed(&db, 60, 71, 55.);
+    check(700, "warming");
+    feed(&db, 71, 73, 55.);
+    check(720, "recovering");
+    add(&db, 730, 55.);
+    assert!(!alarm(&db).triggered);
+    assert!(series(&db, 730)["alarm"]["current_condition"].is_null());
+    assert_eq!(TaskService::list(&db, 10).unwrap().len(), 2);
+    assert_eq!(EventService::recent(&db, 10, None).unwrap().len(), 2);
+}
+
+#[test]
 fn forecast_warning_and_clear() {
     let db = setup();
     for i in 0..14 {
@@ -606,4 +643,183 @@ fn post_outage_burst_is_not_a_full_recovery_window() {
         add(&db, 213 + i * 10, 40.)
     }
     assert!(!alarm(&db).triggered);
+}
+
+fn fleet(
+    n: usize,
+) -> (
+    Connection,
+    BTreeMap<String, (i64, vmm_core::cluster::HostStatus)>,
+) {
+    let db = setup();
+    crate::db::configure_connection(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO clusters(id,name) VALUES('c','test');
+    INSERT INTO hosts(id,hostname,address,cluster_id,agent_token) VALUES('a','a','a','c','');
+    INSERT INTO vms(id,name,cluster_id,host_id,config_json)
+    WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i+1 < 500)
+    SELECT 'vm'||i,'vm'||i,'c','a','{}' FROM seq",
+    )
+    .unwrap();
+    db.execute("DELETE FROM vms WHERE rowid>?", [n]).unwrap();
+    let mut h = report("a", 4096, 1024);
+    h.cpu_usage_valid = true;
+    h.cpu_usage_pct = 42.;
+    let vm = h.vms.pop().unwrap();
+    for i in 0..n {
+        let mut v = vm.clone();
+        v.id = format!("vm{i}");
+        h.vms.push(v)
+    }
+    (db, BTreeMap::from([("a".into(), (100, h))]))
+}
+
+#[test]
+#[ignore = "short local SQLite timing, run serially"]
+fn fleet_timing() {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    for n in [100, 500] {
+        let (db, mut reports) = fleet(n);
+        cycle(&db, 100, &reports).unwrap();
+        // Pre-fill a complete analysis window without running dozens of polls.
+        db.execute_batch(
+            "WITH RECURSIVE ticks(t) AS (SELECT 110 UNION ALL SELECT t+10 FROM ticks WHERE t<450)
+        INSERT INTO ops_points SELECT id,t,value FROM ops_series CROSS JOIN ticks;
+        UPDATE ops_series SET last_ts=450, analysis=json_set(analysis,'$.samples',36);",
+        )
+        .unwrap();
+        let mut times = vec![];
+        for i in 0..6 {
+            let t = 460 + i * 10;
+            reports.get_mut("a").unwrap().0 = t;
+            if i == 5 {
+                COUNT.store(0, Ordering::Relaxed);
+                db.trace_v2(
+                    rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                    Some(|_| {
+                        COUNT.fetch_add(1, Ordering::Relaxed);
+                    }),
+                );
+            }
+            let start = Instant::now();
+            cycle(&db, t, &reports).unwrap();
+            let elapsed = start.elapsed().as_micros();
+            if i < 5 {
+                times.push(elapsed)
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let count = COUNT.load(Ordering::Relaxed);
+        times.sort();
+        println!(
+            "fleet {n} sql={count} cycle_us={times:?} median_us={}",
+            times[2]
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM ops_points", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            (2 * n + 3) * 42
+        );
+    }
+}
+
+#[test]
+fn fleet_late_batch_failure_rolls_back_host_vm_history_and_alarm() {
+    let (db, mut reports) = fleet(150);
+    for i in 0..13 {
+        let (t, h) = reports.get_mut("a").unwrap();
+        *t = 100 + i * 10;
+        h.cpu_usage_pct = 50. + i as f32;
+        cycle(&db, 100 + i * 10, &reports).unwrap();
+    }
+    let before = api::summary(&db, 220, true).unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM ops_points", [], |r| {
+            r.get::<_, usize>(0)
+        })
+        .unwrap()
+    };
+    let prior = count();
+    db.execute_batch(
+        "CREATE TEMP TRIGGER fail_late BEFORE UPDATE OF last_ts ON ops_series
+      WHEN NEW.scope='vm' AND NEW.id=(SELECT max(id) FROM ops_series)
+      BEGIN SELECT RAISE(ABORT,'last VM update'); END;",
+    )
+    .unwrap();
+    let (t, h) = reports.get_mut("a").unwrap();
+    *t = 230;
+    h.cpu_usage_pct = 63.;
+    assert!(cycle(&db, 230, &reports)
+        .unwrap_err()
+        .to_string()
+        .contains("last VM update"));
+    assert_eq!(api::summary(&db, 220, true).unwrap(), before);
+    assert_eq!(count(), prior);
+    assert!(AlarmService::list(&db).unwrap().is_empty());
+    assert!(EventService::recent(&db, 20, None).unwrap().is_empty());
+    assert!(TaskService::list(&db, 20).unwrap().is_empty());
+    db.execute_batch("DROP TRIGGER fail_late").unwrap();
+    cycle(&db, 230, &reports).unwrap();
+    assert_eq!(count(), prior + 303);
+    assert!(alarm(&db).triggered);
+}
+
+#[test]
+fn batch_matches_scalar_after_dropouts_duplicates_and_eviction() {
+    let (db, mut reports) = fleet(1);
+    let scalar = setup();
+    let mut time = 100;
+    for i in 0..730 {
+        time += match i {
+            3 | 729 => 40,
+            6 => 20,
+            7 => 0,
+            _ => 10,
+        };
+        let (t, h) = reports.get_mut("a").unwrap();
+        *t = time;
+        let running = i != 5;
+        h.vms[0].state = if running { "running" } else { "stopped" }.into();
+        h.vms[0].uptime_secs = i;
+        let tx = scalar.unchecked_transaction().unwrap();
+        Series::new("vm", "vm0", "running", "bool")
+            .record(&tx, time, Some((time, if running { 1. } else { 0. })))
+            .unwrap();
+        Series::new("vm", "vm0", "uptime_s", "s")
+            .record(&tx, time, running.then_some((time, i as f64)))
+            .unwrap();
+        tx.commit().unwrap();
+        cycle(&db, time, &reports).unwrap();
+        if i < 48 || i >= 725 {
+            for name in ["running", "uptime_s"] {
+                let mut a = metric(&db, time, "vm0", name);
+                let mut b = metric(&scalar, time, "vm0", name);
+                let history = |db: &Connection, s: &Value| {
+                    api::read(
+                        db,
+                        api::History {
+                            id: s["id"].as_i64().unwrap(),
+                            bucket_s: Some(0),
+                            limit: Some(720),
+                        },
+                        false,
+                    )
+                    .ok()
+                    .unwrap()
+                    .0
+                };
+                let x = history(&db, &a);
+                let y = history(&scalar, &b);
+                assert_eq!(x["points"], y["points"]);
+                a["id"] = Value::Null;
+                b["id"] = Value::Null;
+                assert_eq!(a, b, "{name} tick {i}");
+            }
+        }
+    }
 }

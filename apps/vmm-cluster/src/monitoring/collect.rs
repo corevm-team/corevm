@@ -60,6 +60,7 @@ pub(crate) fn cycle(db: &Connection, now: i64, reports: &Reports) -> Result<()> 
         Series::new("cluster", &id, "ram_used_pct", "%").record(&tx, now, point)?;
     }
     {
+        let mut samples = Vec::new();
         let mut observed = BTreeMap::new();
         for host in reports.keys() {
             if let Some((ts, s)) = fresh(host) {
@@ -82,21 +83,19 @@ pub(crate) fn cycle(db: &Connection, now: i64, reports: &Reports) -> Result<()> 
                 .get(&(host.as_str(), id.as_str()))
                 .copied()
                 .flatten();
-            Series::new("vm", &id, "running", "bool").record(
-                &tx,
-                now,
-                vm.and_then(|(t, v)| match v.state.as_str() {
-                    "running" => Some((t, 1.)),
-                    "stopped" | "paused" | "stopping" | "error" => Some((t, 0.)),
-                    _ => None,
-                }),
-            )?;
-            Series::new("vm", &id, "uptime_s", "s").record(
-                &tx,
-                now,
-                vm.filter(|(_, v)| v.state == "running")
-                    .map(|(t, v)| (t, v.uptime_secs as f64)),
-            )?;
+            let running = vm.and_then(|(t, v)| match v.state.as_str() {
+                "running" => Some((t, 1.)),
+                "stopped" | "paused" | "stopping" | "error" => Some((t, 0.)),
+                _ => None,
+            });
+            let uptime = vm
+                .filter(|(_, v)| v.state == "running")
+                .map(|(t, v)| (t, v.uptime_secs as f64));
+            samples.push((id.clone(), "running", "bool", running));
+            samples.push((id, "uptime_s", "s", uptime));
+        }
+        for chunk in samples.chunks(256) {
+            record_vm_batch(&tx, now, chunk)?;
         }
     }
     {
@@ -130,6 +129,81 @@ pub(crate) fn cycle(db: &Connection, now: i64, reports: &Reports) -> Result<()> 
     }
     tx.execute("DELETE FROM ops_series WHERE seen<? AND NOT EXISTS (SELECT 1 FROM alarms WHERE id=ops_series.alarm AND triggered=1)",[now-86400])?;
     tx.commit()
+}
+
+// State and uptime have no capacity model or alarm transitions. Keep their
+// samples in the same heartbeat transaction, with bounded JSON input per batch.
+type VmSample = (String, &'static str, &'static str, Option<Point>);
+fn record_vm_batch(db: &rusqlite::Transaction<'_>, now: i64, samples: &[VmSample]) -> Result<()> {
+    let payload = serde_json::to_string(samples).map_err(internal)?;
+    db.prepare_cached(
+        "INSERT INTO ops_series(scope,target,metric,unit,seen)
+        SELECT 'vm',value->>0,value->>1,value->>2,?2 FROM json_each(?1) WHERE true
+        ON CONFLICT(scope,target,metric) DO UPDATE SET seen=max(seen,excluded.seen)",
+    )?
+    .execute(params![payload, now])?;
+
+    let mut lookup = db.prepare_cached(
+        "SELECT j.key,s.id,s.last_ts,s.analysis
+        FROM json_each(?1) j CROSS JOIN ops_series s
+        WHERE s.scope='vm' AND s.target=j.value->>0 AND s.metric=j.value->>1",
+    )?;
+    let mut rows = lookup.query([payload])?;
+    let mut accepted = Vec::new();
+    let mut history =
+        db.prepare_cached("SELECT ts FROM ops_points WHERE series=? ORDER BY ts DESC LIMIT ?")?;
+    while let Some(row) = rows.next()? {
+        let Some((ts, value)) = samples[row.get::<_, usize>(0)?].3 else {
+            continue;
+        };
+        let id: i64 = row.get(1)?;
+        let previous: Option<i64> = row.get(2)?;
+        if previous.is_some_and(|p| p >= ts) {
+            continue;
+        }
+        let mut a: Analysis = if previous.is_some() {
+            serde_json::from_str(&row.get::<_, String>(3)?).map_err(internal)?
+        } else {
+            Analysis::default()
+        };
+        // An uninterrupted window cannot lose any gaps when its oldest
+        // point expires. Recompute from retained timestamps in every other case.
+        if previous.is_none() {
+            a = analyze(&[(ts, value)], false, None);
+        } else if a.missing == 0 && a.samples > 0 && previous.is_some_and(|p| ts - p < 15) {
+            a.samples = (a.samples + 1).min(WINDOW);
+        } else {
+            let mut points = history
+                .query_map(params![id, (WINDOW - 1) as i64], |r| Ok((r.get(0)?, 0.)))?
+                .collect::<Result<Vec<Point>>>()?;
+            points.reverse();
+            points.push((ts, value));
+            a = analyze(&points, false, None);
+        }
+        accepted.push((id, ts, value, a));
+    }
+    if accepted.is_empty() {
+        return Ok(());
+    }
+    let data = serde_json::to_string(&accepted).map_err(internal)?;
+    db.prepare_cached(
+        "INSERT INTO ops_points SELECT value->>0,value->>1,value->>2 FROM json_each(?)",
+    )?
+    .execute([&data])?;
+    // One point at most was added per distinct series. Seek the overflow
+    // timestamp through the composite primary key, never scan other targets.
+    db.prepare_cached(
+        "DELETE FROM ops_points WHERE (series,ts) IN (
+        SELECT j.value->>0,(SELECT ts FROM ops_points WHERE series=j.value->>0
+        ORDER BY ts DESC LIMIT 1 OFFSET 720) FROM json_each(?) j)",
+    )?
+    .execute([&data])?;
+    db.prepare_cached(
+        "UPDATE ops_series AS s SET last_ts=j.value->>1,value=j.value->>2,
+        analysis=j.value->3,streak=0 FROM json_each(?) j WHERE s.id=j.value->>0",
+    )?
+    .execute([&data])?;
+    Ok(())
 }
 
 // Piggyback on existing read-only admin requests. Fixed allocations contain

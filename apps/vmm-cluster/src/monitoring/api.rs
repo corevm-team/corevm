@@ -53,9 +53,22 @@ pub(super) fn summary(db: &Connection, now: i64, admin: bool) -> Result<Value> {
             a.missing = 1;
         }
         let alarm = if let Some(id) = row.get::<_, Option<i64>>(8)? {
-            Some(
-                json!({"id":id,"triggered":row.get::<_,bool>(9)?,"acknowledged":row.get::<_,bool>(10)?,"reason":row.get::<_,String>(11)?}),
-            )
+            // The name records the confirmed opening cause. A later reading
+            // can explain current risk without creating a second incident.
+            let triggered = row.get::<_, bool>(9)?;
+            let current = if !triggered {
+                None
+            } else {
+                Some(match a.status.as_str() {
+                    "anomaly" if row.get::<_, Option<f64>>(6)? == Some(100.) => "saturation",
+                    "normal" => "recovering",
+                    status => status,
+                })
+            };
+            Some(json!({
+                "id":id, "triggered":triggered, "acknowledged":row.get::<_,bool>(10)?,
+                "reason":row.get::<_,String>(11)?, "current_condition":current
+            }))
         } else {
             None
         };
