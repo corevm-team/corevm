@@ -5,7 +5,7 @@ fn fixture(mode: Mode) -> ClusterState {
     {
         let db = state.db.lock().unwrap();
         db.execute_batch(
-            "UPDATE hosts SET cpu_cores=8,free_ram_mb=7800,cpu_usage_pct=8 WHERE id='b';
+            "UPDATE hosts SET cpu_usage_valid=1; UPDATE hosts SET cpu_cores=8,free_ram_mb=7800,cpu_usage_pct=8 WHERE id='b';
         UPDATE hosts SET cpu_cores=8,cpu_usage_pct=93,free_ram_mb=3000 WHERE id='c';
         UPDATE vms SET host_id='c',ha_protected=0",
         )
@@ -86,6 +86,8 @@ fn admission_vetoes() {
         ("UPDATE hosts SET maintenance_mode=1 WHERE id='b'","target"),
         ("UPDATE hosts SET last_heartbeat=datetime('now','-31 seconds') WHERE id='c'","Source"),
         ("UPDATE hosts SET last_heartbeat=datetime('now','+1 hour') WHERE id='b'","target"),
+        ("UPDATE hosts SET cpu_usage_valid=0 WHERE id='c'","Source"),
+        ("UPDATE hosts SET cpu_usage_valid=0 WHERE id='b'","target"),
         ("UPDATE hosts SET cpu_usage_pct=74 WHERE id='b'","headroom"),
         ("UPDATE hosts SET free_ram_mb=100 WHERE id='b'","target"),
         ("UPDATE drs_vm_policy SET policy=json_set(policy,'$.allowed_host_ids',json_array('c'))","target"),

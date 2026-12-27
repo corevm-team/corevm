@@ -66,6 +66,9 @@ pub struct HostStatus {
     pub free_ram_mb: u64,
     /// CPU usage as percentage (0.0–100.0).
     pub cpu_usage_pct: f32,
+    /// Old agents report a constant zero. Only a measured interval is valid.
+    #[serde(default)]
+    pub cpu_usage_valid: bool,
     /// Status of all VMs on this host.
     pub vms: Vec<AgentVmStatus>,
     /// Status of all mounted datastores on this host.
@@ -74,6 +77,13 @@ pub struct HostStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
     pub san: Option<CoreSanNodeStatus>,
+}
+
+impl HostStatus {
+    pub fn measured_cpu_pct(&self) -> Option<f32> {
+        (self.cpu_usage_valid && (0.0..=100.0).contains(&self.cpu_usage_pct))
+            .then_some(self.cpu_usage_pct)
+    }
 }
 
 /// Runtime status of a single VM on the agent.

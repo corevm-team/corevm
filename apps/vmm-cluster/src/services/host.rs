@@ -20,6 +20,7 @@ pub struct HostInfo {
     pub total_ram_mb: i64,
     pub free_ram_mb: i64,
     pub cpu_usage_pct: f64,
+    pub cpu_usage_valid: bool,
     pub hw_virtualization: bool,
     pub status: String,
     pub maintenance_mode: bool,
@@ -45,7 +46,10 @@ impl HostService {
                     h.status, h.maintenance_mode, h.connection_state,
                     h.last_heartbeat, h.version, h.registered_at,
                     (SELECT COUNT(*) FROM vms v WHERE v.host_id = h.id) as vm_count,
-                    h.san_enabled, h.san_node_id, h.san_address, h.san_volumes, h.san_peers
+                    h.san_enabled, h.san_node_id, h.san_address, h.san_volumes, h.san_peers,
+                    CASE WHEN h.cpu_usage_valid=1 AND h.cpu_usage_pct BETWEEN 0 AND 100
+                         AND h.connection_state='connected' AND h.status IN ('online','maintenance')
+                         AND unixepoch()-unixepoch(h.last_heartbeat) BETWEEN 0 AND 30 THEN 1 ELSE 0 END
              FROM hosts h ORDER BY h.hostname"
         ).map_err(|e| e.to_string())?;
 
@@ -64,7 +68,7 @@ impl HostService {
                 san_node_id: row.get(19)?,
                 san_address: row.get(20)?,
                 san_volumes: row.get(21)?,
-                san_peers: row.get(22)?,
+                san_peers: row.get(22)?, cpu_usage_valid: row.get(23)?,
             })
         }).map_err(|e| e.to_string())?
         .filter_map(|r| r.ok()).collect();
@@ -79,7 +83,10 @@ impl HostService {
                     h.status, h.maintenance_mode, h.connection_state,
                     h.last_heartbeat, h.version, h.registered_at,
                     (SELECT COUNT(*) FROM vms v WHERE v.host_id = h.id),
-                    h.san_enabled, h.san_node_id, h.san_address, h.san_volumes, h.san_peers
+                    h.san_enabled, h.san_node_id, h.san_address, h.san_volumes, h.san_peers,
+                    CASE WHEN h.cpu_usage_valid=1 AND h.cpu_usage_pct BETWEEN 0 AND 100
+                         AND h.connection_state='connected' AND h.status IN ('online','maintenance')
+                         AND unixepoch()-unixepoch(h.last_heartbeat) BETWEEN 0 AND 30 THEN 1 ELSE 0 END
              FROM hosts h WHERE h.id = ?1",
             rusqlite::params![id],
             |row| {
@@ -97,7 +104,7 @@ impl HostService {
                     san_node_id: row.get(19)?,
                     san_address: row.get(20)?,
                     san_volumes: row.get(21)?,
-                    san_peers: row.get(22)?,
+                    san_peers: row.get(22)?, cpu_usage_valid: row.get(23)?,
                 })
             },
         ).map_err(|_| "Host not found".to_string())
@@ -134,11 +141,12 @@ impl HostService {
 
     /// Update host hardware and status from heartbeat data.
     pub fn update_heartbeat(db: &Connection, node_id: &str, status: &vmm_core::cluster::HostStatus) -> Result<(), String> {
+        let cpu = status.measured_cpu_pct();
         db.execute(
             "UPDATE hosts SET
                 cpu_model = ?1, cpu_cores = ?2, cpu_threads = ?3,
                 total_ram_mb = ?4, hw_virtualization = ?5,
-                free_ram_mb = ?6, cpu_usage_pct = ?7,
+                free_ram_mb = ?6, cpu_usage_pct = ?7, cpu_usage_valid = ?11,
                 hostname = ?8, version = ?9,
                 status = CASE WHEN maintenance_mode = 1 THEN 'maintenance' ELSE 'online' END,
                 connection_state = 'connected',
@@ -151,10 +159,11 @@ impl HostService {
                 status.hardware.total_ram_mb,
                 status.hardware.hw_virtualization as i32,
                 status.free_ram_mb,
-                status.cpu_usage_pct as f64,
+                cpu.unwrap_or_default(),
                 status.hostname,
                 status.version,
                 node_id,
+                cpu.is_some(),
             ],
         ).map_err(|e| e.to_string())?;
         Ok(())
@@ -286,4 +295,47 @@ fn maintenance_preserves_disconnected_state() {
     let host = HostService::get(&db, "a").unwrap();
     assert!(!host.maintenance_mode);
     assert_eq!(host.status, "offline");
+}
+
+#[test]
+fn cpu_heartbeat_distinguishes_idle_missing_and_stale_for_alarms_and_inventory() {
+    use crate::services::alarm::AlarmService;
+    let db = Connection::open_in_memory().unwrap();
+    crate::db::init(&db).unwrap();
+    db.execute_batch("INSERT INTO clusters(id,name) VALUES ('c','metrics');
+        INSERT INTO hosts(id,hostname,address,cluster_id,agent_token)
+        VALUES('a','host','addr','c','t');
+        INSERT INTO alarms(name,target_type,target_id,condition_type,threshold)
+        VALUES('load','host','a','cpu_usage',80);").unwrap();
+    let mut status: vmm_core::cluster::HostStatus = serde_json::from_value(serde_json::json!({
+        "node_id":"a", "hostname":"host", "version":"test", "uptime_secs":10,
+        "hardware":{"cpu_model":"test","cpu_cores":2,"cpu_threads":2,
+                    "total_ram_mb":1024,"hw_virtualization":false},
+        "free_ram_mb":256,"cpu_usage_pct":0,"vms":[],"datastores":[]
+    })).unwrap();
+    let check = |valid: bool, triggered: bool| {
+        assert_eq!(HostService::get(&db, "a").unwrap().cpu_usage_valid, valid);
+        assert_eq!(HostService::list(&db).unwrap()[0].cpu_usage_valid, valid);
+        AlarmService::evaluate(&db);
+        assert_eq!(AlarmService::list(&db).unwrap()[0].triggered, triggered);
+    };
+    HostService::update_heartbeat(&db, "a", &status).unwrap();
+    check(false, false);
+    status.cpu_usage_valid = true;
+    status.cpu_usage_pct = 82.;
+    HostService::update_heartbeat(&db, "a", &status).unwrap();
+    check(true, true);
+    for value in [f32::NAN, -1., 101.] {
+        status.cpu_usage_pct = value;
+        HostService::update_heartbeat(&db, "a", &status).unwrap();
+        check(false, true);
+    }
+    status.cpu_usage_pct = 0.;
+    HostService::update_heartbeat(&db, "a", &status).unwrap();
+    db.execute("UPDATE hosts SET last_heartbeat=datetime('now','-31 seconds')", []).unwrap();
+    check(false, true);
+    HostService::update_heartbeat(&db, "a", &status).unwrap();
+    check(true, false);
+    HostService::mark_offline(&db, "a").unwrap();
+    check(false, false);
 }

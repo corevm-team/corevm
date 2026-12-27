@@ -1,0 +1,436 @@
+use super::*;
+use crate::services::{alarm::AlarmService, event::EventService};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+fn setup() -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    crate::db::init(&db).unwrap();
+    db
+}
+fn add(db: &Connection, t: i64, v: f64) {
+    link_utilization(db, t, "link", t, v).unwrap()
+}
+fn series(db: &Connection, t: i64) -> Value {
+    api::summary(db, t, true).unwrap()["series"][0].clone()
+}
+fn feed(db: &Connection, from: i64, to: i64, v: f64) {
+    for i in from..to {
+        add(db, i * 10, v)
+    }
+}
+fn alarm(db: &Connection) -> crate::services::alarm::AlarmInfo {
+    let mut alarms = AlarmService::list(db).unwrap();
+    assert_eq!(alarms.len(), 1);
+    alarms.pop().unwrap()
+}
+
+#[test]
+fn flat_noise_outlier_and_minimum() {
+    let mut p: Vec<_> = (0..11).map(|i| (10 * i, 50. + (i % 3) as f64)).collect();
+    assert_eq!(analyze(&p, true, None).status, "warming");
+    p.push((110, 51.));
+    let a = analyze(&p, true, None);
+    assert_eq!(a.status, "normal");
+    assert!(a.forecast.is_none());
+    p.push((120, 95.));
+    assert_eq!(analyze(&p, true, None).status, "anomaly");
+    p.push((130, 50.));
+    assert_eq!(analyze(&p, true, None).status, "normal");
+    p.push((140, 0.));
+    assert_eq!(analyze(&p, true, None).status, "anomaly");
+}
+#[test]
+fn trend_time_units_outlier_robustness_and_uncertainty() {
+    let mut p: Vec<_> = (0..25).map(|i| (10 * i, 50. + i as f64)).collect();
+    p[8].1 = 99.;
+    let a = analyze(&p, true, None);
+    assert_eq!(a.status, "forecast");
+    let f = json!(a.forecast);
+    assert_eq!(f["slope_per_hour"], 360.);
+    assert_eq!(f["lead_s"], 260);
+    for (i, p) in p.iter_mut().enumerate() {
+        p.1 += (i % 4) as f64 * 0.3
+    }
+    let f = json!(analyze(&p, true, None).forecast);
+    assert!(f["earliest_s"].as_i64().unwrap() < f["lead_s"].as_i64().unwrap());
+    assert!(f["latest_s"].as_i64().unwrap() > f["lead_s"].as_i64().unwrap());
+    for point in &mut p {
+        point.1 = 100. - point.1
+    }
+    assert!(analyze(&p, true, None).forecast.is_none());
+    assert!(analyze(&p, false, None).baseline.is_none());
+}
+#[test]
+fn forecast_warning_and_clear() {
+    let db = setup();
+    for i in 0..14 {
+        add(&db, i * 10, 50. + i as f64)
+    }
+    assert!(alarm(&db).triggered);
+    assert!(alarm(&db).name.ends_with("forecast"));
+    feed(&db, 14, 55, 63.);
+    assert!(!alarm(&db).triggered);
+    assert_eq!(EventService::recent(&db, 20, None).unwrap().len(), 2);
+}
+#[test]
+fn gap_late_duplicate_invalid_and_future_do_not_forge_points() {
+    let db = setup();
+    for i in 0..12 {
+        add(&db, i * 10, 50. + i as f64)
+    }
+    for (ts, v) in [
+        (100, 99.),
+        (110, 40.),
+        (151, 50.),
+        (115, 90.),
+        (150, f64::NAN),
+        (149, -1.),
+        (148, 101.),
+    ] {
+        link_utilization(&db, 150, "link", ts, v).unwrap();
+    }
+    let s = series(&db, 150);
+    assert_eq!(s["age_s"], 40);
+    assert_eq!(s["status"], "stale");
+    assert!(s["forecast"].is_null());
+    assert_eq!(s["samples"], 12);
+    add(&db, 160, 50.);
+    let s = series(&db, 160);
+    assert_eq!(s["samples"], 1);
+    assert_eq!(s["missing"], 4);
+    assert_eq!(s["status"], "warming");
+    assert!(s["forecast"].is_null());
+}
+#[test]
+fn reboot_debounce_ack_recovery_retrigger_and_no_dispatch() {
+    let file = std::env::temp_dir().join(format!("ops-{}.db", uuid::Uuid::new_v4()));
+    let db = Connection::open(&file).unwrap();
+    crate::db::init(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO notification_channels(name,channel_type) VALUES('local','log');
+ INSERT INTO notification_rules(name,channel_id) VALUES('all',1);",
+    )
+    .unwrap();
+    feed(&db, 0, 20, 40.);
+    add(&db, 200, 90.);
+    add(&db, 210, 40.);
+    feed(&db, 22, 24, 90.);
+    assert!(AlarmService::list(&db).unwrap().is_empty());
+    drop(db);
+    let db = Connection::open(&file).unwrap();
+    crate::db::init(&db).unwrap();
+    add(&db, 240, 90.);
+    let id = alarm(&db).id;
+    AlarmService::acknowledge(&db, id).unwrap();
+    drop(db);
+    let db = Connection::open(&file).unwrap();
+    crate::db::init(&db).unwrap();
+    feed(&db, 25, 72, 90.);
+    assert!(alarm(&db).acknowledged && alarm(&db).triggered);
+    feed(&db, 72, 74, 40.);
+    assert!(alarm(&db).triggered);
+    feed(&db, 74, 116, 40.);
+    assert!(!alarm(&db).triggered);
+    feed(&db, 116, 119, 90.);
+    assert_eq!(alarm(&db).id, id);
+    assert!(alarm(&db).triggered && !alarm(&db).acknowledged);
+    assert_eq!(EventService::recent(&db, 20, None).unwrap().len(), 3);
+    let tasks = TaskService::list(&db, 20).unwrap();
+    assert_eq!(tasks.len(), 3);
+    assert!(tasks.iter().all(|t| t.status == "completed"));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM notification_log", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    drop(db);
+    std::fs::remove_file(file).unwrap();
+}
+#[test]
+fn failed_task_rolls_back_transition_and_sample() {
+    let db = setup();
+    feed(&db, 0, 20, 40.);
+    feed(&db, 20, 22, 90.);
+    db.execute_batch("DROP TABLE tasks").unwrap();
+    assert!(link_utilization(&db, 220, "link", 220, 90.).is_err());
+    assert_eq!(series(&db, 220)["last_ts"], 210);
+    assert!(AlarmService::list(&db).unwrap().is_empty());
+    assert!(EventService::recent(&db, 20, None).unwrap().is_empty());
+}
+#[test]
+fn bounded_raw_aggregates_and_ranges() {
+    let db = setup();
+    for i in 0..726 {
+        add(&db, i * 10, (i % 6) as f64)
+    }
+    let read = |id, bucket_s, limit| {
+        api::read(
+            &db,
+            api::History {
+                id,
+                bucket_s: Some(bucket_s),
+                limit: Some(limit),
+            },
+            true,
+        )
+    };
+    let points = read(1, 0, 720).ok().unwrap().0;
+    assert_eq!(points["points"].as_array().unwrap().len(), 720);
+    assert_eq!(points["points"][0]["ts"], 60);
+    let p = read(1, 60, 2).ok().unwrap().0;
+    assert_eq!(
+        p["points"][1],
+        json!({"ts":7200,"count":6,"min":0.0,"max":5.0,"avg":2.5})
+    );
+    for (id, b, l, code) in [
+        (2, 0, 20, 404),
+        (1, 30, 1, 400),
+        (1, 300, 721, 400),
+        (1, 3600, 0, 400),
+    ] {
+        assert_eq!(read(id, b, l).err().unwrap().0.as_u16(), code)
+    }
+}
+
+fn report(host: &str, total: u64, free: u64) -> vmm_core::cluster::HostStatus {
+    serde_json::from_value(json!({
+ "node_id":host,"hostname":host,"version":"test","uptime_secs":100,
+ "hardware":{"cpu_model":"","cpu_cores":1,"cpu_threads":1,"total_ram_mb":total,"hw_virtualization":false},
+ "free_ram_mb":free,"cpu_usage_pct":0,"datastores":[],
+ "vms":[{"id":"vm","state":"running","cpu_usage_pct":0,"ram_used_mb":256,"uptime_secs":42}],
+ "san":{"node_id":"san","running":true,"address":"","volumes":[{"volume_name":"store",
+ "volume_id":"11111111-2222-4333-8444-555555555555","total_bytes":1000,"free_bytes":300,"status":"online"}]}
+ })).unwrap()
+}
+fn inventory() -> Connection {
+    let db = setup();
+    db.execute_batch("INSERT INTO clusters(id,name) VALUES('c','test');
+ INSERT INTO hosts(id,hostname,address,cluster_id,agent_token) VALUES ('a','a','a','c',''),('b','b','b','c','');
+ INSERT INTO vms(id,name,cluster_id,host_id,config_json) VALUES('vm','vm','c','a','{}');
+ INSERT INTO datastores(id,name,store_type,mount_source,mount_path,cluster_id) VALUES('s','store','coresan','coresan://11111111-2222-4333-8444-555555555555','/vmm/san/store','c');
+ INSERT INTO datastore_hosts(datastore_id,host_id,san_node_id) VALUES('s','a','san');").unwrap();
+    db
+}
+fn metric(db: &Connection, t: i64, target: &str, name: &str) -> Value {
+    api::summary(db, t, true).unwrap()["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["target_id"] == target && s["metric"] == name)
+        .unwrap()
+        .clone()
+}
+#[test]
+fn complete_cluster_weighting_missing_owner_and_partial_poll() {
+    let db = inventory();
+    let mut reports = BTreeMap::new();
+    cycle(&db, 90, &reports).unwrap();
+    assert_eq!(metric(&db, 90, "vm", "running")["status"], "missing");
+    reports.insert("b".into(), (100, report("b", 300, 75)));
+    cycle(&db, 100, &reports).unwrap();
+    assert_eq!(metric(&db, 100, "c", "ram_used_pct")["status"], "missing");
+    assert!(metric(&db, 100, "vm", "uptime_s")["value"].is_null());
+    reports.insert("a".into(), (110, report("a", 100, 25)));
+    reports.get_mut("b").unwrap().1.free_ram_mb = 175;
+    reports.get_mut("b").unwrap().0 = 112;
+    cycle(&db, 112, &reports).unwrap();
+    assert_eq!(metric(&db, 112, "c", "ram_used_pct")["value"], 50.);
+    assert_eq!(metric(&db, 112, "a", "ram_used_pct")["value"], 75.);
+    assert_eq!(metric(&db, 112, "vm", "uptime_s")["value"], 42.);
+    assert_eq!(metric(&db, 112, "vm", "running")["value"], 1.);
+    assert_eq!(
+        api::summary(&db, 112, true).unwrap()["series"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    reports.insert("a".into(), (150, report("other", 100, 0)));
+    cycle(&db, 150, &reports).unwrap();
+    assert_eq!(metric(&db, 150, "c", "ram_used_pct")["status"], "stale");
+    assert_eq!(metric(&db, 150, "a", "ram_used_pct")["last_ts"], 110);
+}
+#[test]
+fn coresan_requires_identity_and_every_bound_member() {
+    let db = inventory();
+    let mut reports = BTreeMap::from([("a".into(), (100, report("a", 100, 10)))]);
+    cycle(&db, 100, &reports).unwrap();
+    assert_eq!(metric(&db, 100, "s", "used_pct")["value"], 70.);
+    db.execute(
+        "INSERT INTO datastore_hosts(datastore_id,host_id,san_node_id) VALUES('s','b','other')",
+        [],
+    )
+    .unwrap();
+    cycle(&db, 110, &reports).unwrap();
+    reports.insert("b".into(), (120, report("b", 100, 50)));
+    reports.get_mut("a").unwrap().0 = 120;
+    cycle(&db, 120, &reports).unwrap();
+    assert_eq!(metric(&db, 120, "s", "used_pct")["samples"], 1);
+    let san = reports.get_mut("b").unwrap().1.san.as_mut().unwrap();
+    san.node_id = "other".into();
+    san.volumes[0].free_bytes = 100;
+    cycle(&db, 120, &reports).unwrap();
+    assert_eq!(metric(&db, 120, "s", "used_pct")["value"], 90.);
+    reports
+        .get_mut("b")
+        .unwrap()
+        .1
+        .san
+        .as_mut()
+        .unwrap()
+        .volumes[0]
+        .volume_id = "foreign".into();
+    for (t, _) in reports.values_mut() {
+        *t = 130
+    }
+    cycle(&db, 130, &reports).unwrap();
+    assert_eq!(metric(&db, 130, "s", "used_pct")["last_ts"], 120);
+}
+#[test]
+fn gpu_runtime_only_and_admin_visibility() {
+    use vmm_core::gpu::*;
+    let db = setup();
+    let bdf = "0000:01:00.0";
+    let mut a = Allocation {
+        bdf: bdf.into(),
+        revision: 1,
+        policy: Policy::Vdrs {
+            vm_ids: vec!["v".into()],
+        },
+        vms: vec![],
+        runtime: Runtime::Pending { sessions: [] },
+    };
+    gpu(&db, 100, "a", bdf, &a).unwrap();
+    assert_eq!(api::summary(&db, 100, true).unwrap()["series"], json!([]));
+    a.runtime = Runtime::Active {
+        sessions: vec![Session {
+            vm_id: "v".into(),
+            time_percent: 0,
+            vram_bytes: 64,
+            used_bytes: 0,
+        }],
+    };
+    gpu(&db, 110, "a", bdf, &a).unwrap();
+    assert_eq!(series(&db, 110)["value"], 1.);
+    assert_eq!(api::summary(&db, 110, false).unwrap()["series"], json!([]));
+    assert_eq!(
+        api::read(
+            &db,
+            api::History {
+                id: 1,
+                bucket_s: None,
+                limit: None
+            },
+            false
+        )
+        .err()
+        .unwrap()
+        .0
+        .as_u16(),
+        404
+    );
+}
+#[tokio::test]
+async fn router_contract_and_operator_ack() {
+    use axum::{body::Body, http::Request};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+    let db = setup();
+    feed(&db, 0, 20, 40.);
+    feed(&db, 20, 23, 90.);
+    let state = Arc::new(crate::state::ClusterState {
+        active_vms: Default::default(),
+        nodes: Default::default(),
+        db: std::sync::Mutex::new(db),
+        config: Default::default(),
+        jwt_secret: "operations-route-test".into(),
+        started_at: std::time::Instant::now(),
+        discovery: Arc::new(crate::engine::discovery::DiscoveryStore::new()),
+        san_health: Default::default(),
+    });
+    let app = crate::api::router().with_state(state.clone());
+    for (role, path, code) in [
+        ("", "/api/operations", 401),
+        ("viewer", "/api/operations", 200),
+        ("viewer", "/api/operations/history?id=1", 200),
+        ("viewer", "/api/operations/history?id=0", 400),
+        ("viewer", "/api/operations/history?id=2", 404),
+        ("viewer", "/api/alarms/1/acknowledge", 403),
+        ("operator", "/api/alarms/1/acknowledge", 200),
+    ] {
+        let mut req = if path.contains("acknowledge") {
+            Request::post(path)
+        } else {
+            Request::get(path)
+        };
+        if !role.is_empty() {
+            let token =
+                crate::auth::jwt::create_access_token(1, role, role, &state.jwt_secret, 1).unwrap();
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), code, "{path} {role}");
+    }
+    assert!(alarm(&state.db.lock().unwrap()).acknowledged);
+}
+
+#[test]
+fn no_confirmation_through_missing_intervals_or_stale_recovery() {
+    let db = setup();
+    feed(&db, 0, 20, 45.);
+    feed(&db, 20, 22, 82.);
+    add(&db, 230, 82.);
+    assert!(AlarmService::list(&db).unwrap().is_empty());
+    feed(&db, 24, 26, 82.);
+    assert!(alarm(&db).triggered);
+    feed(&db, 26, 28, 45.);
+    assert_eq!(series(&db, 320)["status"], "stale");
+    assert!(alarm(&db).triggered);
+    feed(&db, 32, 49, 82.);
+    assert!(alarm(&db).triggered);
+    feed(&db, 49, 52, 45.);
+    assert!(!alarm(&db).triggered);
+}
+#[test]
+fn expired_series_removed_without_losing_active_incident() {
+    let db = setup();
+    crate::db::configure_connection(&db).unwrap();
+    feed(&db, 0, 20, 45.);
+    feed(&db, 20, 23, 82.);
+    link_utilization(&db, 220, "retired", 220, 40.).unwrap();
+    cycle(&db, 90000, &BTreeMap::new()).unwrap();
+    let s = api::summary(&db, 90000, true).unwrap();
+    assert_eq!(s["series"].as_array().unwrap().len(), 1);
+    assert_eq!(s["series"][0]["alarm"]["triggered"], true);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM ops_points", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        23
+    );
+}
+#[test]
+fn short_bursts_sparse_noise_and_distant_horizons() {
+    let mut p: Vec<_> = (0..20).map(|i| (i, 40. + i as f64)).collect();
+    assert!(analyze(&p, true, None).forecast.is_none());
+    for (i, point) in p.iter_mut().enumerate() {
+        *point = (i as i64 * 10, 50. + i as f64 / 10000.)
+    }
+    assert!(analyze(&p, true, None).forecast.is_none());
+    for (i, point) in p.iter_mut().enumerate() {
+        point.1 = 40. + i as f64 / 10.
+    }
+    let a = analyze(&p, true, None);
+    assert!(a.forecast.unwrap().lead_s > 3600);
+    assert_eq!(a.status, "normal");
+    for (i, point) in p.iter_mut().enumerate() {
+        point.1 = 40. + (i % 2) as f64
+    }
+    assert!(analyze(&p, true, None).forecast.is_none());
+}

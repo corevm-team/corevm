@@ -81,7 +81,10 @@ impl AlarmService {
 
             let current_value = match (alarm.condition.as_str(), alarm.target_type.as_str()) {
                 ("cpu_usage", "host") => {
-                    db.query_row("SELECT cpu_usage_pct FROM hosts WHERE id = ?1",
+                    db.query_row("SELECT cpu_usage_pct FROM hosts WHERE id = ?1
+                        AND cpu_usage_valid=1 AND cpu_usage_pct BETWEEN 0 AND 100
+                        AND connection_state='connected' AND status IN ('online','maintenance')
+                        AND unixepoch()-unixepoch(last_heartbeat) BETWEEN 0 AND 30",
                         rusqlite::params![&alarm.target_id], |r| r.get::<_, f64>(0)).ok()
                 }
                 ("ram_usage", "host") => {

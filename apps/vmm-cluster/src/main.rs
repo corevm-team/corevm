@@ -7,6 +7,7 @@
 mod config;
 mod state;
 mod operations;
+mod monitoring;
 mod db;
 mod auth;
 mod api;

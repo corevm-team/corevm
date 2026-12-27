@@ -130,7 +130,13 @@ pub async fn allocation(
     user: AuthUser,
     Path((id, bdf)): Path<(String, String)>,
 ) -> AllocationReply {
-    change(&state, user, &id, &bdf, None).await
+    let reply = change(&state, user, &id, &bdf, None).await?;
+    if let Ok(db) = state.db.lock() {
+        if let Err(e) = crate::monitoring::gpu(&db, chrono::Utc::now().timestamp(), &id, &bdf, &reply.0) {
+            tracing::warn!("Operations GPU sample failed: {e}");
+        }
+    }
+    Ok(reply)
 }
 pub async fn save(
     State(state): State<Arc<ClusterState>>,

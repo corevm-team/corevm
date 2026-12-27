@@ -142,6 +142,8 @@ pub fn router() -> Router<Arc<ClusterState>> {
         .route("/api/drs/exclusions/{id}", delete(cluster_settings::delete_drs_exclusion))
 
         // ── Alarms ──────────────────────────────────────
+        .route("/api/operations", get(crate::monitoring::overview))
+        .route("/api/operations/history", get(crate::monitoring::history))
         .route("/api/alarms", get(alarms::list))
         .route("/api/alarms/{id}/acknowledge", post(alarms::acknowledge))
 

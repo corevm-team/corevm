@@ -6,6 +6,7 @@
 //! - The cluster is the authority — this node executes commands
 
 pub mod auth;
+mod host_cpu;
 #[cfg(feature = "linux")]
 pub(crate) mod coresan_open;
 #[cfg(all(test, feature = "linux"))]

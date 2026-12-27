@@ -36,7 +36,7 @@ mod tests {
         {
             let db = state.db.lock().unwrap();
             db.execute_batch(
-            "UPDATE hosts SET cpu_cores=8,free_ram_mb=8000,cpu_usage_pct=0 WHERE id='b';
+            "UPDATE hosts SET cpu_usage_valid=1; UPDATE hosts SET cpu_cores=8,free_ram_mb=8000,cpu_usage_pct=0 WHERE id='b';
              UPDATE hosts SET free_ram_mb=0,cpu_usage_pct=100 WHERE id='c';
              UPDATE vms SET host_id='c' WHERE id='vm';
              CREATE TABLE ha_generation_history(volume TEXT,object_id TEXT,operation TEXT);

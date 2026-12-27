@@ -21,6 +21,7 @@ fn fresh(state: &ClusterState, h: &HostInfo) -> bool {
         && h.connection_state == "connected"
         && h.total_ram_mb > 0
         && (0..=h.total_ram_mb).contains(&h.free_ram_mb)
+        && h.cpu_usage_valid
         && (0.0..=100.0).contains(&h.cpu_usage_pct)
         && h.last_heartbeat
             .as_deref()

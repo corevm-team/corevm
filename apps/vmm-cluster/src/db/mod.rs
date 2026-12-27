@@ -563,6 +563,14 @@ pub fn init(db: &Connection) -> Result<(), String> {
     db.execute_batch(SCHEMA)
         .map_err(|e| format!("Failed to create schema: {}", e))?;
 
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hosts') WHERE name='cpu_usage_valid')",
+        [], |r| r.get::<_, bool>(0),
+    ).map_err(|e| e.to_string())? {
+        db.execute_batch("ALTER TABLE hosts ADD COLUMN cpu_usage_valid INTEGER NOT NULL DEFAULT 0;")
+            .map_err(|e| e.to_string())?;
+    }
+
     let has_node: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('datastore_hosts') WHERE name='san_node_id')",
         [], |r| r.get(0),
@@ -571,6 +579,7 @@ pub fn init(db: &Connection) -> Result<(), String> {
         db.execute_batch("ALTER TABLE datastore_hosts ADD COLUMN san_node_id TEXT NOT NULL DEFAULT '';")
             .map_err(|e| e.to_string())?;
     }
+    crate::monitoring::init(db).map_err(|e| e.to_string())?;
     seed_defaults(db)?;
     Ok(())
 }

@@ -37,7 +37,7 @@ pub async fn status(
 
     let hostname = gethostname::gethostname().to_string_lossy().to_string();
     let (total_ram, free_ram) = get_memory_mb();
-    let cpu_usage = get_cpu_usage();
+    let cpu_usage = super::host_cpu::usage();
 
     // Collect VM states with uptime
     let vms: Vec<AgentVmStatus> = state.vms.iter().map(|entry| {
@@ -67,7 +67,8 @@ pub async fn status(
             hw_virtualization: libcorevm::ffi::corevm_has_hw_support() != 0,
         },
         free_ram_mb: free_ram,
-        cpu_usage_pct: cpu_usage,
+        cpu_usage_pct: cpu_usage.unwrap_or_default(),
+        cpu_usage_valid: cpu_usage.is_some(),
         vms,
         datastores,
         san: query_coresan_status().await,
@@ -1376,11 +1377,6 @@ fn get_memory_mb() -> (u64, u64) {
         }
     }
     (0, 0)
-}
-
-fn get_cpu_usage() -> f32 {
-    // Simplified — return 0.0, real implementation would read /proc/stat
-    0.0
 }
 
 /// Collect mounted datastore status by checking if known mount paths are actually mounted.

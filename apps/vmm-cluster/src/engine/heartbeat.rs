@@ -29,9 +29,7 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
     // Snapshot current node IDs to avoid holding the DashMap lock
     let node_ids: Vec<String> = state.nodes.iter().map(|n| n.node_id.clone()).collect();
 
-    if node_ids.is_empty() {
-        return;
-    }
+    let mut reports = std::collections::BTreeMap::new();
 
     for node_id in node_ids {
         let node = match state.nodes.get(&node_id) {
@@ -50,6 +48,7 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
         });
         match observed {
             Ok(status) => {
+                let received = chrono::Utc::now().timestamp();
                 // Heartbeat succeeded — update DB
                 if let Ok(db) = state.db.lock() {
                     let _ = HostService::update_heartbeat(&db, &node_id, &status);
@@ -164,6 +163,7 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
                     }
                 }
 
+                reports.insert(node_id.clone(), (received, status));
                 // Reset missed heartbeat counter, mark online
                 let was_offline = if let Some(mut n) = state.nodes.get_mut(&node_id) {
                     n.missed_heartbeats = 0;
@@ -221,6 +221,11 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
                     });
                 }
             }
+        }
+    }
+    if let Ok(db) = state.db.lock() {
+        if let Err(e) = crate::monitoring::cycle(&db, chrono::Utc::now().timestamp(), &reports) {
+            tracing::warn!("Operations sample failed: {e}");
         }
     }
 }
