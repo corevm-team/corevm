@@ -346,6 +346,74 @@ async function exercise(page, mode) {
       console.log(width, 'late volume refresh cannot restore a VM from another cluster with the same volume name')
       return
     }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--reader-folders')) {
+      role = 'viewer'
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      const root = 'san/volumes/' + id + '/browse'
+      const prefix = 'installation'.repeat(7)
+      const parent = prefix + 'A'
+      const child = prefix + 'B'
+      const folder = name => ({ name, is_dir: true })
+      const nested = root + '/' + encodeURIComponent(parent + '/' + child)
+      overrides.set(root, [[folder('other'), folder(parent)]])
+      overrides.set(root + '/' + parent, [[folder('sibling'), folder(child)]])
+      overrides.set(nested, [{}, 503])
+      await open()
+      await button('Browse').press('Enter')
+      const dialog = page.getByRole('dialog')
+      const group = dialog.getByRole('group', { name: 'Folder contents' })
+      const item = name => group.getByRole('button', { name, exact: true })
+      const press = key => page.keyboard.press(key)
+      async function focused(el) {
+        await el.and(page.locator(':focus')).waitFor()
+        assert(await el.evaluate(node => {
+          const r = node.getBoundingClientRect()
+          return node.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))
+        }), 'Focused folder control is obscured')
+      }
+      await item(parent).press('Enter')
+      await item(child).waitFor()
+      await focused(group)
+      await press('Tab')
+      await focused(item('sibling'))
+      await press('Tab')
+      await focused(item(child))
+      await press('Enter')
+      const retry = item(de ? 'Ordner erneut laden' : 'Retry folder')
+      await focused(retry)
+      assert.equal(await retry.getAttribute('aria-describedby'), await group.getByRole('alert').getAttribute('id'))
+      assert.match(await group.getByRole('alert').innerText(), de ? /Ordner nicht lesbar.*CoreSAN/ : /Cannot read this folder.*CoreSAN/)
+      await checkWidth(page)
+      let finish
+      overrides.set(nested, new Promise(resolve => { finish = resolve }))
+      await press('Enter')
+      await focused(group)
+      await group.getByText('Loading...').waitFor()
+      finish([[{ name: 'sample.raw', is_dir: false, size_bytes: GiB }]])
+      await group.getByText('sample.raw').waitFor()
+      await focused(group)
+      await press('Shift+Tab')
+      await focused(button('Up'))
+      await press('Enter')
+      await focused(item(child))
+      await checkWidth(page)
+      await dialog.getByRole('button', { name: '/', exact: true }).press('Enter')
+      await focused(item(parent))
+      overrides.set(root + '/' + parent, new Promise(resolve => { finish = resolve }))
+      await press('Enter')
+      await group.getByText('Loading...').waitFor()
+      await press('Shift+Tab')
+      await focused(button('Up'))
+      finish([[folder(child)]])
+      await item(child).waitFor()
+      await focused(button('Up'))
+      assert.equal(await dialog.locator('input').count(), 0)
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'reader folder retry, keyboard Up and breadcrumb restore exact long names')
+      return
+    }
     if (process.argv.includes('--volume-return') && process.argv.includes('--viewer-volume')) {
       role = 'viewer'
       const name = 'archive-' + 'production'.repeat(5)
@@ -394,10 +462,11 @@ async function exercise(page, mode) {
       const main = page.locator('main')
       await open()
       await main.locator('#volume-heading:focus').waitFor()
-      await main.getByText(de ? /Kein Speicher zugeordnet.*Storage Backends/ : /No storage attached.*Storage Backends/).waitFor()
+      await main.getByText(de ? /Kein Speicher gemeldet.*Storage Backends/ : /No storage reported.*Storage Backends/).waitFor()
       await main.getByText(de ? /FTT=1 benötigt 2 Knoten/ : /FTT=1 requires 2 nodes/).waitFor()
       await main.getByRole('button', { name: /Storage Backends.*0/i }).press('Enter')
-      await main.getByText('No backends configured.').waitFor()
+      await main.getByText(de ? /Liste kann unvollständig sein/ : /list may be incomplete/).waitFor()
+      assert.equal(await main.getByText('No backends configured.').count(), 0)
       assert.doesNotMatch(await main.innerText(), /add (more )?(cluster )?hosts|create a new one|upload/i)
       await checkWidth(page)
       await button('Disks & Nodes').press('Enter')
@@ -406,6 +475,50 @@ async function exercise(page, mode) {
       assert.deepEqual(writes, [])
       assert.deepEqual(errors, [])
       console.log(width, 'empty volume gives viewers read-only storage and redundancy guidance')
+      return
+    }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--backends-incomplete')) {
+      role = 'viewer'
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      overrides.set('san/volumes:c1', [[{ ...volume, backend_count: 2 }]])
+      const main = page.locator('main')
+      const toggle = main.getByRole('button', { name: /Storage Backends/ })
+      const failed = de ? /Speicherdaten nicht abrufbar/ : /Storage details unavailable/
+      const partial = de ? /Liste kann unvollständig sein/ : /list may be incomplete/
+      async function inspect(response, message) {
+        overrides.set('san/volumes/' + id + '/backends', response)
+        await open()
+        await main.locator('#volume-heading:focus').waitFor()
+        await toggle.press('Enter')
+        await main.getByText(message).waitFor()
+        await toggle.and(page.locator(':focus')).waitFor()
+        assert.doesNotMatch(await main.innerText(), /No backends configured|No storage attached|add (cluster )?hosts|Remove Backend/i)
+        await checkWidth(page)
+      }
+      await inspect([{}, 503], failed)
+      assert.doesNotMatch(await toggle.innerText(), /\(0\)/)
+      const retry = button(de ? 'Speicherdaten erneut laden' : 'Retry storage details')
+      overrides.set('san/volumes/' + id + '/backends', [['one', 'two'].map(node_id => ({
+        id: node_id, volume_id: id, node_id, path: '/' + node_id, total_bytes: GiB, free_bytes: 0, status: 'online',
+      }))])
+      await page.keyboard.press('Tab')
+      await retry.and(page.locator(':focus')).waitFor()
+      await page.keyboard.press('Enter')
+      await main.getByText('/two', { exact: true }).waitFor()
+      await toggle.and(page.locator(':focus')).waitFor()
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+      assert.equal(await retry.count(), 0)
+      assert.equal(await main.getByText(failed).count(), 0)
+      await inspect([[]], partial)
+      assert.match(await toggle.innerText(), de ? /0 gemeldet/ : /0 reported/)
+      await inspect([[{ id: 'one', node_id: 'node1', path: '/only-reported', total_bytes: GiB,
+        free_bytes: 0, status: 'online', _host_id: 'h0' }]], partial)
+      assert.match(await toggle.innerText(), de ? /1 gemeldet/ : /1 reported/)
+      await main.getByText('/only-reported', { exact: true }).waitFor()
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'reader distinguishes unavailable and partial CoreSAN backend lists')
       return
     }
     if (process.argv.includes('--volume-return') && process.argv.includes('--volume-access')) {
@@ -7026,15 +7139,18 @@ async function migrationChecks(page, visit, button, overrides) {
       assert.equal(await help.count(), Number(expected))
       if (expected) assert.equal(await link.getAttribute('href'), '/vms/vm0?tab=storage')
     }
-    await checkReason({ storage_blocker: legacy }, true)
-    await checkReason({ storage_blocker: legacy + '.' }, false)
-    for (const storage_blocker_code of [null, '', ' ', 'unknown']) {
-      await checkReason({ storage_blocker: legacy, storage_blocker_code }, false)
+    const back = process.argv.includes('--migration-disk-back')
+    if (!back) {
+      await checkReason({ storage_blocker: legacy }, true)
+      await checkReason({ storage_blocker: legacy + '.' }, false)
+      for (const storage_blocker_code of [null, '', ' ', 'unknown']) {
+        await checkReason({ storage_blocker: legacy, storage_blocker_code }, false)
+      }
+      for (const storage_blocker of [null, '', '   ']) {
+        await checkReason({ storage_blocker, storage_blocker_code: code }, false)
+      }
+      await checkReason({ storage_blocker: localized, storage_blocker_code: code }, false, 'vm1')
     }
-    for (const storage_blocker of [null, '', '   ']) {
-      await checkReason({ storage_blocker, storage_blocker_code: code }, false)
-    }
-    await checkReason({ storage_blocker: localized, storage_blocker_code: code }, false, 'vm1')
     await checkReason({ storage_blocker: localized, storage_blocker_code: code }, true)
     await checkWidth(page)
     await link.press('Enter')
@@ -7042,6 +7158,24 @@ async function migrationChecks(page, visit, button, overrides) {
     await main.locator('#vm-disks:focus').waitFor()
     await main.getByText('/vmm/san/archive/billing.raw', { exact: true }).waitFor()
     await checkWidth(page)
+    if (back) {
+      await page.goBack()
+      await page.waitForURL(new URL('/vms/vm0?tab=migration', page.url()).href)
+      await main.getByRole('heading', { name: 'billing-db', exact: true }).waitFor()
+      await main.getByText('Storage blocker · ' + localized, { exact: true }).waitFor()
+      assert.equal(await link.getAttribute('href'), '/vms/vm0?tab=storage')
+      const heading = main.locator('#migration-diagnosis:focus')
+      await heading.waitFor()
+      assert(await heading.evaluate(el => {
+        const r = el.getBoundingClientRect()
+        const area = el.closest('main').getBoundingClientRect()
+        return r.top >= Math.max(0, area.top) && r.bottom <= Math.min(innerHeight, area.bottom) &&
+          el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))
+      }), 'Returned diagnosis heading obscured')
+      await page.keyboard.press('Tab')
+      await button('Refresh diagnosis').and(page.locator(':focus')).waitFor()
+      await checkWidth(page)
+    }
     return
   }
   const refresh = button('Refresh diagnosis')

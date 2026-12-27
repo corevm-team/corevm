@@ -139,11 +139,28 @@ function VolumeSession({ canWrite, clusterId, open, onClose, volumeId, volumeNam
   }, [open, currentPath, doFetch, sanApi, volumeId, revision])
 
   const contents = useRef<HTMLDivElement>(null)
+  const [returnFolder, setReturnFolder] = useState<string>()
+  const previousFolder = useRef<HTMLButtonElement>(null)
+  const de = !canWrite && navigator.language.startsWith('de')
+  useLayoutEffect(() => {
+    const group = contents.current
+    if (canWrite || !group || document.activeElement !== group) return
+    // A long breadcrumb can move the group after navigation. Never follow a
+    // late response if the reader has already moved to another control.
+    if (!listing) group.scrollTop = 0
+    const target = listing?.entries === null ? group.querySelector('button') : previousFolder.current
+    if (target) target.focus()
+    else group.scrollIntoView({ block: 'nearest' })
+  }, [canWrite, listing, currentPath])
+
   const navigate = (path: string) => {
     if (path === currentPath) return
     discardDelete()
     discardFolder()
     batch.current?.abort()
+    const prefix = path ? path + '/' : ''
+    setReturnFolder(!canWrite && currentPath && currentPath.startsWith(prefix)
+      ? currentPath.slice(prefix.length).split('/')[0] : undefined)
     contents.current?.focus()
     setListing(undefined)
     setCurrentPath(path)
@@ -388,9 +405,16 @@ function VolumeSession({ canWrite, clusterId, open, onClose, volumeId, volumeNam
           {loading ? (
             <div className="text-center py-8 text-sm text-vmm-text-muted">Loading...</div>
           ) : listing?.entries === null ? (
-            <p role="alert" className="p-3 text-sm">Cannot read this folder. Check the CoreSAN service and volume access.
-              <Button size="sm" onClick={() => setRevision(n => n + 1)}>Retry</Button>
-            </p>
+            <div className="p-3 space-y-2 text-sm wrap-anywhere" lang={de ? 'de' : 'en'}>
+              <p id="folder-read-error" role="alert">{de
+                ? 'Ordner nicht lesbar. Prüfen Sie den Zugriff auf das Volume und den CoreSAN-Dienst.'
+                : 'Cannot read this folder. Check the CoreSAN service and volume access.'}</p>
+              <Button size="sm" aria-describedby="folder-read-error" onClick={() => {
+                contents.current?.focus()
+                setListing(undefined)
+                setRevision(n => n + 1)
+              }}>{de ? 'Ordner erneut laden' : canWrite ? 'Retry' : 'Retry folder'}</Button>
+            </div>
           ) : entries.length === 0 ? (
             <div className="text-center py-8 text-sm text-vmm-text-muted">
               {currentPath ? 'Empty directory' : 'No files in this volume'}
@@ -410,7 +434,7 @@ function VolumeSession({ canWrite, clusterId, open, onClose, volumeId, volumeNam
                   <tr key={entry.name} className="border-b border-vmm-border/50 hover:bg-vmm-surface-hover transition-colors max-sm:py-2">
                     <td className="py-2 px-3">
                       {entry.is_dir ? (
-                        <button onClick={() => navigateInto(entry.name)}
+                        <button ref={entry.name === returnFolder ? previousFolder : undefined} onClick={() => navigateInto(entry.name)}
                           className="flex w-full items-center gap-2 text-left text-vmm-accent hover:underline cursor-pointer">
                           <Folder size={14} className="shrink-0" /><span className="min-w-0 wrap-anywhere">{entry.name}</span>
                         </button>

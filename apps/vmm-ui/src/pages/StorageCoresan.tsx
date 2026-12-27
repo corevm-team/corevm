@@ -57,6 +57,9 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const [checkError, setCheckError] = useState('')
   const detail = useRef<HTMLHeadingElement>(null)
   useEffect(() => { if (requested && selectedVolume) detail.current?.focus() }, [requested, selectedVolume])
+  const [backendRead, setBackendRead] = useState<{ volume: string, failed: boolean }>()
+  const [backendRevision, setBackendRevision] = useState(0)
+  const backendToggle = useRef<HTMLButtonElement>(null)
   const [backends, setBackends] = useState<CoreSanBackend[]>([])
   const [peers, setPeers] = useState<CoreSanPeer[]>([])
   const [benchmarkMatrix, setBenchmarkMatrix] = useState<CoreSanBenchmarkMatrix | null>(null)
@@ -223,9 +226,26 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
 
   useEffect(() => {
     if (!selectedVolume) return
-    sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends`))
-      .then(r => r.ok ? r.json() : []).then(rows => setBackends(Array.isArray(rows) ? rows : [])).catch(() => setBackends([]))
-  }, [selectedVolume, sanApi, sanFetch])
+    const controller = new AbortController()
+    const { signal } = controller
+    sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends`), { signal })
+      .then(response => {
+        if (!response.ok) throw Error()
+        return response.json()
+      }).then(rows => {
+        if (signal.aborted) return
+        if (!Array.isArray(rows)) throw Error()
+        const usable = rows.filter(row => [row?.id, row?.node_id, row?.path].every(
+          value => typeof value === 'string' && value.trim()))
+        setBackends(usable)
+        setBackendRead({ volume: selectedVolume, failed: usable.length !== rows.length })
+      }).catch(() => {
+        if (signal.aborted) return
+        setBackends([])
+        setBackendRead({ volume: selectedVolume, failed: true })
+      })
+    return () => controller.abort()
+  }, [selectedVolume, sanApi, sanFetch, backendRevision])
 
   useEffect(() => {
     if (!sanAvailable) return
@@ -508,11 +528,25 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
 
   // ── Derived state ────────────────────────────────────────────
 
+  // Cluster fan-out can omit failed hosts even on HTTP 200. The volume
+  // count is a separate observation, not a receipt for every host.
+  const reader = !operator && isCluster
+  const awaitingBackends = reader && backendRead?.volume !== selectedVolume
+  const uncertain = reader && (awaitingBackends || backendRead?.failed ||
+    !backends.length || backends.length !== sel?.backend_count)
+  const backendCount = awaitingBackends || (reader && backendRead?.failed && !backends.length)
+    ? '—' : uncertain ? backends.length + (de ? ' gemeldet' : ' reported') : backends.length
+  const backendHint = awaitingBackends
+    ? (de ? 'Speicher wird abgefragt…' : 'Loading storage details…')
+    : backendRead?.failed && !backends.length
+      ? (de ? 'Speicherdaten nicht abrufbar.' : 'Storage details unavailable.')
+      : (de ? 'Die Liste kann unvollständig sein. Prüfen Sie die Angaben auf den CoreSAN-Hosts.'
+        : 'The list may be incomplete. Check the CoreSAN hosts for storage details.')
   const backendsByNode = backends.reduce<Record<string, CoreSanBackend[]>>((acc, b) => {
     if (!acc[b.node_id]) acc[b.node_id] = []
     acc[b.node_id].push(b)
     return acc
-  }, {})
+  }, Object.create(null))
   const totalNodes = 1 + peers.length
   const onlineNodes = 1 + peers.filter(p => p.status === 'online').length
   const availableHosts = hosts.filter(h => (!isCluster || h.cluster_id === clusterId) && h.status === 'online' && !h.san_enabled)
@@ -810,7 +844,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
             </div>
             <div className="text-right">
               <div className="text-xs text-vmm-text-muted">
-                {backendsByNode[status?.node_id || '']?.length || 0} backends
+                {backendsByNode[status?.node_id || '']?.length ?? (reader ? '—' : 0)} backends
               </div>
               {(status?.volumes || []).some(v => v.stale_chunks > 0) && (
                 <div className="flex items-center gap-1 text-[10px] text-vmm-accent mt-0.5">
@@ -837,7 +871,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
               </div>
               <div className="text-right">
                 <div className="text-xs text-vmm-text-muted">
-                  {backendsByNode[p.node_id]?.length || 0} backends
+                  {backendsByNode[p.node_id]?.length ?? (reader ? '—' : 0)} backends
                 </div>
                 {peerResyncing && (
                   <div className="flex items-center gap-1 text-[10px] text-vmm-accent mt-0.5">
@@ -914,8 +948,8 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                     <div className="flex items-center gap-2 py-1 text-xs text-vmm-warning">
                       <AlertTriangle size={12} />
                       {operator ? 'No backends — add hosts to provide storage'
-                        : <span lang={de ? 'de' : 'en'}>{de ? 'Kein Speicher zugeordnet. Prüfen Sie „Storage Backends“ in den Volume-Details.'
-                          : 'No storage attached. Review Storage Backends in the volume details.'}</span>}
+                        : <span lang={de ? 'de' : 'en'}>{de ? 'Kein Speicher gemeldet. Prüfen Sie „Storage Backends“ in den Volume-Details.'
+                          : 'No storage reported. Review Storage Backends in the volume details.'}</span>}
                     </div>
                   ) : (
                     <>
@@ -1079,11 +1113,13 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
               {/* Backends grouped by node — collapsible */}
               <Card>
                 <button
+                  ref={backendToggle}
+                  aria-expanded={backendsExpanded}
                   onClick={() => setBackendsExpanded(prev => !prev)}
                   className="flex items-center justify-between w-full cursor-pointer">
                   <div className="flex items-center gap-2">
                     <SectionLabel>Storage Backends</SectionLabel>
-                    <span className="text-xs text-vmm-text-muted">({backends.length})</span>
+                    <span className="text-xs text-vmm-text-muted">({backendCount})</span>
                   </div>
                   <span className={`text-vmm-text-muted transition-transform ${backendsExpanded ? 'rotate-180' : ''}`}>
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
@@ -1091,7 +1127,15 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                 </button>
                 {backendsExpanded && (
                   <div className="mt-3">
-                    {backends.length === 0 ? (
+                    {uncertain && <div lang={de ? 'de' : 'en'} className="flex flex-wrap items-center gap-2 mb-2">
+                      <p role="status" className="text-sm text-vmm-warning wrap-anywhere">{backendHint}</p>
+                      {!awaitingBackends && <Button size="sm" onClick={() => {
+                        backendToggle.current?.focus()
+                        setBackendRead(undefined)
+                        setBackendRevision(n => n + 1)
+                      }}>{de ? 'Speicherdaten erneut laden' : 'Retry storage details'}</Button>}
+                    </div>}
+                    {awaitingBackends || (reader && !backends.length) ? null : backends.length === 0 ? (
                       <div className="text-center py-4">
                         <p className="text-sm text-vmm-text-dim">No backends configured.</p>
                         {operator && <p className="text-xs text-vmm-text-muted mt-1">
