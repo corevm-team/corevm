@@ -64,7 +64,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -147,6 +147,143 @@ async function exercise(page, mode) {
     return respond(datasets[key] || [])
   })
 
+  if (process.argv.includes('--migration-review')) {
+    await page.clock.install()
+    const disk = '/vmm/san/archive/billing.raw'
+    const config = { ...vms[0], disk_images: [disk], iso_image: '' }
+    function machine(change) {
+      overrides.set('vms/vm0', [{ vm: vms[0], config: { ...config, ...change } }])
+    }
+    const dialog = page.getByRole('dialog', { name: 'Cold migration' })
+    const approval = dialog.getByRole('checkbox')
+    const start = button('Start cold migration')
+    const focused = item => item.and(page.locator(':focus')).waitFor()
+    async function approve() {
+      await approval.waitFor()
+      assert(!await approval.isChecked())
+      assert(await start.isDisabled())
+      await approval.press('Space')
+      assert(await approval.isChecked())
+      assert(await start.isEnabled())
+    }
+    machine({ disk_images: [disk, '', disk] })
+    await visit('/vms/vm0')
+    await button('Cold migrate').press('Enter')
+    await dialog.getByRole('alert').filter({ hasText: /Disk slot 0 and Disk slot 2/ }).waitFor()
+    assert(await button('Next').isDisabled())
+    await checkWidth(page)
+    await button('Expert mode').press('Enter')
+    machine({ iso_image: disk })
+    await page.clock.fastForward(3500)
+    await dialog.getByRole('alert').filter({ hasText: /Disk slot 0 and ISO slot/ }).waitFor()
+    assert(await start.isDisabled())
+    assert.equal(await approval.count(), 0)
+    await checkWidth(page)
+    machine({})
+    await page.clock.fastForward(3500)
+    await button('Guided setup').press('Enter')
+    await dialog.getByLabel('Destination host').selectOption('h1')
+    await button('Next').press('Enter')
+    await approve()
+    for (const [change, text] of [
+      [{ cpu_cores: 4 }, '4 vCPU · 4.0 GB'],
+      [{ cpu_cores: 4, ram_mb: 8192 }, '4 vCPU · 8.0 GB'],
+    ]) {
+      machine(change)
+      await page.clock.fastForward(3500)
+      await dialog.getByText(text, { exact: true }).waitFor()
+      await dialog.getByText(/then confirm again/).waitFor()
+      await approve()
+    }
+    overrides.set('hosts', [[hosts[0], { ...hosts[1], free_ram_mb: 1024 }]])
+    await page.clock.fastForward(11000)
+    await dialog.getByText(/No eligible target/).waitFor()
+    assert.equal(await approval.count(), 0)
+    assert(await start.isDisabled())
+    overrides.set('hosts', [hosts])
+    await page.clock.fastForward(11000)
+    await dialog.getByText(/then confirm again/).waitFor()
+    await checkWidth(page)
+    await approve()
+    await page.keyboard.press('Escape')
+    await focused(button('Cold migrate'))
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'exact duplicate slots, CPU and RAM changes, fresh keyboard consent after destination recovery')
+    return
+  }
+  if (process.argv.includes('--migration-lost')) {
+    const posts = []
+    let release
+    const held = new Promise(resolve => { release = resolve })
+    await page.route(origin + '/api/vms/vm0/migrate', async route => {
+      const req = route.request()
+      if (req.method() !== 'POST') return route.fallback()
+      posts.push(req.postDataJSON())
+      if (posts.length === 1) return route.fulfill({ status: 409, json: { error: 'Destination unavailable' } })
+      await held
+      return route.abort('connectionreset')
+    })
+    overrides.set('vms/vm0/migration/status', [{}, 404])
+    await visit('/vms/vm0')
+    const dialog = page.getByRole('dialog', { name: 'Cold migration' })
+    const approval = dialog.getByRole('checkbox')
+    const start = button('Start cold migration')
+    const focused = item => item.and(page.locator(':focus')).waitFor()
+    const key = value => page.keyboard.press(value)
+    async function submit(expert) {
+      await button('Cold migrate').press('Enter')
+      if (expert) await button('Expert mode').press('Enter')
+      await dialog.getByLabel('Destination host').selectOption('h1')
+      if (!expert) await button('Next').press('Enter')
+      await approval.press('Space')
+      await start.press('Enter')
+    }
+    // A definite refusal resets consent but leaves the draft editable.
+    await submit(true)
+    await focused(dialog.getByRole('alert').filter({ hasText: /Controller rejected the request.*Destination unavailable/ }))
+    assert(!await approval.isChecked())
+    assert(await start.isDisabled())
+    await checkWidth(page)
+    await button('Cancel').press('Enter')
+    await focused(button('Cold migrate'))
+    assert.deepEqual(posts, [{ target_host_id: 'h1' }])
+
+    // A fresh dialog loses its only POST response. No action may resend it.
+    const pending = page.waitForRequest(req => req.url() === origin + '/api/vms/vm0/migrate')
+    await submit(false)
+    await pending
+    await key('Enter')
+    release()
+    const link = dialog.getByRole('link', { name: 'Migration diagnosis' })
+    await focused(link)
+    await dialog.getByRole('alert').filter({ hasText: /Migration request unconfirmed/ }).waitFor()
+    await dialog.getByText('VM ID · vm0', { exact: true }).waitFor()
+    await dialog.getByText('Requested destination · h1', { exact: true }).waitFor()
+    assert.equal(await link.getAttribute('href'), '/vms/vm0?tab=migration')
+    assert.equal(await approval.count(), 0)
+    assert.equal(await start.count(), 0)
+    assert.deepEqual(await dialog.getByRole('button').allTextContents(), ['Close'])
+    await checkWidth(page)
+    await key('Tab')
+    await focused(button('Close'))
+    await key('Shift+Tab')
+    await focused(link)
+    await key('Enter')
+    await page.waitForURL(origin + '/vms/vm0?tab=migration')
+    await dialog.waitFor({ state: 'hidden' })
+    await focused(page.locator('#migration-diagnosis'))
+    await page.getByText('No cold migration found for this VM.').waitFor()
+    assert.equal(await button('Cold migrate').count(), 0)
+    assert.equal(await button('Power On').count(), 0)
+    assert.deepEqual(diagnoses, [['admin', 'vms/vm0/migration/status', 'GET']])
+    assert.deepEqual(posts, [{ target_host_id: 'h1' }, { target_host_id: 'h1' }])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    await checkWidth(page)
+    console.log(width, 'cold migration refusal, lost response locked, keyboard to same-VM diagnosis without another write')
+    return
+  }
   if (process.argv.includes('--san-stop') || process.argv.includes('--san-recheck')) {
     await sanStopChecks(page, visit, button, overrides)
     assert.deepEqual(writes, [])
@@ -4594,7 +4731,7 @@ async function mobileChecks(page, visit, button, overrides, cluster) {
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome' })
   try {
-    const focused = ['--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
+    const focused = ['--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
     const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]

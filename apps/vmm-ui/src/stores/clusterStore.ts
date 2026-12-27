@@ -174,7 +174,14 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
   },
 
   migrateVm: async (vmId, targetHostId) => {
-    const { data } = await api.post<{ task_id?: string }>(`/api/vms/${vmId}/migrate`, { target_host_id: targetHostId })
+    const { data } = await api.post(`/api/vms/${encodeURIComponent(vmId)}/migrate`, { target_host_id: targetHostId }, { timeout: 30000 })
+    // Older controllers may omit ok/action. A missing or contradictory receipt
+    // cannot establish whether the reservation took effect.
+    if (typeof data?.task_id !== 'string' || !data.task_id.trim() || data.error ||
+      (data.ok !== undefined && data.ok !== true) ||
+      (data.action !== undefined && data.action !== 'migration_started') ||
+      (data.migration_type !== undefined && data.migration_type !== 'cold') ||
+      (data.vm_id !== undefined && data.vm_id !== vmId)) return
     return data.task_id
   },
 

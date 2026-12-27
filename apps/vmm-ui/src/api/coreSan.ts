@@ -28,6 +28,16 @@ export function coldBlocker(config: VmConfig) {
   const slot = config.disk_images.findIndex((path, i) => path !== '' && (i >= 5 || !volumeRoot(path)))
   if (slot >= 0) return 'Disk slot ' + slot + ' requires a CoreSAN image under /vmm/san/<volume>/<file>. Local or mixed storage cannot be transferred.'
   if (config.iso_image && !volumeRoot(config.iso_image)) return 'ISO slot requires a CoreSAN image. In General, detach the ISO or select a registered CoreSAN ISO before migration.'
+  // Compare configured paths verbatim. Alias resolution requires storage evidence.
+  const occupied = new Map<string, number>()
+  for (const [index, path] of config.disk_images.entries()) {
+    if (!path) continue
+    const first = occupied.get(path)
+    if (first !== undefined) return `Disk slot ${first} and Disk slot ${index} use the same CoreSAN path. In Storage, detach the duplicate or choose a different image before migration.`
+    occupied.set(path, index)
+  }
+  const disk = occupied.get(config.iso_image)
+  if (disk !== undefined) return `Disk slot ${disk} and ISO slot use the same CoreSAN path. In General, detach the ISO or choose a different image before migration.`
 }
 
 // Admin volume routes never carry the registered disk selector's volume_name.

@@ -42,6 +42,15 @@ test('local firmware, ISO and mixed disks identify the affected device', () => {
   assert.match(coldBlocker({ disk_images: [...config.disk_images, '', '/tmp/old'] }), /Disk slot 2/)
 })
 
+test('cold migration reports both slots only for identical nonempty CoreSAN paths', () => {
+  const image = '/vmm/san/archive/vm.raw'
+  assert.match(coldBlocker({ disk_images: [image, '', image] }), /Disk slot 0 and Disk slot 2 .*same CoreSAN path/)
+  assert.match(coldBlocker({ disk_images: ['', image], iso_image: image }), /Disk slot 1 and ISO slot .*same CoreSAN path/)
+  assert.equal(coldBlocker({ disk_images: ['', image, '', ''], iso_image: '' }), undefined)
+  assert.equal(coldBlocker({ disk_images: [image, '/vmm/san/other/vm.raw', '/vmm/san/archive/VM.raw'],
+    iso_image: '/vmm/san/archive/%76m.raw' }), undefined)
+})
+
 test('same name requires an exact UUID, cluster and registered host', () => {
   const a = { name, id: uuid, status: 'online' }
   const b = { ...a, id: 'd3961f91-b279-4ee9-aaae-c3743cb2ffc9' }

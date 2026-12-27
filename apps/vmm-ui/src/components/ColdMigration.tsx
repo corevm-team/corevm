@@ -1,7 +1,7 @@
 import { CpuProfile } from './CpuProfile'
 import { cvgHelp } from '../api/haPlacement'
 import { coldBlocker } from '../api/coreSan'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import axios from 'axios'
 import type { VmDetail } from '../api/types'
@@ -18,12 +18,21 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   const [targetId, setTargetId] = useState('')
   const [expert, setExpert] = useState(false)
   const [review, setReview] = useState(false)
-  const [approval, setApproval] = useState('')
-  const fingerprint = JSON.stringify([vm.id, vm.state, vm.vm_start_id, vm.host_id, vm.cluster_id, vm.config.disk_images, vm.config.iso_image, vm.config.bios_type, targetId])
+  const [approval, setApproval] = useState<string | null>('')
+  const fingerprint = JSON.stringify([vm.id, vm.state, vm.vm_start_id, vm.host_id, vm.cluster_id,
+    vm.config.cpu_cores, vm.config.ram_mb, vm.config.disk_images, vm.config.iso_image, vm.config.bios_type, targetId])
   const confirmed = approval === fingerprint
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [task, setTask] = useState('')
+  const [uncertain, setUncertain] = useState<{ vmId: string, destination: string }>()
+  const submitted = useRef(false)
+  const diagnosis = useRef<HTMLAnchorElement>(null)
+  const rejection = useRef<HTMLParagraphElement>(null)
+  useEffect(() => {
+    if (uncertain) diagnosis.current?.focus()
+    else if (error && !busy) rejection.current?.focus()
+  }, [uncertain, error, busy])
   const source = hosts.find(host => host.id === vm.host_id)
   const candidates = hosts.filter(h => h.id !== vm.host_id && h.cluster_id === vm.cluster_id &&
     h.status === 'online' && !h.maintenance_mode && h.free_ram_mb >= vm.config.ram_mb && h.cpu_cores >= vm.config.cpu_cores)
@@ -31,16 +40,20 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   const blocker = coldBlocker(vm.config)
   const valid = !blocker && !stale && state === 'ready' && source && ['online', 'maintenance'].includes(source.status) &&
     source.cluster_id === vm.cluster_id && ['running', 'stopped'].includes(vm.state)
+  // Expire approval even if a later poll restores the exact earlier values.
+  if (approval && (!confirmed || !valid || !target)) setApproval(null)
   const summary = review || expert
 
-  useEffect(() => {
+  // Close while the dialog is still connected so native focus restoration
+  // runs before React removes it and before a destination page takes focus.
+  useLayoutEffect(() => {
     const element = dialog.current!
     element.showModal()
     return () => element.close()
   }, [])
 
   async function submit() {
-    if (!valid || busy || task) return
+    if (!valid || busy || task || submitted.current) return
     if (!target) return setError('Select an eligible destination host.')
     if (!summary) {
       setError('')
@@ -48,14 +61,24 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
       return
     }
     if (!confirmed) return
+    const request = { vmId: vm.id, destination: target.id }
+    submitted.current = true
     setBusy(true)
     setError('')
     try {
-      const id = await migrateVm(vm.id, target.id)
-      setTask(id ? `/operations/tasks?id=${encodeURIComponent(id)}` : '/operations/tasks')
+      const id = await migrateVm(request.vmId, request.destination)
+      if (id) setTask(`/operations/tasks?id=${encodeURIComponent(id)}`)
+      else setUncertain(request)
     } catch (e) {
-      setError(axios.isAxiosError(e) && e.response?.data?.error || 'Request could not be confirmed. Close this dialog and open Migration diagnosis. Do not retry or start either copy until the handover is verified.')
-      setApproval('')
+      const response = axios.isAxiosError(e) ? e.response : undefined
+      const data = response?.data
+      if (response && [400, 403, 409, 422].includes(response.status) &&
+        typeof data?.error === 'string' && data.error.trim() && !data.task_id && !data.ok &&
+        data.action !== 'migration_started' && (data.vm_id === undefined || data.vm_id === request.vmId)) {
+        submitted.current = false
+        setApproval('')
+        setError(`Controller rejected the request. ${data.error}`)
+      } else setUncertain(request)
     } finally { setBusy(false) }
   }
 
@@ -65,11 +88,22 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   }} className="m-auto w-lg max-w-[94vw] max-h-[92dvh] rounded-xl bg-vmm-surface text-vmm-text border border-vmm-border p-5 space-y-4 backdrop:bg-black/65">
     <div className="flex items-center justify-between flex-wrap gap-2">
       <h2 id="migration-title" className="text-lg font-semibold">Cold migration</h2>
-      {!task && <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
+      {!task && !uncertain && <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
         setExpert(!expert); setReview(false); setApproval(''); setError('')
       }}>{expert ? 'Guided setup' : 'Expert mode'}</Button>}
     </div>
-    {task ? <>
+    {uncertain ? <div className="space-y-3 wrap-anywhere">
+      <p role="alert" id="migration-unknown" className="text-vmm-warning">
+        Migration request unconfirmed. The controller may have accepted it. Do not retry or start either copy until you verify the handover.
+      </p>
+      <p>VM ID · {uncertain.vmId}</p>
+      <p>Requested destination · {uncertain.destination}</p>
+      <div className="flex flex-wrap gap-3 items-center">
+        <Link ref={diagnosis} aria-describedby="migration-unknown" className="text-vmm-accent underline"
+          to={'/vms/' + encodeURIComponent(uncertain.vmId) + '?tab=migration'} onClick={onClose}>Migration diagnosis</Link>
+        <Button variant="outline" onClick={onClose}>Close</Button>
+      </div>
+    </div> : task ? <>
       <p role="status">Request accepted. Follow the task to verify completion.</p>
       <div className="flex gap-4 items-center justify-end">
         <Button variant="outline" onClick={onClose}>Close</Button>
@@ -107,11 +141,14 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
         ['Machine', vm.name], ['Current state', vm.state], ['Source', source?.hostname || 'Unavailable'],
         ['Destination', target?.hostname || 'Select a destination'], ['Resources', `${vm.config.cpu_cores} vCPU · ${formatRam(vm.config.ram_mb)}`],
       ]} />}
+      {approval === null && target && valid && <p role="status" className="text-sm text-vmm-warning">
+        The VM or host eligibility changed. Review the current resources and destination, then confirm again.
+      </p>}
       {summary && target && valid && <label className="flex gap-2 items-center text-sm">
         <input type="checkbox" checked={confirmed} disabled={busy} onChange={e => setApproval(e.target.checked ? fingerprint : '')} />
         {vm.state === 'stopped' ? 'I confirm the VM should remain stopped.' : 'I accept downtime and loss of in-memory state.'}
       </label>}
-      {error && <p role="alert" className="text-sm text-vmm-danger wrap-anywhere">{error}</p>}
+      {error && <p ref={rejection} tabIndex={-1} role="alert" className="text-sm text-vmm-danger wrap-anywhere">{error}</p>}
       <div className="flex flex-wrap gap-2 justify-end">
         <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
         {review && <Button variant="outline" disabled={busy} onClick={() => { setReview(false); setApproval(''); setError('') }}>Back</Button>}
