@@ -18,6 +18,15 @@ import single
 
 TEST = 'runtime::cvg1_boot::kvm_cvg1_linux_guest'
 CPU = 'runtime::cvg1_boot::cpu::kvm_cvg1_linux_cpu_transport'
+CPU_WORKER = 'runtime::cvg1_boot::kvm_cvg1_linux_cpu_worker'
+WORKER_TEST = 'worker::tests::native::external_cpu_worker'
+WORKER_PROOF = b'CPU worker only: challenge, two exact guest frames, release verified'
+WORKER_BUDGET = {'PERCENT': '35', 'LIMIT_BYTES': '2147483648'}
+# Both path/digest pairs must be approved together. No CLI overrides.
+WORKER_HV = images.REPO / 'dist/qa-0100/hv-verified'
+WORKER_HV_SHA256 = '33ed8eda2cbc27e3c726add0678fe884a316b622ced683e0e367643841618a7d'
+WORKER_CHILD = images.REPO / 'dist/qa-0100/worker-verified'
+WORKER_CHILD_SHA256 = 'df246f533e881d4132a4df9f683311c4ba991c00b718c4416476b53c063deed8'
 CPU_PROOF = b'CPU transport only: challenge, two exact guest frames, EOF'
 PREFIX = 'COREVM_CVG1_'
 LINUXBOOT = Path('/usr/share/qemu/linuxboot_dma.bin')
@@ -136,8 +145,15 @@ def identity(info):
 def checked_binary(path, diagnostic):
     if not diagnostic:
         resolved = path.resolve(strict=True)
-        if any(p.exists() and resolved.samefile(p) for p in (PCI_BINARY, BAR_BINARY, STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY, PID1_BINARY, GSI16_BINARY)):
+        protected = (PCI_BINARY, BAR_BINARY, STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY,
+                     PID1_BINARY, GSI16_BINARY, WORKER_HV, WORKER_CHILD)
+        if any(p.exists() and resolved.samefile(p) for p in protected):
             raise BinaryMismatch('PCI diagnostic variant required')
+        # Also refuse a renamed copy of either test-only executable.
+        if resolved.is_file():
+            with resolved.open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() in (WORKER_HV_SHA256, WORKER_CHILD_SHA256):
+                    raise BinaryMismatch('CPU worker mode required')
         yield resolved
         return
     if diagnostic == images.PID1_DRIVER and path.absolute() == GSI16_BINARY:
@@ -156,6 +172,15 @@ def checked_binary(path, diagnostic):
         pinned, digest = PCI_BINARY, PCI_SHA256
     else:
         pinned, digest = HV_BINARY, HV_SHA256
+    markers = ()
+    if diagnostic in INITRD_MARKERS:
+        markers = AHCI_BINARY_MARKERS if pinned in (AHCI_BINARY, PID1_BINARY, GSI16_BINARY) else CHILD_BINARY_MARKERS
+    with checked_file(path, pinned, digest, markers) as executable:
+        yield executable
+
+
+@contextmanager
+def checked_file(path, pinned, digest, markers):
     if path.absolute() != pinned:
         raise BinaryMismatch('unexpected path')
     try:
@@ -168,14 +193,28 @@ def checked_binary(path, diagnostic):
             raise BinaryMismatch('expected executable file')
         if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
             raise BinaryMismatch('unexpected SHA-256')
-        if diagnostic in INITRD_MARKERS:
+        if markers:
             stream.seek(0)
             data = stream.read()
-            markers = AHCI_BINARY_MARKERS if pinned in (AHCI_BINARY, PID1_BINARY, GSI16_BINARY) else CHILD_BINARY_MARKERS
             if any(marker not in data for marker in markers):
                 raise BinaryMismatch('missing CPU diagnostic marker')
             del data
         yield fd, identity(info), pinned
+
+
+@contextmanager
+def checked_pair(binary, diagnostic, worker):
+    if worker is None:
+        with checked_binary(binary, diagnostic) as executable:
+            yield executable, None
+        return
+    hv_markers = (CPU_WORKER.encode(), WORKER_PROOF, WORKER_TEST.encode(), b'CPU_WORKER',
+                  b' first_status=', b' ahci_command=', b' ahci_bar5=', b' ahci_overlap=')
+    with (checked_file(binary, WORKER_HV, WORKER_HV_SHA256, hv_markers) as executable,
+          checked_file(worker, WORKER_CHILD, WORKER_CHILD_SHA256, (WORKER_TEST.encode(),)) as child):
+        if executable[1][:2] == child[1][:2]:
+            raise BinaryMismatch('expected separate CPU worker')
+        yield executable, child
 
 
 def launch_target(binary):
@@ -203,6 +242,7 @@ def check_boot_artifact(key, data, diagnostic):
 
 def environment(cpu, diagnostic=None):
     env = {k: v for k, v in os.environ.items() if not cpu or not k.startswith(PREFIX)}
+    env.pop(PREFIX+'CPU_WORKER', None)
     boot = images.OUT / images.REOPEN
     if diagnostic:
         if not cpu:
@@ -232,12 +272,18 @@ def environment(cpu, diagnostic=None):
     return env
 
 
-def supervise(binary, env, cancelled, preview, timeout=150, *, cpu=False):
+def supervise(binary, env, cancelled, preview, timeout=150, *, cpu=False, worker=None):
     # Keep the leader waitable until the group is stopped, preventing PID reuse.
     serial = Path(env[PREFIX+'LAB'])/'com1.raw'
     with tempfile.TemporaryFile(dir=serial.parent) as out, tempfile.TemporaryFile(dir=serial.parent) as err:
         target, fds = launch_target(binary)
-        args = [target, '--exact', CPU if cpu else TEST, '--ignored', '--nocapture', '--test-threads=1']
+        test = CPU if cpu else TEST
+        if worker is not None:
+            child, child_fds = launch_target(worker)
+            env[PREFIX+'CPU_WORKER'] = child
+            fds += child_fds
+            test = CPU_WORKER
+        args = [target, '--exact', test, '--ignored', '--nocapture', '--test-threads=1']
         if cancelled():
             raise RuntimeError('Cancelled')
         proc = subprocess.Popen(args, pass_fds=fds, start_new_session=True, env=env, stdin=subprocess.DEVNULL,
@@ -270,18 +316,27 @@ def supervise(binary, env, cancelled, preview, timeout=150, *, cpu=False):
             raise RuntimeError('Guest or worker failed')
         out.seek(0)
         err.seek(0)
-        verify(out.read(), err.read(), env, cpu=cpu)
+        verify(out.read(), err.read(), env, cpu=cpu, worker=worker is not None)
         images.check_serial(serial.read_bytes())
 
 
-def verify(out, err, env, *, cpu=False):
-    expected = CPU if cpu else TEST
+def verify(out, err, env, *, cpu=False, worker=False):
+    expected = CPU_WORKER if worker else CPU if cpu else TEST
     if (out.splitlines().count(b'running 1 test') != 1 or out.count(b'test result:') != 1
             or b'test ' + expected.encode() + b' ...' not in out
             or not re.search(rb'^test result: ok\. 1 passed; 0 failed; 0 ignored;', out, re.M)):
         raise ValueError('Expected exactly one successful native guest test')
     reports = [line for line in err.splitlines() if line.startswith(b'vgpu_release ')]
-    if cpu:
+    if worker:
+        if (not cpu or err.split(b'\n').count(WORKER_PROOF) != 1
+                or err.count(WORKER_PROOF) != 1 or WORKER_PROOF in out
+                or CPU_PROOF in out + err or b'vgpu_release' in out
+                or err.count(b'vgpu_release') != 1
+                or any(env.get(PREFIX+k) != v for k, v in WORKER_BUDGET.items())):
+            raise ValueError('Missing or contradictory CPU worker evidence')
+    elif WORKER_PROOF in out + err:
+        raise ValueError('Unexpected CPU worker evidence')
+    elif cpu:
         if b'vgpu_release ' in out + err or err.splitlines().count(CPU_PROOF) != 1:
             raise ValueError('Missing or contradictory CPU transport evidence')
         return
@@ -292,6 +347,11 @@ def verify(out, err, env, *, cpu=False):
     required = dict(reason='eof', generation='1', frames='3', delivered='3', discarded='0',
                     pool_used_bytes='0', pool_reserved_bytes='0', percent=env[PREFIX+'PERCENT'],
                     limit_bytes=env[PREFIX+'LIMIT_BYTES'])
+    if worker:
+        for key in ('vm', 'vm_generation'):
+            value = values.get(key, '')
+            if not re.fullmatch('[0-9]{1,20}', value) or not 0 < int(value) < 2**64:
+                raise ValueError('Missing worker identity')
     if len(values) != len(fields) or not required.items() <= values.items():
         raise ValueError('Incomplete worker release')
 
@@ -368,7 +428,7 @@ def cpu_results(root, executable):
             fd, expected, pinned = executable
             if identity(os.fstat(fd)) != expected:
                 return NO_SAMPLE
-            instrumented = pinned in (STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY, PID1_BINARY, GSI16_BINARY)
+            instrumented = pinned in (STATUS_BINARY, RESERVATION_BINARY, AHCI_BINARY, PID1_BINARY, GSI16_BINARY, WORKER_HV)
         return pci_results(data, instrumented=instrumented)
     except OSError:
         return NO_SAMPLE
@@ -385,22 +445,28 @@ def report_cpu(root, executable):
     return ' · '.join(labels)
 
 
-def run(binary, cancelled, *, cpu=False, diagnostic=None):
+def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None):
+    if cpu_worker is not None:
+        if cpu or diagnostic not in (None, images.PID1_DRIVER):
+            raise BinaryMismatch('CPU worker requires QZTcii10-phase only')
+        cpu, diagnostic = True, images.PID1_DRIVER
     with (single.reservation('Allgemein', single.qemu['LOCK']),
-          checked_binary(binary, diagnostic) as executable):
+          checked_pair(binary, diagnostic, cpu_worker) as (executable, worker)):
         single.accelerator('kvm')
         env = environment(cpu, diagnostic)
+        if worker is not None:
+            env.update({PREFIX+k: v for k, v in WORKER_BUDGET.items()})
         if cancelled():
             raise RuntimeError('Cancelled')
         images.OUT.mkdir(exist_ok=True, parents=True)
         root = Path(tempfile.mkdtemp(prefix='cpu-' if cpu else 'native-', dir=images.OUT))
         env[PREFIX+'LAB'] = str(root)
         print('CVG1 lab', root, flush=True)
-        mode = 'CPU-Transport' if cpu else 'GPU-Worker'
+        mode = 'CPU-Testworker' if worker is not None else 'CPU-Transport' if cpu else 'GPU-Worker'
         with single.qemu['VMPreview'](f'Allgemein · CVG1 · Debian/KVM · {mode}') as preview:
             preview.step(f'Ein nativer Gast · {mode} und Linux starten')
             try:
-                supervise(executable, env, cancelled, preview, cpu=cpu)
+                supervise(executable, env, cancelled, preview, cpu=cpu, worker=worker)
                 if cancelled():
                     raise RuntimeError('Cancelled')
             except BaseException:
@@ -419,6 +485,10 @@ def run(binary, cancelled, *, cpu=False, diagnostic=None):
                 raise
             if cpu:
                 status = report_cpu(root, executable)
+                if worker is not None:
+                    preview.finish(True, 'CPU-Testworker · Challenge, zwei Frames und Freigabe bestätigt · ' + status)
+                    print('KVM CVG1 CPU worker only, 1 guest, 2 frames, 3 deliveries, worker released.')
+                    return
                 preview.finish(True, 'Nur CPU-Gasttransport · Challenge, zwei Frames und EOF · ' + status)
                 print('KVM CVG1 CPU transport only, 1 guest, challenge, 2 frames, EOF.')
                 return
@@ -433,10 +503,13 @@ def main():
                         help='Only after explicit hardware and lab approval')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--cpu-transport', action='store_true', help='KVM guest transport only, no renderer')
+    mode.add_argument('--cpu-worker', type=Path, help='Pinned external CPU test worker, QZTcii10-phase only')
     mode.add_argument('--gpu-worker', action='store_true', help='Requires separate explicit GPU approval')
     parser.add_argument('--driver-diagnostic', choices=DIAGNOSTICS, help='Pinned CPU diagnostic initramfs')
     args = parser.parse_args()
-    if args.driver_diagnostic and not args.cpu_transport:
+    if args.cpu_worker is not None and args.driver_diagnostic not in (None, images.PID1_DRIVER):
+        parser.error('CPU worker requires QZTcii10-phase')
+    if args.driver_diagnostic and not (args.cpu_transport or args.cpu_worker):
         parser.error('Driver diagnostic requires CPU transport')
     # Linux process-local subreaper adopts the worker when libtest aborts.
     if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
@@ -445,7 +518,8 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, lambda number, frame: aborted.append(number))
     try:
-        run(args.binary, lambda: bool(aborted), cpu=args.cpu_transport, diagnostic=args.driver_diagnostic)
+        run(args.binary, lambda: bool(aborted), cpu=args.cpu_transport, diagnostic=args.driver_diagnostic,
+            cpu_worker=args.cpu_worker)
     except BinaryMismatch as exc:
         raise SystemExit(f'CVG1 diagnostic binary rejected ({exc}). No guest started.') from None
     except (OSError, ValueError, RuntimeError):

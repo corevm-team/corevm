@@ -199,3 +199,54 @@ für virtio-pci an 0000:00:06.0, Pin A, vor der einzigen Probe-Fehlermeldung
 dieser Funktion. IRQ_GSI_FAILED bestätigt diese Fehlermeldung. Die konkrete
 Leitung und ein möglicher zweiter Beleger sind daraus nicht ablesbar.
 IRQ_UNCONFIRMED lässt die Ursache offen. Keine Ausgabe des Kernelprotokolls.
+
+## Abnahme mit separatem CPU-Testworker
+
+Allgemein hat mit dem Rust-Stand `c8cbcac` und dem Helfer mit SHA256
+`3759566679496deeaf3a870ec1c1be6e1b80022a5f8a319b7e066ebd548c20c5`
+den nativen Debian/KVM-Gast `cpu-nx3u_rtw` erfolgreich beendet.
+`dist/coordination/cvg1-worker-0101.log` dokumentiert Exit 0 und die
+Freigabe. Die Monitor-Karte meldete `passed`. Die PCI-Aufnahme bestätigt
+`PCI_FIRST_STATUS_CHANGED` und `PCI_AHCI_OVERLAP_NONE`. Der Gast lieferte
+zwei exakte Frames und PASS. Mit der vorherigen Challenge ergeben sich
+drei Zustellungen über den separaten CPU-Prozess. Diese Abnahme umfasst
+keinen Hardware-Renderer und keine GPU-Freigabe.
+
+Der Aufruf verwendet die oben beschriebene Initrd `QZTcii10-phase` mit
+demselben Kernel und denselben Firmwaredateien. Er benötigt den Helfer
+mit der Option `--cpu-worker` und die folgenden beiden festen Eingaben.
+
+| Datei | SHA256 |
+| --- | --- |
+| `dist/qa-0100/hv-verified` | `33ed8eda2cbc27e3c726add0678fe884a316b622ced683e0e367643841618a7d` |
+| `dist/qa-0100/worker-verified` | `df246f533e881d4132a4df9f683311c4ba991c00b718c4416476b53c063deed8` |
+
+Der folgende Aufruf wurde von Allgemein mit Einzelreservierung,
+Laborsperre und Live-Monitor ausgeführt. Die Abnahme ist abgeschlossen.
+
+```bash
+python3 -B tests/qemu/cvg1_native.py --authorized-kvm \
+  --cpu-worker dist/qa-0100/worker-verified --binary dist/qa-0100/hv-verified
+```
+
+Der Modus schließt `--cpu-transport` und `--gpu-worker` aus. Die geprüften
+Dateideskriptoren bleiben bis zum Ende der Supervision offen. Das
+Hypervisor-Testprogramm erhält den Worker über
+`COREVM_CVG1_CPU_WORKER=/proc/self/fd/<Nummer>`, 35 Prozent und
+2 147 483 648 Byte. Renderer, Adapter, Pool und vorgegebene Sitzungsdaten
+werden aus der CVG1-Umgebung entfernt. Der Rust-Test
+`runtime::cvg1_boot::kvm_cvg1_linux_cpu_worker` startet ausschließlich
+`--ignored --exact worker::tests::native::external_cpu_worker` mit der
+eigens erzeugten Sitzung.
+
+Für Erfolg müssen die Gastantworten vollständig sein. Der Helfer verlangt
+genau eine eigene stderr-Zeile
+`CPU worker only: challenge, two exact guest frames, release verified`
+sowie genau einen passenden `vgpu_release` mit EOF, Verbindungsgeneration 1,
+drei Frames, drei Zustellungen, null Verwerfungen und null belegten oder
+reservierten Pool-Bytes. Rust prüft die konkrete VM-ID und VM-Generation
+gegen das Budget. Nach dem Gastlauf wurde die Python-Prüfung zusätzlich
+auf positive u64-Werte für beide Felder begrenzt. Diese Änderung ist
+offline getestet. Die zugehörigen Fixtures in `test_cvg1_worker.py`
+prüfen außerdem Modustrennung, beide Hashbindungen, Deskriptorwechsel,
+vorzeitigen Abbruch, Monitorstatus und Prozessbereinigung.

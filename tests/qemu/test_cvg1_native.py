@@ -170,7 +170,7 @@ with open(os.environ['COREVM_CVG1_LAB']+'/com1.raw','x') as f:
                     patch.object(native.single, 'accelerator') as kvm, \
                     patch.object(native, 'environment', return_value=self.env.copy()), \
                     patch('builtins.print'), patch.object(native, 'supervise') as check:
-                def inside(binary, env, cancelled, preview, *, cpu):
+                def inside(binary, env, cancelled, preview, *, cpu, worker):
                     with self.assertRaises(SystemExit):
                         with native.single.reservation('Allgemein', qemu['LOCK']):
                             self.fail('double reservation')
