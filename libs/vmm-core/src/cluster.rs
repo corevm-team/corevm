@@ -832,6 +832,109 @@ impl ColdSanGrant {
     }
 }
 
+/// Correlation only. The destination resolves its own authenticated receipts.
+/// Neither this intent nor its ACK can be deserialized as a ColdSanGrant.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ColdStopIntent {
+    pub cluster: String,
+    pub migration_id: i64,
+    pub stop_seq: usize,
+    pub task: String,
+    pub vm: String,
+    pub source: String,
+    pub target: String,
+    pub san_nodes: (String, String),
+    pub prior_checkpoint: String,
+    pub checkpoint: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+pub enum ColdStopAction {
+    PrepareTarget,
+    SealSource,
+    BindTarget,
+}
+
+impl TryFrom<String> for ColdStopAction {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "prepare_target" => Ok(Self::PrepareTarget),
+            "seal_source" => Ok(Self::SealSource),
+            "bind_target" => Ok(Self::BindTarget),
+            _ => Err("Unknown CoreSAN stop action"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ColdStopRequest {
+    pub intent: ColdStopIntent,
+    pub action: ColdStopAction,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ColdStopAck {
+    pub cold_stop_v1: ColdStopRequest,
+    pub node: String,
+    pub receipts: Vec<ColdSanReceipt>,
+}
+
+impl ColdStopIntent {
+    pub fn check(&self, grant: &ColdSanGrant, final_stage: bool) -> Result<(), String> {
+        if self.migration_id <= 0
+            || self.stop_seq == 0
+            || self.cluster.trim().is_empty()
+            || self.cluster.trim() != self.cluster
+            || self.cluster.chars().any(char::is_control)
+            || self.task != grant.task
+            || self.vm != grant.vm
+            || self.source != grant.source
+            || self.target != grant.target
+            || self.san_nodes != grant.san_nodes
+            || self.prior_checkpoint == self.checkpoint
+            || [&self.prior_checkpoint, &self.checkpoint].iter().any(|id| {
+                !uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == **id)
+            })
+            || grant.checkpoint_id
+                != *if final_stage {
+                    &self.checkpoint
+                } else {
+                    &self.prior_checkpoint
+                }
+        {
+            return Err("CoreSAN stop intent or checkpoint mismatch".into());
+        }
+        Ok(())
+    }
+}
+
+impl ColdStopRequest {
+    pub fn node(&self) -> &str {
+        match self.action {
+            ColdStopAction::SealSource => &self.intent.source,
+            _ => &self.intent.target,
+        }
+    }
+    /// Build or compare this only against an independently verified grant.
+    pub fn acknowledgement(&self, grant: &ColdSanGrant) -> Result<ColdStopAck, String> {
+        self.intent
+            .check(grant, self.action != ColdStopAction::PrepareTarget)?;
+        if grant.slots.is_empty() {
+            return Err("Missing CoreSAN receipts".into());
+        }
+        Ok(ColdStopAck {
+            cold_stop_v1: self.clone(),
+            node: self.node().to_owned(),
+            receipts: grant.slots.iter().map(|p| p.verified.clone()).collect(),
+        })
+    }
+}
+
 /// The controller forwards the original config including extension fields.
 /// The receiving agent decodes it as VmConfig before performing any action.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -934,10 +1037,30 @@ impl ColdSanGrant {
 }
 
 impl ColdSlotBinding {
-    /// Read the immutable local journal without constructing a trusted grant.
+    /// Bind a journal observation to the caller's independent task and VM IDs.
+    /// This does not establish writer authority.
+    pub fn from_journal_for(
+        config: &serde_json::Value,
+        grant: &serde_json::Value,
+        task: &str,
+        vm: &str,
+    ) -> Option<Self> {
+        if grant["task"].as_str()? != task || grant["vm"].as_str()? != vm {
+            return None;
+        }
+        Self::from_journal(config, grant)
+    }
+
+    /// Check internal consistency only. Use from_journal_for when matching a task.
     /// Slots are indexed before skipping empty bays, then followed by the ISO.
     pub fn from_journal(config: &serde_json::Value, grant: &serde_json::Value) -> Option<Self> {
+        for id in [grant["task"].as_str()?, grant["vm"].as_str()?] {
+            if id.is_empty() || id.trim() != id || id.chars().any(char::is_control) {
+                return None;
+            }
+        }
         let checkpoint_id = grant["checkpoint_id"].as_str()?.to_owned();
+        ColdSanGrant::proof_uuid(&checkpoint_id).ok()?;
         let [source, target] = grant["san_nodes"].as_array()?.as_slice() else {
             return None;
         };
@@ -947,6 +1070,7 @@ impl ColdSlotBinding {
             return None;
         }
         let mut receipt_ids = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
         for ((slot, path), proof) in images.into_iter().zip(slots) {
             let pinned = &proof["pinned"];
             let (_, rel) = slot.split(path).ok()?;
@@ -974,7 +1098,7 @@ impl ColdSlotBinding {
                 || request.rel_path != rel
                 || pinned["volume_id"] != request.volume_id
                 || pinned["file_id"] != request.file_id
-                || receipt_ids.contains(&receipt.receipt_id)
+                || !seen.insert(ColdSanGrant::proof_uuid(&receipt.receipt_id).ok()?)
             {
                 return None;
             }
@@ -1321,6 +1445,57 @@ mod cold_v1_tests {
     }
 
     #[test]
+    fn cold_journal_requires_distinct_receipts_valid_checkpoint_and_expected_task() {
+        let (grant, images) = two_slot_grant(0);
+        let config = json!({"disk_images":[images[0].path, images[1].path]});
+        let read = |g: &ColdSanGrant| {
+            ColdSlotBinding::from_journal_for(
+                &config,
+                &to_value(g).unwrap(),
+                &grant.task,
+                &grant.vm,
+            )
+        };
+        assert_eq!(read(&grant), Some(grant.slot_binding()));
+        let mut changed = grant.clone();
+        changed.task = "previous".into();
+        assert_eq!(read(&changed), None);
+        let mut changed = grant.clone();
+        changed.vm = "other".into();
+        assert_eq!(read(&changed), None);
+
+        let first = &grant.slots[0].verified.receipt_id;
+        let nil = uuid::Uuid::nil().to_string();
+        for id in [
+            String::new(),
+            nil.clone(),
+            first.clone(),
+            first.to_uppercase(),
+        ] {
+            let mut changed = grant.clone();
+            let second = &mut changed.slots[1];
+            second.confirmed.receipt_id = id;
+            second.verified = second.confirmed.clone();
+            assert_eq!(read(&changed), None);
+        }
+        for id in [String::new(), nil] {
+            // Keep both copies of each manifest consistent with the header.
+            let mut changed = grant.clone();
+            changed.checkpoint_id = id.clone();
+            for proof in &mut changed.slots {
+                proof.confirmed.manifest.request.checkpoint_id = id.clone();
+                proof.verified = proof.confirmed.clone();
+            }
+            assert_eq!(read(&changed), None);
+        }
+        for field in ["task", "vm"] {
+            let mut raw = to_value(&grant).unwrap();
+            raw[field] = json!("");
+            assert_eq!(ColdSlotBinding::from_journal(&config, &raw), None);
+        }
+    }
+
+    #[test]
     fn cold_journal_rejects_stale_open_or_changed_host_pair() {
         let (prior, _) = two_slot_grant(0);
         let (current, images) = two_slot_grant(1);
@@ -1391,6 +1566,71 @@ mod cold_v1_tests {
             error,
             "CoreSAN Disk(1): volume file already attached as Disk(0)"
         );
+    }
+
+    #[test]
+    fn cold_stop_actions_bind_role_checkpoint_and_ordered_receipts() {
+        use ColdStopAction::{BindTarget, PrepareTarget, SealSource};
+        let (prior, images) = two_slot_grant(0);
+        let (final_grant, _) = two_slot_grant(1);
+        for grant in [&prior, &final_grant] {
+            grant.verify("task", "vm", "src", "dst", &images).unwrap();
+        }
+        prior.verify_drain(&final_grant).unwrap();
+        let intent = ColdStopIntent {
+            cluster: "cluster".into(),
+            migration_id: 1,
+            stop_seq: 8,
+            task: prior.task.clone(),
+            vm: prior.vm.clone(),
+            source: prior.source.clone(),
+            target: prior.target.clone(),
+            san_nodes: prior.san_nodes.clone(),
+            prior_checkpoint: prior.checkpoint_id.clone(),
+            checkpoint: final_grant.checkpoint_id.clone(),
+        };
+        for (action, wire, node, expected, wrong) in [
+            (PrepareTarget, "prepare_target", "dst", &prior, &final_grant),
+            (SealSource, "seal_source", "src", &final_grant, &prior),
+            (BindTarget, "bind_target", "dst", &final_grant, &prior),
+        ] {
+            let request = ColdStopRequest {
+                intent: intent.clone(),
+                action,
+            };
+            assert_eq!(to_value(&request).unwrap()["action"], wire);
+            assert!(request.acknowledgement(wrong).is_err());
+            let ack = request.acknowledgement(expected).unwrap();
+            assert_eq!(ack.node, node);
+            assert_eq!(ack.cold_stop_v1, request);
+            assert_eq!(
+                ack.receipts,
+                expected
+                    .slots
+                    .iter()
+                    .map(|s| s.verified.clone())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                from_value::<ColdStopAck>(to_value(&ack).unwrap()).unwrap(),
+                ack
+            );
+            for field in ["source", "target", "task", "vm"] {
+                let mut changed = to_value(&request).unwrap();
+                changed["intent"][field] = json!("foreign");
+                assert!(from_value::<ColdStopRequest>(changed)
+                    .unwrap()
+                    .acknowledgement(expected)
+                    .is_err());
+            }
+            let mut swapped = request.clone();
+            swapped.intent.san_nodes = ("b".into(), "a".into());
+            assert!(swapped.acknowledgement(expected).is_err());
+        }
+        let mut reused = intent.clone();
+        reused.checkpoint = intent.prior_checkpoint;
+        assert!(reused.check(&prior, true).is_err());
+        assert!(from_value::<ColdStopAction>(json!("start")).is_err());
     }
 
     #[test]
