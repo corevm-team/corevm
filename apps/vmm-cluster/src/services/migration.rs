@@ -1062,6 +1062,10 @@ mod tests {
 
         async fn observed(&self, _: &Migration) -> Result<Option<String>, String> {
             match self.next() {
+                "yield_absent" => {
+                    tokio::task::yield_now().await;
+                    Ok(None)
+                }
                 "absent" => Ok(None),
                 "unknown" => Err("lost status".into()),
                 s => Ok(Some(s.into())),
@@ -1230,6 +1234,124 @@ mod tests {
             drop(job);
             assert!(VmOperation::acquire(&state,"v").is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn lost_migration_response_blocks_second_controller_before_first_agent_ack() {
+        use axum::{
+            extract::{Path, State},
+            http::StatusCode,
+            Json,
+        };
+
+        let file =
+            std::env::temp_dir().join(format!("corevm-retry-{}.sqlite", uuid::Uuid::new_v4()));
+        let mut first = fixture();
+        first
+            .db
+            .get_mut()
+            .unwrap()
+            .execute("VACUUM INTO ?1", [file.to_str().unwrap()])
+            .unwrap();
+        let mut retry = fixture();
+        for controller in [&mut first, &mut retry] {
+            let db = Connection::open(&file).unwrap();
+            crate::db::configure_connection(&db).unwrap();
+            *controller.db.get_mut().unwrap() = db;
+        }
+        let retry = Arc::new(retry);
+        // Model the lost POST response: the first controller has committed
+        // its reservation, but the caller has never received the task ID.
+        let mut job = reserve_test(&first, "v", Some("b"), None, None, None).unwrap();
+        let task = job.task.clone();
+        let script = Script(RefCell::new(
+            "yield_absent check_target check_source running stop stopped fence install fenced stopped start fenced running retire"
+                .split_whitespace().collect(),
+        ));
+        let outcome = {
+            let handoff = job.handoff(&first, &script, &script);
+            tokio::pin!(handoff);
+            tokio::select! {
+                biased;
+                result = &mut handoff => panic!("expected pending target observation: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(script.0.borrow().front(), Some(&"check_target"));
+            assert!(first.active_vms.contains("v"));
+            assert!(retry.active_vms.is_empty());
+            let writes = {
+                let db = retry.db.lock().unwrap();
+                assert_eq!(
+                    TaskService::get(&db, &task).unwrap().unwrap().status,
+                    "running"
+                );
+                db.total_changes()
+            };
+            let operator = || crate::auth::middleware::AuthUser {
+                id: 1,
+                username: "test".into(),
+                role: "operator".into(),
+            };
+            let request =
+                serde_json::from_value(json!({"target_host_id":"b","migration_type":"cold"}))
+                    .unwrap();
+            let conflict = crate::api::migration::migrate(
+                State(retry.clone()),
+                operator(),
+                Path("v".into()),
+                Json(request),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(conflict.0, StatusCode::CONFLICT);
+            // A missing runtime provider also maps to 409. Require the durable
+            // operation guard to reject the request before reaching it.
+            assert!(
+                conflict.1.contains("VM migration or HA recovery"),
+                "{}",
+                conflict.1
+            );
+            let start = crate::api::vms::start(State(retry.clone()), operator(), Path("v".into()))
+                .await
+                .unwrap_err();
+            assert_eq!(start.0, StatusCode::CONFLICT);
+            assert_eq!(start.1, conflict.1);
+            assert!(retry.active_vms.is_empty());
+            {
+                let db = retry.db.lock().unwrap();
+                assert_eq!(db.total_changes(), writes);
+                assert_eq!(
+                    VmService::get(&db, "v").unwrap().host_id.as_deref(),
+                    Some("a")
+                );
+                let counts: (i64, i64, i64, String) = db
+                    .query_row(
+                        "SELECT (SELECT count(*) FROM migrations), (SELECT count(*) FROM tasks),
+                            count(*), min(step) FROM migration_ack_journal",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .unwrap();
+                assert_eq!(counts, (1, 1, 1, "reserved".into()));
+            }
+            handoff.await
+        };
+        job.finalize(&first, outcome).unwrap();
+        assert!(script.0.borrow().is_empty());
+        {
+            let db = retry.db.lock().unwrap();
+            assert_eq!(
+                TaskService::get(&db, &task).unwrap().unwrap().status,
+                "completed"
+            );
+            // The complete journal includes exactly one start intent and ACK.
+            let history = job.history(&db).unwrap();
+            assert_eq!(history.iter().map(|r| r.step).collect::<Vec<_>>(), RUNNING);
+        }
+        drop(job);
+        drop(retry);
+        drop(first);
+        std::fs::remove_file(file).unwrap();
     }
 
     #[tokio::test]
