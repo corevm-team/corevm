@@ -849,6 +849,40 @@ pub struct ColdStopIntent {
     pub checkpoint: String,
 }
 
+/// Correlates the existing start POST to the already bound final checkpoint.
+/// The destination must check its own writer authority before starting.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ColdStartRequest {
+    pub cold_start_v1: ColdStopIntent,
+}
+
+/// Optional cold_start_v1 member of a successful start response. A generic
+/// lifecycle acceptance has no boot identity and cannot substitute for it.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ColdStartAck {
+    pub intent: ColdStopIntent,
+    pub node: String,
+    pub vm_start_id: String,
+}
+
+impl ColdStartAck {
+    pub fn verify(&self, expected: &ColdStopIntent) -> Result<(), &'static str> {
+        if &self.intent != expected || self.node != expected.target {
+            return Err(
+                "Target start acknowledgement does not match the migration task and checkpoint",
+            );
+        }
+        if !uuid::Uuid::parse_str(&self.vm_start_id)
+            .is_ok_and(|id| !id.is_nil() && id.to_string() == self.vm_start_id)
+        {
+            return Err("Invalid target VM start ID");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case", try_from = "String")]
 pub enum ColdStopAction {
@@ -1565,6 +1599,46 @@ mod cold_v1_tests {
         assert_eq!(
             error,
             "CoreSAN Disk(1): volume file already attached as Disk(0)"
+        );
+    }
+
+    #[test]
+    fn cold_start_requires_exact_stop_intent_target_and_canonical_generation() {
+        let request: ColdStartRequest = from_value(json!({"cold_start_v1":{
+            "cluster":"c","migration_id":1,"stop_seq":8,"task":"task","vm":"vm",
+            "source":"src","target":"dst","san_nodes":["a","b"],
+            "prior_checkpoint":uuid::Uuid::from_u128(1).to_string(),
+            "checkpoint":uuid::Uuid::from_u128(2).to_string()
+        }}))
+        .unwrap();
+        let intent = &request.cold_start_v1;
+        let boot = uuid::Uuid::from_u128(0xabc).to_string();
+        let wire = json!({"intent":intent,"node":"dst","vm_start_id":boot});
+        let ack: ColdStartAck = from_value(wire.clone()).unwrap();
+        ack.verify(intent).unwrap();
+        assert_eq!(to_value(&ack).unwrap(), wire);
+        for (field, value) in [
+            ("/node", json!("src")),
+            ("/intent/task", json!("other")),
+            ("/intent/vm", json!("other")),
+            ("/intent/source", json!("other")),
+            ("/intent/target", json!("other")),
+            ("/intent/stop_seq", json!(9)),
+            ("/intent/checkpoint", json!(intent.prior_checkpoint)),
+            ("/intent/san_nodes", json!(["b", "a"])),
+            ("/vm_start_id", json!(uuid::Uuid::nil().to_string())),
+            ("/vm_start_id", json!(boot.to_uppercase())),
+        ] {
+            let mut changed = wire.clone();
+            *changed.pointer_mut(field).unwrap() = value;
+            let foreign: ColdStartAck = from_value(changed).unwrap();
+            assert!(foreign.verify(intent).is_err(), "{field}");
+        }
+        let mut missing = wire;
+        missing.as_object_mut().unwrap().remove("vm_start_id");
+        assert!(from_value::<ColdStartAck>(missing).is_err());
+        assert!(
+            from_value::<ColdStartRequest>(json!({"cold_start_v1":intent,"start":true})).is_err()
         );
     }
 
