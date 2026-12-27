@@ -518,7 +518,7 @@ async function exercise(page, mode) {
       console.log(width, 'offline and unclaimed pool entries remain visible without usable capacity')
       return
     }
-    if (process.argv.includes('--volume-return') && process.argv.includes('--backend-status')) {
+    if (process.argv.includes('--volume-return') && (process.argv.includes('--backend-status') || process.argv.includes('--add-host-status'))) {
       const de = width === 320
       await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
       const nodes = hosts.map((h, i) => ({
@@ -531,10 +531,64 @@ async function exercise(page, mode) {
       const remote = { ...failed, _host_id: 'h2', _host_name: 'outside' }
       overrides.set('hosts', [[...hosts.map(h => ({ ...h, san_enabled: true })),
         { ...hosts[0], id: 'h2', hostname: 'outside', cluster_id: 'c2', san_enabled: true },
-        { ...hosts[1], id: 'h3', hostname: 'spare', san_enabled: false }]])
+        { ...hosts[1], id: 'h3', hostname: 'spare', san_enabled: false },
+        { ...hosts[1], id: 'h4', hostname: 'alternate', address: '10.0.4.17', san_enabled: false }]])
       overrides.set('san/volumes/' + id + '/backends', completePool)
       const main = page.locator('main')
       const warning = main.getByRole('status').filter({ hasText: de ? /CoreSAN-Zähler für berlin-02.*Refresh CoreSAN/ : /CoreSAN counters for berlin-02.*Refresh CoreSAN/ })
+      if (process.argv.includes('--add-host-status')) {
+        const refresh = button('Refresh CoreSAN')
+        const dialog = page.getByRole('dialog', { name: 'Add Host to CoreSAN' })
+        const choice = dialog.getByRole('combobox')
+        for (role of ['operator', 'admin']) {
+          overrides.set('san/status', [[...nodes, remote]])
+          await open()
+          await main.locator('#volume-heading:focus').waitFor()
+          if (role === 'admin') await button('Disks & Nodes').press('Enter')
+          else await main.getByRole('button', { name: /Storage Backends/ }).press('Enter')
+          const add = button(role === 'admin' ? 'Add Host to CoreSAN' : 'Add Host')
+          // A refresh started before opening the dialog finishes during selection.
+          let finish
+          overrides.set('san/status', new Promise(resolve => { finish = resolve }))
+          const started = page.waitForRequest(req => new URL(req.url()).pathname === '/api/san/status')
+          await refresh.press('Enter')
+          await started
+          await add.press('Enter')
+          await dialog.getByRole('button', { name: 'Close dialog' }).and(page.locator(':focus')).waitFor()
+          await page.keyboard.press('Tab')
+          await choice.and(page.locator(':focus')).waitFor()
+          await page.keyboard.press('ArrowDown')
+          assert.equal(await choice.inputValue(), 'h4')
+          finish([[failed, nodes[0], remote]])
+          await warning.waitFor()
+          await dialog.waitFor({ state: 'detached' })
+          assert.equal(await add.count(), 0)
+          await warning.and(page.locator(':focus')).waitFor()
+          assert(await warning.evaluate(el => {
+            const r = el.getBoundingClientRect()
+            return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight &&
+              el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))
+          }))
+          await checkWidth(page)
+          overrides.set('san/status', [[...nodes, remote]])
+          await page.keyboard.press('Tab')
+          await refresh.and(page.locator(':focus')).waitFor()
+          await page.keyboard.press('Enter')
+          await warning.waitFor({ state: 'detached' })
+          assert.equal(await dialog.count(), 0, 'old host selection reopened after recovery')
+          await refresh.and(page.locator(':focus')).waitFor()
+          await add.press('Enter')
+          assert.equal(await choice.inputValue(), 'h3')
+          await dialog.getByRole('button', { name: 'Close dialog' }).and(page.locator(':focus')).waitFor()
+          await page.keyboard.press('Escape')
+          await add.and(page.locator(':focus')).waitFor()
+          await checkWidth(page)
+        }
+        assert.deepEqual(writes, [])
+        assert.deepEqual(errors, [])
+        console.log(width, 'mixed status discards Add Host selection and returns keyboard focus')
+        return
+      }
       for (role of ['operator', 'admin']) {
         overrides.set('san/status', [[failed, nodes[0], remote]])
         await open()

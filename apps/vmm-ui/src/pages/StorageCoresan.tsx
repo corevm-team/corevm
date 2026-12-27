@@ -120,7 +120,6 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
 
   // Dialogs
   const [createVolumeOpen, setCreateVolumeOpen] = useState(false)
-  const [addHostOpen, setAddHostOpen] = useState(false)
   const [deleteVolume, setDeleteVolume] = useState<CoreSanVolume | null>(null)
   const [deleteError, setDeleteError] = useState('')
   const [forceDeleteVolume, setForceDeleteVolume] = useState(false)
@@ -186,6 +185,26 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   // Add host form
   const [addHostId, setAddHostId] = useState('')
   const [addHostError, setAddHostError] = useState('')
+  const statusWarning = useRef<HTMLParagraphElement>(null)
+  const addHostOpener = useRef<HTMLButtonElement | null>(null)
+  function closeAddHost() {
+    setAddHostId('')
+    setAddHostError('')
+  }
+
+  useLayoutEffect(() => {
+    if (!addHostId) {
+      addHostOpener.current?.focus()
+      addHostOpener.current = null
+      return
+    }
+    if (sanAvailable && !mixedStatus) return
+    addHostOpener.current = null
+    closeAddHost()
+    // Both openers disappear with the dialog. Focus the reason before Retry.
+    const reason = sanAvailable ? statusWarning : unavailable
+    reason.current?.focus()
+  }, [addHostId, mixedStatus, sanAvailable])
 
   // SAN API helpers
   const localSanBase = `${window.location.protocol}//${window.location.hostname}:7443`
@@ -395,8 +414,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
     try {
       // Peer registration is automatic — the volume sync happens when the SAN peer is online.
       // No manual backend creation needed (backends = claimed disks).
-      setAddHostOpen(false)
-      setAddHostId('')
+      closeAddHost()
       refresh()
       reloadBackends()
     } catch (e) {
@@ -635,6 +653,11 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const onlineNodes = 1 + peers.filter(p => p.status === 'online').length
   const availableHosts = mixedStatus ? [] : hosts.filter(h => (!isCluster || h.cluster_id === clusterId) && h.status === 'online' && !h.san_enabled)
 
+  function openAddHost(opener: HTMLButtonElement) {
+    addHostOpener.current = opener
+    setAddHostId(availableHosts[0].id)
+  }
+
   // ── Render ───────────────────────────────────────────────────
 
   if (loading) {
@@ -685,7 +708,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   return (
     <div className="sm:p-6 space-y-6 max-w-7xl wrap-anywhere">
       {notice}
-      {mixedStatus && <p role="status" lang={de ? 'de' : 'en'} className="text-sm text-vmm-warning wrap-anywhere">
+      {mixedStatus && <p ref={statusWarning} tabIndex={-1} role="status" lang={de ? 'de' : 'en'} className="text-sm text-vmm-warning wrap-anywhere">
         {de ? `CoreSAN-Zähler für ${unreadable.join(', ')} sind nicht lesbar. Das bedeutet keinen leeren Speicherpool. Prüfen Sie die Knoten und wählen Sie „Refresh CoreSAN“, bevor Sie Hosts ändern.`
           : `Cannot read CoreSAN counters for ${unreadable.join(', ')}. This does not imply an empty storage pool. Check the nodes and select “Refresh CoreSAN” before changing hosts.`}
       </p>}
@@ -940,7 +963,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
         <div className="flex items-center justify-between mb-3">
           <SectionLabel>Participating Nodes</SectionLabel>
           {operator && isCluster && availableHosts.length > 0 && (
-            <Button variant="primary" onClick={() => { setAddHostOpen(true); setAddHostId(availableHosts[0]?.id || '') }}>
+            <Button variant="primary" onClick={event => openAddHost(event.currentTarget)}>
               <Plus size={13} /> Add Host to CoreSAN
             </Button>
           )}
@@ -1318,7 +1341,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                     )}
                     {operator && isCluster && availableHosts.length > 0 && (
                       <div className="mt-3 pt-3 border-t border-vmm-border">
-                        <Button variant="outline" size="sm" onClick={() => { setAddHostOpen(true); setAddHostId(availableHosts[0]?.id || '') }}>
+                        <Button variant="outline" size="sm" onClick={event => openAddHost(event.currentTarget)}>
                           <Plus size={13} /> Add Host
                         </Button>
                       </div>
@@ -1399,8 +1422,8 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
       />
 
       <AddHostDialog
-        open={addHostOpen && !mixedStatus}
-        onClose={() => { setAddHostOpen(false); setAddHostError('') }}
+        open={!!addHostId && !mixedStatus}
+        onClose={closeAddHost}
         onSubmit={handleAddHost}
         availableHosts={availableHosts}
         selectedVolume={sel}
