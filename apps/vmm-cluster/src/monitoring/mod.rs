@@ -117,7 +117,13 @@ impl<'a> Series<'a> {
         };
         // Do not train a persistent anomaly into normality, including across restart.
         let held = old.hold > 0 && (active || previous.is_some_and(|p| ts - p <= STALE));
-        let mut a = analyze(&points, unit == "%", if held { old.baseline } else { None });
+        let ram = metric == "ram_used_pct" && matches!(scope, "host" | "cluster");
+        let mut a = analyze_metric(
+            &points,
+            unit == "%",
+            if held { old.baseline } else { None },
+            ram,
+        );
         if a.status == "anomaly" {
             a.hold = if streak > 0 || active { WINDOW } else { 1 }
         } else if held {

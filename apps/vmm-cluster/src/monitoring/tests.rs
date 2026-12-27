@@ -1267,3 +1267,105 @@ fn raw_upgrade_across_dst_keeps_distinct_utc_hours_and_rejects_late_gap_fill() {
         );
     }
 }
+
+#[test]
+fn ram_release_separates_old_forecast_from_recovery_and_new_growth() {
+    for scope in ["host", "cluster"] {
+        let db = setup();
+        let put = |i: i64, pct: f64| {
+            let tx = db.unchecked_transaction().unwrap();
+            Series::new(scope, "r", "ram_used_pct", "%")
+                .record(&tx, i * 10, Some((i * 10, pct)))
+                .unwrap();
+            tx.commit().unwrap();
+            series(&db, i * 10)
+        };
+        for i in 0..20 {
+            put(i, 60. + i as f64);
+        }
+        let opening = alarm(&db);
+        assert!(opening.triggered);
+        assert_eq!(series(&db, 190)["forecast"]["lead_s"], 210);
+        AlarmService::acknowledge(&db, opening.id).unwrap();
+        for i in 20..32 {
+            let s = put(i, 55.);
+            assert!(s["forecast"].is_null(), "obsolete ETA at {i}");
+            assert_eq!(s["alarm"]["triggered"], i < 22);
+            if i < 22 {
+                assert_eq!(s["alarm"]["current_condition"], "recovering");
+                assert_eq!(s["alarm"]["acknowledged"], true);
+            }
+        }
+        for i in 32..72 {
+            let s = put(i, 10.);
+            assert_eq!(
+                s["alarm"]["triggered"], false,
+                "false alarm after release at {i}"
+            );
+            assert!(s["forecast"].is_null());
+        }
+        assert_eq!(EventService::recent(&db, 10, None).unwrap().len(), 2);
+        // Renewed sustained growth still warns once it has its own evidence.
+        for i in 72..108 {
+            put(i, 10. + (i - 72) as f64 * 0.3);
+        }
+        assert!(alarm(&db).triggered);
+        assert_eq!(alarm(&db).id, opening.id);
+        assert!(!alarm(&db).acknowledged);
+        assert_eq!(EventService::recent(&db, 10, None).unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn lower_ram_plateau_after_confirmed_clear_does_not_open_an_incident() {
+    let db = setup();
+    let put = |i: i64, pct: f64| {
+        let tx = db.unchecked_transaction().unwrap();
+        Series::new("host", "r", "ram_used_pct", "%")
+            .record(&tx, i * 10, Some((i * 10, pct)))
+            .unwrap();
+        tx.commit().unwrap();
+    };
+    for i in 0..14 {
+        put(i, 60. + i as f64)
+    }
+    for i in 14..55 {
+        put(i, 73.)
+    }
+    assert!(!alarm(&db).triggered);
+    for i in 55..59 {
+        put(i, 22.)
+    }
+    assert!(!alarm(&db).triggered, "RAM release reopened an incident");
+    assert_eq!(EventService::recent(&db, 10, None).unwrap().len(), 2);
+}
+
+#[test]
+fn single_ram_dip_does_not_clear_a_continuing_growth_alarm() {
+    let db = setup();
+    for i in 0..20 {
+        let tx = db.unchecked_transaction().unwrap();
+        let pct = if i == 14 { 20. } else { 60. + i as f64 };
+        Series::new("host", "r", "ram_used_pct", "%")
+            .record(&tx, i * 10, Some((i * 10, pct)))
+            .unwrap();
+        tx.commit().unwrap();
+        if i >= 13 {
+            assert!(alarm(&db).triggered)
+        }
+    }
+    assert_eq!(series(&db, 190)["status"], "forecast");
+    assert_eq!(EventService::recent(&db, 10, None).unwrap().len(), 1);
+}
+
+#[test]
+fn memory_relief_keeps_the_statistical_lower_bound_visible() {
+    let mut points: Vec<_> = (0..20).map(|i| (i * 10, 70.)).collect();
+    points.push((200, 15.));
+    let ram = analyze_metric(&points, true, None, true);
+    let cpu = analyze(&points, true, None);
+    assert_eq!(ram.status, "normal");
+    assert_eq!(cpu.status, "anomaly");
+    assert_eq!(json!(ram.baseline)["lower"], 67.);
+    assert_eq!(json!(ram.baseline), json!(cpu.baseline));
+}

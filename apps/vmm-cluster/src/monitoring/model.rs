@@ -76,7 +76,45 @@ fn forecast(points: &[Point]) -> Option<Forecast> {
     })
 }
 
+fn bounds_of(mut values: Vec<f64>) -> Baseline {
+    let center = median(&mut values);
+    for v in &mut values {
+        *v = (*v - center).abs();
+    }
+    let mad = median(&mut values);
+    let radius = (4.5 * 1.4826 * mad).max(3.);
+    Baseline {
+        median: center,
+        mad,
+        lower: center - radius,
+        upper: center + radius,
+    }
+}
+
+// Reuse the existing robust envelope on changes. A single dip that
+// rebounds before recovery is confirmed must not erase a continuing trend.
+fn ram_trend(points: &[Point]) -> &[Point] {
+    let changes = points.windows(2).map(|p| p[1].1 - p[0].1).collect();
+    let lower = bounds_of(changes).lower.min(0.);
+    for i in (1..points.len()).rev() {
+        let prior = points[i - 1].1;
+        if points[i].1 - prior < lower && points[i..].iter().take(3).all(|p| p.1 < prior) {
+            return &points[i..];
+        }
+    }
+    points
+}
+
 pub(super) fn analyze(all: &[Point], capacity: bool, frozen: Option<Baseline>) -> Analysis {
+    analyze_metric(all, capacity, frozen, false)
+}
+
+pub(super) fn analyze_metric(
+    all: &[Point],
+    capacity: bool,
+    frozen: Option<Baseline>,
+    ram: bool,
+) -> Analysis {
     let start = all
         .windows(2)
         .rposition(|w| {
@@ -105,26 +143,16 @@ pub(super) fn analyze(all: &[Point], capacity: bool, frozen: Option<Baseline>) -
         a.baseline = frozen;
         return a;
     }
-    let mut prior: Vec<_> = p[..p.len() - 1].iter().map(|p| p.1).collect();
-    let b = frozen.unwrap_or_else(|| {
-        let center = median(&mut prior);
-        for v in &mut prior {
-            *v = (*v - center).abs()
-        }
-        let mad = median(&mut prior);
-        let radius = (4.5 * 1.4826 * mad).max(3.);
-        Baseline {
-            median: center,
-            mad,
-            lower: center - radius,
-            upper: center + radius,
-        }
-    });
+    let b = frozen.unwrap_or_else(|| bounds_of(p[..p.len() - 1].iter().map(|p| p.1).collect()));
+    // Keep the observed range intact for the UI. A fall in used RAM relieves pressure.
     let last = p.last().unwrap().1;
-    let out = last < b.lower || last > b.upper || last >= 100.;
+    let out = (!ram && last < b.lower) || last > b.upper || last >= 100.;
     a.baseline = Some(b);
     if !out {
-        a.forecast = forecast(p)
+        let trend = if ram { ram_trend(p) } else { p };
+        if trend.len() >= MIN && trend[trend.len() - 1].0 - trend[0].0 >= 110 {
+            a.forecast = forecast(trend);
+        }
     }
     a.status = if out {
         "anomaly"
