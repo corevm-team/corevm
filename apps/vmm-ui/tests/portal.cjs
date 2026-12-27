@@ -1968,6 +1968,32 @@ async function exercise(page, mode) {
     console.log(width, 'CoreSAN picker, temporary inventory failure, removed host and no allocation')
     return
   }
+  if (cluster && process.argv.includes('--task-revoked') && process.argv.includes('--overview')) {
+    role = 'viewer'
+    const main = page.locator('main')
+    overrides.set('tasks', [{}, 403])
+    await visit('/machines/list')
+    if (width < 1024) await button('Open navigation').press('Enter')
+    await page.locator('aside a[href="/operations/tasks"]').press('Enter')
+    await page.waitForURL(origin + '/operations/tasks')
+    const de = await page.evaluate(() => navigator.language.startsWith('de'))
+    const notice = main.getByRole('alert').and(main.locator(':focus'))
+    await notice.waitFor()
+    assert.equal(await notice.innerText(), de ? 'Sie dürfen die Aufgabenliste nicht ansehen.' : 'You do not have permission to view tasks.')
+    assert(await notice.evaluate(el => el.getBoundingClientRect().top >= 0 && el.getBoundingClientRect().bottom <= innerHeight))
+    assert.equal(await main.getByRole('link').count(), 1)
+    await page.keyboard.press('Tab')
+    const back = main.getByRole('link', { name: de ? 'Zurück zur Übersicht' : 'Return to overview', exact: true })
+    await back.and(main.locator(':focus')).waitFor()
+    assert.equal(await back.getAttribute('href'), '/')
+    await checkWidth(page)
+    await page.keyboard.press('Enter')
+    await page.waitForURL(origin + '/')
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(width, 'unfiltered task denial from navigation, focused explanation and keyboard return')
+    return
+  }
   if (cluster && process.argv.includes('--task-revoked')) {
     role = 'operator'
     const main = page.locator('main')

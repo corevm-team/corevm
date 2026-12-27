@@ -64,8 +64,11 @@ export default function TasksList() {
 function TaskResults({ id, vm, origin, restore, expected, migrationTime }: { migrationTime?: string, expected: string, id: string, vm: string, origin: string, restore: string }) {
   const [, setParams] = useSearchParams()
   const heading = useRef<HTMLHeadingElement>(null)
+  const explanation = useRef<HTMLParagraphElement>(null)
+  const entryFocus = useRef<Element | null>(null)
   useEffect(() => {
     if (id || vm) heading.current?.focus()
+    else entryFocus.current = document.activeElement
   }, [id, vm])
   const previousRow = useRef<HTMLAnchorElement>(null)
   const restored = useRef(false)
@@ -106,11 +109,17 @@ function TaskResults({ id, vm, origin, restore, expected, migrationTime }: { mig
       if (!id || code !== 404) throw error
     }
   }, [id, expected])
-  useEffect(() => {
-    // A focused task link disappears on revocation. Leave outside focus alone.
-    if (denied && document.activeElement === document.body) heading.current?.focus()
-  }, [denied])
   const state = useInventoryRefresh(load, 5000)
+  useEffect(() => {
+    if (state === 'loading') return
+    // Only the first response may move focus from the navigation control.
+    // On revocation, recover focus if the selected task link disappeared.
+    const atEntry = document.activeElement === entryFocus.current
+    entryFocus.current = null
+    if (!denied || (!atEntry && document.activeElement !== document.body)) return
+    if (id || vm) heading.current?.focus()
+    else explanation.current?.focus()
+  }, [denied, id, vm, state])
   useEffect(() => {
     if (!restore || restored.current || state === 'loading') return
     restored.current = true
@@ -133,7 +142,7 @@ function TaskResults({ id, vm, origin, restore, expected, migrationTime }: { mig
   </Link>
   if (denied) return <div className="space-y-3">
     {title}
-    <p id="task-denied" role="alert" lang={de ? 'de' : 'en'}>
+    <p ref={explanation} tabIndex={-1} id="task-denied" role="alert" lang={de ? 'de' : 'en'}>
       {id
         ? (de ? 'Sie dürfen diese Aufgabe nicht ansehen.' : 'You do not have permission to view this task.')
         : (de ? 'Sie dürfen die Aufgabenliste nicht ansehen.' : 'You do not have permission to view tasks.')}
