@@ -6,11 +6,27 @@ import uuid
 import coresan as san
 import coresan_slots as slots
 from coresan_confirm import confirm_once
-from iso_metrics import agent_input, evidence, pair_digests, pair_receipts, phase
+from coresan_drain import after_drain
+from iso_metrics import agent_input, evidence, pair_digests, pair_opens, pair_receipts, phase
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def drain_once(source, endpoints, disks, observations):
+    # Keep both connections open. The guest posts only a completion marker.
+    # Fetch the two new OPENs directly from the service before allowing CONFIRM.
+    active = ('for f in pair.exit pair.abort release confirm.go; do '
+              'test ! -e "$f" && test ! -L "$f" || exit 1; done')
+    source.run('umask 077; test ! -e drain.done && test ! -L drain.done || exit 1; '
+               + active + '; mkdir drain.go || exit 1; for i in {1..100}; do '
+               + active + '; if test -f drain.done; then test ! -L drain.done && '
+               'test ! -s drain.done; exit $?; fi; sleep .1; done; exit 1', 15)
+    latest = [source.api(endpoint) for endpoint in endpoints]
+    pins = after_drain(source=source.node, pid=observations[0]['client_pid'],
+                       disks=disks, before=observations, after=latest)
+    return pins, latest
 
 
 def replicate_pair(guests, volume, hashes):
@@ -18,6 +34,8 @@ def replicate_pair(guests, volume, hashes):
     paths = ('probe.raw', 'second.raw')
     data = [secrets.token_hex(24) for _ in paths]
     common = dict(source=source.node, target=target.node, checkpoint=str(uuid.uuid4()))
+    preflight = str(uuid.uuid4())
+    san.require(preflight != common['checkpoint'], 'Repeated checkpoint')
     document = san.canonical(dict(**common, volume=volume, data=data)).encode()
     with phase('pair_prepare', source.name):
         source.api('file-meta/sync', dict(volume_id=volume, rel_path=paths[1], size_bytes=0,
@@ -43,12 +61,18 @@ def replicate_pair(guests, volume, hashes):
                 requests.append(dict(source_node=source.node, target_node=target.node, volume_id=volume,
                                      rel_path=path, file_id=fid, checkpoint_id=common['checkpoint']))
                 endpoints.append(endpoint)
-        # Supersede one real receipt per slot. The final checkpoint must span both files.
+            pair_opens(observations, preflight)
+        # Both the preflight and the final checkpoint span the complete inventory.
         old = []
         for i, disk in enumerate(disks):
-            prior = dict(requests[i], checkpoint_id=str(uuid.uuid4()))
+            prior = dict(requests[i], checkpoint_id=preflight)
             old.append(san.confirm_generation(guests, prior, endpoints[i], observations[i],
                                               disk.data, slot_suffix=('', '_slot2')[i]))
+        san.require(old[0]['receipt_id'] != old[1]['receipt_id'], 'Repeated preflight receipt')
+        source.vm.preview.step('CoreSAN · beide offenen Datenträger erneut synchronisieren')
+        with phase('source_drain', source.name):
+            disks, observations = drain_once(source, endpoints, disks, observations)
+            pair_opens(observations, common['checkpoint'])
         source.vm.preview.step('CoreSAN · Quellagent bestätigt beide Datenträger gemeinsam')
         with phase('agent_confirm', source.name, peer=target.name):
             confirmed = confirm_once(source, target=target.node, checkpoint=common['checkpoint'], disks=disks)

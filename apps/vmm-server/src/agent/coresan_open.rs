@@ -120,6 +120,51 @@ impl LocalOpenReader {
         vmm_core::cluster::ColdImageSlot::check_order(slots.iter().map(|slot| slot.slot))
     }
 
+    /// Compare complete captures against the same pinned inventory before a
+    /// second CONFIRM. Checkpoint and receipt freshness still require verify_drain.
+    pub(crate) fn check_drained_opens(
+        &self,
+        slots: &[ColdSanIdentity],
+        prior: &[ColdSanOpen],
+        latest: &[ColdSanOpen],
+    ) -> Result<(), String> {
+        let old_flushes = self.check_confirm_opens(slots, prior)?;
+        self.check_confirm_opens(slots, latest)?;
+        for ((slot, old), new) in slots.iter().zip(prior).zip(latest) {
+            let error = |reason: &str| format!("CoreSAN {:?}: {reason}", slot.slot);
+            old.after_drain(new).map_err(error)?;
+            if old_flushes.contains(&new.flush_uuid().map_err(error)?) {
+                return Err(error("Reused CoreSAN FLUSH from another slot"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_confirm_opens(
+        &self,
+        slots: &[ColdSanIdentity],
+        opens: &[ColdSanOpen],
+    ) -> Result<std::collections::HashSet<uuid::Uuid>, String> {
+        Self::check_slots(slots)?;
+        if opens.len() != slots.len() {
+            return Err("Incomplete CoreSAN OPEN list".into());
+        }
+        let mut sessions = std::collections::HashSet::new();
+        let mut flushes = std::collections::HashSet::new();
+        for (slot, open) in slots.iter().zip(opens) {
+            let error = |reason: &str| format!("CoreSAN {:?}: {reason}", slot.slot);
+            Self::check_file(slot).map_err(error)?;
+            open.check_confirmable(slot, &self.node, std::process::id())
+                .map_err(error)?;
+            if !sessions.insert(open.session_uuid().map_err(error)?)
+                || !flushes.insert(open.flush_uuid().map_err(error)?)
+            {
+                return Err(error("Reused OPEN session or FLUSH"));
+            }
+        }
+        Ok(flushes)
+    }
+
     /// Confirm only a complete, trusted local capture. A failed batch may have
     /// sealed individual receipts remotely. Never retry it or grant authority here.
     pub(crate) async fn confirm_slots(
@@ -146,10 +191,7 @@ impl LocalOpenReader {
     where
         F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
     {
-        Self::check_slots(slots)?;
-        if opens.len() != slots.len() {
-            return Err("Incomplete CoreSAN OPEN list".into());
-        }
+        self.check_confirm_opens(slots, opens)?;
         if self.node == target
             || [&self.node[..], target, checkpoint].into_iter().any(|id| {
                 !uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == id)
@@ -159,18 +201,8 @@ impl LocalOpenReader {
         }
         tokio::time::timeout(DEADLINE, async {
             let mut requests = Vec::with_capacity(slots.len());
-            let mut sessions = std::collections::HashSet::new();
-            let mut flushes = std::collections::HashSet::new();
-            for (slot, open) in slots.iter().zip(opens) {
+            for slot in slots {
                 let error = |reason: &str| format!("CoreSAN {:?}: {reason}", slot.slot);
-                Self::check_file(slot).map_err(error)?;
-                open.check_confirmable(slot, &self.node, std::process::id())
-                    .map_err(error)?;
-                if !sessions.insert(open.session_uuid().map_err(error)?)
-                    || !flushes.insert(open.flush_uuid().map_err(error)?)
-                {
-                    return Err(error("Reused OPEN session or FLUSH"));
-                }
                 let request = self
                     .client
                     .post(format!(
@@ -451,6 +483,76 @@ mod tests {
             serde_json::from_value(observed).unwrap()
         });
         (reader, checkpoint, slots, opens, responses)
+    }
+
+    fn drained_pair(prior: &[ColdSanOpen; 2]) -> [ColdSanOpen; 2] {
+        let mut next = serde_json::to_value(prior).unwrap();
+        // One disk advanced, the clean disk still needs a fresh FLUSH.
+        next[0]["version"] = json!(4);
+        for i in 0..2 {
+            next[i]["flush_id"] = json!(Uuid::new_v4());
+        }
+        serde_json::from_value(next).unwrap()
+    }
+
+    #[test]
+    fn local_drain_rejects_another_slots_previous_flush_before_confirm() {
+        let (reader, _, slots, prior, _) = confirm_pair();
+        let latest = drained_pair(&prior);
+        reader.check_drained_opens(&slots, &prior, &latest).unwrap();
+        let mut moved = serde_json::to_value(&latest).unwrap();
+        moved[1]["flush_id"] = json!(prior[0].flush_uuid().unwrap().simple().to_string());
+        let moved: [ColdSanOpen; 2] = serde_json::from_value(moved).unwrap();
+        // Both individual transitions and the new batch alone are valid.
+        for (old, new) in prior.iter().zip(&moved) {
+            old.after_drain(new).unwrap();
+        }
+        reader.check_confirm_opens(&slots, &moved).unwrap();
+        let error = reader
+            .check_drained_opens(&slots, &prior, &moved)
+            .unwrap_err();
+        assert!(error.contains("Disk(2)") && error.contains("another slot"));
+    }
+
+    #[test]
+    fn local_drain_requires_local_pid_even_if_both_lists_agree() {
+        let (reader, _, slots, prior, _) = confirm_pair();
+        let mut other = serde_json::to_value(&prior).unwrap();
+        other[1]["client_pid"] = json!(std::process::id() + 1);
+        let other: [ColdSanOpen; 2] = serde_json::from_value(other).unwrap();
+        let latest = drained_pair(&other);
+        other[1].after_drain(&latest[1]).unwrap();
+        assert!(reader
+            .check_drained_opens(&slots, &other, &latest)
+            .unwrap_err()
+            .contains("Disk(2)"));
+        assert!(reader.check_drained_opens(&slots, &prior, &latest).is_err());
+    }
+
+    #[test]
+    fn local_drain_requires_two_complete_ordered_original_sessions() {
+        let (reader, _, slots, prior, _) = confirm_pair();
+        let latest = drained_pair(&prior);
+        let check = |old: &[ColdSanOpen], new: &[ColdSanOpen]| {
+            assert!(reader.check_drained_opens(&slots, old, new).is_err());
+        };
+        check(&prior[..1], &latest);
+        check(&prior, &latest[..1]);
+        check(&prior, &[latest[1].clone(), latest[0].clone()]);
+        check(&prior, &[latest[0].clone(), prior[1].clone()]);
+        for (field, value) in [
+            ("session_id", json!(Uuid::new_v4())),
+            ("local_instance_id", json!(Uuid::new_v4())),
+            ("writer_epoch", json!(2)),
+            ("version", json!(2)),
+            ("node_id", json!(TARGET)),
+            ("flush_id", json!(latest[0].flush_uuid().unwrap())),
+        ] {
+            let mut bad = serde_json::to_value(&latest).unwrap();
+            bad[1][field] = value;
+            let bad: [ColdSanOpen; 2] = serde_json::from_value(bad).unwrap();
+            check(&prior, &bad);
+        }
     }
 
     #[tokio::test]

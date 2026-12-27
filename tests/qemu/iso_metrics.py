@@ -102,7 +102,7 @@ class Run:
                              interrupt_link=args.interrupt_link, migration='blocked', ha='blocked',
                              replication='unverified')
             if getattr(args, 'coresan_pair', False):
-                self.meta['scenario'] = 'restart_target_confirm'
+                self.meta['scenario'] = 'restart_target_drain'
             elif getattr(args, 'generations', False):
                 self.meta['scenario'] = 'generations'
             elif getattr(args, 'interrupt_before_put', False):
@@ -242,6 +242,37 @@ def pair_digests(payloads, manifests):
         fields.update(slots=[0, 2], slot_payloads=payloads, slot_manifests=manifests)
 
 
+def pair_opens(records, checkpoint):
+    fields = _active.get()
+    if fields is not None:
+        def digest(value):
+            return hashlib.sha256(value.encode()).hexdigest()
+        fields.update(checkpoint_digest=digest(checkpoint),
+                      session_digests=[digest(r['session_id']) for r in records],
+                      flush_digests=[digest(r['flush_id']) for r in records])
+
+
+def verify_drain(rows, require):
+    first, last = (require(name, 'node1') for name in ('open_proof', 'source_drain'))
+    keys = {'session_digests', 'flush_digests', 'checkpoint_digest'}
+    for row in rows:
+        if row not in (first, last):
+            if keys.intersection(row):
+                raise ValueError('Misplaced CoreSAN drain evidence')
+            continue
+        if not keys.issubset(row):
+            raise ValueError('Incomplete CoreSAN drain evidence')
+        for key in ('session_digests', 'flush_digests'):
+            if not isinstance(row[key], list) or len(row[key]) != 2:
+                raise ValueError('Incomplete CoreSAN OPEN set')
+    values = first['session_digests'] + first['flush_digests'] + last['flush_digests']
+    values += [first['checkpoint_digest'], last['checkpoint_digest']]
+    if (first['session_digests'] != last['session_digests']
+            or any(not isinstance(v, str) or not re.fullmatch('[a-f0-9]{64}', v) for v in values)
+            or len(set(values)) != len(values)):
+        raise ValueError('Changed session or reused CoreSAN drain evidence')
+
+
 def pair_receipts(replies):
     fields = _active.get()
     if fields is not None:
@@ -258,7 +289,7 @@ def verify_pair(rows, require):
     target = require('uds_target', 'node2')
     result = rows[-1]
     bound = ()
-    if result.get('scenario') == 'restart_target_confirm':
+    if result.get('scenario') in ('restart_target_confirm', 'restart_target_drain'):
         sent = require('agent_confirm', 'node1', 'node2')
         checked = require('new_checkpoint', 'node1', 'node2')
         bound = (sent, checked, receipts)
@@ -610,11 +641,14 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
         expected.append(require('coresan_join'))
         expected.extend(require('coresan_volume', node) for node in (a, b))
         scenario = result.get('scenario', 'baseline')
-        confirm = scenario == 'restart_target_confirm'
+        drain = scenario == 'restart_target_drain'
+        confirm = drain or scenario == 'restart_target_confirm'
         pair = confirm or scenario == 'restart_target_pair'
-        if scenario not in ('baseline', 'before_put', 'restart_target', 'restart_target_agent', 'restart_target_pair', 'restart_target_confirm', 'generations') or (
-                scenario != 'baseline' and result['interrupt_link']):
+        if (not pair and scenario not in ('baseline', 'before_put', 'restart_target', 'restart_target_agent', 'generations')
+                or scenario != 'baseline' and result['interrupt_link']):
             raise ValueError('Invalid CoreSAN scenario')
+        if not drain and any({'session_digests', 'flush_digests', 'checkpoint_digest'}.intersection(r) for r in rows):
+            raise ValueError('Unexpected CoreSAN drain proof')
         if not pair and any({'slots', 'slot_payloads', 'slot_manifests', 'receipt_digests'}.intersection(r) for r in rows):
             raise ValueError('Unexpected pair proof')
 
@@ -641,6 +675,9 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
         expected.extend([require('replication_confirm', a, b), require('replication_verify', b)])
         if pair:
             expected.extend([require('replication_confirm_slot2', a, b), require('replication_verify_slot2', b)])
+        if drain:
+            expected.append(require('source_drain', a))
+            verify_drain(rows, require)
         if confirm:
             expected.append(require('agent_confirm', a, b))
         if scenario == 'generations':
@@ -760,7 +797,7 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
                 required = {'200': 6 if pair else 3}
             elif pair and name == 'reject_superseded':
                 required = {'409': 2}
-            elif pair and name in ('open_proof', 'restart_verify'):
+            elif pair and name in ('open_proof', 'source_drain', 'restart_verify'):
                 required = {'200': 2}
             elif name in ('confirm_rejected', 'reject_superseded', 'reject_other_volume'):
                 required = {'409': 1}
@@ -1023,7 +1060,7 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description='Verify one ISO or CoreSAN JSONL file or one lab log with ISO_METRIC lines.')
     parser.add_argument('log', type=Path)
-    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'restart_target_agent', 'restart_target_pair', 'restart_target_confirm', 'generations', 'iso', 'iso_serial', 'iso_reboot'))
+    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'restart_target_agent', 'restart_target_pair', 'restart_target_confirm', 'restart_target_drain', 'generations', 'iso', 'iso_serial', 'iso_reboot'))
     parser.add_argument('--require-iso-sha256', action='store_true', help='Require verified builder checksum')
     parser.add_argument('--check-guest-ovmf', action='store_true', help='Require installed Bookworm firmware files')
     parser.add_argument('--check-san-inventory', action='store_true', help='Require read-only inventory comparison')

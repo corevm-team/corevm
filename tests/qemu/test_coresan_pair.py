@@ -9,6 +9,21 @@ import lab
 
 
 class PairEvidence(unittest.TestCase):
+    def test_drain_keeps_sessions_and_renews_all_flushes(self):
+        rows = [dict(phase=name, session_digests=['1'*64, '2'*64],
+                     flush_digests=[x*64 for x in flushes], checkpoint_digest=checkpoint*64)
+                for name, flushes, checkpoint in [('open_proof', '34', '5'), ('source_drain', '67', '8')]]
+
+        def verify(events):
+            iso_metrics.verify_drain(events, lambda phase, node: next(r for r in events if r['phase'] == phase))
+
+        verify(rows)
+        for key, value in [('flush_digests', ['6'*64, '3'*64]), ('flush_digests', ['6'*64]*2),
+                           ('session_digests', ['2'*64, '1'*64]), ('session_digests', ['1'*64, '9'*64]),
+                           ('checkpoint_digest', '5'*64), ('checkpoint_digest', None)]:
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                verify([rows[0], dict(rows[1], **{key: value})])
+
     def test_pair_requires_both_agent_and_restart_before_lock(self):
         for args in ([], ['--coresan', 'san'], ['--coresan', 'san', '--restart-target'],
                      ['--coresan', 'san', '--coresan-agent', 'agent']):

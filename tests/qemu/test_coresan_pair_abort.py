@@ -13,7 +13,11 @@ class PairAbort(TestCase):
         volume = str(uuid4())
         paths = ('probe.raw', 'second.raw')
         endpoints = [pair.san.API + f'open-disks/{volume}/{pair.san.file_id(volume, p)}' for p in paths]
-        proofs = [dict(version=1, writer_epoch=3, flush_id=str(uuid4())) for _ in paths]
+        proofs = [dict(version=1, writer_epoch=3, flush_id=str(uuid4()), client_pid=123,
+                       session_id=str(uuid4()), local_instance_id=str(uuid4()), node_id=source.node,
+                       format=1, transport='coresan-uds', rel_path=p, volume_id=volume,
+                       file_id=str(pair.san.file_id(volume, p))) for p in paths]
+        drained = [dict(proof, flush_id=str(uuid4())) for proof in proofs]
         replies = [dict(receipt_id=str(uuid4())) for _ in paths]
         events = []
         injected = RuntimeError(failure)
@@ -22,18 +26,21 @@ class PairAbort(TestCase):
             if endpoint == 'file-meta/sync':
                 return
             i = endpoints.index(endpoint)
-            label = ('recheck' if 'confirm_once' in events else 'open') + str(2*i)
+            stage = 'recheck' if 'confirm_once' in events else 'drain' if 'open2' in events else 'open'
+            label = stage + str(2*i)
             events.append(label)
+            if label == 'drain2' == failure:
+                raise injected
             if label == failure:
                 # The last GET succeeds but identifies a different FLUSH.
                 return dict(proofs[i], flush_id=str(uuid4()))
-            return dict(proofs[i])
+            return dict(proofs[i] if stage == 'open' else drained[i])
 
         def confirm(guest, *, target, checkpoint, disks):
             events.append('confirm_once')
             self.assertIs(guest, source)
             self.assertEqual([d.slot for d in disks], [0, 2])
-            self.assertEqual([d.flush_id for d in disks], [p['flush_id'] for p in proofs])
+            self.assertEqual([d.flush_id for d in disks], [p['flush_id'] for p in drained])
             if failure == 'confirm_once':
                 raise injected
             return replies
@@ -64,9 +71,12 @@ class PairAbort(TestCase):
             self.assertIs(caught.exception, injected)
         start.assert_called_once()
         self.assertEqual(prior.call_count, 2)
-        gate.assert_called_once()
-        self.assertEqual(gate.call_args.kwargs['target'], target.node)
-        order = ['open0', 'open2', 'confirm_once', 'verify0', 'recheck0', 'verify2', 'recheck2']
+        if failure == 'drain2':
+            gate.assert_not_called()
+        else:
+            gate.assert_called_once()
+            self.assertEqual(gate.call_args.kwargs['target'], target.node)
+        order = ['open0', 'open2', 'drain0', 'drain2', 'confirm_once', 'verify0', 'recheck0', 'verify2', 'recheck2']
         self.assertEqual(events, order[:order.index(failure)+1] + ['abort'])
         abort.assert_called_once_with(source)
         finish.assert_not_called()
@@ -75,8 +85,13 @@ class PairAbort(TestCase):
         check.assert_not_called()
         for guest in (source, target):
             guest.io.assert_not_called()
-            guest.run.assert_called_once()
-            self.assertIn('test -S sock/', guest.run.call_args.args[0])
+            self.assertIn('test -S sock/', guest.run.call_args_list[0].args[0])
+        target.run.assert_called_once()
+        self.assertEqual(source.run.call_count, 2)
+        self.assertIn('mkdir drain.go', source.run.call_args.args[0])
+
+    def test_second_open_after_drain_fails(self):
+        self.exercise('drain2')
 
     def test_confirm_once_fails(self):
         self.exercise('confirm_once')

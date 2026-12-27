@@ -313,6 +313,8 @@ async fn guest_coresan_pair_source() {
     for path in [
         "ready.json",
         "release",
+        "drain.go",
+        "drain.done",
         "confirm.go",
         "confirmed.json",
         "pair.abort",
@@ -338,17 +340,33 @@ async fn guest_coresan_pair_source() {
     }
     fs::rename("ready.tmp", "ready.json").unwrap();
 
-    tokio::time::timeout(std::time::Duration::from_secs(90), async {
-        // The lab first obtains independent baseline receipts. The writer
-        // process itself must then confirm both sessions at one checkpoint.
-        wait_for_pair_gate("confirm.go", true).await;
+    let drained = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        // After preflight the same writer must flush every open session again,
+        // even when the data has not changed. The host checks both independently.
+        wait_for_pair_gate("drain.go", true).await;
+        assert!(absent("confirm.go"));
         let current = reader.read_slots(&slots).await.unwrap();
         assert_eq!(current.len(), ready.len());
         for (pinned, live) in ready.iter().zip(&current) {
             pinned.recheck(live).unwrap();
         }
+        for disk in &disks {
+            disk.flush().unwrap();
+        }
+        let drained = reader.read_slots(&slots).await.unwrap();
+        reader
+            .check_drained_opens(&slots, &ready, &drained)
+            .unwrap();
+        assert!(absent("confirm.go") && absent("release") && absent("pair.abort"));
+        fs::File::create_new("drain.done").unwrap();
+        wait_for_pair_gate("confirm.go", true).await;
+        let latest = reader.read_slots(&slots).await.unwrap();
+        assert_eq!(latest.len(), drained.len());
+        for (pinned, live) in drained.iter().zip(&latest) {
+            pinned.recheck(live).unwrap();
+        }
         let receipts = reader
-            .confirm_slots(&input.target, &input.checkpoint, &slots, &current)
+            .confirm_slots(&input.target, &input.checkpoint, &slots, &latest)
             .await
             .unwrap();
         assert_eq!(receipts.len(), 2);
@@ -361,12 +379,13 @@ async fn guest_coresan_pair_source() {
         assert!(absent("release") && absent("confirmed.json") && absent("pair.abort"));
         fs::rename("confirmed.tmp", "confirmed.json").unwrap();
         wait_for_pair_gate("release", false).await;
+        drained
     })
     .await
     .expect("Timed out waiting for CoreSAN release");
     let latest = reader.read_slots(&slots).await.unwrap();
-    assert_eq!(latest.len(), ready.len());
-    for (pinned, current) in ready.iter().zip(&latest) {
+    assert_eq!(latest.len(), drained.len());
+    for (pinned, current) in drained.iter().zip(&latest) {
         pinned.recheck(current).unwrap();
     }
     for disk in &mut disks {
