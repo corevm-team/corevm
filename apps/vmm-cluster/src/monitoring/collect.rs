@@ -11,6 +11,27 @@ fn usage(total: u128, free: u128) -> Option<f64> {
     (total > 0 && free <= total).then(|| 100. * (total - free) as f64 / total as f64)
 }
 
+// Eligibility at poll start is only a filter. The write transaction
+// independently checks the current assignment before recording either metric.
+#[derive(Default)]
+pub(crate) struct PollOwners(BTreeMap<String, String>);
+
+impl PollOwners {
+    pub(crate) fn capture(db: &Connection) -> Result<Self> {
+        let mut stmt = db.prepare_cached(
+            "SELECT id,host_id FROM vms WHERE host_id IS NOT NULL AND state<>'orphaned'",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<_>>().map(Self)
+    }
+
+    pub(crate) fn filter(self, reports: &mut Reports) {
+        for (host, (_, status)) in reports {
+            status.vms.retain(|vm| self.0.get(&vm.id) == Some(host));
+        }
+    }
+}
+
 // A cluster observation requires a full set from one poll. Never splice old DB counters into it.
 pub(crate) fn cycle(db: &Connection, now: i64, reports: &Reports) -> Result<()> {
     let tx = db.unchecked_transaction()?;
@@ -73,16 +94,23 @@ pub(crate) fn cycle(db: &Connection, now: i64, reports: &Reports) -> Result<()> 
             }
         }
         let mut stmt = tx.prepare(
-            "SELECT id,host_id FROM vms WHERE host_id IS NOT NULL AND state<>'orphaned'",
+            "SELECT v.id,v.host_id,
+                (SELECT max(s.last_ts) FROM ops_series s
+                 WHERE s.scope='vm' AND s.target=v.id AND s.metric IN ('running','uptime_s'))
+             FROM vms v WHERE v.host_id IS NOT NULL AND v.state<>'orphaned'",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let host: String = row.get(1)?;
+            // A stopped VM has no uptime point. Reject older/tied reports
+            // as a pair, including when a legacy series is already skewed.
+            let latest: Option<i64> = row.get(2)?;
             let vm = observed
                 .get(&(host.as_str(), id.as_str()))
                 .copied()
-                .flatten();
+                .flatten()
+                .filter(|(ts, _)| latest.is_none_or(|last| *ts > last));
             let running = vm.and_then(|(t, v)| match v.state.as_str() {
                 "running" => Some((t, 1.)),
                 "stopped" | "paused" | "stopping" | "error" => Some((t, 0.)),

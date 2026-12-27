@@ -7,7 +7,7 @@ mod model;
 mod tests;
 use crate::services::task::TaskService;
 pub(crate) use api::{history, overview};
-pub(crate) use collect::{cycle, gpu};
+pub(crate) use collect::{cycle, gpu, PollOwners};
 // Producer is supplied by CoreNET once measured counters are available.
 #[allow(unused_imports)]
 pub(crate) use collect::link_utilization;

@@ -30,6 +30,12 @@ Reads exclude expired hours immediately. Existing collection transactions prune 
 | corenet | link_used_pct | Requires a measured link percentage from CoreNET via monitoring::link_utilization. The source remains unavailable until confirmed samples arrive. |
 | vgpu | active_sessions | Only active shared runtime sessions returned by existing admin allocation reads. Admin only. This is an opportunistic observation. Quotas and fallback values provide no utilization evidence. |
 
+### VM reassignment
+
+VM history follows the VM ID across hosts. A VM report must match the assignment both at the start of polling and inside the final collection transaction. A change between those checks causes a gap until the next eligible report. Both checks use host IDs. They cannot distinguish a return to the same host within one round. This filter applies only to monitoring.
+
+The first accepted state at a UTC second wins. Later reports at or before the latest timestamp of either VM metric cannot update just one metric. A stopped VM contributes zero to running and no uptime observation. The last uptime remains historical and ages from its original timestamp. A newly started guest can report a smaller uptime. Hours retain observations from both owners when each was eligible. No earlier samples are rewritten. Neither state nor uptime triggers a capacity alarm. Host telemetry continues independently.
+
 The oldest contributing receipt time dates a combined sample. A source is available when it has at least one fresh visible series. Check individual series for missing targets. A never-observed target may have a missing row or no row. Repeated, older, future, invalid and more than 30 seconds late timestamps or values outside the percentage range cannot create a fresh point. No gaps are filled. Missing counts estimate skipped ten-second intervals over the latest 36 observations, capped at 36. A missing row with no observation reports one missing measurement. For opportunistic sources, inspect age directly.
 
 ## Interpret warnings

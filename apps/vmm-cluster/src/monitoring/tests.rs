@@ -1107,3 +1107,110 @@ fn overview_snapshot_is_independent_of_later_alarm_and_sample_changes() {
     assert_eq!(updated["series"][0]["alarm"]["acknowledged"], true);
     assert_eq!(updated["series"][0]["last_ts"], 230);
 }
+
+fn assignment_report(
+    host: &str,
+    t: i64,
+    state: &str,
+    uptime: u64,
+) -> (i64, vmm_core::cluster::HostStatus) {
+    let mut h = report(host, 100, 50);
+    h.san = None;
+    h.vms[0].state = state.into();
+    h.vms[0].uptime_secs = uptime;
+    (t, h)
+}
+
+#[test]
+fn owner_change_never_splits_a_vm_observation() {
+    let db = inventory();
+    // An unrelated confirmed alarm must survive the change unchanged.
+    feed(&db, 0, 20, 45.);
+    feed(&db, 20, 23, 85.);
+    let key = alarm(&db).id;
+    AlarmService::acknowledge(&db, key).unwrap();
+    let poll = |now, host: &str, t, state: &str, up| {
+        cycle(
+            &db,
+            now,
+            &BTreeMap::from([(host.into(), assignment_report(host, t, state, up))]),
+        )
+        .unwrap()
+    };
+    poll(3580, "a", 3580, "running", 900);
+    poll(3599, "a", 3599, "stopped", 0);
+    let running = metric(&db, 3599, "vm", "running")["id"].as_i64().unwrap();
+    let uptime = metric(&db, 3599, "vm", "uptime_s")["id"].as_i64().unwrap();
+    db.execute("UPDATE vms SET host_id='b' WHERE id='vm'", [])
+        .unwrap();
+    // Neither a later receipt from the old host nor a delayed or tied
+    // running report from the new host may change the preceding hour.
+    poll(3600, "a", 3600, "running", 920);
+    poll(3601, "b", 3595, "running", 12);
+    poll(3601, "b", 3599, "running", 16);
+    assert_eq!(metric(&db, 3601, "vm", "running")["value"], 0.);
+    assert_eq!(metric(&db, 3601, "vm", "uptime_s")["last_ts"], 3580);
+    assert_eq!(
+        hours(&db, uptime, 3601, 2),
+        json!([{"ts":0,"min":900.,"max":900.,"avg":900.,"count":1}])
+    );
+    // In one poll both hosts report the same timestamp. Only B is authoritative.
+    cycle(
+        &db,
+        3610,
+        &BTreeMap::from([
+            ("a".into(), assignment_report("a", 3610, "stopped", 0)),
+            ("b".into(), assignment_report("b", 3610, "running", 2)),
+        ]),
+    )
+    .unwrap();
+    poll(3611, "b", 3610, "stopped", 0);
+    poll(3612, "a", 3612, "running", 999);
+    for (name, id, value) in [("running", running, 1.), ("uptime_s", uptime, 2.)] {
+        let s = metric(&db, 3612, "vm", name);
+        assert_eq!(s["id"], id);
+        assert_eq!(s["last_ts"], 3610);
+        assert_eq!(s["value"], value);
+        assert!(s["alarm"].is_null() && s["forecast"].is_null());
+        let points = hours(&db, id, 3612, 2);
+        assert_eq!(
+            points[1],
+            json!({"ts":3600,"min":value,"max":value,"avg":value,"count":1})
+        );
+    }
+    assert_eq!(
+        hours(&db, running, 3612, 2)[0],
+        json!({"ts":0,"min":0.,"max":1.,"avg":0.5,"count":2})
+    );
+    assert_eq!(alarm(&db).id, key);
+    assert!(alarm(&db).triggered && alarm(&db).acknowledged);
+    assert_eq!(TaskService::list(&db, 10).unwrap().len(), 1);
+    assert_eq!(EventService::recent(&db, 10, None).unwrap().len(), 1);
+}
+
+#[test]
+fn destination_report_collected_before_assignment_is_not_current_evidence() {
+    let db = inventory();
+    let mut reports = BTreeMap::from([("a".into(), assignment_report("a", 90, "running", 700))]);
+    cycle(&db, 90, &reports).unwrap();
+    let owners = PollOwners::capture(&db).unwrap();
+    // B replies before assignment, then A replies after losing assignment.
+    reports.insert("b".into(), assignment_report("b", 100, "running", 999));
+    db.execute("UPDATE vms SET host_id='b' WHERE id='vm'", [])
+        .unwrap();
+    reports.insert("a".into(), assignment_report("a", 110, "stopped", 0));
+    owners.filter(&mut reports);
+    cycle(&db, 110, &reports).unwrap();
+    assert_eq!(metric(&db, 110, "vm", "uptime_s")["last_ts"], 90);
+    assert_eq!(metric(&db, 110, "vm", "running")["last_ts"], 90);
+    assert_eq!(metric(&db, 110, "b", "ram_used_pct")["last_ts"], 100);
+    let mut next = BTreeMap::from([("b".into(), assignment_report("b", 120, "running", 3))]);
+    PollOwners::capture(&db).unwrap().filter(&mut next);
+    cycle(&db, 120, &next).unwrap();
+    let uptime = metric(&db, 120, "vm", "uptime_s");
+    assert_eq!(uptime["value"], 3.);
+    assert_eq!(
+        hours(&db, uptime["id"].as_i64().unwrap(), 120, 1)[0]["count"],
+        2
+    );
+}

@@ -29,6 +29,14 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
     // Snapshot current node IDs to avoid holding the DashMap lock
     let node_ids: Vec<String> = state.nodes.iter().map(|n| n.node_id.clone()).collect();
 
+    // Monitoring only. Release the database lock before polling any agent.
+    let owners = match state.db.lock() {
+        Ok(db) => crate::monitoring::PollOwners::capture(&db).unwrap_or_else(|e| {
+            tracing::warn!("Operations VM assignment snapshot failed: {e}");
+            Default::default()
+        }),
+        Err(_) => Default::default(),
+    };
     let mut reports = std::collections::BTreeMap::new();
 
     for node_id in node_ids {
@@ -223,6 +231,7 @@ async fn poll_all_nodes(state: &Arc<ClusterState>) {
             }
         }
     }
+    owners.filter(&mut reports);
     if let Ok(db) = state.db.lock() {
         if let Err(e) = crate::monitoring::cycle(&db, chrono::Utc::now().timestamp(), &reports) {
             tracing::warn!("Operations sample failed: {e}");
