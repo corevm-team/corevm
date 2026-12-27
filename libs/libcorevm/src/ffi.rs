@@ -1540,17 +1540,15 @@ pub extern "C" fn corevm_complete_string_io(
 
 // Disk backends may block or call back into the VM. No PCI, MMIO or AHCI
 // lock is held during execute. Only completion mutates controller state.
-fn finish_ahci_io(controller: *mut crate::devices::ahci::Ahci, mut requests: Vec<crate::devices::ahci::DeferredIo>) {
-    if requests.is_empty() { return; }
-    for request in &mut requests {
+fn finish_ahci_io(controller: *mut crate::devices::ahci::Ahci, mut batch: crate::devices::ahci::IoBatch) {
+    if batch.requests.is_empty() { return; }
+    for request in &mut batch.requests {
         request.execute();
     }
     let _notifications = Batch::begin();
     ahci_lock();
     let ahci = unsafe { &mut *controller };
-    for request in &requests {
-        ahci.complete_io(request);
-    }
+    ahci.complete_batch(batch);
     ahci_unlock();
 }
 
@@ -1575,7 +1573,7 @@ pub extern "C" fn corevm_handle_mmio_exit(
     let pending = with_mmio(|| {
         let router = vm.pci_mmio_router_ptr;
         if is_write != 0 && !router.is_null() {
-            unsafe { (*router).deferred = Some(Vec::new()); }
+            unsafe { (*router).deferred = Some(Default::default()); }
         }
         vm.handle_mmio(addr, is_write != 0, size, buf);
         unsafe { router.as_mut() }.and_then(|r| r.deferred.take())
@@ -2108,7 +2106,7 @@ const PCI_MMIO_CATCHALL_SIZE: u64 = 0xEC0_0000; // up to 0xFEBFFFFF
 pub struct PciMmioRouter {
     // Some only during a serialized MMIO write exit. Direct MemoryBus
     // accesses outside that path still complete their own requests.
-    deferred: Option<Vec<crate::devices::ahci::DeferredIo>>,
+    deferred: Option<crate::devices::ahci::IoBatch>,
     pub ahci: *mut crate::devices::ahci::Ahci,
     #[cfg(feature = "std")]
     pub e1000: Option<alloc::sync::Arc<std::sync::Mutex<crate::devices::e1000::E1000>>>,
@@ -2388,7 +2386,7 @@ impl crate::memory::mmio::MmioHandler for PciMmioRouter {
             ahci_lock();
             let ahci = unsafe { &mut *self.ahci };
             let result = ahci.write(abs_addr - ahci_base, size, val);
-            let pending = ahci.take_pending_io();
+            let pending = ahci.take_batch();
             ahci_unlock();
 
             if let Some(out) = &mut self.deferred {

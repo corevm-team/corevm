@@ -18,13 +18,15 @@ use crate::memory::mmio::MmioHandler;
 // Disk I/O (pread/pwrite) can take 1-100ms. Holding AHCI_LOCK during this
 // time blocks all other vCPUs. Deferred I/O moves the disk operation outside
 // the lock:
-//   1. process_commands: parse command, clear CI bit, queue DeferredIo
+//   1. process_commands: parse command, reserve CI bit, queue DeferredIo
 //   2. Caller releases AHCI_LOCK
 //   3. Caller executes pread/pwrite (no lock held)
-//   4. Caller re-acquires AHCI_LOCK, calls complete_io (brief state update)
+//   4. Caller re-acquires AHCI_LOCK, calls complete_batch (brief state update)
 
 #[cfg(feature = "linux")]
 pub(crate) mod binding;
+#[cfg(all(test, feature = "std"))]
+mod reset_tests;
 
 /// Trait for custom disk I/O backends (e.g., SAN disk via UDS).
 /// When set on an AhciDrive, DeferredIo uses this instead of the raw fd.
@@ -565,7 +567,16 @@ impl AhciDrive {
 
 // ── Port ──
 
+/// Captured when leaving AHCI_LOCK. Keep the existing request allocation
+/// and carry one epoch per port, including mixed-port dispatches.
+#[derive(Default)]
+pub(crate) struct IoBatch {
+    pub(crate) requests: Vec<DeferredIo>,
+    epochs: [u64; MAX_PORTS],
+}
+
 struct AhciPort {
+    io_epoch: u64,
     clb: u64, fb: u64,
     is: u32, ie: u32, cmd: u32, tfd: u32, sig: u32,
     ssts: u32, sctl: u32, serr: u32, sact: u32, ci: u32, sntf: u32, fbs: u32,
@@ -590,6 +601,7 @@ struct AhciPort {
 impl AhciPort {
     fn new() -> Self {
         AhciPort {
+            io_epoch: 0,
             clb: 0, fb: 0, is: 0, ie: 0, cmd: 0,
             tfd: TFD_STS_DRDY | TFD_STS_DSC, sig: 0xFFFF_FFFF,
             ssts: 0, sctl: 0, serr: 0, sact: 0, ci: 0, sntf: 0, fbs: 0,
@@ -632,7 +644,7 @@ pub struct Ahci {
     pub io_activity_cb: Option<fn(ctx: *mut (), port: u8)>,
     pub io_activity_ctx: *mut (),
     /// Deferred I/O queue — filled by process_commands, drained by caller
-    /// outside AHCI_LOCK. CI bits are pre-cleared so no double-processing.
+    /// outside AHCI_LOCK. deferred_ci excludes commands already in flight.
     pending_io: Vec<DeferredIo>,
     /// Diagnostic counters
     pub diag_inline_cmds: u64,
@@ -780,14 +792,41 @@ impl Ahci {
             port, kind, size, p.drive.io_backend.is_some(), p.drive.disk_fd, p.drive.present);
     }
 
-    /// Drain pending I/O requests. Caller executes them outside AHCI_LOCK.
-    pub fn take_pending_io(&mut self) -> Vec<DeferredIo> {
+    // Queue extraction and reset both run under AHCI_LOCK. Never stamp
+    // an undispatched command from before a reset with the new epoch.
+    fn invalidate_port_io(&mut self, idx: usize) {
+        let p = &mut self.ports[idx];
+        p.io_epoch = p.io_epoch.checked_add(1).expect("AHCI port epoch exhausted");
+        self.pending_io.retain(|io| io.port_idx != idx);
+        p.deferred_ci = 0;
+        p.ci = 0;
+        p.sact = 0;
+    }
+
+    pub(crate) fn take_batch(&mut self) -> IoBatch {
+        IoBatch {
+            epochs: core::array::from_fn(|i| self.ports[i].io_epoch),
+            requests: self.take_pending_io(),
+        }
+    }
+
+    pub(crate) fn complete_batch(&mut self, batch: IoBatch) {
+        for io in &batch.requests {
+            if self.ports[io.port_idx].io_epoch != batch.epochs[io.port_idx] {
+                // Never touch a reused slot, its DMA targets, FIS or IRQ.
+                continue;
+            }
+            self.complete_io(io);
+        }
+    }
+
+    fn take_pending_io(&mut self) -> Vec<DeferredIo> {
         core::mem::take(&mut self.pending_io)
     }
 
     /// Apply a completed deferred I/O. Must be called under AHCI_LOCK.
-    /// Only updates port state + posts FIS + raises IRQ. CI was pre-cleared.
-    pub fn complete_io(&mut self, io: &DeferredIo) {
+    /// Only called for commands belonging to the current port epoch.
+    fn complete_io(&mut self, io: &DeferredIo) {
         if io.port_idx >= MAX_PORTS { return; }
         let dma = self.dma();
         let port = &mut self.ports[io.port_idx];
@@ -878,7 +917,7 @@ impl Ahci {
 
         let dma = self.dma();
         let port = &mut self.ports[port_idx];
-        if !port.drive.present || port.cmd & PORT_CMD_ST == 0 {
+        if !port.drive.present || port.cmd & PORT_CMD_ST == 0 || port.sctl & 0xf == 1 {
             return;
         }
 
@@ -1214,6 +1253,9 @@ impl Ahci {
             PORT_IE => { self.ports[idx].ie = val; }
             PORT_CMD => {
                 let old = self.ports[idx].cmd;
+                if old & PORT_CMD_ST != 0 && val & PORT_CMD_ST == 0 {
+                    self.invalidate_port_io(idx);
+                }
                 self.ports[idx].cmd = val & !(PORT_CMD_CR | PORT_CMD_FR);
                 // When ST is set (start), clear TFD error bits and process pending commands.
                 // SeaBIOS writes PORT_CI first, then sets PORT_CMD.ST — so commands
@@ -1227,12 +1269,16 @@ impl Ahci {
             }
             PORT_SCTL => {
                 let old = self.ports[idx].sctl & 0x0F;
+                if old != 1 && val & 0x0F == 1 {
+                    self.invalidate_port_io(idx);
+                }
                 self.ports[idx].sctl = val;
                 if old == 1 && val & 0x0F == 0 { self.ports[idx].update_presence(); }
             }
             PORT_SERR => { self.ports[idx].serr &= !val; }
             PORT_SACT => { self.ports[idx].sact |= val; }
             PORT_CI => {
+                if self.ports[idx].sctl & 0xf == 1 { return; }
                 self.ports[idx].ci |= val;
                 self.process_commands(idx);
             }
@@ -1297,8 +1343,10 @@ impl MmioHandler for Ahci {
         match offset {
             HBA_GHC => {
                 if v & GHC_HR != 0 {
-                    for p in self.ports.iter_mut() {
-                        p.is = 0; p.ie = 0; p.cmd = 0; p.ci = 0; p.sact = 0; p.serr = 0;
+                    for idx in 0..MAX_PORTS {
+                        self.invalidate_port_io(idx);
+                        let p = &mut self.ports[idx];
+                        p.is = 0; p.ie = 0; p.cmd = 0; p.sctl = 0; p.serr = 0;
                         p.pending_dhrs = 0;
                         p.update_presence();
                     }
