@@ -57,7 +57,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const [checkError, setCheckError] = useState('')
   const detail = useRef<HTMLHeadingElement>(null)
   useEffect(() => { if (requested && selectedVolume) detail.current?.focus() }, [requested, selectedVolume])
-  const [backendRead, setBackendRead] = useState<{ volume: string, failed: boolean }>()
+  const [backendRead, setBackendRead] = useState<{ volume: string, failed: boolean, complete: boolean }>()
   const [backendRevision, setBackendRevision] = useState(0)
   const backendToggle = useRef<HTMLButtonElement>(null)
   const [backends, setBackends] = useState<CoreSanBackend[]>([])
@@ -231,21 +231,23 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
     sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends`), { signal })
       .then(response => {
         if (!response.ok) throw Error()
-        return response.json()
-      }).then(rows => {
+        const complete = response.status === 200 && response.headers.get('X-CoreVM-Inventory') === 'complete'
+        return response.json().then(rows => ({ rows, complete }))
+      }).then(({ rows, complete }) => {
         if (signal.aborted) return
         if (!Array.isArray(rows)) throw Error()
         const usable = rows.filter(row => [row?.id, row?.node_id, row?.path].every(
           value => typeof value === 'string' && value.trim()))
         setBackends(usable)
-        setBackendRead({ volume: selectedVolume, failed: usable.length !== rows.length })
+        setBackendRead({ volume: selectedVolume, complete, failed: usable.length !== rows.length ||
+          (isCluster && usable.some(row => typeof row._host_id !== 'string' || !row._host_id.trim())) })
       }).catch(() => {
         if (signal.aborted) return
         setBackends([])
-        setBackendRead({ volume: selectedVolume, failed: true })
+        setBackendRead({ volume: selectedVolume, complete: false, failed: true })
       })
     return () => controller.abort()
-  }, [selectedVolume, sanApi, sanFetch, backendRevision])
+  }, [selectedVolume, sanApi, sanFetch, backendRevision, isCluster])
 
   useEffect(() => {
     if (!sanAvailable) return
@@ -317,6 +319,12 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
     refresh()
   }
 
+  function reloadBackends() {
+    setDeleteBackend(null)
+    setBackendRead(undefined)
+    setBackendRevision(n => n + 1)
+  }
+
   const handleAddHost = async () => {
     setAddHostError('')
     if (!addHostId || !selectedVolume || !sel) return
@@ -326,8 +334,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
       setAddHostOpen(false)
       setAddHostId('')
       refresh()
-      sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends`))
-        .then(r => r.ok ? r.json() : []).then(rows => setBackends(Array.isArray(rows) ? rows : [])).catch(() => {})
+      reloadBackends()
     } catch (e) {
       setAddHostError(e instanceof Error ? e.message : 'Failed to add host')
     }
@@ -387,7 +394,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   }
 
   const handleRemoveHost = async (nodeId: string) => {
-    if (!await verifySelection()) return
+    if (!canRemove || !await verifySelection()) return
     const resp = await sanFetch(sanApi(`/api/volumes/${selectedVolume}/remove-host`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -397,6 +404,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
       const data = await resp.json().catch(() => ({}))
       alert(data.error || 'Failed to remove host')
     }
+    reloadBackends()
     refresh()
   }
 
@@ -435,15 +443,13 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   }
 
   const handleDeleteBackend = async () => {
-    if (!deleteBackend || deleteBackend.volume_id !== selectedVolume || !await verifySelection()) return
+    if (!canRemove || !deleteBackend || deleteBackend.volume_id !== selectedVolume || !await verifySelection()) return
     await sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends/${deleteBackend.id}`), {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ host_id: deleteBackend._host_id || '' }),
     })
-    setDeleteBackend(null)
-    sanFetch(sanApi(`/api/volumes/${selectedVolume}/backends`))
-      .then(r => r.ok ? r.json() : []).then(rows => setBackends(Array.isArray(rows) ? rows : [])).catch(() => {})
+    reloadBackends()
     refresh()
   }
 
@@ -528,13 +534,12 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
 
   // ── Derived state ────────────────────────────────────────────
 
-  // Cluster fan-out can omit failed hosts even on HTTP 200. The volume
-  // count is a separate observation, not a receipt for every host.
-  const reader = !operator && isCluster
-  const awaitingBackends = reader && backendRead?.volume !== selectedVolume
-  const uncertain = reader && (awaitingBackends || backendRead?.failed ||
-    !backends.length || backends.length !== sel?.backend_count)
-  const backendCount = awaitingBackends || (reader && backendRead?.failed && !backends.length)
+  // Only the controller can confirm cluster coverage. backend_count describes a node pool.
+  const awaitingBackends = isCluster && backendRead?.volume !== selectedVolume
+  const uncertain = isCluster && (awaitingBackends || backendRead?.failed ||
+    !backendRead?.complete || !backends.length)
+  const canRemove = operator && !uncertain
+  const backendCount = awaitingBackends || (isCluster && backendRead?.failed && !backends.length)
     ? '—' : uncertain ? backends.length + (de ? ' gemeldet' : ' reported') : backends.length
   const backendHint = awaitingBackends
     ? (de ? 'Speicher wird abgefragt…' : 'Loading storage details…')
@@ -844,7 +849,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
             </div>
             <div className="text-right">
               <div className="text-xs text-vmm-text-muted">
-                {backendsByNode[status?.node_id || '']?.length ?? (reader ? '—' : 0)} backends
+                {backendsByNode[status?.node_id || '']?.length ?? (isCluster ? '—' : 0)} backends
               </div>
               {(status?.volumes || []).some(v => v.stale_chunks > 0) && (
                 <div className="flex items-center gap-1 text-[10px] text-vmm-accent mt-0.5">
@@ -871,7 +876,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
               </div>
               <div className="text-right">
                 <div className="text-xs text-vmm-text-muted">
-                  {backendsByNode[p.node_id]?.length ?? (reader ? '—' : 0)} backends
+                  {backendsByNode[p.node_id]?.length ?? (isCluster ? '—' : 0)} backends
                 </div>
                 {peerResyncing && (
                   <div className="flex items-center gap-1 text-[10px] text-vmm-accent mt-0.5">
@@ -947,7 +952,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                   {needsWarning ? (
                     <div className="flex items-center gap-2 py-1 text-xs text-vmm-warning">
                       <AlertTriangle size={12} />
-                      {operator ? 'No backends — add hosts to provide storage'
+                      {!isCluster && operator ? 'No backends — add hosts to provide storage'
                         : <span lang={de ? 'de' : 'en'}>{de ? 'Kein Speicher gemeldet. Prüfen Sie „Storage Backends“ in den Volume-Details.'
                           : 'No storage reported. Review Storage Backends in the volume details.'}</span>}
                     </div>
@@ -1131,11 +1136,10 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                       <p role="status" className="text-sm text-vmm-warning wrap-anywhere">{backendHint}</p>
                       {!awaitingBackends && <Button size="sm" onClick={() => {
                         backendToggle.current?.focus()
-                        setBackendRead(undefined)
-                        setBackendRevision(n => n + 1)
+                        reloadBackends()
                       }}>{de ? 'Speicherdaten erneut laden' : 'Retry storage details'}</Button>}
                     </div>}
-                    {awaitingBackends || (reader && !backends.length) ? null : backends.length === 0 ? (
+                    {awaitingBackends || (isCluster && !backends.length) ? null : backends.length === 0 ? (
                       <div className="text-center py-4">
                         <p className="text-sm text-vmm-text-dim">No backends configured.</p>
                         {operator && <p className="text-xs text-vmm-text-muted mt-1">
@@ -1154,7 +1158,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                                 <Server size={12} className={isLocal || peer?.status === 'online' ? 'text-vmm-success' : 'text-vmm-danger'} />
                                 <span className="text-xs font-semibold text-vmm-text-muted uppercase tracking-wider">{nodeName}</span>
                                 {isLocal && <span className="text-[9px] text-vmm-text-muted">(local)</span>}
-                                {operator && Object.keys(backendsByNode).length >= 2 && (
+                                {canRemove && Object.keys(backendsByNode).length >= 2 && (
                                   <button
                                     onClick={() => { if (confirm(`Remove host "${nodeName}" from this volume? Its backends will be drained.`)) handleRemoveHost(nodeId) }}
                                     className="p-0.5 rounded hover:bg-vmm-danger/10 text-vmm-text-muted hover:text-vmm-danger transition-colors cursor-pointer ml-auto"
@@ -1177,7 +1181,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                                       <ProgressBar value={bPct} detail={`${formatBytes(bUsed)} / ${formatBytes(b.total_bytes)}`}
                                         color={bPct > 80 ? 'bg-vmm-danger' : 'bg-vmm-accent'} />
                                     </div>
-                                    {operator && <button
+                                    {canRemove && b.volume_id === selectedVolume && <button
                                       onClick={() => setDeleteBackend(b)}
                                       className="p-1.5 rounded hover:bg-vmm-danger/10 text-vmm-text-muted hover:text-vmm-danger transition-colors cursor-pointer shrink-0"
                                       title="Remove Backend">
@@ -1320,7 +1324,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
       />
 
       <ConfirmDialog
-        open={!!deleteBackend && deleteBackend.volume_id === selectedVolume}
+        open={canRemove && !!deleteBackend && deleteBackend.volume_id === selectedVolume}
         title="Remove Backend"
         message={deleteBackend && <><ClusterIdentity id={clusterId} />Remove backend "{deleteBackend.path}"? Any data will be drained to other backends first.</>}
         confirmLabel="Remove"

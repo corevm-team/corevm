@@ -115,7 +115,7 @@ async function exercise(page, mode) {
       const params = new URL(req.url()).searchParams
       if (!params.get('cluster_id') || params.has('volume_name')) errors.push('Invalid admin scope ' + key)
     }
-    const respond = (json, status = 200) => route.fulfill({ status, json })
+    const respond = (json, status = 200, headers) => route.fulfill({ status, json, headers })
     if (key.endsWith('/ha') || key.endsWith('/maintenance') || key.endsWith('/activate')) {
       protectionRequests.push([role, key, req.method(), req.postData() ? req.postDataJSON() : null])
       if (req.method() !== 'GET' && overrides.has(key + ':write')) return respond(...overrides.get(key + ':write'))
@@ -477,6 +477,12 @@ async function exercise(page, mode) {
       console.log(width, 'empty volume gives viewers read-only storage and redundancy guidance')
       return
     }
+    const poolRows = ['node1', 'node2'].map((node_id, index) => ({
+      id: '00000000-0000-4000-8000-00000000000' + index, node_id, path: '/' + node_id,
+      total_bytes: GiB, free_bytes: GiB, status: 'online', last_check: null, claimed_disk_id: '',
+      _host_id: hosts[index].id, _host_name: hosts[index].hostname,
+    }))
+    const completePool = [poolRows, 200, { 'X-CoreVM-Inventory': 'complete' }]
     if (process.argv.includes('--volume-return') && process.argv.includes('--backends-incomplete')) {
       role = 'viewer'
       const de = width === 320
@@ -499,34 +505,88 @@ async function exercise(page, mode) {
       await inspect([{}, 503], failed)
       assert.doesNotMatch(await toggle.innerText(), /\(0\)/)
       const retry = button(de ? 'Speicherdaten erneut laden' : 'Retry storage details')
-      overrides.set('san/volumes/' + id + '/backends', [['one', 'two'].map(node_id => ({
-        id: node_id, volume_id: id, node_id, path: '/' + node_id, total_bytes: GiB, free_bytes: 0, status: 'online',
-      }))])
+      overrides.set('san/volumes/' + id + '/backends', completePool)
       await page.keyboard.press('Tab')
       await retry.and(page.locator(':focus')).waitFor()
       await page.keyboard.press('Enter')
-      await main.getByText('/two', { exact: true }).waitFor()
+      await main.getByText('/node2', { exact: true }).waitFor()
       await toggle.and(page.locator(':focus')).waitFor()
       assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
       assert.equal(await retry.count(), 0)
       assert.equal(await main.getByText(failed).count(), 0)
       await inspect([[]], partial)
       assert.match(await toggle.innerText(), de ? /0 gemeldet/ : /0 reported/)
-      await inspect([[{ id: 'one', node_id: 'node1', path: '/only-reported', total_bytes: GiB,
-        free_bytes: 0, status: 'online', _host_id: 'h0' }]], partial)
+      await inspect([[poolRows[0]], 200, { 'X-CoreVM-Inventory': 'partial' }], partial)
       assert.match(await toggle.innerText(), de ? /1 gemeldet/ : /1 reported/)
-      await main.getByText('/only-reported', { exact: true }).waitFor()
+      await main.getByText('/node1', { exact: true }).waitFor()
       assert.deepEqual(writes, [])
       assert.deepEqual(errors, [])
       console.log(width, 'reader distinguishes unavailable and partial CoreSAN backend lists')
       return
     }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--backend-actions')) {
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      const key = 'san/volumes/' + id + '/backends'
+      // The third host contributes no rows. The list alone cannot tell an
+      // empty node pool from an omitted response.
+      const members = [...hosts, { ...hosts[1], id: 'h2', hostname: 'berlin-03', address: '10.0.4.14' }]
+      overrides.set('hosts', [members.map((host, i) => ({ ...host, san_enabled: true, san_node_id: 'node' + (i + 1) }))])
+      overrides.set('clusters', [[{ ...datasets.clusters[0], host_count: 3 }]])
+      // One backend on the reporting node. This matches the first partial list.
+      overrides.set('san/volumes:c1', [[{ ...volume, backend_count: 1 }]])
+      const main = page.locator('main')
+      const toggle = main.getByRole('button', { name: /Storage Backends/ })
+      const retry = button(de ? 'Speicherdaten erneut laden' : 'Retry storage details')
+      async function actions(count) {
+        assert.equal(await main.getByTitle('Remove Host', { exact: true }).count(), count, role)
+        assert.equal(await main.getByTitle('Remove Backend', { exact: true }).count(), 0, role)
+        assert.doesNotMatch(await main.innerText(), /No backends configured|No backends — add hosts|Add cluster hosts to contribute/)
+      }
+      async function recheck(response) {
+        overrides.set(key, response)
+        await toggle.and(page.locator(':focus')).waitFor()
+        await page.keyboard.press('Tab')
+        await retry.and(page.locator(':focus')).waitFor()
+        await page.keyboard.press('Enter')
+      }
+      for (role of ['operator', 'admin']) {
+        overrides.set(key, [{ error: 'No online CoreSAN host in this cluster.' }, 503])
+        await open()
+        await main.locator('#volume-heading:focus').waitFor()
+        await toggle.press('Enter')
+        await main.getByText(de ? /Speicherdaten nicht abrufbar/ : /Storage details unavailable/).waitFor()
+        assert.doesNotMatch(await toggle.innerText(), /\(0\)/)
+        await actions(0)
+        for (const response of [
+          [poolRows.slice(0, 1), 200, { 'X-CoreVM-Inventory': 'partial' }],
+          [poolRows, 200, { 'X-CoreVM-Inventory': 'partial' }],
+          [poolRows],
+        ]) {
+          await recheck(response)
+          await toggle.and(page.locator(':focus')).waitFor()
+          await retry.waitFor()
+          await main.getByText('/node1', { exact: true }).waitFor()
+          await main.getByText(de ? /Liste kann unvollständig sein/ : /list may be incomplete/).waitFor()
+          assert.equal(await main.getByText('/node2', { exact: true }).count(), response[0].length - 1)
+          await actions(0)
+        }
+        await checkWidth(page)
+        await recheck(completePool)
+        await main.getByTitle('Remove Host', { exact: true }).first().waitFor()
+        await toggle.and(page.locator(':focus')).waitFor()
+        assert.equal(await retry.count(), 0)
+        await actions(2)
+      }
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'operator and admin backend actions withheld on failed and partial reads')
+      return
+    }
     if (process.argv.includes('--volume-return') && process.argv.includes('--volume-access')) {
       const root = 'san/volumes/' + id
       overrides.set('san/volumes:c1', [[{ ...volume, status: 'degraded', backend_count: 2 }]])
-      overrides.set(root + '/backends', [['node1', 'node2'].map(node_id => ({
-        node_id, volume_id: id, id: node_id, path: '/' + node_id, status: 'online', total_bytes: GiB, free_bytes: GiB,
-      }))])
+      overrides.set(root + '/backends', completePool)
       overrides.set(root + '/browse', [[{ name: 'sample.raw', is_dir: false, size_bytes: GiB }]])
       const main = page.locator('main')
       for (role of ['viewer', 'admin']) {
@@ -540,7 +600,8 @@ async function exercise(page, mode) {
         }
         await main.getByRole('button', { name: /Storage Backends.*2/i }).press('Enter')
         await main.getByText('/node2', { exact: true }).waitFor()
-        for (const action of ['Remove Host', 'Remove Backend']) assert.equal(await main.getByTitle(action).count(), admin ? 2 : 0)
+        assert.equal(await main.getByTitle('Remove Host').count(), admin ? 2 : 0)
+        assert.equal(await main.getByTitle('Remove Backend').count(), 0)
         assert.equal(await button('Add Host').count(), Number(admin))
         await button('Browse').press('Enter')
         const dialog = page.getByRole('dialog')
@@ -1807,6 +1868,39 @@ async function exercise(page, mode) {
     const vm = { ...vms[0], name: 'billing-db'.repeat(12) }
     const foreign = 'Disk(2): disk assigned to another VM'
     const missing = 'Disk inventory: assigned disk missing from the VM slots'
+    if (process.argv.includes('--ha-inventory-retry')) {
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      const key = 'vms/vm0/ha'
+      overrides.set(key, [{ error: 'HA policy database unavailable' }, 500])
+      await visit('/vms/vm0?tab=ha')
+      const refresh = button('Refresh HA')
+      const error = main.getByText(de ? /Controller konnte die HA-Daten/ : /Cannot read HA policy from the controller/)
+      await error.waitFor()
+      assert.doesNotMatch(await main.innerText(), /Check administrator access|An assigned disk is missing/)
+      await main.locator('#ha-heading:focus').waitFor()
+      await page.keyboard.press('Tab')
+      const unreadable = main.getByText(de ? /CoreSAN-Inventar ist nicht lesbar/ : /Cannot read the CoreSAN inventory/)
+      const absent = main.getByText(/An assigned disk is missing/)
+      for (const reason of ['Disk inventory unavailable', missing]) {
+        overrides.set(key, [{ ...policy, mode: 'restart', blockers: [reason], missing_evidence: [],
+          ram_mirror: { available: false, blockers: [reason], missing_evidence: [] } }])
+        await refresh.and(page.locator(':focus')).waitFor()
+        await page.keyboard.press('Enter')
+        const unavailable = reason !== missing
+        await (unavailable ? unreadable : absent).waitFor()
+        assert.equal(await (unavailable ? absent : unreadable).count(), 0)
+        assert.equal(await error.count(), 0)
+        assert.equal(await main.getByText('Disk inventory unavailable', { exact: true }).count(), 0)
+        assert(await refresh.evaluate(el => document.activeElement === el))
+        assert(await button('Save policy').isDisabled())
+        await checkWidth(page)
+      }
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'HA read failure, unavailable inventory and missing slot via keyboard refresh')
+      return
+    }
     const format = 'Disk(0): only raw CoreSAN images have a verified direct UDS backend'
     overrides.set('vms/vm0', [{ vm, config: { ...vm, disk_images: [path, '', '/vmm/san/archive/data.raw'] } }])
     overrides.set('vms/vm0/ha', [{ ...policy, mode: 'restart', missing_evidence: [],
@@ -1829,7 +1923,9 @@ async function exercise(page, mode) {
     await page.waitForURL(origin + '/vms/vm0?tab=storage')
     await page.locator('#vm-disks:focus').waitFor()
     await main.getByText(path, { exact: true }).waitFor()
-    await main.getByText('Disk(2) ·', { exact: true }).waitFor()
+    const slot = main.getByText('Disk(2)', { exact: true })
+    await slot.waitFor()
+    await slot.locator('..').getByText('/vmm/san/archive/data.raw', { exact: true }).waitFor()
     await checkWidth(page)
     // The controller copies the RAM blockers into the policy list in this mode.
     const mirror = [foreign, missing, format]
@@ -2552,7 +2648,7 @@ async function exercise(page, mode) {
     await checkWidth(page)
     overrides.set(key, [{}, 503])
     await back.press('Enter')
-    await main.getByText(/Cannot read HA policy/).waitFor()
+    await main.getByText(/Cannot read HA policy from the controller|Controller konnte die HA-Daten/).waitFor()
     overrides.set('tasks', [unrelated])
     await recent.press('Enter')
     await main.getByText(/No matching VM task/).waitFor()

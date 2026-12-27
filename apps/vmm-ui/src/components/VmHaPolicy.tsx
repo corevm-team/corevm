@@ -61,7 +61,8 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
   const [choice, setChoice] = useState('')
   const [busy, setBusy] = useState(false)
   const [revision, setRevision] = useState(0)
-  const [failed, setFailed] = useState(false)
+  const [failed, setFailed] = useState<'server' | 'other'>()
+  const de = navigator.language.startsWith('de')
   const [message, setMessage] = useState('')
   const [rejected, setRejected] = useState<Gap[]>()
   const [uncertain, setUncertain] = useState(false)
@@ -72,7 +73,7 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
   }
 
   function reload() {
-    setFailed(false)
+    setFailed(undefined)
     setUncertain(false)
     setPolicy(null)
     setChoice('')
@@ -95,7 +96,11 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
           : data.recovery_needs_review === false && validActivation(data) && (consistent || (!stale && editable(data, { host_id: hostId }))) ? false : undefined,
       })
       setPolicy(data)
-    }).catch(() => { if (!controller.signal.aborted) setFailed(true) })
+    }).catch(error => {
+      if (controller.signal.aborted) return
+      const status = axios.isAxiosError(error) ? error.response?.status : undefined
+      setFailed(status && status >= 500 && status < 600 ? 'server' : 'other')
+    })
     return () => controller.abort()
   }, [path, id, hostId, stale, revision, updateHaHolds])
 
@@ -108,7 +113,10 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
   const ramBlockers = messages(policy?.ram_mirror?.blockers) ? policy.ram_mirror.blockers : []
   const diskReasons = new Map<string, string>()
   for (const reason of [...blockers, ...ramBlockers]) {
-    const help = diskAssignmentHelp(reason)
+    const help = reason === 'Disk inventory unavailable'
+      ? de ? 'Das CoreSAN-Inventar ist nicht lesbar. Das belegt keine fehlende Zuordnung. Prüfen Sie erneut mit „Refresh HA“.'
+        : 'Cannot read the CoreSAN inventory. This does not prove a disk assignment is missing. Use “Refresh HA” to check again.'
+      : diskAssignmentHelp(reason)
     if (help) diskReasons.set(reason, help)
   }
   const otherBlockers = blockers.filter(reason => !diskReasons.has(reason))
@@ -171,7 +179,10 @@ export default function VmHaPolicy({ vm, stale, onDiagnosis }: { vm: VmDetail, s
       Verify both hosts and exclusive storage ownership. Do not retry recovery or start either copy.</p>}
     {remembered?.close && !hold && <p role="alert">The last CoreSAN handover check is unresolved. Refresh HA to verify source FLUSH and CLOSE.</p>}
     {stale ? <p role="alert">VM inventory is out of date. Wait for the VM to refresh.</p> : failed ? <>
-        <p role="alert">Cannot read HA policy. Check administrator access and refresh.</p>
+        {failed === 'server' ? <p role="alert" lang={de ? 'de' : 'en'}>{de
+          ? 'Der Controller konnte die HA-Daten nicht liefern. Die CoreSAN-Zuordnung bleibt ungeprüft. Versuchen Sie es mit „Refresh HA“ erneut.'
+          : 'Cannot read HA policy from the controller. CoreSAN assignments remain unverified. Use “Refresh HA” to try again.'}</p>
+          : <p role="alert">Cannot read HA policy. Check administrator access and refresh.</p>}
         <Link className="inline-block text-vmm-accent underline" to={'/vms/' + encodeURIComponent(id) + '?tab=storage'}>Review attached disks</Link>
       </>
       : !policy ? <p role="status">Loading HA policy…</p> : <>

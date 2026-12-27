@@ -431,7 +431,8 @@ export interface CoreSanVolume {
 export interface CoreSanBackend {
   _host_id?: string
   id: string
-  volume_id: string
+  // CoreSAN lists a node pool without a per-volume binding.
+  volume_id?: string
   node_id: string
   path: string
   total_bytes: number
