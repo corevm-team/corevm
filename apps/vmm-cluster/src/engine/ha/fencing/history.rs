@@ -172,7 +172,7 @@ impl Checkpoint {
                     "INSERT INTO ha_generation_history AS h VALUES (?1,?2,?3,?4,?5)
                 ON CONFLICT(volume,object_id) DO UPDATE SET generation=excluded.generation,
                 digest=excluded.digest,operation=excluded.operation
-                WHERE h.generation<excluded.generation OR
+                WHERE (h.generation<excluded.generation AND (h.volume<>'' OR h.digest<>excluded.digest)) OR
                 (h.volume<>'' AND h.generation=excluded.generation AND h.digest=excluded.digest)",
                     params![volume, id, generation, digest, operation],
                 )
@@ -587,6 +587,7 @@ mod tests {
         save(&point).unwrap();
         assert!(save(&point).is_err());
         point.generation = 6;
+        assert!(save(&point).is_err());
         point.manifest = "two".into();
         for (generation, digest) in [(8, "hash"), (9, "conflict")] {
             *point.disks.values_mut().next().unwrap() = (generation, digest.into());
