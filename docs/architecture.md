@@ -18,6 +18,16 @@ The browser uses the cluster API in managed deployments. The controller calls th
 
 Both HTTP servers use [the shared static router](../apps/portal_static.rs). Direct requests to portal routes receive the application shell with HTTP 200. Missing API paths, assets and icons retain their error status. When adding a top-level browser route, check the router's namespace list and include a direct navigation test in the Debian guest.
 
+### PCI configuration and device locks
+
+On Linux the [PCI bus](../libs/libcorevm/src/devices/bus/access.rs) shares configuration between port I/O and ECAM in one VM. Each vCPU has its own CF8 address latch. Read or change BARs, MSI and PCIEXBAR under the shared configuration lock. The fast aperture check for RAM accesses is only a hint. Recheck a possible ECAM hit under that lock.
+
+The [MMIO dispatcher](../libs/libcorevm/src/ffi.rs) also serializes VirtIO Net and Input queue access by the bootstrap vCPU. It may take the AHCI lock and then the PCI configuration lock. PCI is the last lock in this order. Release all three before deferred disk I/O or callbacks. Complete disk requests under the AHCI lock and deliver queued notifications after leaving the critical section.
+
+Each deferred AHCI batch captures the generation of every port. Resetting the controller, resetting a port or stopping its command engine invalidates outstanding completions for the affected ports. A late read cannot DMA into a reused slot or signal completion of the new command. A write already submitted to storage can still reach it. Verify the storage generation independently before a handover.
+
+The [PCI SMP test](../tests/qemu/pci_smp.md) runs one diskless KVM guest. CPU 0 reads the emulated Q35 host bridge through CFC while CPU 1 reads it through ECAM. The observer counts overlapping dispatch intervals before the configuration lock. The guest checks the returned ID on both paths.
+
 ### VirtIO queue ownership
 
 VirtIO Net and Input each expose one shared PCI notification address. The guest writes a 16-bit queue index to select the operation. For Net, queue 1 starts transmission. The bootstrap vCPU retries buffered receive packets on queue 0 when the guest supplies fresh buffers, even if the backend has no new traffic. For Input, queue 0 delivers events and queue 1 consumes guest status messages. Keyboard LED state belongs to the virtual keyboard and clears on device reset.
@@ -37,6 +47,8 @@ Heartbeat reports update only VMs assigned to the reporting host. Reconciliation
 The [migration service](../apps/vmm-cluster/src/services/migration.rs) implements **cold** migration. Manual requests, maintenance and DRS share admission checks. Only CoreSAN images qualify. Each slot needs the actual CoreSAN Unix socket binding and matching replica evidence. Local, mixed and foreign storage must be rejected. An unavailable proof provider blocks handover. Expect downtime. Inspect the returned task ID via `GET /api/tasks/{id}`, including when the task has left the recent list.
 
 Each writable file may occupy only one slot. The inventory compares the CoreSAN volume UUID and the relative path, so attaching the same file under two mount names also fails. This check covers the ISO slot when it points at a writable disk. Different files on the same volume are valid and need separate OPEN and FLUSH evidence.
+
+The [migration dialog](../apps/vmm-ui/src/components/ColdMigration.tsx) requires fresh confirmation when resources change or the destination becomes ineligible. A rejected request clears the confirmation. A timeout, lost response or contradictory task receipt leaves only the close action and a link to the original VM’s read-only diagnosis. Check the controller task before submitting another request from elsewhere.
 
 Before retrying a failed move, determine which agent can still start the VM. For `needs_review`, preserve both copies and identify the authoritative disk writer and registered owner first. A lost response after a start request can mean a running guest. The legacy direct disk upload has incompatible sender and receiver semantics and is disabled.
 
@@ -75,6 +87,8 @@ The [shared checkpoint verifier](../libs/vmm-core/src/cluster.rs) compares each 
 At handover, the [native CoreSAN client](../libs/libcorevm/src/san_disk.rs) consumes its connection on the first explicit CLOSE attempt. Only an empty success reply confirms that session. An incomplete frame invalidates the connection. Keep the source fenced after an uncertain CLOSE and require a separate writer and replica check before activating the target. Automatic cleanup on drop supplies no handover evidence.
 
 Even a confirmed CLOSE releases only one session. The source can open a fresh session and write again. Before the target starts, verify that the old writer has lost access across reconnects and restarts. Bind the new writer epoch to the VM, both hosts, checkpoint and complete ordered disk set. During acceptance, attempt a fresh write from the old source on the disposable CoreSAN volume after revocation. Any accepted write or unknown outcome blocks takeover. Preserve both copies and the operation journal for review.
+
+The [CoreSAN disk service](../apps/vmm-san/src/engine/disk_server.rs) can apply several local UDS revocations in one SQLite transaction. Supply a distinct decision for each local file. A stale session or changed generation rolls back all new records in that transaction. The service invalidates the in-memory FLUSH markers only after commit. Replaying a committed decision requires an exact match, including the original file instance and epoch. The caller must verify the complete disk inventory and obtain authority separately. A local commit grants no destination lease.
 
 Loss of heartbeats identifies a suspected failure. Restart HA boots a guest from disk and loses volatile state. A partition can leave the old writer operational. Do not rely on heartbeat loss for exclusion. The admin policy endpoint `GET /api/vms/{id}/ha` reports blockers. A request to change policy uses PUT and a mode of `off`, `restart` or `ram_mirror`. Rejection must preserve the previous setting.
 
@@ -144,6 +158,10 @@ The Linux [worker supervisor](../apps/vmm-server/src/vm/gpu_worker.rs) reads the
 The optional [CVB1 control connection](../apps/vmm-server/src/vm/gpu_worker/control.rs) must belong to the same child PID and effective user. Start it with a listener in a private directory. The supervisor reads telemetry concurrently with control replies. It checks each update against the launch keys and records confirmed limits separately for each session. A rejected change retains the previous limits. Missing or malformed acknowledgements retire the connection and leave the full plan unresolved. Final reports must match the last confirmed changes.
 
 The [host worker pool](../apps/vmm-server/src/vm/gpu_worker/pool.rs) serializes reservations and confirmed CVB1 updates in one in-memory ledger per host. A card has one worker owner. The supervisor releases the lock before starting the process or waiting for the socket. Each confirmed update replaces one VM's allocation. A missing reply, conflicting report or uncertain launch keeps the reservation. A process restart requires reconciliation with existing workers before constructing a new pool.
+
+Before sending a budget change, the supervisor projects the new total for the card with the other VMs’ reservations included. Exceeding either host ceiling leaves the socket and acknowledgement sequence untouched. For example, with 40% and 2 GiB assigned to a second VM on a host limited to 70% and 5 GiB, the first VM can use up to 30% and 3 GiB. The two limits can be changed independently.
+
+On recovery the supervisor compares two trusted inputs from the same inventory. One lists every outstanding card and worker binding. The other supplies the original plans, ordered acknowledgements, recorded totals and uncertainty flags. The [ledger](../libs/libcorevm/src/gpu/booking/ledger.rs) replays each plan before the pool admits a new owner. A missing or duplicate binding blocks construction. Recovered plans hold their cards and accept no control updates. The caller must establish that both inputs are complete. An unavailable record source must never become an empty list.
 
 The supervisor is tested with a CPU worker. Production startup still needs durable controller ownership and a binding to the native guest device. Keep reservations until the controller reconciles the current generation and per-VM limits. GPU time share and buffer bytes are independent. Neither establishes a guaranteed application throughput.
 
