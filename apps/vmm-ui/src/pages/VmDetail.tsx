@@ -196,7 +196,7 @@ export default function VmDetail() {
         {/* Fullscreen console */}
         <div className="flex-1 flex items-center justify-center bg-black min-w-0">
           {isRunning ? (
-            <ConsoleCanvas vmId={vm.id} captureKeyboard />
+            <ConsoleCanvas vmId={vm.id} />
           ) : (
             <div className="text-vmm-text-muted text-sm">VM state · {vm.state}</div>
           )}

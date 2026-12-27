@@ -37,10 +37,8 @@ export default function VmConsole() {
       </div>
 
       {/* Console fills remaining space */}
-      <div className="flex-1 flex items-center justify-center overflow-hidden p-2">
-        <div className="w-full max-h-full" style={{ maxWidth: '100%' }}>
-          <ConsoleCanvas vmId={id} captureKeyboard />
-        </div>
+      <div className="flex-1 min-h-0 flex items-center justify-center overflow-hidden p-2">
+        <ConsoleCanvas vmId={id} />
       </div>
     </div>
   )

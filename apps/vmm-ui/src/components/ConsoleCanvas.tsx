@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { guestKeyboard } from './consoleKeyboard'
+import { useLayoutEffect, useId, useRef, useState, useCallback } from 'react'
 
 const SCANCODE_MAP: Record<string, number> = {
   Escape: 0x01,
@@ -38,17 +39,53 @@ const SCANCODE_MAP: Record<string, number> = {
 
 interface Props {
   vmId: string
-  /** Whether to capture keyboard events globally (true for fullscreen, false for embedded) */
-  captureKeyboard?: boolean
 }
 
-export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) {
+export default function ConsoleCanvas({ vmId }: Props) {
+  return <ConsoleSession key={vmId} vmId={vmId} />
+}
+
+function ConsoleSession({ vmId }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const containerRef = useRef<HTMLDivElement>(null)
+  const captureButton = useRef<HTMLButtonElement>(null)
+  const hint = useId()
+  const keyboard = useRef<ReturnType<typeof guestKeyboard> | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const [connected, setConnected] = useState(false)
   const [resolution, setResolution] = useState({ w: 0, h: 0 })
-  const [focused, setFocused] = useState(false)
+  const [captured, setCaptured] = useState(false)
+
+  const release = useCallback(() => {
+    keyboard.current?.release()
+    keyboard.current = null
+    setCaptured(false)
+  }, [])
+
+  function capture() {
+    const socket = wsRef.current
+    if (!socket || socket.readyState !== WebSocket.OPEN || keyboard.current) return
+    canvasRef.current?.focus({ preventScroll: true })
+    if (document.activeElement !== canvasRef.current) return
+    keyboard.current = guestKeyboard(socket)
+    setCaptured(true)
+  }
+
+  function returnToBar() {
+    release()
+    captureButton.current?.focus()
+  }
+
+  function onKey(e: React.KeyboardEvent<HTMLCanvasElement>) {
+    if (!keyboard.current) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (e.type === 'keydown' && e.ctrlKey && e.altKey && e.code === 'KeyG') {
+      returnToBar()
+      return
+    }
+    const code = SCANCODE_MAP[e.code]
+    if (code !== undefined) keyboard.current.key(e.code, code, e.type === 'keydown', e.repeat)
+  }
 
   // Render JPEG frame to canvas
   const renderFrame = useCallback((jpegBuffer: ArrayBuffer, w: number, h: number) => {
@@ -80,7 +117,7 @@ export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) 
   }, [])
 
   // Connect WebSocket — connects directly to backend port to bypass Vite proxy issues
-  useEffect(() => {
+  useLayoutEffect(() => {
     const token = localStorage.getItem('vmm_token')
     if (!token || !vmId) return
 
@@ -105,6 +142,7 @@ export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) 
 
       ws.onclose = (ev) => {
         console.log('[console] closed', ev.code, ev.reason)
+        release()
         setConnected(false)
         wsRef.current = null
         if (aliveRef.current) reconnectTimer = setTimeout(connect, 2000)
@@ -131,42 +169,21 @@ export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) 
     }
 
     connect()
-
+    window.addEventListener('blur', release)
     return () => {
+      window.removeEventListener('blur', release)
       aliveRef.current = false
       clearTimeout(reconnectTimer)
+      keyboard.current?.release()
+      keyboard.current = null
       if (wsRef.current) {
-        wsRef.current.onclose = null // prevent reconnect on intentional close
+        wsRef.current.onclose = null
+        wsRef.current.onopen = null
         wsRef.current.close()
         wsRef.current = null
       }
     }
-  }, [vmId, renderFrame])
-
-  // Keyboard input
-  useEffect(() => {
-    const shouldCapture = captureKeyboard || focused
-
-    const onKey = (e: KeyboardEvent) => {
-      // Keep navigation and toolbar shortcuts local outside the guest canvas.
-      if (!shouldCapture || wsRef.current?.readyState !== WebSocket.OPEN) return
-      if (e.target !== canvasRef.current && (e.target !== document.body || e.key === 'Tab')) return
-      e.preventDefault()
-      e.stopPropagation()
-      const code = SCANCODE_MAP[e.code]
-      if (code === undefined) return
-      wsRef.current?.send(JSON.stringify({
-        type: 'key', code, pressed: e.type === 'keydown',
-      }))
-    }
-
-    window.addEventListener('keydown', onKey, true)
-    window.addEventListener('keyup', onKey, true)
-    return () => {
-      window.removeEventListener('keydown', onKey, true)
-      window.removeEventListener('keyup', onKey, true)
-    }
-  }, [captureKeyboard, focused])
+  }, [vmId, renderFrame, release])
 
   // Mouse input — send both absolute (USB tablet) and relative (PS/2)
   const lastMouseRef = useRef<{ x: number; y: number } | null>(null)
@@ -182,7 +199,7 @@ export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) 
 
   const sendMouse = useCallback((e: React.MouseEvent<HTMLCanvasElement>, forceButton?: boolean) => {
     const ws = wsRef.current
-    if (!ws) return
+    if (ws?.readyState !== WebSocket.OPEN) return
     const pos = getMousePos(e)
     if (!pos) return
     const buttons = e.buttons & 0x07
@@ -209,11 +226,11 @@ export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) 
   const sendWheel = useCallback((e: React.WheelEvent) => {
     e.preventDefault()
     const delta = e.deltaY > 0 ? 1 : -1
-    wsRef.current?.send(JSON.stringify({ type: 'mouse_wheel', delta }))
+    if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: 'mouse_wheel', delta }))
   }, [])
 
   const sendCtrlAltDel = useCallback(() => {
-    wsRef.current?.send(JSON.stringify({ type: 'ctrl_alt_del' }))
+    if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: 'ctrl_alt_del' }))
   }, [])
 
   // Compute CSS to maintain aspect ratio and fill container
@@ -222,7 +239,19 @@ export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) 
     : { aspectRatio: '4 / 3' }
 
   return (
-    <div ref={containerRef} className="relative w-full bg-black rounded-lg overflow-hidden">
+    <div className="relative min-w-0 w-full max-h-full bg-black rounded-lg overflow-auto">
+      <div role="group" aria-label="Console keyboard" data-vm-id={vmId} className="sticky top-0 z-10 flex flex-wrap items-center gap-2 p-2 text-xs text-white bg-vmm-sidebar">
+        <button ref={captureButton} type="button" disabled={!connected} aria-describedby={hint}
+          className="rounded px-2 py-2 bg-vmm-accent focus-visible:outline-2 disabled:opacity-50"
+          onMouseDown={e => e.preventDefault()}
+          onClick={captured ? returnToBar : capture}>
+          {captured ? 'Release keyboard' : 'Capture keyboard'}
+        </button>
+        <span id={hint} role="status" className="min-w-0 flex-1 basis-44 wrap-anywhere">
+          {captured ? 'Keyboard captured. Tab goes to the guest.' : 'Capture or click the screen to send keys.'}
+          {' '}<kbd>Ctrl+Alt+G</kbd> releases the keyboard.
+        </span>
+      </div>
       {/* Status overlay */}
       {!connected && (
         <div className="absolute inset-0 flex items-center justify-center z-10 bg-vmm-console-bg/90">
@@ -230,33 +259,38 @@ export default function ConsoleCanvas({ vmId, captureKeyboard = false }: Props) 
         </div>
       )}
 
-      {/* Canvas — scales to fill container width while maintaining aspect ratio */}
-      <canvas
-        ref={canvasRef}
-        style={aspectStyle}
-        className="w-full h-auto block cursor-none"
-        onMouseMove={(e) => sendMouse(e)}
-        onMouseDown={(e) => { sendMouse(e, true); setFocused(true) }}
-        onMouseUp={(e) => sendMouse(e, true)}
-        onWheel={sendWheel}
-        onContextMenu={(e) => e.preventDefault()}
-        onFocus={() => setFocused(true)}
-        onBlur={() => { setFocused(false); lastMouseRef.current = null }}
-        tabIndex={0}
-      />
+      <div className="relative">
+        {/* Canvas — scales to fill container width while maintaining aspect ratio */}
+        <canvas
+          ref={canvasRef}
+          style={aspectStyle}
+          aria-label="Guest console"
+          aria-describedby={hint}
+          aria-keyshortcuts="Control+Alt+G"
+          className="w-full h-auto block cursor-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-vmm-accent"
+          onKeyDown={onKey}
+          onKeyUp={onKey}
+          onMouseMove={(e) => sendMouse(e)}
+          onMouseDown={(e) => { capture(); sendMouse(e, true) }}
+          onMouseUp={(e) => sendMouse(e, true)}
+          onWheel={sendWheel}
+          onContextMenu={(e) => e.preventDefault()}
+          onBlur={() => { release(); lastMouseRef.current = null }}
+          tabIndex={-1}
+        />
 
-      {/* Bottom bar */}
-      <div className="absolute bottom-0 left-0 right-0 flex items-center justify-between px-3 py-1.5 bg-black/70 text-[10px] text-vmm-text-muted">
-        <div className="flex items-center gap-2">
-          <span className={`w-1.5 h-1.5 rounded-full ${connected ? 'bg-vmm-success' : 'bg-vmm-danger'}`} />
-          {connected ? `${resolution.w}x${resolution.h}` : 'Disconnected'}
-        </div>
-        <div className="flex items-center gap-2">
-          <button onClick={sendCtrlAltDel}
-            className="px-2 py-0.5 bg-vmm-surface/50 hover:bg-vmm-surface rounded text-[10px] text-vmm-text-muted hover:text-vmm-text cursor-pointer">
-            Ctrl+Alt+Del
-          </button>
-          {focused && <span className="text-vmm-accent">Keyboard captured</span>}
+        {/* Bottom bar */}
+        <div className="absolute bottom-0 left-0 right-0 flex items-center justify-between px-3 py-1.5 bg-black/70 text-[10px] text-vmm-text-muted">
+          <div className="flex items-center gap-2">
+            <span className={`w-1.5 h-1.5 rounded-full ${connected ? 'bg-vmm-success' : 'bg-vmm-danger'}`} />
+            {connected ? `${resolution.w}x${resolution.h}` : 'Disconnected'}
+          </div>
+          <div className="flex items-center gap-2">
+            <button onClick={sendCtrlAltDel}
+              className="px-2 py-0.5 bg-vmm-surface/50 hover:bg-vmm-surface rounded text-[10px] text-vmm-text-muted hover:text-vmm-text cursor-pointer">
+              Ctrl+Alt+Del
+            </button>
+          </div>
         </div>
       </div>
     </div>

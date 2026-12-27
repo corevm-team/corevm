@@ -65,7 +65,7 @@ async function exercise(page, mode) {
       return route.fulfill({ path: 'dist' + file })
     }
     const key = pathname.slice(5)
-    const readOnly = ['--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
+    const readOnly = ['--console-keys', '--lazy-console', '--vgpu-first-error', '--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--picker-retry', '--vm-confirm', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--ram-help', '--disk-host-loss'].some(flag => process.argv.includes(flag))
     const diskFixture = req.method() === 'POST' && key.endsWith('/allocate-disk') && overrides.has(key)
     if (req.method() !== 'GET' && (readOnly || (process.argv.includes('--disk-fields') && !diskFixture))) {
       writes.push([req.method(), key])
@@ -149,6 +149,84 @@ async function exercise(page, mode) {
     return respond(datasets[key] || [])
   })
 
+  if (process.argv.includes('--console-keys')) {
+    const sockets = []
+    await page.routeWebSocket('**/*', socket => {
+      const session = { path: new URL(socket.url()).pathname, keys: [] }
+      sockets.push(session)
+      socket.onMessage(message => {
+        const input = JSON.parse(message)
+        if (input.type === 'key') session.keys.push([input.code, input.pressed])
+        else errors.push(input.type)
+      })
+    })
+    const canvas = page.locator('main canvas')
+    const bar = page.getByRole('group', { name: 'Console keyboard' })
+    const capture = button('Capture keyboard')
+    const focused = locator => locator.and(page.locator(':focus')).waitFor()
+    async function enterGuest() {
+      await page.keyboard.press('Enter')
+      await focused(canvas)
+      await bar.getByText(/Keyboard captured.*Tab goes to the guest/).waitFor()
+      await bar.getByText('Ctrl+Alt+G').waitFor()
+      assert(await bar.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().top >= 0))
+      await checkWidth(page)
+    }
+    await visit('/vms/vm1/console')
+    await page.locator('[data-vm-id="vm1"] button:enabled').filter({ hasText: 'Capture keyboard' }).waitFor()
+    await button('Enter fullscreen').focus()
+    await page.keyboard.press('Tab')
+    await focused(capture)
+    await page.keyboard.press('Tab')
+    await focused(button('Ctrl+Alt+Del'))
+    await page.keyboard.press('Shift+Tab')
+    await focused(capture)
+    await enterGuest()
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Control+Alt+g')
+    await focused(capture)
+    await page.keyboard.press('Shift+Tab')
+    await focused(button('Enter fullscreen'))
+    await page.keyboard.press('Tab')
+    await enterGuest()
+    await page.keyboard.down('Shift')
+    await button('Back').focus()
+    await page.keyboard.up('Shift')
+    await capture.focus()
+    await enterGuest()
+    await page.keyboard.down('Alt')
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+    await capture.waitFor()
+    await page.keyboard.up('Alt')
+    await capture.focus()
+    await enterGuest()
+    await page.keyboard.down('Shift')
+    // Change the real router parameter while Shift is still physically held.
+    await page.evaluate(() => {
+      history.pushState({}, '', '/vms/vm2/console')
+      dispatchEvent(new PopStateEvent('popstate'))
+    })
+    await page.locator('[data-vm-id="vm2"] button:enabled').filter({ hasText: 'Capture keyboard' }).waitFor()
+    await capture.focus()
+    await enterGuest()
+    await page.keyboard.up('Shift')
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Control+Alt+g')
+    await focused(capture)
+    const tab = [[15, true], [15, false]]
+    const release = [[29, true], [56, true], [56, false], [29, false]]
+    const expected = [
+      { path: '/ws/console/vm1', keys: [...tab, ...release, [42, true], [42, false], [56, true], [56, false], [42, true], [42, false]] },
+      { path: '/ws/console/vm2', keys: [...tab, ...release] },
+    ]
+    for (let i = 0; i < 100 && expected.some((s, j) => (sockets[j]?.keys.length ?? 0) < s.keys.length); i++)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    assert.deepEqual(sockets, expected)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(errors, [])
+    console.log(mode, width, 'local Tab, captured Tab, keyboard release, blur and VM switch')
+    return
+  }
   if (process.argv.includes('--lazy-console')) {
     const main = page.locator('main')
     const keys = []
@@ -5233,7 +5311,7 @@ async function main() {
     const focused = ['--ha-restart', '--close-refresh', '--close-history', '--migration-session', '--migration-hold', '--migration-identity', '--migration-review', '--migration-lost', '--san-recheck', '--san-stop', '--san-write', '--san-delete', '--san-paths', '--vgpu-retry', '--vgpu-guide-edge', '--cvg1', '--ha-target', '--writer', '--ha-inventory', '--quorum', '--target-start', '--dual-hold', '--drs', '--vm-links', '--drs-close', '--drs-conflict', '--vm-disconnected', '--drs-return', '--drs-targets', '--drs-refresh', '--receipt-race', '--task-revoked', '--task-return', '--start-receipt', '--quorum-tasks', '--cpu-timeout', '--cpu-profile', '--cpu-route', '--disk-fields', '--ram-help', '--disk-host-loss'].some(arg => process.argv.includes(arg))
     const modes = focused || process.argv.includes('--scope') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--storage') || process.argv.includes('--power') ? ['cluster'] : ['--migration', '--setup', '--ha'].some(arg => process.argv.includes(arg)) ? ['cluster'] : ['cluster', 'standalone']
     // Keep a fixed layout viewport throughout each live capture, including navigation.
-    const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
+    const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     for (const mode of modes) for (const width of widths) {
