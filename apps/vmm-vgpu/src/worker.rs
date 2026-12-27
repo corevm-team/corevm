@@ -26,6 +26,7 @@ const _: () = assert!(PAYLOAD == libcorevm::gpu::ffi::broker::REQUIRED_BYTES);
 enum Mode {
     Weighted,
     Cap,
+    Vdrs,
 }
 
 #[derive(Clone)]
@@ -47,22 +48,7 @@ impl Config {
                 .ok_or("Expected VM:PERCENT:BYTES:weighted|cap:SOCKET")
         };
         let identity = next()?;
-        let (vm, epoch) = match identity.split_once('@') {
-            Some((vm, generation)) => {
-                let epoch = generation
-                    .parse::<u64>()
-                    .map_err(|_| "Invalid VM generation")?;
-                if epoch == 0 {
-                    return Err("Invalid VM generation".into());
-                }
-                (vm, Some(epoch))
-            }
-            None => (identity, None),
-        };
-        let vm = vm.parse().map_err(|_| "Invalid VM")?;
-        if epoch.is_some() && vm == 0 {
-            return Err("Invalid VM".into());
-        }
+        let (vm, epoch) = Self::identity(identity)?;
         let percent = next()?.parse().map_err(|_| "Invalid percent")?;
         let limit = next()?.parse().map_err(|_| "Invalid bytes")?;
         let mode = match next()? {
@@ -83,6 +69,54 @@ impl Config {
             path,
         })
     }
+
+    fn parse_vdrs(arg: &str) -> Result<Self, String> {
+        let (identity, path) = arg.split_once(':').ok_or("Expected VM@STARTGEN:SOCKET")?;
+        let (vm, epoch) = Self::identity(identity)?;
+        let path = PathBuf::from(path);
+        if epoch.is_none() || !path.is_absolute() {
+            return Err("Require generation and absolute broker path".into());
+        }
+        Ok(Self {
+            vm,
+            epoch,
+            path,
+            mode: Mode::Vdrs,
+            percent: 0,
+            limit: 0,
+        })
+    }
+
+    fn identity(identity: &str) -> Result<(u64, Option<u64>), String> {
+        let (vm, epoch) = match identity.split_once('@') {
+            Some((vm, generation)) => {
+                let epoch = generation
+                    .parse::<u64>()
+                    .map_err(|_| "Invalid VM generation")?;
+                if epoch == 0 {
+                    return Err("Invalid VM generation".into());
+                }
+                (vm, Some(epoch))
+            }
+            None => (identity, None),
+        };
+        let vm = vm.parse().map_err(|_| "Invalid VM")?;
+        if epoch.is_some() && vm == 0 {
+            return Err("Invalid VM".into());
+        }
+        Ok((vm, epoch))
+    }
+}
+
+fn worker_pool(capacity: u64, dynamic: bool) -> Result<Scheduler, String> {
+    if dynamic {
+        if capacity < PAYLOAD {
+            return Err("vDRS pool cannot fit a frame".into());
+        }
+        schedule(Scheduler::new_vdrs(capacity))
+    } else {
+        schedule(Scheduler::new(capacity))
+    }
 }
 
 fn reserve(capacity: u64, configs: &[Config]) -> Result<Scheduler, String> {
@@ -96,9 +130,13 @@ fn reserve_plan(
     if !(1..=MAX_SESSIONS).contains(&configs.len()) {
         return Err("Expected 1..32 sessions".into());
     }
-    let mut pool = schedule(Scheduler::new(capacity))?;
+    let mut pool = worker_pool(capacity, configs[0].mode == Mode::Vdrs)?;
     let mut allocations = BTreeMap::new();
     for c in configs {
+        if c.mode == Mode::Vdrs {
+            schedule(pool.register_vdrs(c.vm))?;
+            continue;
+        }
         let outcome = pool
             .register(c.vm, c.percent, c.limit)
             .and_then(|_| pool.allocate(c.vm, PAYLOAD));
@@ -121,6 +159,7 @@ pub fn start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         .parse()
         .map_err(|_| "Invalid pool")?;
     let mut args = args.peekable();
+    let dynamic = args.next_if(|s| s == "--vdrs").is_some();
     let reconnects = if args.peek().is_some_and(|s| s == "--reconnect") {
         args.next();
         args.next()
@@ -131,6 +170,9 @@ pub fn start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         0
     };
     let control_path = if args.peek().is_some_and(|s| s == "--control") {
+        if dynamic {
+            return Err("vDRS excludes static control".into());
+        }
         args.next();
         let path = PathBuf::from(args.next().ok_or("Missing control socket")?);
         if !path.is_absolute() {
@@ -141,7 +183,13 @@ pub fn start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         None
     };
     let configs = args
-        .map(|s| Config::parse(&s))
+        .map(|s| {
+            if dynamic {
+                Config::parse_vdrs(&s)
+            } else {
+                Config::parse(&s)
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     // Validate the entire policy before touching Vulkan or any broker.
     reserve(capacity, &configs)?;
@@ -179,7 +227,7 @@ pub fn start(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         "Vulkan adapter={name} sessions={} pool_bytes={capacity}",
         configs.len()
     );
-    let mut pool = schedule(Scheduler::new(capacity))?;
+    let mut pool = worker_pool(capacity, dynamic)?;
     serve(
         &mut pool,
         control,

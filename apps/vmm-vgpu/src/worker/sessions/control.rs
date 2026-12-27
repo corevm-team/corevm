@@ -327,8 +327,7 @@ mod tests {
                 pending: VecDeque::new(),
                 output: mpsc::sync_channel(1).0,
                 failed: Arc::new(AtomicBool::new(false)),
-                allocation,
-                buffers: (),
+                backing: Some((allocation, ())),
                 metrics: Metrics {
                     generation: 1,
                     ..Default::default()
@@ -709,7 +708,8 @@ mod tests {
             bytes: 5 << 30,
         };
         assert_eq!(controller.booking().unwrap(), updated);
-        pool.free(1, active.remove(&1).unwrap().allocation).unwrap();
+        pool.free(1, active.remove(&1).unwrap().backing.unwrap().0)
+            .unwrap();
         pool.detach(1).unwrap();
         assert_eq!(pool.reserved_bytes(), 0);
         assert_eq!(controller.booking().unwrap(), updated);

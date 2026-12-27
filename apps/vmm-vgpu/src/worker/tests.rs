@@ -559,3 +559,5 @@ mod lifecycle;
 mod native;
 mod prestart;
 mod settlement;
+
+mod vdrs;

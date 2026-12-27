@@ -70,6 +70,7 @@ struct Client {
 pub struct Scheduler {
     pool: usize,
     clients: BTreeMap<u64, Client>,
+    dynamic: bool,
     capacity: u64,
     available_bytes: u64,
     available_weight: u8,
@@ -92,6 +93,7 @@ impl Scheduler {
         Ok(Self {
             pool,
             clients: BTreeMap::new(),
+            dynamic: false,
             capacity: capacity_bytes,
             available_bytes: capacity_bytes,
             available_weight: 100,
@@ -102,6 +104,26 @@ impl Scheduler {
             running: None,
             floor: 0,
         })
+    }
+
+    /// Work-conserving time sharing and on-demand allocation. Zero usage
+    /// weight/limit denote absence of individual reservations in this mode.
+    pub fn new_vdrs(bytes: u64) -> Result<Self, Error> {
+        Ok(Self {
+            dynamic: true,
+            ..Self::new(bytes)?
+        })
+    }
+
+    pub fn vdrs_capacity(&self) -> Option<u64> {
+        self.dynamic.then_some(self.capacity)
+    }
+
+    pub fn register_vdrs(&mut self, vm: u64) -> Result<(), Error> {
+        if !self.dynamic {
+            return Err(Error::InvalidBudget);
+        }
+        self.admit(vm, 0, 0)
     }
 
     /// Terminal teardown of a dedicated worker ledger. Never reuse capacity
@@ -122,7 +144,7 @@ impl Scheduler {
         if self.capacity == 0 {
             return Err(Error::Closed);
         }
-        if weight > 100 || bytes > self.capacity {
+        if self.dynamic || weight > 100 || bytes > self.capacity {
             return Err(Error::InvalidBudget);
         }
         self.available_weight = weight;
@@ -131,13 +153,20 @@ impl Scheduler {
     }
 
     pub fn register(&mut self, vm: u64, weight: u8, limit_bytes: u64) -> Result<(), Error> {
+        if self.dynamic {
+            return Err(Error::InvalidBudget);
+        }
+        self.admit(vm, weight, limit_bytes)
+    }
+
+    fn admit(&mut self, vm: u64, weight: u8, limit_bytes: u64) -> Result<(), Error> {
         if self.capacity == 0 {
             return Err(Error::Closed);
         }
         if self.clients.contains_key(&vm) {
             return Err(Error::DuplicateVm);
         }
-        if !(1..=100).contains(&weight) || limit_bytes == 0 {
+        if !self.dynamic && (!(1..=100).contains(&weight) || limit_bytes == 0) {
             return Err(Error::InvalidBudget);
         }
         if self.weight + weight > self.available_weight {
@@ -172,6 +201,9 @@ impl Scheduler {
     /// Atomically change the budget for future dispatches. Keep all existing
     /// allocations, measured service and accumulated virtual time intact.
     pub fn reconfigure(&mut self, vm: u64, weight: u8, limit_bytes: u64) -> Result<(), Error> {
+        if self.dynamic {
+            return Err(Error::InvalidBudget);
+        }
         let c = self.clients.get_mut(&vm).ok_or(Error::UnknownVm)?;
         if self.running.is_some_and(|t| t.vm == vm) {
             return Err(Error::Busy);
@@ -229,7 +261,7 @@ impl Scheduler {
         if prior.pool != self.pool {
             return Err(Error::WrongPool);
         }
-        self.register(prior.vm, prior.weight, prior.limit_bytes)?;
+        self.admit(prior.vm, prior.weight, prior.limit_bytes)?;
         let c = self.clients.get_mut(&prior.vm).ok_or(Error::UnknownVm)?;
         c.virtual_time = self.floor.max(prior.virtual_time);
         Ok(())
@@ -258,7 +290,7 @@ impl Scheduler {
             .used_bytes
             .checked_add(bytes)
             .ok_or(Error::Overflow)?;
-        if local > c.usage.limit_bytes {
+        if !self.dynamic && local > c.usage.limit_bytes {
             return Err(Error::LimitExceeded);
         }
         let total = self.used.checked_add(bytes).ok_or(Error::Overflow)?;
@@ -362,7 +394,9 @@ impl Scheduler {
             .checked_add(gpu_ns as u128)
             .ok_or(Error::Overflow)?;
         // Fixed-point normalized time. Even 1 ns at weight 100 has positive cost.
-        let cost = ((gpu_ns as u128) << 32) / c.usage.weight as u128;
+        // vDRS charges raw service equally among currently ready clients.
+        let divisor = if self.dynamic { 1 } else { c.usage.weight };
+        let cost = ((gpu_ns as u128) << 32) / divisor as u128;
         c.virtual_time = c.virtual_time.checked_add(cost).ok_or(Error::Overflow)?;
         c.usage.gpu_ns = total;
         self.advance_floor();
@@ -419,5 +453,60 @@ mod capacity_tests {
         pool.register(4, 100, 800).unwrap();
         pool.close();
         assert_eq!(pool.set_available(100, 800), Err(Closed));
+    }
+}
+
+#[cfg(test)]
+mod vdrs_tests {
+    use super::*;
+    #[test]
+    fn demand_reclaims_full_pool_without_fixed_reservations() {
+        let mut p = Scheduler::new_vdrs(1000).unwrap();
+        p.register_vdrs(1).unwrap();
+        p.register_vdrs(2).unwrap();
+        assert_eq!(p.register(3, 10, 1), Err(Error::InvalidBudget));
+        assert_eq!(p.reconfigure(1, 10, 1), Err(Error::InvalidBudget));
+        assert_eq!(p.reserved_bytes(), 0);
+        let a = p.allocate(1, 740).unwrap();
+        let b = p.allocate(2, 260).unwrap();
+        assert_eq!(p.allocate(1, 1), Err(Error::PoolExceeded));
+        assert_eq!(p.allocate(2, u64::MAX), Err(Error::Overflow));
+        assert_eq!(p.free(2, a), Err(Error::UnknownAllocation));
+        assert_eq!(p.used_bytes(), 1000);
+        p.free(1, a).unwrap();
+        let c = p.allocate(2, 740).unwrap();
+        assert_eq!(p.usage(2).unwrap().used_bytes, 1000);
+        p.free(2, b).unwrap();
+        p.free(2, c).unwrap();
+        assert_eq!(p.used_bytes(), 0);
+    }
+
+    #[test]
+    fn changing_demand_shares_measured_service_without_idle_credit() {
+        let mut p = Scheduler::new_vdrs(1000).unwrap();
+        for vm in [1, 2] {
+            p.register_vdrs(vm).unwrap();
+            p.set_ready(vm, true).unwrap();
+        }
+        let run = |p: &mut Scheduler, n| {
+            let mut counts = [0; 2];
+            for _ in 0..n {
+                let t = p.dispatch().unwrap().unwrap();
+                counts[t.vm() as usize - 1] += 1;
+                p.complete(t, if t.vm() == 1 { 30 } else { 10 }).unwrap();
+            }
+            counts
+        };
+        assert_eq!(run(&mut p, 40), [10, 30]);
+        p.set_ready(2, false).unwrap();
+        assert_eq!(run(&mut p, 20), [20, 0]);
+        p.set_ready(2, true).unwrap();
+        assert_eq!(run(&mut p, 40), [10, 30]);
+        p.set_ready(1, false).unwrap();
+        let old = p.detach(1).unwrap();
+        assert_eq!(run(&mut p, 20), [0, 20]);
+        p.reattach(old).unwrap();
+        p.set_ready(1, true).unwrap();
+        assert_eq!(run(&mut p, 40), [10, 30]);
     }
 }

@@ -515,3 +515,40 @@ keinen Schluss auf garantierte Rechenleistung oder das Verhältnis der
 Durchsätze zu. Die feste Framegröße belastet ein größeres Speicherbudget
 nicht stärker. Die Messung belegt weder physische VRAM-Isolation noch die
 verfügbare Speichermenge der Karte.
+
+## Dynamisches vDRS
+
+`vmm-vgpu --worker ADAPTER POOL_BYTES --vdrs [--reconnect N] VM@STARTGEN:/absoluter/socket ...`
+erwartet 1 bis 32 eindeutige positive VM-IDs, positive Startgenerationen und
+private Broker wie im statischen Modus. Keine Einzelbudgets oder CVB1-Steuerung.
+Der gesamte Pool muss mindestens einen CVG1-Auftrag aufnehmen (32 800 Bytes).
+Die CPU-Warteschlangen verbrauchen kein logisches GPU-Budget. Vor dem Anlegen
+der Vulkan-Puffer bucht der Worker den Bedarf des ausgewählten Auftrags.
+Nach synchronem Readback verwirft er die Puffer und gibt die Bytes zurück.
+Bei unklarem Rendererfehler wird der Pool stillgelegt. Die derzeit serielle
+CVG1-Operation benötigt auch bei größerem Pool nur einen solchen Puffersatz.
+Treiberaufwand und physische Speicherbelegung sind damit nicht gemessen.
+
+Unter Last entscheidet die geringste bisher verrechnete GPU-Zeit unter den
+bereiten Sitzungen. Bei Leerlauf nutzt die verbleibende Nachfrage alle
+Dispatches. Wiedereintritt gibt kein Leerlaufguthaben. Die gemessene Zeit
+bezieht sich auf den Compute-Pass und garantiert keine Rechenleistung.
+
+Auf stderr erscheint je Übergang eine Zeile der Form
+
+```text
+vgpu_vdrs seq=2 event=dispatch vm=7 vm_generation=42 generation=1 active=1 runnable=1 gpu_ns=0 used_bytes=32800 pool_used_bytes=32800 pool_bytes=32800
+```
+
+`seq` zählt ab 1 je Worker. `open` entsteht erst beim ersten gültigen Frame.
+`active` zählt offene Scheduler-Sitzungen, `runnable` die Sitzungen mit Arbeit
+einschließlich der aktuellen bei `dispatch`. `complete` folgt der Rückgabe.
+`gpu_ns` summiert je Verbindung, `used_bytes` gilt für diese Verbindung.
+`finish` meldet die Abmeldung vor dem endgültigen Schreibabschluss.
+`vgpu_delivery` separat je VM, Start- und Verbindungsgeneration auswerten.
+Ein leerer Pool, EOF oder eine Statuszeile allein bestätigt keine Zustellung
+und autorisiert keine externe Freigabe. stderr fortlaufend entleeren.
+
+Offline mit vorhandenen Abhängigkeiten jeweils den Filter `vdrs` verwenden.
+Die Scheduler-Tests liegen in libcorevm, die CPU-Sockettests in vmm-vgpu.
+Sie benötigen weder Renderer noch Gast.

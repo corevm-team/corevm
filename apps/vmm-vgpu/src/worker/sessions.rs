@@ -36,8 +36,7 @@ struct Session<B> {
     pending: VecDeque<Frame>,
     output: SyncSender<Reply>,
     failed: Arc<AtomicBool>,
-    allocation: Allocation,
-    buffers: B,
+    backing: Option<(Allocation, B)>,
     metrics: Metrics,
     released: Option<SyncSender<Metrics>>,
 }
@@ -216,6 +215,10 @@ pub(super) fn serve<B>(
     if pool.reserved_bytes() != 0 || configs.len() != streams.len() {
         return Err("Expected dedicated empty pool and one channel per session".into());
     }
+    let dynamic = pool.vdrs_capacity().is_some();
+    if (dynamic && control.is_some()) || configs.iter().any(|c| (c.mode == Mode::Vdrs) != dynamic) {
+        return Err("Inconsistent worker policy".into());
+    }
     let stop = Arc::new(Stop::default());
     let mut readers = Vec::new();
     // A Vulkan backend can also unwind. Never resume the pool in that
@@ -294,6 +297,27 @@ fn process<B>(
 ) -> Result<(), String> {
     let mut sessions: BTreeMap<u64, Session<B>> = BTreeMap::new();
     let mut detached = BTreeMap::new();
+    let dynamic = pool.vdrs_capacity().is_some();
+    let mut seq = 0u64;
+    let mut status = |event: &str,
+                      m: &Metrics,
+                      sessions: &BTreeMap<u64, Session<B>>,
+                      pool: &Scheduler|
+     -> Result<(), String> {
+        let Some(capacity) = pool.vdrs_capacity() else {
+            return Ok(());
+        };
+        seq = seq.checked_add(1).ok_or("vDRS sequence exhausted")?;
+        let ready = sessions.values().filter(|s| !s.pending.is_empty()).count();
+        let used = if event == "finish" {
+            0
+        } else {
+            schedule(pool.usage(m.vm))?.used_bytes
+        };
+        eprintln!("vgpu_vdrs seq={seq} event={event} vm={} vm_generation={} generation={} active={} runnable={ready} gpu_ns={} used_bytes={used} pool_used_bytes={} pool_bytes={capacity}",
+            m.vm,m.vm_generation,m.generation,sessions.len(),m.gpu_ns,pool.used_bytes());
+        Ok(())
+    };
     if let Some(controller) = control.as_mut() {
         controller.log_booking(format_args!("start"))?;
     }
@@ -332,19 +356,23 @@ fn process<B>(
                     let vm_generation = config.epoch.unwrap_or_default();
                     if let Some(prior) = detached.remove(&vm) {
                         schedule(pool.reattach(prior))?;
+                    } else if dynamic {
+                        schedule(pool.register_vdrs(vm))?;
                     } else {
                         schedule(pool.register(vm, config.percent, config.limit))?;
                     }
-                    let allocation = schedule(pool.allocate(vm, PAYLOAD))?;
-                    let buffers = allocate(vm)?;
+                    let backing = if dynamic {
+                        None
+                    } else {
+                        Some((schedule(pool.allocate(vm, PAYLOAD))?, allocate(vm)?))
+                    };
                     sessions.insert(
                         vm,
                         Session {
                             config,
                             output,
                             failed,
-                            buffers,
-                            allocation,
+                            backing,
                             released: None,
                             pending: VecDeque::new(),
                             metrics: Metrics {
@@ -355,6 +383,7 @@ fn process<B>(
                             },
                         },
                     );
+                    status("open", &sessions[&vm].metrics, &sessions, pool)?;
                     if let Some(controller) = control.as_mut() {
                         controller.opened(vm, vm_generation, generation)?;
                     }
@@ -380,7 +409,9 @@ fn process<B>(
                             metrics.vm, metrics.vm_generation, metrics.generation
                         ))?;
                     }
-                    eprintln!("{metrics}");
+                    if !dynamic {
+                        eprintln!("{metrics}");
+                    }
                     report(metrics);
                 }
                 Event::End(vm, reason, ack) => {
@@ -403,8 +434,7 @@ fn process<B>(
         }
         for vm in ended {
             let Session {
-                buffers,
-                allocation,
+                backing,
                 mut metrics,
                 output,
                 released,
@@ -415,11 +445,14 @@ fn process<B>(
             let usage = schedule(pool.usage(vm))?;
             metrics.percent = usage.weight;
             metrics.limit_bytes = usage.limit_bytes;
-            drop(buffers);
-            schedule(pool.free(vm, allocation))?;
+            if let Some((allocation, buffers)) = backing {
+                drop(buffers);
+                schedule(pool.free(vm, allocation))?;
+            }
             detached.insert(vm, schedule(pool.detach(vm))?);
             metrics.pool_used = pool.used_bytes();
             metrics.pool_reserved = pool.reserved_bytes();
+            status("finish", &metrics, &sessions, pool)?;
             // The pool is available immediately, even for slow writers.
             drop(output);
             released
@@ -431,21 +464,39 @@ fn process<B>(
             continue;
         };
         let vm = ticket.vm();
+        // A single dispatch owns the complete CVG1 working set. Pending
+        // frames and slow consumers need only CPU memory. Charge before
+        // creating any backing, even if the pool fits just one request.
+        if dynamic {
+            let allocation = schedule(pool.allocate(vm, PAYLOAD))?;
+            sessions.get_mut(&vm).unwrap().backing = Some((allocation, allocate(vm)?));
+            status("dispatch", &sessions[&vm].metrics, &sessions, pool)?;
+        }
         let s = sessions.get_mut(&vm).unwrap();
         let frame = s.pending.pop_front().unwrap();
         let started = Instant::now();
-        let (data, ns) = render(vm, &s.buffers, &frame)?;
+        let (_, buffers) = s.backing.as_ref().ok_or("Missing GPU backing")?;
+        let (data, ns) = render(vm, buffers, &frame)?;
         if data.len() != PIXELS {
             return Err("Invalid GPU output length".into());
         }
         schedule(pool.complete(ticket, ns))?;
         let delay = match s.config.mode {
             Mode::Cap => interval(ns, s.config.percent)?,
-            Mode::Weighted => Duration::ZERO,
+            Mode::Weighted | Mode::Vdrs => Duration::ZERO,
         };
         let release = started.checked_add(delay).ok_or("Clock overflow")?;
         s.metrics.frames += 1;
         s.metrics.gpu_ns = schedule(pool.usage(vm))?.gpu_ns;
+        if dynamic {
+            // render has synchronously completed readback. An error above
+            // tears down the whole pool instead of recycling uncertain work.
+            let (allocation, buffers) = s.backing.take().ok_or("Missing GPU backing")?;
+            drop(buffers);
+            schedule(pool.free(vm, allocation))?;
+            status("complete", &sessions[&vm].metrics, &sessions, pool)?;
+        }
+        let s = sessions.get_mut(&vm).unwrap();
         if release > Instant::now() {
             s.metrics.throttled += 1;
         }
@@ -454,6 +505,9 @@ fn process<B>(
             Err(mpsc::TrySendError::Full(_)) => {
                 return Err("Session credit invariant violated".into())
             }
+        }
+        if dynamic {
+            continue;
         }
         eprintln!("vm={vm} generation={} mode={:?} percent={} limit_bytes={} used_bytes={PAYLOAD} gpu_ns={ns} total_gpu_ns={} min_interval_ns={} frames={} throttled={} queued={}",
             s.metrics.generation,s.config.mode,s.config.percent,s.config.limit,s.metrics.gpu_ns,delay.as_nanos(),s.metrics.frames,s.metrics.throttled,s.pending.len());
