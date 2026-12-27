@@ -89,6 +89,20 @@ impl Policy {
             && (self.allowed_host_ids.is_empty()
                 || self.allowed_host_ids.iter().any(|id| id == target))
     }
+    /// An empty allowlist still requires a real target in the VM's cluster.
+    /// A partially stale list must not silently become a narrower policy.
+    pub fn valid_target(&self, db: &Connection, id: &str, target: &str) -> Result<bool> {
+        if !self.allows(target) || !self.valid(db, id)? {
+            return Ok(false);
+        }
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vms v JOIN hosts h ON h.cluster_id=v.cluster_id
+             WHERE v.id=?1 AND h.id=?2 AND trim(h.id)<>'')",
+            [id, target],
+            |r| r.get(0),
+        )
+    }
+
     pub fn valid(&self, db: &Connection, id: &str) -> Result<bool> {
         if !(1..=100).contains(&self.cpu_threshold_pct)
             || !(1..=100).contains(&self.ram_threshold_pct)

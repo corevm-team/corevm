@@ -434,3 +434,176 @@ fn short_bursts_sparse_noise_and_distant_horizons() {
     }
     assert!(analyze(&p, true, None).forecast.is_none());
 }
+
+#[test]
+fn interrupted_forecast_reopens_without_false_clear_or_old_eta() {
+    struct File(std::path::PathBuf);
+    impl Drop for File {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let file = File(std::env::temp_dir().join(format!("ops-loss-{}.db", uuid::Uuid::new_v4())));
+    let reopen = || {
+        let db = Connection::open(&file.0).unwrap();
+        crate::db::configure_connection(&db).unwrap();
+        crate::db::init(&db).unwrap();
+        db
+    };
+    let db = reopen();
+    for i in 0..14 {
+        add(&db, 10 * i, 50. + i as f64)
+    }
+    let key = alarm(&db).id;
+    AlarmService::acknowledge(&db, key).unwrap();
+    assert_eq!(series(&db, 130)["forecast"]["lead_s"], 370);
+    drop(db);
+
+    let db = reopen();
+    for t in [161, 170, 200, 400] {
+        let s = series(&db, t);
+        assert_eq!(s["status"], "stale");
+        assert_eq!(s["last_ts"], 130);
+        assert_eq!(s["age_s"], t - 130);
+        assert!(s["forecast"].is_null());
+        assert_eq!(s["alarm"]["triggered"], true);
+        assert_eq!(s["alarm"]["acknowledged"], true);
+    }
+    link_utilization(&db, 161, "link", 140, 64.).unwrap();
+    assert_eq!(series(&db, 161)["last_ts"], 130);
+    // A buffered sample must not revive the pre-outage forecast.
+    link_utilization(&db, 400, "link", 370, 65.).unwrap();
+    assert_eq!(series(&db, 400)["last_ts"], 130);
+    feed(&db, 41, 52, 55.);
+    assert_eq!(series(&db, 510)["samples"], 11);
+    assert_eq!(series(&db, 510)["status"], "warming");
+    assert!(series(&db, 510)["forecast"].is_null());
+    feed(&db, 52, 54, 55.);
+    assert!(alarm(&db).triggered);
+    drop(db);
+
+    let db = reopen();
+    assert_eq!(alarm(&db).id, key);
+    assert!(alarm(&db).acknowledged);
+    assert_eq!(EventService::recent(&db, 10, None).unwrap().len(), 1);
+    add(&db, 540, 55.);
+    assert!(!alarm(&db).triggered);
+    assert_eq!(EventService::recent(&db, 10, None).unwrap().len(), 2);
+    assert_eq!(TaskService::list(&db, 10).unwrap().len(), 2);
+}
+
+#[test]
+fn two_missed_ticks_suspend_eta_and_break_regression_at_exact_age_limit() {
+    let db = setup();
+    for i in 0..14 {
+        add(&db, 10 * i, 50. + i as f64)
+    }
+    for t in [155, 159, 160] {
+        let s = series(&db, t);
+        assert!(s["forecast"].is_null(), "obsolete forecast at {t}");
+        assert_eq!(s["status"], "missing");
+        assert_eq!(s["missing"], 2);
+        assert_eq!(s["alarm"]["triggered"], true);
+    }
+    add(&db, 160, 66.);
+    let s = series(&db, 160);
+    assert_eq!(s["samples"], 1);
+    assert_eq!(s["status"], "warming");
+    assert!(s["forecast"].is_null());
+    for i in 1..12 {
+        add(&db, 160 + i * 10, 66. + i as f64)
+    }
+    let s = series(&db, 270);
+    assert_eq!(s["forecast"]["lead_s"], 230);
+    assert_eq!(s["samples"], 12);
+    assert_eq!(EventService::recent(&db, 10, None).unwrap().len(), 1);
+}
+
+#[test]
+fn growing_inventory_bounds_each_scope_and_preserves_partial_utc_buckets() {
+    let db = setup();
+    let tx = db.unchecked_transaction().unwrap();
+    // Identical target and metric, distinct scopes. Add more targets mid-stream.
+    let mut expected = BTreeMap::new();
+    for i in 0..733i64 {
+        let t = 10 * i + 3;
+        for (scope, offset) in [("host", 0), ("vm", 1000)] {
+            let value = (offset + (i * 7) % 23) as f64;
+            Series::new(scope, "same", "counter", "count")
+                .record(&tx, t, Some((t, value)))
+                .unwrap();
+            if i >= 13 {
+                expected
+                    .entry(scope)
+                    .or_insert_with(Vec::new)
+                    .push((t, value))
+            }
+            if i >= 605 {
+                let target = format!("additional-{}", i - 605);
+                Series::new(scope, &target, "counter", "count")
+                    .record(&tx, t, Some((t, 9999.)))
+                    .unwrap();
+            }
+        }
+    }
+    tx.commit().unwrap();
+    let info = api::summary(&db, 7323, true).unwrap();
+    let rows = info["series"].as_array().unwrap();
+    assert_eq!(rows.len(), 258);
+    let total: i64 = db
+        .query_row("SELECT count(*) FROM ops_points", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total, 2 * 720 + 256);
+    for (scope, points) in expected {
+        let id = rows
+            .iter()
+            .find(|r| r["scope"] == scope && r["target_id"] == "same")
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        for bucket in [0, 60, 300, 3600] {
+            let mut buckets = BTreeMap::new();
+            for &(t, v) in &points {
+                let ts = t / bucket.max(1) * bucket.max(1);
+                buckets.entry(ts).or_insert_with(Vec::new).push(v);
+            }
+            let reference: Vec<_> = buckets
+                .into_iter()
+                .map(|(ts, values)| {
+                    let min = values.iter().copied().reduce(f64::min).unwrap();
+                    let max = values.iter().copied().reduce(f64::max).unwrap();
+                    json!({"ts":ts,"count":values.len(),"min":min,"max":max,
+                    "avg":values.iter().sum::<f64>()/values.len() as f64})
+                })
+                .collect();
+            for limit in [1, 2, 720] {
+                let q = api::History {
+                    id,
+                    bucket_s: Some(bucket),
+                    limit: Some(limit),
+                };
+                let actual = api::read(&db, q, false).ok().unwrap().0;
+                let suffix = &reference[reference.len().saturating_sub(limit as usize)..];
+                assert_eq!(actual["points"], json!(suffix), "{scope} {bucket} {limit}");
+            }
+        }
+    }
+}
+
+#[test]
+fn post_outage_burst_is_not_a_full_recovery_window() {
+    let db = setup();
+    for i in 0..14 {
+        add(&db, 10 * i, 50. + i as f64)
+    }
+    for t in 200..214 {
+        add(&db, t, 40.)
+    }
+    assert!(alarm(&db).triggered);
+    assert_eq!(series(&db, 213)["status"], "warming");
+    assert!(series(&db, 213)["forecast"].is_null());
+    for i in 1..=12 {
+        add(&db, 213 + i * 10, 40.)
+    }
+    assert!(!alarm(&db).triggered);
+}

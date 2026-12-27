@@ -369,3 +369,41 @@ fn immediate_recheck_serializes_policy_writers_until_rollback() {
     drop(state);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn stored_cluster_rule_rejects_unknown_or_removed_targets() {
+    for change in [
+        "UPDATE drs_vm_policy SET policy=json_set(policy,'$.allowed_host_ids',json_array('b','unknown'))",
+        "DELETE FROM hosts WHERE id='a'",
+        "UPDATE hosts SET cluster_id='d' WHERE id='b'",
+    ] {
+        let state=fixture(Mode::Manual);
+        {
+            let db=state.db.lock().unwrap();
+            let mut p=policy::read(&db,"vm").unwrap().unwrap().policy;
+            p.allowed_host_ids=vec!["a".into(),"b".into(),"c".into()];
+            assert!(p.valid(&db,"vm").unwrap());
+            p.save(&db,"vm").unwrap();
+        }
+        let v=evaluate(&state,"UPDATE hosts SET cpu_usage_pct=60 WHERE id='c';
+            INSERT INTO drs_rules(cluster_id,name,metric,threshold,action)
+            VALUES('c','persisted cluster trigger','cpu_usage',55,'recommend')",1);
+        assert!(v.last_reason.unwrap().contains("persisted cluster trigger"));
+        {
+            let mut db=state.db.lock().unwrap();
+            assert_eq!(DrsService::list_pending(&db).unwrap().len(),1);
+            let tx=db.transaction().unwrap();
+            DrsService::check_reservation(&tx,1,"vm","c","b").unwrap();
+            tx.commit().unwrap();
+            db.execute_batch(change).unwrap();
+            let tx=db.transaction().unwrap();
+            assert!(DrsService::check_reservation(&tx,1,"vm","c","b").is_err());
+            tx.commit().unwrap();
+        }
+        let v=evaluate(&state,"UPDATE drs_vm_policy SET last_recommendation=NULL",1);
+        assert!(v.last_blocker.unwrap().contains("removed target"));
+        let db=state.db.lock().unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM drs_recommendations",[],|r|r.get::<_,usize>(0)).unwrap(),1);
+        assert!(DrsService::list_pending(&db).unwrap().is_empty(),"{change}");
+    }
+}

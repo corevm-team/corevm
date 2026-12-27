@@ -43,7 +43,10 @@ pub(super) fn summary(db: &Connection, now: i64, admin: bool) -> Result<Value> {
             a.missing = (a.missing + (age.saturating_sub(5) / 10).max(0)).min(WINDOW as i64);
             if !(0..=STALE).contains(&age) {
                 a.status = "stale".into();
-                a.forecast = None
+                a.forecast = None;
+            } else if age >= TWO_MISSED && row.get::<_, String>(4)? == "%" {
+                a.status = "missing".into();
+                a.forecast = None;
             }
         } else {
             a.status = "missing".into();

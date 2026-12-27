@@ -78,6 +78,14 @@ impl<'a> Series<'a> {
         {
             return Ok(());
         }
+        // A delayed report must not bridge a gap the controller already saw.
+        if unit == "%" {
+            let bridges_gap =
+                previous.is_some_and(|p| now - p >= TWO_MISSED && ts - p < TWO_MISSED);
+            if now - ts >= TWO_MISSED || bridges_gap {
+                return Ok(());
+            }
+        }
         db.prepare_cached("INSERT INTO ops_points VALUES(?,?,?)")?
             .execute(params![id, ts, value])?;
         db.prepare_cached(

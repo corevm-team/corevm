@@ -68,7 +68,9 @@ pub(super) fn check_apply(
     target: &str,
 ) -> Result<(), AppError> {
     let view = fetch(db, id)?;
-    if !view.policy.allows(target) || policy::excluded(db, id).map_err(internal)? {
+    if !view.policy.valid_target(db, id, target).map_err(internal)?
+        || policy::excluded(db, id).map_err(internal)?
+    {
         return Err(AppError(
             StatusCode::CONFLICT,
             "DRS policy excludes this placement".into(),
@@ -159,4 +161,29 @@ mod tests {
         assert!(check_apply(&db, "vm", "b").is_err());
         assert!(db.query_row("SELECT status='expired' AND NOT EXISTS(SELECT 1 FROM migrations) FROM drs_recommendations",[],|r|r.get::<_,bool>(0)).unwrap());
     }
+}
+
+#[test]
+fn stored_cluster_rule_precheck_rejects_missing_or_foreign_targets() {
+    let (state, _) = crate::engine::ha::tests::fixture();
+    let db = state.db.lock().unwrap();
+    policy::init(&db).unwrap();
+    assert!(check_apply(&db, "vm", "b").is_ok());
+    for id in ["unknown", "d"] {
+        assert!(
+            matches!(
+                check_apply(&db, "vm", id),
+                Err(AppError(StatusCode::CONFLICT, _))
+            ),
+            "{id}"
+        );
+    }
+    let mut p = fetch(&db, "vm").map_err(|e| e.1).unwrap().policy;
+    p.allowed_host_ids = vec!["b".into(), "c".into()];
+    p.save(&db, "vm").unwrap();
+    db.execute("DELETE FROM hosts WHERE id='c'", []).unwrap();
+    assert!(matches!(
+        check_apply(&db, "vm", "b"),
+        Err(AppError(StatusCode::CONFLICT, _))
+    ));
 }

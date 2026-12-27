@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 pub(super) const MIN: usize = 12;
 pub(super) const WINDOW: usize = 36;
 pub(super) const STALE: i64 = 30;
+// Ten-second heartbeats with five seconds of scheduling tolerance.
+pub(super) const TWO_MISSED: i64 = 25;
 pub(super) type Point = (i64, f64);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,7 +40,7 @@ fn median(v: &mut [f64]) -> f64 {
 
 fn forecast(points: &[Point]) -> Option<Forecast> {
     let &(now, last) = points.last()?;
-    if now - points[0].0 < 110 || last >= 100. {
+    if last >= 100. {
         return None;
     }
     let mut slopes = Vec::new();
@@ -77,7 +79,10 @@ fn forecast(points: &[Point]) -> Option<Forecast> {
 pub(super) fn analyze(all: &[Point], capacity: bool, frozen: Option<Baseline>) -> Analysis {
     let start = all
         .windows(2)
-        .rposition(|w| w[1].0 - w[0].0 > STALE)
+        .rposition(|w| {
+            let gap = w[1].0 - w[0].0;
+            gap > STALE || (capacity && gap >= TWO_MISSED)
+        })
         .map_or(0, |i| i + 1);
     let p = &all[start..];
     let missing = all
@@ -94,7 +99,9 @@ pub(super) fn analyze(all: &[Point], capacity: bool, frozen: Option<Baseline>) -
         a.status = "normal".into();
         return a;
     }
-    if p.len() < MIN {
+    // A burst after reconnect cannot prove recovery in less time than
+    // the minimum observation span required to make a prediction.
+    if p.len() < MIN || p[p.len() - 1].0 - p[0].0 < 110 {
         a.baseline = frozen;
         return a;
     }

@@ -30,7 +30,7 @@ impl DrsService {
              FROM drs_recommendations r \
              JOIN vms v ON r.vm_id = v.id \
              JOIN hosts sh ON r.source_host_id = sh.id \
-             JOIN hosts th ON r.target_host_id = th.id \
+             JOIN hosts th ON r.target_host_id = th.id AND th.cluster_id = r.cluster_id AND v.cluster_id = r.cluster_id \
              WHERE r.status = 'pending' \
              ORDER BY r.created_at DESC"
         ).map_err(|e| e.to_string())?;
@@ -45,7 +45,20 @@ impl DrsService {
             })
         }).map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
-        Ok(recs)
+        // Preserve the history row for review. A host may have left since
+        // analysis, including a different member of the same allowlist.
+        let mut visible = Vec::with_capacity(recs.len());
+        for rec in recs {
+            let Some(view) = policy::read(db, &rec.vm_id).map_err(|e| e.to_string())? else {
+                continue;
+            };
+            if view.policy.valid_target(db, &rec.vm_id, &rec.target_host_id)
+                .map_err(|e| e.to_string())?
+            {
+                visible.push(rec);
+            }
+        }
+        Ok(visible)
     }
 
     /// Get a recommendation's VM and target for applying.
