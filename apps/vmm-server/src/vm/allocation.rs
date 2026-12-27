@@ -5,6 +5,8 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use std::collections::{BTreeMap, HashSet};
 use vmm_core::gpu::{Allocation, AllocationRequest, Policy, Runtime, VmChoice};
 
+pub(crate) mod snapshot;
+
 #[cfg(all(feature = "linux", target_os = "linux"))]
 mod broker;
 #[cfg(all(feature = "linux", target_os = "linux"))]

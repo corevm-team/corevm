@@ -6,6 +6,7 @@
 //! - The cluster is the authority — this node executes commands
 
 pub mod auth;
+mod gpu_assignment;
 mod host_cpu;
 #[cfg(feature = "linux")]
 pub(crate) mod coresan_open;
@@ -22,6 +23,7 @@ use crate::state::AppState;
 /// These routes are always mounted but only functional when in managed mode.
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
+        .merge(gpu_assignment::routes())
         // Registration
         .route("/agent/register", post(registration::register))
         .route("/agent/deregister", post(registration::deregister))
