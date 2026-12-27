@@ -73,6 +73,8 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const { backendMode, hosts, fetchHosts, fetchClusters } = useClusterStore()
   const isCluster = backendMode === 'cluster'
 
+  const [unreadable, setUnreadable] = useState<string[]>([])
+  const mixedStatus = unreadable.length > 0
   const [status, setStatus] = useState<CoreSanStatus | null>(null)
   const [volumes, setVolumes] = useState<CoreSanVolume[]>([])
   const [localSelection, setLocalSelection] = useState('')
@@ -143,6 +145,12 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const returning = useRef(false)
   const removalNotice = useRef<HTMLParagraphElement>(null)
   const removing = useRef(false)
+  // A submitted request can finish after this keyed inventory has unmounted.
+  const inventoryActive = useRef(false)
+  useLayoutEffect(() => {
+    inventoryActive.current = true
+    return () => { inventoryActive.current = false }
+  }, [])
   useLayoutEffect(() => {
     if (removal && (document.activeElement === document.body || document.activeElement?.getAttribute('title') === 'Remove Host'))
       removalNotice.current?.focus()
@@ -250,6 +258,9 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
       if (!node?.running || !Array.isArray(node.volumes) || !Array.isArray(vols)) throw Error()
       setCheckError('')
       setSanAvailable(true)
+      setUnreadable(isCluster ? members.filter(h => statusData.some(
+        (row: { running: boolean, _host_id: string }) => row?.running === false && row._host_id === h.id,
+      )).map(h => h.hostname || h.id) : [])
       setStatus(node)
       setVolumes(vols)
       setPeers(Array.isArray(peersData) ? peersData.filter(p => !isCluster ||
@@ -458,8 +469,10 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
         body: JSON.stringify({ node_id: nodeId }),
       })
       const result = removalReceipt(resp.status, await resp.json(), selectedVolume, nodeId)
+      if (!inventoryActive.current) return
       setRemoval({ node: nodeId, volume: sel.name, result })
     } catch {
+      if (!inventoryActive.current) return
       setRemoval({ node: nodeId, volume: sel.name, result: 'unknown' })
     } finally {
       removing.current = false
@@ -598,7 +611,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const awaitingBackends = isCluster && backendRead?.volume !== selectedVolume
   const uncertain = isCluster && (awaitingBackends || backendRead?.failed || !backendRead?.complete)
   const emptyPool = isCluster && !uncertain && !backends.length
-  const canRemove = operator && !uncertain && !emptyPool
+  const canRemove = operator && !mixedStatus && !uncertain && !emptyPool
   const backendCount = awaitingBackends || (isCluster && backendRead?.failed && !backends.length)
     ? '—' : emptyPool ? (de ? '0 bestätigt' : '0 confirmed')
       : uncertain ? backends.length + (de ? ' gemeldet' : ' reported') : backends.length
@@ -620,7 +633,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
     Object.keys(backendsByNode).length >= 2
   const totalNodes = 1 + peers.length
   const onlineNodes = 1 + peers.filter(p => p.status === 'online').length
-  const availableHosts = hosts.filter(h => (!isCluster || h.cluster_id === clusterId) && h.status === 'online' && !h.san_enabled)
+  const availableHosts = mixedStatus ? [] : hosts.filter(h => (!isCluster || h.cluster_id === clusterId) && h.status === 'online' && !h.san_enabled)
 
   // ── Render ───────────────────────────────────────────────────
 
@@ -672,6 +685,10 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   return (
     <div className="sm:p-6 space-y-6 max-w-7xl wrap-anywhere">
       {notice}
+      {mixedStatus && <p role="status" lang={de ? 'de' : 'en'} className="text-sm text-vmm-warning wrap-anywhere">
+        {de ? `CoreSAN-Zähler für ${unreadable.join(', ')} sind nicht lesbar. Das bedeutet keinen leeren Speicherpool. Prüfen Sie die Knoten und wählen Sie „Refresh CoreSAN“, bevor Sie Hosts ändern.`
+          : `Cannot read CoreSAN counters for ${unreadable.join(', ')}. This does not imply an empty storage pool. Check the nodes and select “Refresh CoreSAN” before changing hosts.`}
+      </p>}
       {/* Header */}
       <div className="flex flex-wrap gap-2 items-center justify-between">
         <div className="flex items-center gap-3">
@@ -758,11 +775,11 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
           </div>
         </Card>
         <Card>
-          <div className="text-xs text-vmm-text-muted mb-1">{zeroCapacity
+          <div className="text-xs text-vmm-text-muted mb-1">{mixedStatus || zeroCapacity
             ? (de ? 'Nutzbare Kapazität am meldenden Knoten' : 'Usable capacity on the reporting node')
             : 'Total Capacity'}</div>
-          <div className="text-lg font-bold text-vmm-text">{zeroCapacity && (totalBytes !== 0 || freeBytes !== 0) ? '—' : formatBytes(totalBytes)}</div>
-          {!zeroCapacity && <ProgressBar value={usedPct} detail={`${formatBytes(usedBytes)} used`}
+          <div className="text-lg font-bold text-vmm-text">{mixedStatus || zeroCapacity && (totalBytes !== 0 || freeBytes !== 0) ? '—' : formatBytes(totalBytes)}</div>
+          {!mixedStatus && !zeroCapacity && <ProgressBar value={usedPct} detail={`${formatBytes(usedBytes)} used`}
             color={usedPct > 80 ? 'bg-vmm-danger' : usedPct > 60 ? 'bg-vmm-warning' : 'bg-vmm-accent'} />}
         </Card>
         <Card>
@@ -773,7 +790,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
         <Card>
           <div className="text-xs text-vmm-text-muted mb-1">Nodes</div>
           <div className={`text-lg font-bold ${onlineNodes < totalNodes ? 'text-vmm-warning' : 'text-vmm-text'}`}>
-            {onlineNodes}/{totalNodes}
+            {mixedStatus ? '—' : `${onlineNodes}/${totalNodes}`}
           </div>
           <div className="text-xs text-vmm-text-muted mt-1">
             {status?.claimed_disks || 0} disks claimed
@@ -983,7 +1000,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
             </div>
             )
           })}
-          {peers.length === 0 && (
+          {!mixedStatus && peers.length === 0 && (
             <p className="text-xs text-vmm-text-muted py-2 px-3">
               {operator ? <>Single-node mode — {isCluster ? 'add cluster hosts above for redundancy.' : 'add peers for redundancy.'}</>
                 : <span lang={de ? 'de' : 'en'}>{de ? 'Nur ein Knoten. Lassen Sie die Redundanz prüfen.' : 'Single node. Ask an administrator to check redundancy.'}</span>}
@@ -1023,7 +1040,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
         <SectionLabel>Volumes</SectionLabel>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 mt-3">
           {checkError ? null : volumes.length === 0 ? (
-            <Card><p className="text-sm text-vmm-text-dim text-center py-4">No volumes yet</p></Card>
+            <Card><p className="text-sm text-vmm-text-dim text-center py-4">{mixedStatus ? (de ? 'Keine Volumes gemeldet' : 'No volumes reported') : 'No volumes yet'}</p></Card>
           ) : volumes.map(vol => {
             const volUsed = vol.total_bytes - vol.free_bytes
             const volPct = vol.total_bytes > 0 ? (volUsed / vol.total_bytes) * 100 : 0
@@ -1106,7 +1123,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                   </div>
                 </div>
                 {isCluster && <VolumeMachines clusterId={clusterId} volume={sel} live={volumes} />}
-                {sel.ftt > 0 && totalNodes < (sel.ftt + 1) && (
+                {!mixedStatus && sel.ftt > 0 && totalNodes < (sel.ftt + 1) && (
                   <div className="flex items-center gap-2 p-3 mb-4 rounded-lg bg-vmm-warning/10 border border-vmm-warning/30 text-sm text-vmm-warning">
                     <AlertTriangle size={16} />
                     {operator ? <>FTT={sel.ftt} requires {sel.ftt + 1} nodes, but only {totalNodes} available.
@@ -1382,7 +1399,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
       />
 
       <AddHostDialog
-        open={addHostOpen}
+        open={addHostOpen && !mixedStatus}
         onClose={() => { setAddHostOpen(false); setAddHostError('') }}
         onSubmit={handleAddHost}
         availableHosts={availableHosts}

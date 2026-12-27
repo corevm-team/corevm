@@ -518,6 +518,48 @@ async function exercise(page, mode) {
       console.log(width, 'offline and unclaimed pool entries remain visible without usable capacity')
       return
     }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--backend-status')) {
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      const nodes = hosts.map((h, i) => ({
+        _host_id: h.id, _host_name: h.hostname, running: true, volumes: [], node_id: poolRows[i].node_id,
+        address: h.address, hostname: h.hostname, uptime_secs: 60, peer_count: 0, available_disks: 1,
+        claimed_disks: 0, storage_total_bytes: 0, storage_free_bytes: 0, benchmark_summary: null,
+        quorum_status: 'active', is_leader: !i,
+      }))
+      const failed = { _host_id: 'h1', _host_name: hosts[1].hostname, running: false, error: 'CoreSAN status unavailable' }
+      const remote = { ...failed, _host_id: 'h2', _host_name: 'outside' }
+      overrides.set('hosts', [[...hosts.map(h => ({ ...h, san_enabled: true })),
+        { ...hosts[0], id: 'h2', hostname: 'outside', cluster_id: 'c2', san_enabled: true },
+        { ...hosts[1], id: 'h3', hostname: 'spare', san_enabled: false }]])
+      overrides.set('san/volumes/' + id + '/backends', completePool)
+      const main = page.locator('main')
+      const warning = main.getByRole('status').filter({ hasText: de ? /CoreSAN-Zähler für berlin-02.*Refresh CoreSAN/ : /CoreSAN counters for berlin-02.*Refresh CoreSAN/ })
+      for (role of ['operator', 'admin']) {
+        overrides.set('san/status', [[failed, nodes[0], remote]])
+        await open()
+        await main.locator('#volume-heading:focus').waitFor()
+        await warning.waitFor()
+        assert.doesNotMatch(await warning.innerText(), /outside/)
+        await main.getByRole('button', { name: /Storage Backends/ }).press('Enter')
+        await main.getByText('/node2', { exact: true }).waitFor()
+        assert.equal(await main.getByTitle('Remove Host').count(), 0)
+        assert.doesNotMatch(await main.innerText(), /Add Host|1\/1|pools are empty|Speicherpools sind leer/)
+        await checkWidth(page)
+        await button('Disks & Nodes').press('Enter')
+        await main.getByText('Participating Nodes').waitFor()
+        assert.doesNotMatch(await main.innerText(), /Add Host|Single-node|Nur ein Knoten/)
+        overrides.set('san/status', [[...nodes, remote]])
+        await button('Refresh CoreSAN').press('Enter')
+        await warning.waitFor({ state: 'detached' })
+        await button('Add Host to CoreSAN').waitFor()
+        await checkWidth(page)
+      }
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'unreadable node counters scoped to cluster, complete pool still readable')
+      return
+    }
     if (process.argv.includes('--volume-return') && process.argv.includes('--backend-empty-confirmed')) {
       const de = width === 320
       await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
@@ -703,6 +745,69 @@ async function exercise(page, mode) {
       assert.deepEqual(writes, [])
       assert.deepEqual(errors, [])
       console.log(width, 'explicit inventory refresh after rejection, new node focus, no replay, uncertain result held')
+      return
+    }
+    if (process.argv.includes('--remove-host-switch')) {
+      const key = 'san/volumes/' + id + '/backends'
+      const clusterChoice = page.getByLabel('CoreSAN cluster', { exact: true })
+      const toggle = page.getByRole('button', { name: /Storage Backends/ })
+      const remove = page.getByTitle('Remove Host', { exact: true })
+      const alt = poolRows.map((row, i) => ({ ...row, path: '/fresh' + i, node_id: 'node' + (i + 3), _host_id: 'h' + (i + 2), _host_name: 'other' + i }))
+      overrides.set('clusters', [[datasets.clusters[0],{...datasets.clusters[0],id:'c2',name:'Other'}]])
+      overrides.set('hosts', [[...hosts,...hosts.map((h,i)=>({...h,id:'h'+(i+2),hostname:'other'+i,cluster_id:'c2'}))]])
+      overrides.set('san/status', [[{ running:true, volumes:[], node_id:'node1', hostname:'berlin-01', _host_id:'h0' }, {running:true, volumes:[],node_id:'node3',hostname:'other0',_host_id:'h2'}]])
+      overrides.set('san/volumes:c2', [[volume]])
+      role = 'operator'
+      const posts = []
+      const stale = []
+      const path = '/api/san/volumes/' + id + '/remove-host'
+      let release
+      const hold = new Promise(resolve => { release = resolve })
+      await page.route(url => url.hostname === 'portal.test' && url.pathname === path, async route => {
+        const req = route.request()
+        posts.push([req.method(), new URL(req.url()).search, req.postDataJSON()])
+        await hold
+        await route.fulfill({ status: 409, json: { code: 'coresan_replicas_pending',
+          volume_id: id, node_id: 'node1', error: 'Replicas pending' } })
+      })
+      overrides.set(key, completePool)
+      await open()
+      await page.locator('#volume-heading:focus').waitFor()
+      await toggle.press('Enter')
+      await page.getByText('/node2', { exact: true }).waitFor()
+      const started = page.waitForRequest(req => new URL(req.url()).pathname === path)
+      page.once('dialog', dialog => dialog.accept())
+      await remove.first().press('Enter')
+      await started
+      overrides.set(key, [alt, 200, { 'X-CoreVM-Inventory': 'complete' }])
+      await clusterChoice.focus()
+      await page.keyboard.press('ArrowDown')
+      await page.waitForURL(u => u.searchParams.get('cluster_id') === 'c2')
+      await page.getByText('Cluster · Other · c2', { exact: true }).first().waitFor()
+      await clusterChoice.and(page.locator(':focus')).waitFor()
+      const select = button('Select volume archive ' + id)
+      for (let i = 0; i < 30 && !await select.evaluate(el => el === document.activeElement); i++) await page.keyboard.press('Tab')
+      await select.and(page.locator(':focus')).waitFor()
+      await page.keyboard.press('Enter')
+      await page.locator('#volume-heading:focus').waitFor()
+      await toggle.press('Enter')
+      await page.getByText('/fresh1', { exact: true }).waitFor()
+      page.on('request', req => {
+        if (new URL(req.url()).searchParams.get('cluster_id') === 'c1') stale.push(req.url())
+      })
+      const finished = page.waitForResponse(resp => new URL(resp.url()).pathname === path)
+      release()
+      await (await finished).finished()
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+      await toggle.and(page.locator(':focus')).waitFor()
+      assert.equal(await page.locator('main p[tabindex="-1"] strong bdi').count(), 0)
+      assert.equal(await remove.count(), 2)
+      assert.deepEqual(posts, [['POST', '?cluster_id=c1', { node_id: 'node1' }]])
+      assert.deepEqual(stale, [])
+      await checkWidth(page)
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'late removal reply stays with original cluster and preserves focus')
       return
     }
     if (process.argv.includes('--volume-return') && process.argv.includes('--remove-host-conflict')) {
