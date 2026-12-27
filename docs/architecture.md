@@ -36,7 +36,7 @@ The [queue tests](../libs/libcorevm/src/vm/virtio_notify_tests.rs) populate both
 
 ## Monitoring boundary
 
-[Operations](apps/vmm-cluster/operations.md) reads identity-checked heartbeat replies after each polling round. The controller stores bounded samples and alarm state in SQLite. An alarm transition commits together with its local event and completed evaluation task. Monitoring has no actuator, notification dispatch, placement decision or storage authority.
+[Operations](apps/vmm-cluster/operations.md) reads identity-checked heartbeat replies after each polling round. The controller stores the most recent 720 raw samples per series and maintains separate UTC hourly aggregates for up to 30 days. It writes accepted samples and aggregates in one transaction. The overview reads the visible rows under a database lock, then releases the lock before calculating data ages and building the JSON response. An alarm transition commits together with its local event and completed evaluation task. Monitoring has no actuator, notification dispatch, placement decision or storage authority.
 
 ## Who may change a VM?
 

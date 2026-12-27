@@ -1,6 +1,7 @@
 //! Controller-local monitoring. Only observation and reporting, no actuators.
 mod api;
 mod collect;
+mod hourly;
 mod model;
 #[cfg(test)]
 mod tests;
@@ -26,7 +27,8 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS ops_points(
  series INTEGER NOT NULL REFERENCES ops_series(id) ON DELETE CASCADE,
  ts INTEGER NOT NULL,value REAL NOT NULL,PRIMARY KEY(series,ts)) WITHOUT ROWID;",
-    )
+    )?;
+    hourly::install(db, chrono::Utc::now().timestamp())
 }
 
 fn internal(e: impl std::fmt::Display) -> rusqlite::Error {
@@ -88,6 +90,7 @@ impl<'a> Series<'a> {
         }
         db.prepare_cached("INSERT INTO ops_points VALUES(?,?,?)")?
             .execute(params![id, ts, value])?;
+        hourly::point(db, id, ts, value)?;
         db.prepare_cached(
             "DELETE FROM ops_points WHERE series=?1 AND ts <=
             (SELECT ts FROM ops_points WHERE series=?1 ORDER BY ts DESC LIMIT 1 OFFSET 720)",

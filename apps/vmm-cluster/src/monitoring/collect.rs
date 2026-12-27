@@ -127,7 +127,13 @@ pub(crate) fn cycle(db: &Connection, now: i64, reports: &Reports) -> Result<()> 
             Series::new("coresan", &id, "used_pct", "%").record(&tx, now, point)?;
         }
     }
-    tx.execute("DELETE FROM ops_series WHERE seen<? AND NOT EXISTS (SELECT 1 FROM alarms WHERE id=ops_series.alarm AND triggered=1)",[now-86400])?;
+    hourly::expire(&tx, now)?;
+    tx.execute(
+        "DELETE FROM ops_series WHERE seen<?
+        AND NOT EXISTS (SELECT 1 FROM ops_hourly WHERE series=ops_series.id)
+        AND NOT EXISTS (SELECT 1 FROM alarms WHERE id=ops_series.alarm AND triggered=1)",
+        [now - 86400],
+    )?;
     tx.commit()
 }
 
@@ -190,6 +196,7 @@ fn record_vm_batch(db: &rusqlite::Transaction<'_>, now: i64, samples: &[VmSample
         "INSERT INTO ops_points SELECT value->>0,value->>1,value->>2 FROM json_each(?)",
     )?
     .execute([&data])?;
+    hourly::batch(db, &data)?;
     // One point at most was added per distinct series. Seek the overflow
     // timestamp through the composite primary key, never scan other targets.
     db.prepare_cached(
@@ -219,6 +226,7 @@ pub(crate) fn gpu(db: &Connection, now: i64, host: &str, bdf: &str, a: &Allocati
         return Ok(());
     }
     let tx = db.unchecked_transaction()?;
+    hourly::expire(&tx, now)?;
     Series::new("vgpu", &format!("{host}/{bdf}"), "active_sessions", "count").record(
         &tx,
         now,
@@ -237,6 +245,7 @@ pub(crate) fn link_utilization(
     pct: f64,
 ) -> Result<()> {
     let tx = db.unchecked_transaction()?;
+    hourly::expire(&tx, now)?;
     Series::new("corenet", target, "link_used_pct", "%").record(&tx, now, Some((ts, pct)))?;
     tx.commit()
 }

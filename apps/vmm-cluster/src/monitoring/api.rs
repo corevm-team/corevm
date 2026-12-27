@@ -20,31 +20,101 @@ fn unavailable(_: impl std::fmt::Display) -> AppError {
 }
 
 pub(crate) async fn overview(State(state): State<Arc<ClusterState>>, user: AuthUser) -> Reply {
-    let db = state.db.lock().map_err(unavailable)?;
-    summary(&db, chrono::Utc::now().timestamp(), user.is_admin())
-        .map(Json)
-        .map_err(unavailable)
+    let admin = user.is_admin();
+    let (now, data) = {
+        let db = state.db.lock().map_err(unavailable)?;
+        (
+            chrono::Utc::now().timestamp(),
+            snapshot(&db, admin).map_err(unavailable)?,
+        )
+    };
+    render(data, now, admin).map(Json).map_err(unavailable)
 }
 
+// Own SQLite columns before releasing the controller mutex. The join and
+// visibility predicate share a single snapshot, even during acknowledgement.
+pub(super) struct Reading {
+    id: i64,
+    scope: String,
+    target: String,
+    metric: String,
+    unit: String,
+    ts: Option<i64>,
+    value: Option<f64>,
+    analysis: String,
+    alarm: Option<Incident>,
+}
+struct Incident {
+    id: i64,
+    triggered: bool,
+    acknowledged: bool,
+    name: String,
+}
+
+pub(super) fn snapshot(db: &Connection, admin: bool) -> Result<Vec<Reading>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT s.id,s.scope,s.target,s.metric,s.unit,s.last_ts,s.value,s.analysis,
+         a.id,a.triggered,a.acknowledged,a.name
+         FROM ops_series s LEFT JOIN alarms a ON a.id=s.alarm
+         WHERE s.scope!='vgpu' OR ? ORDER BY s.id",
+    )?;
+    let rows = stmt.query_map([admin], |r| {
+        let alarm = if let Some(id) = r.get(8)? {
+            Some(Incident {
+                id,
+                triggered: r.get(9)?,
+                acknowledged: r.get(10)?,
+                name: r.get(11)?,
+            })
+        } else {
+            None
+        };
+        Ok(Reading {
+            id: r.get(0)?,
+            scope: r.get(1)?,
+            target: r.get(2)?,
+            metric: r.get(3)?,
+            unit: r.get(4)?,
+            ts: r.get(5)?,
+            value: r.get(6)?,
+            analysis: r.get(7)?,
+            alarm,
+        })
+    })?;
+    rows.collect()
+}
+
+#[cfg(test)]
 pub(super) fn summary(db: &Connection, now: i64, admin: bool) -> Result<Value> {
-    let mut stmt=db.prepare("SELECT s.id,s.scope,s.target,s.metric,s.unit,s.last_ts,s.value,s.analysis,a.id,a.triggered,a.acknowledged,a.name
- FROM ops_series s LEFT JOIN alarms a ON a.id=s.alarm WHERE s.scope!='vgpu' OR ? ORDER BY s.id")?;
-    let mut rows = stmt.query([admin])?;
-    let mut series = Vec::new();
-    while let Some(row) = rows.next()? {
-        let ts: Option<i64> = row.get(5)?;
+    render(snapshot(db, admin)?, now, admin)
+}
+
+pub(super) fn render(data: Vec<Reading>, now: i64, admin: bool) -> Result<Value> {
+    let mut series = Vec::with_capacity(data.len());
+    for Reading {
+        id,
+        scope,
+        target,
+        metric,
+        unit,
+        ts,
+        value,
+        analysis,
+        alarm,
+    } in data
+    {
         let age = ts.map(|t| now - t);
         let mut a: Analysis = if ts.is_none() {
             Analysis::default()
         } else {
-            serde_json::from_str(&row.get::<_, String>(7)?).map_err(internal)?
+            serde_json::from_str(&analysis).map_err(internal)?
         };
         if let Some(age) = age {
             a.missing = (a.missing + (age.saturating_sub(5) / 10).max(0)).min(WINDOW as i64);
             if !(0..=STALE).contains(&age) {
                 a.status = "stale".into();
                 a.forecast = None;
-            } else if age >= TWO_MISSED && row.get::<_, String>(4)? == "%" {
+            } else if age >= TWO_MISSED && unit == "%" {
                 a.status = "missing".into();
                 a.forecast = None;
             }
@@ -52,29 +122,38 @@ pub(super) fn summary(db: &Connection, now: i64, admin: bool) -> Result<Value> {
             a.status = "missing".into();
             a.missing = 1;
         }
-        let alarm = if let Some(id) = row.get::<_, Option<i64>>(8)? {
+        let alarm = if let Some(Incident {
+            id,
+            triggered,
+            acknowledged,
+            name,
+        }) = alarm
+        {
             // The name records the confirmed opening cause. A later reading
             // can explain current risk without creating a second incident.
-            let triggered = row.get::<_, bool>(9)?;
             let current = if !triggered {
                 None
             } else {
                 Some(match a.status.as_str() {
-                    "anomaly" if row.get::<_, Option<f64>>(6)? == Some(100.) => "saturation",
+                    "anomaly" if value == Some(100.) => "saturation",
                     "normal" => "recovering",
                     status => status,
                 })
             };
             Some(json!({
-                "id":id, "triggered":triggered, "acknowledged":row.get::<_,bool>(10)?,
-                "reason":row.get::<_,String>(11)?, "current_condition":current
+                "id":id, "triggered":triggered, "acknowledged":acknowledged,
+                "reason":name, "current_condition":current
             }))
         } else {
             None
         };
-        series.push(json!({"id":row.get::<_,i64>(0)?,"scope":row.get::<_,String>(1)?,"target_id":row.get::<_,String>(2)?,
- "metric":row.get::<_,String>(3)?,"unit":row.get::<_,String>(4)?,"last_ts":ts,"age_s":age,"value":row.get::<_,Option<f64>>(6)?,
- "status":a.status,"samples":a.samples,"missing":a.missing,"baseline":a.baseline,"forecast":a.forecast,"alarm":alarm}));
+        let mut item = json!({
+            "id":id,"scope":scope,"target_id":target,"metric":metric,"unit":unit,
+            "last_ts":ts,"age_s":age,"value":value,"status":a.status,
+            "samples":a.samples,"missing":a.missing,"baseline":a.baseline,"forecast":a.forecast
+        });
+        item["alarm"] = alarm.unwrap_or(Value::Null);
+        series.push(item);
     }
     let sources: Vec<_> = ["cluster", "host", "vm", "coresan", "corenet", "vgpu"]
         .iter()
@@ -91,7 +170,9 @@ pub(super) fn summary(db: &Connection, now: i64, admin: bool) -> Result<Value> {
             json!({"scope":scope,"available":available,"reason":(!available).then_some(reason)})
         })
         .collect();
-    Ok(json!({"now":now,"min_samples":MIN,"stale_after_s":STALE,"series":series,"sources":sources}))
+    let mut result = json!({"now":now,"min_samples":MIN,"stale_after_s":STALE,"sources":sources});
+    result["series"] = Value::Array(series);
+    Ok(result)
 }
 
 #[derive(serde::Deserialize)]
@@ -111,6 +192,10 @@ pub(crate) async fn history(
 }
 
 pub(super) fn read(db: &Connection, q: History, admin: bool) -> Reply {
+    read_at(db, q, admin, chrono::Utc::now().timestamp())
+}
+
+pub(super) fn read_at(db: &Connection, q: History, admin: bool, now: i64) -> Reply {
     let bucket = q.bucket_s.unwrap_or(0);
     let limit = q.limit.unwrap_or(144);
     if !matches!(bucket, 0 | 60 | 300 | 3600) || !(1..=720).contains(&limit) || q.id <= 0 {
@@ -129,14 +214,23 @@ pub(super) fn read(db: &Connection, q: History, admin: bool) -> Reply {
     if !found {
         return Err(AppError(StatusCode::NOT_FOUND, "Unknown series".into()));
     }
-    let mut stmt = db
-        .prepare(
-            "SELECT ts/?1*?1,min(value),max(value),avg(value),count(*)
-         FROM ops_points WHERE series=?2 GROUP BY 1 ORDER BY 1 DESC LIMIT ?3",
+    let (sql, args) = if bucket == 3600 {
+        let (first, last) = hourly::bounds(now);
+        (
+            "SELECT hour,low,high,total/n,n FROM ops_hourly
+          WHERE series=? AND hour BETWEEN ? AND ? ORDER BY hour DESC LIMIT ?",
+            vec![q.id, first, last, limit],
         )
-        .map_err(unavailable)?;
+    } else {
+        (
+            "SELECT ts/?1*?1,min(value),max(value),avg(value),count(*)
+          FROM ops_points WHERE series=?2 GROUP BY 1 ORDER BY 1 DESC LIMIT ?3",
+            vec![bucket.max(1), q.id, limit],
+        )
+    };
+    let mut stmt = db.prepare(sql).map_err(unavailable)?;
     let mut points = stmt
-        .query_map(params![bucket.max(1), q.id, limit], |r| {
+        .query_map(rusqlite::params_from_iter(args), |r| {
             Ok(json!({
                 "ts":r.get::<_,i64>(0)?, "min":r.get::<_,f64>(1)?,
                 "max":r.get::<_,f64>(2)?, "avg":r.get::<_,f64>(3)?,

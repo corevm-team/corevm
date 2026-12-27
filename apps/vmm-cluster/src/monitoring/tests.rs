@@ -375,8 +375,12 @@ async fn router_contract_and_operator_ack() {
     use std::sync::Arc;
     use tower::ServiceExt;
     let db = setup();
-    feed(&db, 0, 20, 40.);
-    feed(&db, 20, 23, 90.);
+    // Keep the entire fixture in one completed UTC hour, across a
+    // five-minute boundary. A status-only assertion misses empty histories.
+    let start = chrono::Utc::now().timestamp().div_euclid(3600) * 3600 - 3600;
+    for i in 0..23 {
+        add(&db, start + 100 + i * 10, if i < 20 { 40. } else { 90. });
+    }
     let state = Arc::new(crate::state::ClusterState {
         active_vms: Default::default(),
         nodes: Default::default(),
@@ -392,6 +396,26 @@ async fn router_contract_and_operator_ack() {
         ("", "/api/operations", 401),
         ("viewer", "/api/operations", 200),
         ("viewer", "/api/operations/history?id=1", 200),
+        (
+            "viewer",
+            "/api/operations/history?id=1&bucket_s=300&limit=144",
+            200,
+        ),
+        (
+            "viewer",
+            "/api/operations/history?id=1&bucket_s=3600&limit=24",
+            200,
+        ),
+        (
+            "viewer",
+            "/api/operations/history?id=1&bucket_s=3600&limit=168",
+            200,
+        ),
+        (
+            "viewer",
+            "/api/operations/history?id=1&bucket_s=3600&limit=720",
+            200,
+        ),
         ("viewer", "/api/operations/history?id=0", 400),
         ("viewer", "/api/operations/history?id=2", 404),
         ("viewer", "/api/alarms/1/acknowledge", 403),
@@ -413,6 +437,30 @@ async fn router_contract_and_operator_ack() {
             .await
             .unwrap();
         assert_eq!(response.status().as_u16(), code, "{path} {role}");
+        if code == 200 && path.contains("bucket_s=") {
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let points = body["points"].as_array().unwrap();
+            assert_eq!(body["id"], 1);
+            if path.contains("bucket_s=300") {
+                assert_eq!(body["bucket_s"], 300);
+                assert_eq!(points.len(), 2);
+                assert_eq!(points[0]["ts"], start);
+                assert_eq!(points[0]["count"], 20);
+                assert_eq!(points[1]["ts"], start + 300);
+                assert_eq!(points[1]["count"], 3);
+            } else {
+                assert_eq!(body["bucket_s"], 3600);
+                assert_eq!(points.len(), 1);
+                assert_eq!(points[0]["ts"], start);
+                assert_eq!(points[0]["count"], 23);
+                assert_eq!(points[0]["min"], 40.);
+                assert_eq!(points[0]["max"], 90.);
+                assert!((points[0]["avg"].as_f64().unwrap() - 1070. / 23.).abs() < 1e-10);
+            }
+        }
     }
     assert!(alarm(&state.db.lock().unwrap()).acknowledged);
 }
@@ -442,7 +490,15 @@ fn expired_series_removed_without_losing_active_incident() {
     feed(&db, 20, 23, 82.);
     link_utilization(&db, 220, "retired", 220, 40.).unwrap();
     cycle(&db, 90000, &BTreeMap::new()).unwrap();
-    let s = api::summary(&db, 90000, true).unwrap();
+    assert_eq!(
+        api::summary(&db, 90000, true).unwrap()["series"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    cycle(&db, 30 * 86400, &BTreeMap::new()).unwrap();
+    let s = api::summary(&db, 30 * 86400, true).unwrap();
     assert_eq!(s["series"].as_array().unwrap().len(), 1);
     assert_eq!(s["series"][0]["alarm"]["triggered"], true);
     assert_eq!(
@@ -569,12 +625,10 @@ fn growing_inventory_bounds_each_scope_and_preserves_partial_utc_buckets() {
             Series::new(scope, "same", "counter", "count")
                 .record(&tx, t, Some((t, value)))
                 .unwrap();
-            if i >= 13 {
-                expected
-                    .entry(scope)
-                    .or_insert_with(Vec::new)
-                    .push((t, value))
-            }
+            expected
+                .entry(scope)
+                .or_insert_with(Vec::new)
+                .push((t, value));
             if i >= 605 {
                 let target = format!("additional-{}", i - 605);
                 Series::new(scope, &target, "counter", "count")
@@ -600,7 +654,7 @@ fn growing_inventory_bounds_each_scope_and_preserves_partial_utc_buckets() {
             .unwrap();
         for bucket in [0, 60, 300, 3600] {
             let mut buckets = BTreeMap::new();
-            for &(t, v) in &points {
+            for &(t, v) in &points[if bucket == 3600 { 0 } else { 13 }..] {
                 let ts = t / bucket.max(1) * bucket.max(1);
                 buckets.entry(ts).or_insert_with(Vec::new).push(v);
             }
@@ -619,7 +673,7 @@ fn growing_inventory_bounds_each_scope_and_preserves_partial_utc_buckets() {
                     bucket_s: Some(bucket),
                     limit: Some(limit),
                 };
-                let actual = api::read(&db, q, false).ok().unwrap().0;
+                let actual = api::read_at(&db, q, false, 7323).ok().unwrap().0;
                 let suffix = &reference[reference.len().saturating_sub(limit as usize)..];
                 assert_eq!(actual["points"], json!(suffix), "{scope} {bucket} {limit}");
             }
@@ -744,7 +798,14 @@ fn fleet_late_batch_failure_rolls_back_host_vm_history_and_alarm() {
         })
         .unwrap()
     };
+    let rollups = || {
+        db.query_row("SELECT sum(n) FROM ops_hourly", [], |r| {
+            r.get::<_, usize>(0)
+        })
+        .unwrap()
+    };
     let prior = count();
+    assert_eq!(rollups(), prior);
     db.execute_batch(
         "CREATE TEMP TRIGGER fail_late BEFORE UPDATE OF last_ts ON ops_series
       WHEN NEW.scope='vm' AND NEW.id=(SELECT max(id) FROM ops_series)
@@ -760,12 +821,14 @@ fn fleet_late_batch_failure_rolls_back_host_vm_history_and_alarm() {
         .contains("last VM update"));
     assert_eq!(api::summary(&db, 220, true).unwrap(), before);
     assert_eq!(count(), prior);
+    assert_eq!(rollups(), prior);
     assert!(AlarmService::list(&db).unwrap().is_empty());
     assert!(EventService::recent(&db, 20, None).unwrap().is_empty());
     assert!(TaskService::list(&db, 20).unwrap().is_empty());
     db.execute_batch("DROP TRIGGER fail_late").unwrap();
     cycle(&db, 230, &reports).unwrap();
     assert_eq!(count(), prior + 303);
+    assert_eq!(rollups(), prior + 303);
     assert!(alarm(&db).triggered);
 }
 
@@ -822,4 +885,225 @@ fn batch_matches_scalar_after_dropouts_duplicates_and_eviction() {
             }
         }
     }
+}
+
+fn hours(db: &Connection, id: i64, now: i64, limit: i64) -> Value {
+    api::read_at(
+        db,
+        api::History {
+            id,
+            bucket_s: Some(3600),
+            limit: Some(limit),
+        },
+        false,
+        now,
+    )
+    .ok()
+    .unwrap()
+    .0["points"]
+        .clone()
+}
+
+#[test]
+fn hourly_utc_bounds_sparse_expiry_and_invalid_input() {
+    let db = setup();
+    let base = 1_735_689_600; // 2025-01-01 00:00 UTC
+    add(&db, base + 3599, 1.);
+    add(&db, base + 3600, 10.);
+    add(&db, base + 3610, 40.);
+    add(&db, base + 3620, 40.);
+    for (ts, v) in [
+        (3620, 0.),
+        (3619, 88.),
+        (3630, -1.),
+        (3631, 101.),
+        (3632, f64::NAN),
+        (3633, f64::INFINITY),
+        (3650, 2.),
+    ] {
+        link_utilization(&db, base + 3640, "link", base + ts, v).unwrap();
+    }
+    add(&db, base + 10801, 0.);
+    assert_eq!(
+        hours(&db, 1, base + 10801, 720),
+        json!([
+            {"ts":base,"min":1.0,"max":1.0,"avg":1.0,"count":1},
+            {"ts":base+3600,"min":10.0,"max":40.0,"avg":30.0,"count":3},
+            {"ts":base+10800,"min":0.0,"max":0.0,"avg":0.0,"count":1}
+        ])
+    );
+    assert_eq!(
+        hours(&db, 1, base + 720 * 3600 - 1, 720)
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    // Expiry applies on reads even before the next heartbeat cleans up.
+    assert_eq!(
+        hours(&db, 1, base + 720 * 3600, 720)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(hours(&db, 1, base + 724 * 3600, 720), json!([]));
+    cycle(&db, base + 724 * 3600, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM ops_hourly", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn hourly_storage_capped_even_across_more_than_thirty_days() {
+    let db = setup();
+    for h in 0..723 {
+        add(&db, h * 3600 + 10, (h % 100) as f64)
+    }
+    let data = hours(&db, 1, 722 * 3600 + 10, 720);
+    assert_eq!(data.as_array().unwrap().len(), 720);
+    assert_eq!(data[0]["ts"], 10800);
+    assert_eq!(data[719]["ts"], 722 * 3600);
+    assert_eq!(hours(&db, 1, 722 * 3600 + 10, 2)[0]["ts"], 721 * 3600);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM ops_hourly", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        720
+    );
+}
+
+#[test]
+fn hourly_migration_restart_and_raw_eviction_preserve_weighted_mean() {
+    struct File(std::path::PathBuf);
+    impl Drop for File {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let file = File(std::env::temp_dir().join(format!("ops-hourly-{}.db", uuid::Uuid::new_v4())));
+    let open = || {
+        let db = Connection::open(&file.0).unwrap();
+        crate::db::configure_connection(&db).unwrap();
+        crate::db::init(&db).unwrap();
+        db
+    };
+    let db = open();
+    let base = 1_735_689_600;
+    add(&db, base + 1, 100.);
+    add(&db, base + 2, 0.);
+    db.execute_batch("DROP TABLE ops_hourly").unwrap();
+    hourly::install(&db, base + 2).unwrap();
+    assert_eq!(hours(&db, 1, base + 2, 1)[0]["count"], 2);
+    drop(db);
+    let db = open();
+    for i in 3..=802 {
+        add(&db, base + i, 25.);
+    }
+    drop(db);
+    let db = open();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM ops_points", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        720
+    );
+    assert_eq!(
+        hours(&db, 1, base + 803, 1),
+        json!([{"ts":base,"count":802,
+        "min":0.0,"max":100.0,"avg":20100./802.}])
+    );
+    add(&db, base + 803, 50.);
+    assert_eq!(hours(&db, 1, base + 803, 1)[0]["avg"], 20150. / 803.);
+}
+
+#[test]
+fn hourly_vm_batch_uses_receipt_hour_and_rejects_replayed_samples() {
+    let (db, mut reports) = fleet(2);
+    for (t, u) in [(3599, 9), (3599, 99), (3600, 10), (3610, 30)] {
+        let (ts, host) = reports.get_mut("a").unwrap();
+        *ts = t;
+        host.vms[0].uptime_secs = u;
+        cycle(&db, t + 2, &reports).unwrap();
+    }
+    let id = metric(&db, 3612, "vm0", "uptime_s")["id"].as_i64().unwrap();
+    assert_eq!(
+        hours(&db, id, 3612, 720),
+        json!([
+            {"ts":0,"min":9.0,"max":9.0,"avg":9.0,"count":1},
+            {"ts":3600,"min":10.0,"max":30.0,"avg":20.0,"count":2}
+        ])
+    );
+    let cpu = metric(&db, 3612, "a", "cpu_usage_pct")["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(hours(&db, cpu, 3612, 1)[0]["count"], 2);
+}
+
+#[test]
+fn hourly_midnight_gap_uses_measurement_time_and_rejects_stale_backfill() {
+    let db = setup();
+    let midnight = 1_735_689_600;
+    // A genuine observation received after midnight still belongs to yesterday.
+    link_utilization(&db, midnight + 2, "link", midnight - 1, 15.).unwrap();
+    add(&db, midnight + 7205, 35.);
+    link_utilization(&db, midnight + 7206, "link", midnight + 3599, 99.).unwrap();
+    assert_eq!(
+        hours(&db, 1, midnight + 7206, 720),
+        json!([
+            {"ts":midnight-3600,"min":15.0,"max":15.0,"avg":15.0,"count":1},
+            {"ts":midnight+7200,"min":35.0,"max":35.0,"avg":35.0,"count":1}
+        ])
+    );
+}
+
+#[test]
+#[ignore = "short overview measurement, run serially"]
+fn overview_timing() {
+    use std::time::{Duration, Instant};
+    for n in [100, 500] {
+        let (db, reports) = fleet(n);
+        cycle(&db, 100, &reports).unwrap();
+        let db = std::sync::Mutex::new(db);
+        let mut locked = vec![];
+        let mut total = vec![];
+        let mut size = 0;
+        for _ in 0..5 {
+            let guard = db.lock().unwrap();
+            let start = Instant::now();
+            let snapshot = api::snapshot(&guard, false).unwrap();
+            drop(guard);
+            locked.push(start.elapsed().as_micros());
+            let result = api::render(snapshot, 102, false).unwrap();
+            let bytes = serde_json::to_vec(&result).unwrap();
+            total.push(start.elapsed().as_micros());
+            assert_eq!(result["series"].as_array().unwrap().len(), 2 * n + 3);
+            size = bytes.len();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        total.sort();
+        locked.sort();
+        println!("overview n={n} bytes={size} lock_us={locked:?} total_us={total:?}");
+    }
+}
+
+#[test]
+fn overview_snapshot_is_independent_of_later_alarm_and_sample_changes() {
+    let db = setup();
+    feed(&db, 0, 20, 40.);
+    feed(&db, 20, 23, 90.);
+    let snapshot = api::snapshot(&db, false).unwrap();
+    let expected = api::summary(&db, 220, false).unwrap();
+    AlarmService::acknowledge(&db, alarm(&db).id).unwrap();
+    add(&db, 230, 45.);
+    let updated = api::summary(&db, 230, false).unwrap();
+    drop(db);
+    let response = api::render(snapshot, 220, false).unwrap();
+    assert_eq!(response, expected);
+    assert_eq!(response["series"][0]["alarm"]["acknowledged"], false);
+    assert_eq!(updated["series"][0]["alarm"]["acknowledged"], true);
+    assert_eq!(updated["series"][0]["last_ts"], 230);
 }

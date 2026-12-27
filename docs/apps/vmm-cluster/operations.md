@@ -6,7 +6,15 @@ In the cluster portal, open **Operations → Operations overview**. Select a war
 
 Use the authenticated cluster API. Read `GET /api/operations` for the controller clock, available sources and series. Match a series by `scope`, `target_id` and `metric`. Use its numeric `id` with `GET /api/operations/history?id=1&bucket_s=300&limit=144`. The ID can change after retention expires. Rediscover it on 404. Invalid ranges return 400.
 
-History returns ascending UTC Unix seconds and min, max, avg and count per occupied time bucket. Choose raw seconds (0, default), 60, 300 or 3600. The newest 1 through 720 buckets are available, with a default limit of 144. Empty buckets are omitted. Each series retains 720 observations, about two hours at a ten-second cadence. Aggregates use only those observations. SQLite tables ops_series and ops_points are initialized on startup. A poll removes series unseen for a day unless their alarm is still active.
+History returns ascending UTC Unix seconds and min, max, avg and count per occupied time bucket. Choose raw seconds (0, default), 60, 300 or 3600. The newest 1 through 720 buckets are available, with a default limit of 144. Empty buckets are omitted. Raw, one-minute and five-minute queries use the latest 720 observations, about two hours at a ten-second cadence.
+
+### Hourly retention
+
+Use `GET /api/operations/history?id=1&bucket_s=3600&limit=720` for up to 30 days of hourly history. The portal also offers 24-hour and seven-day views. SQLite retains at most 720 UTC hours per series including the current partial hour. Each bucket starts at the Unix hour containing the accepted observation, independent of local time zones or daylight saving. Counts include only accepted samples. The average is the sum divided by the count. Combine hours by weighting each average by its count. The first and last hours may be incomplete.
+
+The limit selects occupied buckets. For a strict 24-hour or seven-day view, also filter by UTC hour relative to the controller clock. Gaps remain empty. A shorter response may reflect missing measurements or an upgrade. Installation seeds ops_hourly once from valid retained ops_points within the window. Already evicted observations cannot be recovered. The controller updates aggregates in the same transaction as the measurements. Hourly summaries never feed the anomaly or forecast model.
+
+Reads exclude expired hours immediately. Existing collection transactions prune the indexed hourly table. A series unseen for a day can be removed once its hourly history expires and no alarm remains active. An active alarm preserves its series identity while hourly retention continues to apply.
 
 | Scope | Metric | Evidence |
 |---|---|---|
