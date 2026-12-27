@@ -66,9 +66,9 @@ pub struct DashboardResponse {
 /// GET /api/status — full node status (used by vmm-server heartbeat).
 pub async fn status(
     State(state): State<Arc<CoreSanState>>,
-) -> Json<StatusResponse> {
+) -> Result<Json<StatusResponse>, StatusCode> {
     let db = state.db.read();
-    let volumes = query_volume_summaries(&db);
+    let (volumes, storage_total_bytes, storage_free_bytes) = query_volume_summaries(&db)?;
     let peer_count = state.peers.len() as u32;
     let benchmark_summary = query_benchmark_summary(&db);
 
@@ -81,23 +81,13 @@ pub async fn status(
         crate::storage::disk::DiskStatus::Claimed { .. }
     )).count() as u32;
 
-    // Total capacity of all claimed disks (raw, not RAID-corrected)
-    let storage_total_bytes: u64 = db.query_row(
-        "SELECT COALESCE(SUM(total_bytes), 0) FROM backends WHERE status = 'online' AND claimed_disk_id != ''",
-        [], |row| row.get(0),
-    ).unwrap_or(0);
-    let storage_free_bytes: u64 = db.query_row(
-        "SELECT COALESCE(SUM(free_bytes), 0) FROM backends WHERE status = 'online' AND claimed_disk_id != ''",
-        [], |row| row.get(0),
-    ).unwrap_or(0);
-
     let local_addr = format!("http://{}:{}",
         crate::engine::discovery::get_local_ip_cached(), state.config.server.port);
 
     let quorum_status = format!("{:?}", *state.quorum_status.read().unwrap()).to_lowercase();
     let is_leader = state.is_leader.load(std::sync::atomic::Ordering::Relaxed);
 
-    Json(StatusResponse {
+    Ok(Json(StatusResponse {
         running: true,
         node_id: state.node_id.clone(),
         address: local_addr,
@@ -112,7 +102,7 @@ pub async fn status(
         benchmark_summary,
         quorum_status,
         is_leader,
-    })
+    }))
 }
 
 /// GET /api/health — minimal health check.
@@ -123,13 +113,13 @@ pub async fn health() -> StatusCode {
 /// GET /api/dashboard — aggregated dashboard data.
 pub async fn dashboard(
     State(state): State<Arc<CoreSanState>>,
-) -> Json<DashboardResponse> {
+) -> Result<Json<DashboardResponse>, StatusCode> {
     let db = state.db.read();
-    let volumes = query_volume_summaries(&db);
+    let (volumes, storage_total_bytes, storage_free_bytes) = query_volume_summaries(&db)?;
     let benchmark_summary = query_benchmark_summary(&db);
 
-    let total_capacity_bytes: u64 = volumes.iter().map(|v| v.total_bytes).sum();
-    let free_bytes: u64 = volumes.iter().map(|v| v.free_bytes).sum();
+    let total_capacity_bytes = checked_sum(volumes.iter().map(|v| v.total_bytes))?;
+    let free_bytes = checked_sum(volumes.iter().map(|v| v.free_bytes))?;
     let used_capacity_bytes = total_capacity_bytes.saturating_sub(free_bytes);
 
     let total_files: u64 = db.query_row(
@@ -164,45 +154,52 @@ pub async fn dashboard(
         claimed_disks: disks2.iter().filter(|d| matches!(d.status,
             crate::storage::disk::DiskStatus::Claimed { .. }
         )).count() as u32,
-        storage_total_bytes: db.query_row(
-            "SELECT COALESCE(SUM(total_bytes), 0) FROM backends WHERE status = 'online' AND claimed_disk_id != ''",
-            [], |row| row.get(0),
-        ).unwrap_or(0),
-        storage_free_bytes: db.query_row(
-            "SELECT COALESCE(SUM(free_bytes), 0) FROM backends WHERE status = 'online' AND claimed_disk_id != ''",
-            [], |row| row.get(0),
-        ).unwrap_or(0),
+        storage_total_bytes,
+        storage_free_bytes,
         benchmark_summary,
         quorum_status: quorum_status2,
         is_leader: is_leader2,
     };
 
-    Json(DashboardResponse {
+    Ok(Json(DashboardResponse {
         status,
         total_capacity_bytes,
         used_capacity_bytes,
         total_files,
         replication_pending,
         integrity_errors,
-    })
+    }))
 }
 
-fn query_volume_summaries(db: &rusqlite::Connection) -> Vec<VolumeStatusSummary> {
-    let backends = super::volumes::capacity_backends(db).unwrap_or_default();
+fn checked_sum(mut bytes: impl Iterator<Item = u64>) -> Result<u64, StatusCode> {
+    bytes.try_fold(0u64, u64::checked_add).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn query_volume_summaries(
+    db: &rusqlite::Connection,
+) -> Result<(Vec<VolumeStatusSummary>, u64, u64), StatusCode> {
+    let db_error = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    // Use the same decoded pool for raw totals and per-volume RAID capacity.
+    let backends = super::volumes::capacity_backends(db).map_err(db_error)?;
+    let total_bytes = checked_sum(backends.iter().map(|b| b.0))?;
+    let free_bytes = checked_sum(backends.iter().map(|b| b.1))?;
     let mut stmt = db.prepare(
         "SELECT id, name, ftt, local_raid, chunk_size_bytes, status FROM volumes"
-    ).unwrap();
+    ).map_err(db_error)?;
 
-    let volumes: Vec<VolumeStatusSummary> = stmt.query_map([], |row| {
+    let rows = stmt.query_map([], |row| {
         let vol_id: String = row.get(0)?;
         let ftt: u32 = row.get(2)?;
         Ok((vol_id, row.get(1)?, ftt, row.get::<_, String>(3)?, row.get::<_, u64>(4)?,
             row.get::<_, String>(5)?))
-    }).unwrap().filter_map(|r| r.ok()).map(|(vol_id, name, ftt, local_raid, chunk_size, status)| {
+    }).map_err(db_error)?;
+    let mut volumes = Vec::new();
+    for row in rows {
+        let (vol_id, name, ftt, local_raid, chunk_size, status) = row.map_err(db_error)?;
         let (total, free) = super::volumes::compute_raid_capacity(&backends, &local_raid);
         let (total_chunks, synced_chunks, stale_chunks) = query_chunk_counts(db, &vol_id);
         let (protected_files, degraded_files) = query_protection_counts(db, &vol_id, ftt);
-        VolumeStatusSummary {
+        volumes.push(VolumeStatusSummary {
             volume_id: vol_id,
             volume_name: name,
             ftt,
@@ -217,10 +214,9 @@ fn query_volume_summaries(db: &rusqlite::Connection) -> Vec<VolumeStatusSummary>
             stale_chunks,
             protected_files,
             degraded_files,
-        }
-    }).collect();
-
-    volumes
+        });
+    }
+    Ok((volumes, total_bytes, free_bytes))
 }
 
 #[test]
@@ -235,7 +231,7 @@ fn heartbeat_uses_claimed_online_inventory_for_thin_volumes() {
            ('old','local','offline',1000,900,'offline','old');"
     ).unwrap();
     let capacity = || {
-        let v = query_volume_summaries(&db).pop().unwrap();
+        let v = query_volume_summaries(&db).unwrap().0.pop().unwrap();
         assert_eq!(v.total_chunks, 0);
         (v.backend_count, v.total_bytes, v.free_bytes)
     };
@@ -341,7 +337,6 @@ fn query_protection_counts(db: &rusqlite::Connection, volume_id: &str, ftt: u32)
     if ftt == 0 {
         return (0, 0);
     }
-    let required = ftt + 1;
 
     let protected: u64 = db.query_row(
         "SELECT COUNT(*) FROM file_map fm
@@ -502,4 +497,32 @@ fn discover_interfaces() -> Vec<NetworkInterface> {
     }
 
     result
+}
+
+#[test]
+fn status_pool_read_failure_is_not_empty_capacity() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::init(&db).unwrap();
+    let (volumes, total, free) = query_volume_summaries(&db).unwrap();
+    assert!(volumes.is_empty());
+    assert_eq!((total, free), (0, 0));
+    db.execute_batch(
+        "INSERT INTO backends(id,node_id,path,total_bytes,free_bytes,claimed_disk_id)
+         VALUES('a','local','a',100,70,'a'),('b','local','b',200,-1,'b');",
+    )
+    .unwrap();
+    assert!(matches!(
+        query_volume_summaries(&db),
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    ));
+    db.execute("UPDATE backends SET free_bytes=80 WHERE id='b'", [])
+        .unwrap();
+    let (_, total, free) = query_volume_summaries(&db).unwrap();
+    assert_eq!((total, free), (300, 150));
+    db.execute_batch("ALTER TABLE backends RENAME TO unavailable")
+        .unwrap();
+    assert!(matches!(
+        query_volume_summaries(&db),
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    ));
 }

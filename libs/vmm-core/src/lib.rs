@@ -12,3 +12,4 @@ pub mod san_mgmt;
 pub mod san_object;
 pub mod snapshot;
 pub mod gpu;
+pub mod san_volume;

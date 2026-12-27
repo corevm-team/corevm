@@ -938,97 +938,336 @@ pub async fn trigger_repair(
 
 // ── Feature: Remove Host from Volume ────────────────────────────
 
-#[derive(Deserialize)]
-pub struct RemoveHostRequest {
-    pub node_id: String,
-}
+use vmm_core::san_volume::{RemovalCode, RemovalConflict, RemoveHostRequest, RemoveHostResponse};
+type RemovalResult = Result<Json<RemoveHostResponse>, (StatusCode, Json<serde_json::Value>)>;
 
-#[derive(Serialize)]
-pub struct RemoveHostResponse {
-    pub success: bool,
-    pub replicas_removed: u64,
-    pub message: String,
-}
-
-/// POST /api/volumes/{id}/remove-host — remove a host's participation in a volume.
-/// Checks if sync is complete and FTT won't be violated, then removes chunk_replicas
-/// for that node from this volume.
+/// POST /api/volumes/{id}/remove-host — change only this volume's replica metadata.
 pub async fn remove_host_from_volume(
     State(state): State<Arc<CoreSanState>>,
     Path(id): Path<String>,
     Json(body): Json<RemoveHostRequest>,
-) -> Result<Json<RemoveHostResponse>, (StatusCode, String)> {
-    let db = state.db.write();
+) -> RemovalResult {
+    remove_host_replicas(&mut state.db.write(), &id, &body.node_id)
+}
 
-    // Verify volume exists and get FTT
-    let ftt: u32 = db.query_row(
-        "SELECT ftt FROM volumes WHERE id = ?1",
-        rusqlite::params![&id], |row| row.get(0),
-    ).map_err(|_| (StatusCode::NOT_FOUND, "Volume not found".into()))?;
+fn remove_host_replicas(db: &mut rusqlite::Connection, volume: &str, node: &str) -> RemovalResult {
+    use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
-    let required_nodes = ftt + 1;
-
-    // Check for pending syncs (chunks in 'syncing' state for this node in this volume)
-    let syncing_count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM chunk_replicas cr
-         JOIN file_chunks fc ON fc.id = cr.chunk_id
-         JOIN file_map fm ON fm.id = fc.file_id
-         WHERE fm.volume_id = ?1 AND cr.node_id = ?2 AND cr.state = 'syncing'",
-        rusqlite::params![&id, &body.node_id], |row| row.get(0),
-    ).unwrap_or(0);
-
-    if syncing_count > 0 {
-        return Err((StatusCode::CONFLICT,
-            format!("Node {} has {} chunks still syncing for this volume. Wait for sync to complete.",
-                body.node_id, syncing_count)));
+    let error = |status, message: &str| (status, Json(serde_json::json!({"error":message})));
+    let db_error = |_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot verify host removal",
+        )
+    };
+    let conflict = |code| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!(RemovalConflict::new(code, volume, node))),
+        )
+    };
+    if node.is_empty() || node.trim() != node {
+        return Err(error(StatusCode::BAD_REQUEST, "Invalid node ID"));
+    }
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let ftt: u32 = tx
+        .query_row("SELECT ftt FROM volumes WHERE id=?1", [volume], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(db_error)?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "Volume not found"))?;
+    // The creation and update APIs only accept FTT 0..=2.
+    if ftt > 2 {
+        return Err(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Invalid stored FTT",
+        ));
     }
 
-    // Check if removing this node would violate FTT for any chunk.
-    // For each chunk in this volume, count distinct synced nodes EXCLUDING the target node.
-    // If any chunk would have fewer than required_nodes, reject.
-    let violation_count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM (
-            SELECT fc.id AS chunk_id,
-                   (SELECT COUNT(DISTINCT cr2.node_id) FROM chunk_replicas cr2
-                    WHERE cr2.chunk_id = fc.id AND cr2.state = 'synced' AND cr2.node_id != ?3) AS remaining_nodes
-            FROM file_chunks fc
-            JOIN file_map fm ON fm.id = fc.file_id
-            WHERE fm.volume_id = ?1
-              AND fc.id IN (SELECT chunk_id FROM chunk_replicas WHERE node_id = ?2 AND state = 'synced')
-        ) sub WHERE sub.remaining_nodes < ?4",
-        rusqlite::params![&id, &body.node_id, &body.node_id, required_nodes],
-        |row| row.get(0),
-    ).unwrap_or(0);
-
-    if violation_count > 0 {
-        return Err((StatusCode::CONFLICT,
-            format!(
-                "Removing node {} would violate FTT={} for {} chunk(s). \
-                 Ensure sufficient replicas exist on other nodes before removing this host.",
-                body.node_id, ftt, violation_count
-            )));
+    let (expected, synced): (usize, usize) = tx
+        .query_row(
+            "SELECT COUNT(*), COUNT(CASE WHEN cr.state='synced' THEN 1 END)
+         FROM chunk_replicas cr JOIN file_chunks fc ON fc.id=cr.chunk_id
+         JOIN file_map f ON f.id=fc.file_id WHERE f.volume_id=?1 AND cr.node_id=?2",
+            params![volume, node],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db_error)?;
+    let pending: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM repair_intents_v1 i JOIN file_map f ON f.id=i.file_id
+                       WHERE f.volume_id=?1 AND i.node_id=?2)
+             OR EXISTS(SELECT 1 FROM file_replicas r JOIN file_map f ON f.id=r.file_id
+                       JOIN backends b ON b.id=r.backend_id
+                       WHERE f.volume_id=?1 AND b.node_id=?2 AND r.state<>'synced')",
+            params![volume, node],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if pending || expected != synced {
+        return Err(conflict(RemovalCode::ReplicasPending));
+    }
+    if expected == 0 {
+        return Err(conflict(RemovalCode::NoReplicas));
     }
 
-    // Safe to remove: delete all chunk_replicas for this node for chunks in this volume
-    let removed: usize = db.execute(
-        "DELETE FROM chunk_replicas WHERE node_id = ?1 AND chunk_id IN (
-            SELECT fc.id FROM file_chunks fc
-            JOIN file_map fm ON fm.id = fc.file_id
-            WHERE fm.volume_id = ?2
-        )",
-        rusqlite::params![&body.node_id, &id],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Delete replicas failed: {}", e)))?;
+    // Count distinct remaining hosts, never individual mirror copies.
+    let violations: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM file_chunks fc JOIN file_map f ON f.id=fc.file_id
+         WHERE f.volume_id=?1
+           AND EXISTS(SELECT 1 FROM chunk_replicas r WHERE r.chunk_id=fc.id AND r.node_id=?2)
+           AND (SELECT COUNT(DISTINCT r.node_id) FROM chunk_replicas r
+                WHERE r.chunk_id=fc.id AND r.node_id<>?2 AND r.state='synced'
+                  AND typeof(r.node_id)='text' AND trim(r.node_id)<>'' AND trim(r.node_id)=r.node_id) < ?3",
+            params![volume, node, ftt + 1],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if violations != 0 {
+        return Err(conflict(RemovalCode::FttInsufficient));
+    }
 
-    tracing::info!("Removed host {} from volume {}: {} replica records deleted",
-        body.node_id, id, removed);
+    let before = tx.total_changes();
+    let removed = tx
+        .execute(
+            "DELETE FROM chunk_replicas WHERE node_id=?1 AND state='synced' AND chunk_id IN (
+            SELECT fc.id FROM file_chunks fc JOIN file_map f ON f.id=fc.file_id
+            WHERE f.volume_id=?2)",
+            params![node, volume],
+        )
+        .map_err(db_error)?;
+    // SQLite reports direct deletes separately from trigger side effects.
+    if removed != expected || tx.total_changes() - before != expected as u64 {
+        return Err(conflict(RemovalCode::RemovalIncomplete));
+    }
+    tx.commit().map_err(db_error)?;
+    tracing::info!("Removed host {node} from volume {volume}: {removed} replica records deleted");
+    Ok(Json(RemoveHostResponse::confirmed(
+        volume,
+        node,
+        removed as u64,
+    )))
+}
 
-    Ok(Json(RemoveHostResponse {
-        success: true,
-        replicas_removed: removed as u64,
-        message: format!("Removed node {} from volume. {} replica records deleted. \
-                          Chunk files on the remote node can be cleaned up separately.",
-            body.node_id, removed),
-    }))
+#[cfg(test)]
+mod remove_host_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO volumes(id,name,ftt) VALUES('v','first',1),('w','second',2);
+             INSERT INTO file_map(id,volume_id,rel_path) VALUES(1,'v','disk'),(2,'w','disk');
+             INSERT INTO file_chunks(id,file_id,chunk_index,offset_bytes,size_bytes)
+                 VALUES(1,1,0,0,8),(2,1,1,8,8),(3,2,0,0,8);
+             INSERT INTO backends(id,node_id,path) VALUES('local','a','/unused');
+             INSERT INTO chunk_replicas(chunk_id,node_id,backend_id,state) VALUES
+                (1,'a','local','synced'),(2,'a','local','synced'),(3,'a','local','stale'),
+                (1,'b','b1','synced'),(1,'c','c1','synced'),
+                (2,'b','b1','synced'),(2,'b','b2','synced'),(2,'c','c1','synced');",
+        )
+        .unwrap();
+        db
+    }
+
+    fn rows(db: &Connection) -> Vec<(i64, String, String, String)> {
+        db.prepare(
+            "SELECT chunk_id,node_id,backend_id,state FROM main.chunk_replicas ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn replies_identify_the_exact_volume_node_and_conflict() {
+        let mut db = fixture();
+        for (setup,code) in [
+            ("UPDATE volumes SET ftt=2 WHERE id='v'", "coresan_ftt_insufficient"),
+            ("UPDATE chunk_replicas SET state='stale' WHERE chunk_id=1 AND node_id='a'", "coresan_replicas_pending"),
+            ("UPDATE volumes SET ftt=1 WHERE id='v'; UPDATE chunk_replicas SET state='synced' WHERE chunk_id=1 AND node_id='a'; CREATE TRIGGER skip BEFORE DELETE ON chunk_replicas BEGIN SELECT RAISE(IGNORE); END;", "coresan_removal_incomplete"),
+        ] {
+            db.execute_batch(setup).unwrap();
+            let (status, Json(reply)) = remove_host_replicas(&mut db,"v","a").unwrap_err();
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(reply["code"],code);
+            assert_eq!(reply["volume_id"],"v");
+            assert_eq!(reply["node_id"],"a");
+        }
+        db.execute_batch("DROP TRIGGER skip").unwrap();
+        let reply = remove_host_replicas(&mut db, "v", "a").unwrap().0;
+        assert_eq!(
+            (
+                reply.volume_id.as_str(),
+                reply.node_id.as_str(),
+                reply.replicas_removed
+            ),
+            ("v", "a", 2)
+        );
+        let (_, Json(repeat)) = remove_host_replicas(&mut db, "v", "a").unwrap_err();
+        assert_eq!(repeat["code"], "coresan_no_replicas");
+    }
+
+    fn denied(db: &mut Connection, code: StatusCode) {
+        let before = rows(db);
+        assert!(matches!(remove_host_replicas(db, "v", "a"), Err((status, _)) if status == code));
+        assert!(db.is_autocommit());
+        assert_eq!(rows(db), before);
+    }
+
+    #[test]
+    fn rejects_failed_counts_and_invalid_policy() {
+        for node in ["a", "b"] {
+            let mut db = fixture();
+            db.execute_batch(&format!(
+                "CREATE TEMP VIEW chunk_replicas AS SELECT chunk_id,node_id,backend_id,
+                 CASE WHEN node_id='{node}' THEN abs(-9223372036854775808) ELSE state END AS state
+                 FROM main.chunk_replicas;
+                 CREATE TEMP TRIGGER unexpected INSTEAD OF DELETE ON chunk_replicas BEGIN SELECT RAISE(IGNORE); END;"
+            )).unwrap();
+            denied(&mut db, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let mut db = fixture();
+        db.execute_batch("ALTER TABLE repair_intents_v1 RENAME TO missing_intents")
+            .unwrap();
+        denied(&mut db, StatusCode::INTERNAL_SERVER_ERROR);
+        let mut db = fixture();
+        for ftt in ["-1", "3", "4294967295", "invalid"] {
+            db.execute("UPDATE volumes SET ftt=?1 WHERE id='v'", [ftt])
+                .unwrap();
+            denied(&mut db, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        db.execute_batch("ALTER TABLE volumes RENAME TO missing")
+            .unwrap();
+        denied(&mut db, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn rejects_pending_work_and_insufficient_distinct_nodes() {
+        let mut db = fixture();
+        for status in ["syncing", "stale", "error", "unknown"] {
+            db.execute(
+                "UPDATE chunk_replicas SET state=?1 WHERE node_id='a' AND chunk_id=2",
+                [status],
+            )
+            .unwrap();
+            denied(&mut db, StatusCode::CONFLICT);
+        }
+        db.execute_batch(
+            "UPDATE chunk_replicas SET state='synced' WHERE chunk_id=2;
+            UPDATE chunk_replicas SET state='stale' WHERE node_id='c' AND chunk_id=2;",
+        )
+        .unwrap();
+        denied(&mut db, StatusCode::CONFLICT);
+        db.execute_batch(
+            "UPDATE chunk_replicas SET state='synced' WHERE chunk_id=2;
+            INSERT INTO file_replicas(file_id,backend_id,state) VALUES(1,'local','syncing');",
+        )
+        .unwrap();
+        denied(&mut db, StatusCode::CONFLICT);
+        db.execute_batch(
+            "DELETE FROM file_replicas;
+            INSERT INTO repair_intents_v1 VALUES(1,'local','a',1,zeroblob(16),1,'sha','/unused');",
+        )
+        .unwrap();
+        denied(&mut db, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn rollback_incomplete_delete_and_commit_failure() {
+        for action in [
+            "SELECT RAISE(IGNORE)",
+            "SELECT RAISE(FAIL,'fault')",
+            "DELETE FROM chunk_replicas WHERE chunk_id=3",
+        ] {
+            let mut db = fixture();
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER fault BEFORE DELETE ON chunk_replicas
+                WHEN OLD.chunk_id=2 BEGIN {action}; END;"
+            ))
+            .unwrap();
+            denied(
+                &mut db,
+                if action.contains("FAIL") {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::CONFLICT
+                },
+            );
+        }
+        let mut db = fixture();
+        db.execute_batch(
+            "CREATE TABLE fault(chunk INTEGER, backend TEXT, node TEXT,
+            FOREIGN KEY(chunk,backend,node) REFERENCES chunk_replicas(chunk_id,backend_id,node_id)
+            DEFERRABLE INITIALLY DEFERRED);
+            INSERT INTO fault VALUES(2,'local','a');",
+        )
+        .unwrap();
+        denied(&mut db, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn enforces_ftt_zero_and_two_for_every_affected_chunk() {
+        let mut db = fixture();
+        db.execute_batch("UPDATE volumes SET ftt=2 WHERE id='v'")
+            .unwrap();
+        denied(&mut db, StatusCode::CONFLICT);
+        db.execute_batch(
+            "INSERT INTO chunk_replicas(chunk_id,node_id,state)
+             VALUES(1,'d','synced'),(2,'d','synced');",
+        )
+        .unwrap();
+        assert_eq!(
+            remove_host_replicas(&mut db, "v", "a")
+                .unwrap()
+                .0
+                .replicas_removed,
+            2
+        );
+
+        let mut db = fixture();
+        db.execute_batch(
+            "UPDATE volumes SET ftt=0 WHERE id='v';
+             DELETE FROM chunk_replicas WHERE chunk_id=2 AND node_id<>'a';",
+        )
+        .unwrap();
+        denied(&mut db, StatusCode::CONFLICT);
+        db.execute(
+            "INSERT INTO chunk_replicas(chunk_id,node_id,state) VALUES(2,'d','synced')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            remove_host_replicas(&mut db, "v", "a")
+                .unwrap()
+                .0
+                .replicas_removed,
+            2
+        );
+    }
+
+    #[test]
+    fn removes_only_requested_host_and_volume_at_exact_ftt() {
+        let mut db = fixture();
+        let mut expected = rows(&db);
+        expected.retain(|(chunk, node, _, _)| node != "a" || *chunk == 3);
+        let response = remove_host_replicas(&mut db, "v", "a").unwrap().0;
+        assert_eq!(response.replicas_removed, 2);
+        assert_eq!(rows(&db), expected);
+        denied(&mut db, StatusCode::CONFLICT);
+        assert!(matches!(
+            remove_host_replicas(&mut db, "missing", "a"),
+            Err((StatusCode::NOT_FOUND, _))
+        ));
+    }
 }
 
 fn format_size(bytes: u64) -> String {
