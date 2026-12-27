@@ -437,13 +437,21 @@ export default function VmDetail() {
           setActiveTab('migration', false, { key: policyKey, target, source })
         }} /> :
         <Card className="text-sm space-y-2">
-          <h2 id="ha-heading" tabIndex={-1} className="font-semibold">High availability</h2>
+          <h2 id="ha-heading" tabIndex={-1} aria-describedby={operator ? undefined : 'ha-reader-help'}
+            className="font-semibold">High availability</h2>
           {operator ? <>
             <p>Inventory protection flag · {vm.ha_protected === true ? 'Enabled' : vm.ha_protected === false ? 'Disabled' : 'Unknown'}</p>
             <p>This flag cannot confirm recovery readiness. Ask an administrator to verify quorum, source isolation and exclusive access to each disk.</p>
             <Link className="text-vmm-accent" to={'/operations/tasks?vm=' + encodeURIComponent(vm.id)}>Recent VM tasks</Link>
-          </> : <p>HA checks require administrator access. You can review this VM’s configured disks.</p>}
-          <Link className="block text-vmm-accent underline" to={'/vms/' + encodeURIComponent(vm.id) + '?tab=storage'}>Review attached disks</Link>
+          </> : <p id="ha-reader-help" lang={holdLanguage}>
+            {holdLanguage === 'de'
+              ? 'Die HA-Prüfung benötigt Administratorrechte für Cluster- und Speicherdaten. Öffnen Sie die Datenträgerliste und prüfen Sie die Pfade dieser VM. Die Liste ist schreibgeschützt und bestätigt keine Startfreigabe.'
+              : 'HA checks require administrator access to cluster and storage data. Open the disk list to check this VM’s disk paths. This read-only list cannot confirm permission to start the VM.'}
+          </p>}
+          <Link className="block text-vmm-accent underline wrap-anywhere" lang={operator ? 'en' : holdLanguage}
+            to={'/vms/' + encodeURIComponent(vm.id) + '?tab=storage'}>
+            {!operator && holdLanguage === 'de' ? 'Angeschlossene Datenträger prüfen' : 'Review attached disks'}
+          </Link>
         </Card>)}
 
       {/* ── Logs Tab ───────────────────────────────────────────────── */}

@@ -127,15 +127,22 @@ function TaskResults({ id, vm, origin, restore, expected, migrationTime }: { mig
   const vmLink = vm && operator && !['.', '..'].includes(vm) && !vm.includes('/') &&
     <Link className="text-sm text-vmm-accent wrap-anywhere" to={'/vms/' + encodeURIComponent(vm) + '?tab=ha'}>VM HA · {vm}</Link>
   const title = <h1 ref={heading} tabIndex={-1} className="text-2xl" aria-describedby={denied ? 'task-denied' : vm ? 'vm-task-scope' : undefined}>Tasks</h1>
-  const returnLink = origin && <Link className="block text-sm text-vmm-accent wrap-anywhere"
+  const returnLink = origin && <Link lang={denied && de ? 'de' : 'en'} className="block text-sm text-vmm-accent wrap-anywhere"
     to={'/operations/tasks?vm=' + encodeURIComponent(origin)} state={{ vmTasks: { vm: origin, task: id } }}>
-    Back to tasks for VM · {origin}
+    {denied && de ? 'Zurück zu den Aufgaben für VM' : 'Back to tasks for VM'} · {origin}
   </Link>
   if (denied) return <div className="space-y-3">
     {title}
-    {returnLink}
-    <p id="task-denied" role="alert">You do not have permission to view {id ? 'this task' : 'tasks'}.</p>
-    <Link className="text-vmm-accent" to={id ? '/operations/tasks' : '/'}>{id ? 'Return to recent tasks' : 'Return to overview'}</Link>
+    <p id="task-denied" role="alert" lang={de ? 'de' : 'en'}>
+      {id
+        ? (de ? 'Sie dürfen diese Aufgabe nicht ansehen.' : 'You do not have permission to view this task.')
+        : (de ? 'Sie dürfen die Aufgabenliste nicht ansehen.' : 'You do not have permission to view tasks.')}
+    </p>
+    {returnLink || <Link lang={de ? 'de' : 'en'} className="inline-block text-vmm-accent underline" to={id ? '/operations/tasks' : '/'}>
+      {id
+        ? (de ? 'Zurück zu den letzten Aufgaben' : 'Return to recent tasks')
+        : (de ? 'Zurück zur Übersicht' : 'Return to overview')}
+    </Link>}
   </div>
   const history = taskSelection(task?.details_json)
   const isRecovery = task?.task_type === 'vm.ha_restart' || task?.task_type === 'vm.ha_restore'

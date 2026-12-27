@@ -23,6 +23,22 @@ const policy = {
 }
 
 // All network requests are intercepted. No real credentials or running guests.
+async function readerDisks(page, de) {
+  const main = page.locator('main')
+  const help = main.locator('#ha-reader-help')
+  await help.waitFor()
+  assert.equal(await main.locator('#ha-heading').getAttribute('aria-describedby'), 'ha-reader-help')
+  assert.equal(await help.getAttribute('lang'), de ? 'de' : 'en')
+  assert.match(await help.innerText(), de
+    ? /HA-Prüfung benötigt Administratorrechte für Cluster- und Speicherdaten.*Datenträgerliste.*Pfade dieser VM.*schreibgeschützt.*keine Startfreigabe/
+    : /HA checks require administrator access to cluster and storage data.*disk list.*disk paths.*read-only.*cannot confirm permission to start/)
+  const link = main.getByRole('link', { name: de ? 'Angeschlossene Datenträger prüfen' : 'Review attached disks', exact: true })
+  assert.equal(await main.locator('a[href$="?tab=storage"]').count(), 1)
+  assert.equal(await link.getAttribute('href'), '/vms/vm0?tab=storage')
+  assert.equal(await link.getAttribute('lang'), de ? 'de' : 'en')
+  return link
+}
+
 async function taskHaLink(page, vm, review) {
   const de = await page.evaluate(() => navigator.language.startsWith('de'))
   const name = review ? (de ? 'HA-Aktivierung prüfen' : 'Review HA activation') : (de ? 'HA prüfen' : 'Review HA')
@@ -1966,13 +1982,14 @@ async function exercise(page, mode) {
     const rejected = page.waitForResponse(r => r.url().endsWith('/api/tasks') && r.status() === 403)
     overrides.set('tasks', [{ error: 'Access revoked' }, 403])
     await rejected
-    await main.getByRole('alert').filter({ hasText: /permission to view tasks/ }).waitFor()
+    const de = await page.evaluate(() => navigator.language.startsWith('de'))
+    await main.getByRole('alert').filter({ hasText: de ? 'Sie dürfen die Aufgabenliste nicht ansehen.' : 'You do not have permission to view tasks.' }).waitFor()
     await main.getByRole('heading', { name: 'Tasks' }).and(main.locator(':focus')).waitFor()
     assert.equal(await main.locator('table, input, button, [title="private-task"]').count(), 0)
     assert.equal(await main.getByText(/vm0|Prior task detail|private-task/).count(), 0)
     assert.equal(await main.getByRole('link').count(), 1)
     await page.keyboard.press('Tab')
-    const back = main.getByRole('link', { name: 'Return to overview' })
+    const back = main.getByRole('link', { name: de ? 'Zurück zur Übersicht' : 'Return to overview', exact: true })
     assert(await back.evaluate(el => el === document.activeElement))
     assert.equal(await back.getAttribute('href'), '/')
     await checkWidth(page)
@@ -1988,7 +2005,23 @@ async function exercise(page, mode) {
     const main = page.locator('main')
     const list = '/operations/tasks?vm=vm0'
     const row = main.getByTitle('reader-task', { exact: true })
-    for (const [status, lang] of [['failed', 'de'], ['needs_review', 'en'], ['needs_review', 'de'], ['failed', 'en'], ['completed', 'de']]) {
+    const mobile = process.argv.includes('--focus-visibility')
+    async function visibleFocus(item) {
+      await item.and(page.locator(':focus')).waitFor()
+      if (!mobile) return
+      // Do not scroll the locator into view. Test where keyboard navigation left it.
+      const visible = await item.evaluate(el => {
+        const area = el.closest('main').getBoundingClientRect()
+        const rect = el.getBoundingClientRect()
+        if (rect.top < Math.max(0, area.top) || rect.bottom > Math.min(innerHeight, area.bottom) ||
+            rect.left < Math.max(0, area.left) || rect.right > Math.min(innerWidth, area.right)) return false
+        return [rect.top + 1, (rect.top + rect.bottom) / 2, rect.bottom - 1].every(y =>
+          el.contains(document.elementFromPoint((rect.left + rect.right) / 2, y)))
+      })
+      assert(visible, 'Focused element clipped or covered: ' + item)
+    }
+    const cases = mobile ? [['failed', 'de']] : [['failed', 'de'], ['needs_review', 'en'], ['needs_review', 'de'], ['failed', 'en'], ['completed', 'de']]
+    for (const [status, lang] of cases) {
       const task = { ...datasets.tasks[0], id: 'reader-task', status }
       overrides.set('tasks', [[task]])
       overrides.set('tasks/reader-task', [task])
@@ -2006,23 +2039,39 @@ async function exercise(page, mode) {
       }
       assert.equal(await main.locator('a[href*="tab=migration"], a[href*="tab=ha"], #migration-diagnosis').count(), 0)
       assert.equal(await main.getByRole('button', { name: /refresh diagnosis|start|migrate|apply|power on/i }).count(), 0)
-      await main.getByRole('heading', { name: 'Tasks', exact: true }).and(page.locator(':focus')).waitFor()
+      await visibleFocus(main.getByRole('heading', { name: 'Tasks', exact: true }))
       await checkWidth(page)
       await page.keyboard.press('Tab')
-      await main.getByRole('link', { name: 'Back to tasks for VM · vm0', exact: true }).and(page.locator(':focus')).waitFor()
+      const back = main.getByRole('link', { name: 'Back to tasks for VM · vm0', exact: true })
+      await visibleFocus(back)
+      if (mobile) {
+        assert.deepEqual(page.viewportSize(), { width, height: width === 320 ? 640 : 320 })
+        await page.keyboard.press('Tab')
+        await visibleFocus(button('Show all recent tasks'))
+        await page.keyboard.press('End')
+        await page.waitForFunction(() => {
+          const area = document.querySelector('main')
+          return area.scrollTop > 0 && area.scrollTop + area.clientHeight >= area.scrollHeight - 1
+        })
+        await page.keyboard.press('Shift+Tab')
+        await visibleFocus(back)
+      }
       await page.keyboard.press('Enter')
       await page.waitForURL(origin + list)
-      await row.and(page.locator(':focus')).waitFor()
+      await visibleFocus(row)
     }
     assert.deepEqual(diagnoses, [])
     assert.deepEqual(protectionRequests, [])
     assert.deepEqual(writes, [])
     assert.deepEqual(errors, [])
-    console.log(width, 'viewer migration warning, both languages, keyboard return without operator actions')
+    console.log(width, mobile ? 'German migration warning, visible focus after scrolling and keyboard return'
+      : 'viewer migration warning, both languages, keyboard return without operator actions')
     return
   }
   if (cluster && process.argv.includes('--task-return')) {
     const main = page.locator('main')
+    const de = width !== 390
+    await page.addInitScript(value => Object.defineProperty(navigator, 'language', { value }), de ? 'de-DE' : 'en-US')
     const vm = 'vm0'
     const list = '/operations/tasks?vm=' + vm
     const detail = '/operations/tasks?id=job-7'
@@ -2040,7 +2089,6 @@ async function exercise(page, mode) {
     await visit(list)
     async function open(reply, text) {
       overrides.set('tasks/job-7', reply)
-      const de = await page.evaluate(() => navigator.language.startsWith('de'))
       await main.locator('#vm-task-scope').filter({ hasText: de ? /Aufgaben für VM vm0 aus den letzten 50/ : /Tasks for VM vm0 among/ }).waitFor()
       assert.equal(await row.getAttribute('href'), detail)
       assert.equal(await main.getByTitle(other.id).count(), 0)
@@ -2086,15 +2134,44 @@ async function exercise(page, mode) {
     await checkWidth(page)
     overrides.set('tasks', rows)
     await visit(list)
-    await open([{}, 403], /permission to view this task/)
+    async function denied(single, name, href) {
+      const alert = main.getByRole('alert')
+      await alert.waitFor()
+      assert.equal(await alert.innerText(), single
+        ? (de ? 'Sie dürfen diese Aufgabe nicht ansehen.' : 'You do not have permission to view this task.')
+        : (de ? 'Sie dürfen die Aufgabenliste nicht ansehen.' : 'You do not have permission to view tasks.'))
+      assert.equal(await alert.getAttribute('lang'), de ? 'de' : 'en')
+      await focused(heading)
+      assert.equal(await heading.getAttribute('aria-describedby'), await alert.getAttribute('id'))
+      assert.equal(await main.locator('table, input, button, #vm-task-scope').count(), 0)
+      assert.equal(await main.getByRole('link').count(), 1)
+      const exit = main.getByRole('link', { name, exact: true })
+      await page.keyboard.press('Tab')
+      await focused(exit)
+      assert.equal(await exit.getAttribute('href'), href)
+      assert.equal(await exit.getAttribute('lang'), de ? 'de' : 'en')
+      await checkWidth(page)
+    }
+    overrides.set('tasks/job-7', [{}, 403])
+    await row.press('Enter')
+    await page.waitForURL(origin + detail)
+    await denied(true, de ? 'Zurück zu den Aufgaben für VM · vm0' : 'Back to tasks for VM · vm0', list)
+    // History changes before React replaces the detail page. Both pages have an alert.
+    const detailAlert = await main.getByRole('alert').elementHandle()
     await returnToList([{}, 403])
-    await main.getByText(/permission to view tasks/).waitFor()
-    await focused(heading)
+    await page.waitForFunction(oldAlert => !oldAlert.isConnected, detailAlert)
+    await detailAlert.dispose()
+    await denied(false, de ? 'Zurück zur Übersicht' : 'Return to overview', '/')
     assert.equal(await ha.count(), 0)
-    await page.keyboard.press('Tab')
-    await focused(main.getByRole('link', { name: 'Return to overview' }))
-    await checkWidth(page)
+    assert.equal(await main.getByText(/vm0|job-7/).count(), 0)
     overrides.set('tasks', rows)
+    // An untrusted query parameter cannot supply the origin of a denied task.
+    await visit(detail + '&vm=vm01')
+    await denied(true, de ? 'Zurück zu den letzten Aufgaben' : 'Return to recent tasks', '/operations/tasks')
+    assert.equal(await main.getByText(/vm01|job-7/).count(), 0)
+    await page.keyboard.press('Enter')
+    await page.waitForURL(origin + '/operations/tasks')
+    await row.waitFor()
     overrides.set('tasks/job-7', [entry])
     for (const path of [detail, detail + '&vm=vm01']) {
       await visit(path)
@@ -3246,7 +3323,9 @@ async function exercise(page, mode) {
     overrides.set('tasks/0', [task])
     overrides.set(key, [{ ...policy, missing_evidence: [], activation_review: true, recovery_needs_review: true,
       ram_review_phase: 'activation_sent', blockers: ['RAM resume may have reached the target. Check the target before retrying.'] }])
-    await page.addInitScript(() => Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' }))
+    const readerDe = process.argv.includes('--viewer-history') && width !== 390
+    await page.addInitScript(value => Object.defineProperty(navigator, 'language', { configurable: true, value }),
+      readerDe ? 'de-DE' : 'en-US')
     const current = main.getByRole('region', { name: 'Current HA check' })
     const review = current.getByRole('link', { name: 'Review current HA for VM vm0' })
     const back = main.getByRole('link', { name: 'Back to HA task · 0' })
@@ -3254,9 +3333,9 @@ async function exercise(page, mode) {
     await main.locator('a[href="/operations/tasks?id=0"]').press('Enter')
     for (const changed of [false, true]) {
       // A needs_review task can show an English fallback before the HA GET finishes.
-      const lang = changed ? 'de' : 'en'
+      const lang = changed || readerDe ? 'de' : 'en'
       const warning = current.getByRole('region', { name: 'RAM activation' }).getByRole('alert')
-      await warning.getByText(changed
+      await warning.getByText(lang === 'de'
         ? 'Die Aktivierung ist ungeklärt. Prüfen Sie auf beiden Hosts, ob die VM aktiv ist und wer die exklusiven CoreSAN-Schreibrechte besitzt.'
         : 'Activation is uncertain. Check both hosts for an active VM and verify exclusive CoreSAN write access.',
         { exact: true }).waitFor()
@@ -3268,7 +3347,7 @@ async function exercise(page, mode) {
       await page.waitForURL(origin + '/vms/vm0?tab=ha')
       await main.locator('#ha-heading:focus').waitFor()
       const phase = main.getByRole('region', { name: 'RAM activation' }).getByRole('alert')
-      await phase.getByText(changed
+      await phase.getByText(lang === 'de'
         ? /Versandphase.*Weder Zustellung noch Bestätigung .*ACK.*beiden Hosts.*CoreSAN-Schreibrechte/
         : /send phase.*neither delivery nor acknowledgement .*ACK.*both hosts.*CoreSAN write access/).waitFor()
       assert.equal(await phase.getAttribute('lang'), lang)
@@ -3282,7 +3361,49 @@ async function exercise(page, mode) {
       await page.keyboard.press('Enter')
       await page.waitForURL(origin + '/operations/tasks?id=0')
       await main.getByRole('heading', { name: 'Tasks', exact: true }).and(page.locator(':focus')).waitFor()
-      await main.getByRole('link', { name: 'Back to tasks for VM · vm0' }).waitFor()
+      const list = main.getByRole('link', { name: 'Back to tasks for VM · vm0', exact: true })
+      await list.waitFor()
+      if (process.argv.includes('--viewer-history')) {
+        // Keep the actual task and HA history entries while refreshing the account.
+        await current.getByRole('region', { name: 'RAM activation' }).waitFor()
+        role = 'viewer'
+        await page.reload()
+        async function viewerTask() {
+          await main.getByText('Task ID 0', { exact: true }).waitFor()
+          await main.getByRole('heading', { name: 'Tasks', exact: true }).and(page.locator(':focus')).waitFor()
+          assert.equal(await current.count(), 0)
+          assert.equal(await main.locator('a[href$="?tab=ha"]').count(), 0)
+          await page.keyboard.press('Tab')
+          await list.and(page.locator(':focus')).waitFor()
+          assert.equal(await list.getAttribute('href'), '/operations/tasks?vm=vm0')
+          await checkWidth(page)
+        }
+        await viewerTask()
+        await page.goBack()
+        await page.waitForURL(origin + '/vms/vm0?tab=ha')
+        await main.locator('#ha-heading:focus').waitFor()
+        const disks = await readerDisks(page, readerDe)
+        assert.equal(await main.locator('a[href*="/operations/tasks"]').count(), 0)
+        assert.equal(await button('Refresh HA').count(), 0)
+        assert.equal(await button('Save policy').count(), 0)
+        await page.keyboard.press('Tab')
+        await disks.and(page.locator(':focus')).waitFor()
+        await checkWidth(page)
+        await page.goForward()
+        await page.waitForURL(origin + '/operations/tasks?id=0')
+        await viewerTask()
+        await page.keyboard.press('Enter')
+        await page.waitForURL(origin + '/operations/tasks?vm=vm0')
+        await main.locator('a[href="/operations/tasks?id=0"]:focus').waitFor()
+        assert.equal(await main.locator('a[href$="?tab=ha"]').count(), 0)
+        assert(protectionRequests.length > 0 && protectionRequests.every(([user, path, method]) =>
+          user === 'admin' && path === key && method === 'GET'))
+        assert.deepEqual(diagnoses, [])
+        assert.deepEqual(writes, [])
+        assert.deepEqual(errors, [])
+        console.log(width, 'HA history after role loss, viewer focus and filtered task return')
+        return
+      }
     }
     await main.getByText(/does not match the requested task/).waitFor()
     assert.equal(await current.count(), 0)
@@ -3294,10 +3415,13 @@ async function exercise(page, mode) {
   }
   if (cluster && process.argv.includes('--ha-readonly-disks')) {
     const main = page.locator('main')
-    const link = main.getByRole('link', { name: 'Review attached disks' })
+    const de = width === 320 || width === 640
+    await page.addInitScript(value => Object.defineProperty(navigator, 'language', { value }), de ? 'de-DE' : 'en-US')
     const key = 'vms/vm0/ha'
     overrides.set(key, [{ error: 'Forbidden' }, 403])
     async function disks() {
+      const link = role === 'viewer' ? await readerDisks(page, de)
+        : main.getByRole('link', { name: 'Review attached disks', exact: true })
       await link.waitFor()
       assert.equal(await link.getAttribute('href'), '/vms/vm0?tab=storage')
       assert.equal(await button('Save policy').count(), 0)
@@ -3316,11 +3440,9 @@ async function exercise(page, mode) {
     role = 'viewer'
     await visit('/vms/vm0?tab=ha')
     await main.locator('#ha-heading:focus').waitFor()
-    await main.getByText(/HA checks require administrator access/).waitFor()
     assert.equal(await main.getByRole('link', { name: 'Recent VM tasks' }).count(), 0)
     await disks()
     await button('HA information').press('Enter')
-    await main.getByText(/HA checks require administrator access/).waitFor()
     await disks()
     assert.deepEqual(protectionRequests, [])
     role = 'admin'
@@ -4049,7 +4171,8 @@ async function linkChecks(page, visit, button, overrides, cluster) {
   await main.getByText('Task ID 0').waitFor()
   overrides.set('tasks/0', [{}, 403])
   await page.reload()
-  await main.getByText(/permission to view this task/).waitFor()
+  await main.getByText(await page.evaluate(() => navigator.language.startsWith('de'))
+    ? 'Sie dürfen diese Aufgabe nicht ansehen.' : 'You do not have permission to view this task.', { exact: true }).waitFor()
   assert.equal(await button('Copy task link').count(), 0)
   overrides.set('tasks/0', [{}, 404])
   await page.reload()
@@ -7172,9 +7295,11 @@ async function main() {
     const widths = process.argv.includes('--cpu-timeout') || process.argv.includes('--vgpu-retry') ? [390] : focused || process.argv.includes('--console-retry') || process.argv.includes('--console-auth') || process.argv.includes('--console-fullscreen') || process.argv.includes('--console-session') || process.argv.includes('--console-keys') || process.argv.includes('--lazy-console') || process.argv.includes('--picker-retry') || process.argv.includes('--vgpu-guide') || process.argv.includes('--gpu-unmeasured') || process.argv.includes('--vm-confirm') || process.argv.includes('--gpu-switch') || process.argv.includes('--vgpu-first-error') || process.argv.includes('--native-start') || process.argv.includes('--gpu-loss') || process.argv.includes('--scope') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows') || process.argv.includes('--firmware') || process.argv.includes('--disk-conflict') || process.argv.includes('--close') || process.argv.includes('--ha') || process.argv.includes('--power') || process.argv.includes('--storage') || process.argv.includes('--migration') ? [320, 390, 1366] : process.argv.includes('--navigation') ? [390]
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
+    const checkFocus = ['--task-return', '--migration-viewer', '--focus-visibility'].every(arg => process.argv.includes(arg))
+    if (checkFocus) widths.splice(0, widths.length, 320, 640)
     if (process.argv.includes('--ha-readonly-disks')) widths.push(640)
     for (const mode of modes) for (const width of widths) {
-      const landscape = width === 640 && process.argv.includes('--ha-readonly-disks')
+      const landscape = width === 640 && (checkFocus || process.argv.includes('--ha-readonly-disks'))
       const page = await browser.newPage({ hasTouch: landscape, viewport: { width, height: landscape ? 320 : width === 320 ? 640 : 840 } })
       const live = await require('../../../tools/test-live/browser.cjs')(page, 'Portal · ' + mode)
       try {
