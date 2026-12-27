@@ -3,6 +3,7 @@ import argparse
 import ctypes
 from contextlib import contextmanager
 import hashlib
+import json
 import stat
 import os
 from pathlib import Path
@@ -322,8 +323,11 @@ def supervise(binary, env, cancelled, preview, timeout=150, *, cpu=False, worker
             raise RuntimeError('Guest or worker failed')
         out.seek(0)
         err.seek(0)
-        verify(out.read(), err.read(), env, cpu=cpu, worker=worker is not None)
+        budget = verify(out.read(), err.read(), env, cpu=cpu, worker=worker is not None)
         images.check_serial(serial.read_bytes())
+        if not cpu and worker is None:
+            # check_serial validates the entire ordered block. Never copy console text.
+            return dict(budget, com1=['begin', 'frame_0_16384', 'frame_1_16384', 'pass'])
 
 
 def verify(out, err, env, *, cpu=False, worker=False):
@@ -360,6 +364,21 @@ def verify(out, err, env, *, cpu=False, worker=False):
                 raise ValueError('Missing worker identity')
     if len(values) != len(fields) or not required.items() <= values.items():
         raise ValueError('Incomplete worker release')
+    if not cpu:
+        # Project only bounded counters. Pool capacity is a launch input, not a release field.
+        budget = dict(percent=int(values['percent']), limit_bytes=int(values['limit_bytes']),
+                      configured_pool_bytes=int(env[PREFIX+'POOL_BYTES']),
+                      pool_used_bytes=int(values['pool_used_bytes']),
+                      pool_reserved_bytes=int(values['pool_reserved_bytes']))
+        if not (0 < budget['percent'] <= 100
+                and 0 < budget['limit_bytes'] <= budget['configured_pool_bytes'] < 2**64):
+            raise ValueError('Invalid hardware budget')
+        if 'gpu_ns' in values:
+            elapsed = values['gpu_ns']
+            if not re.fullmatch('[0-9]{1,39}', elapsed) or int(elapsed) >= 2**128:
+                raise ValueError('Invalid worker GPU time')
+            budget['gpu_ns'] = int(elapsed)
+        return budget
 
 
 # The Rust test logs first_status once, even when a reset preceded sampling.
@@ -499,11 +518,15 @@ def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None):
         with single.qemu['VMPreview'](f'Allgemein · CVG1 · Debian/KVM · {mode}') as preview:
             preview.step(f'Ein nativer Gast · {mode} und Linux starten')
             try:
-                supervise(executable, env, cancelled, preview, cpu=cpu, worker=worker)
+                proof = supervise(executable, env, cancelled, preview, cpu=cpu, worker=worker)
                 if cancelled():
                     raise RuntimeError('Cancelled')
                 if cpu:
                     status = report_cpu(root, executable, require_ack=worker is not None and executable[2] == NET_HV)
+                else:
+                    record = json.dumps(proof, sort_keys=True, separators=(',', ':'))
+                    with (root/'hardware.json').open('x', encoding='ascii') as stream:
+                        stream.write(record + '\n')
             except FinalSnapshotError as exc:
                 print('PCI_ACKNOWLEDGE_VERIFIED', flush=True)
                 print(str(exc), flush=True)
@@ -532,6 +555,7 @@ def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None):
                 print('KVM CVG1 CPU transport only, 1 guest, challenge, 2 frames, EOF.')
                 return
             preview.finish(True, 'CVG1 · zwei Frames und Worker-Freigabe bestätigt')
+    print('CVG1 hardware', record, flush=True)
     print('KVM CVG1 passed, 1 guest, 2 frames, 3 deliveries, worker released.')
 
 

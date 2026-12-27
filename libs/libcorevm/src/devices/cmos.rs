@@ -51,8 +51,7 @@ pub struct Cmos {
     /// NMI disable flag (bit 7 of port 0x70).
     pub nmi_disabled: bool,
     /// Counter for simulating the RTC Update-In-Progress (UIP) cycle.
-    /// Incremented on each read of status register A; UIP bit toggles
-    /// to simulate the once-per-second update cycle.
+    /// Status A reads advance the cycle unless status B has SET asserted.
     uip_counter: u32,
     /// Accumulated 32.768 kHz RTC base ticks toward the next periodic event.
     periodic_tick_credit: u64,
@@ -344,6 +343,11 @@ impl IoHandler for Cmos {
                 let idx = (self.index & 0x7F) as usize;
                 let mut v = self.data[idx];
                 if idx == 0x0A {
+                    // SET inhibits calendar updates. UIP is read-only even when
+                    // the guest writes bit 7 while adjusting the divider.
+                    if self.data[0x0B] & 0x80 != 0 {
+                        return Ok(u32::from(v & 0x7F));
+                    }
                     // Simulate UIP (Update In Progress) toggle in Status Register A.
                     // Real MC146818 sets bit 7 for ~244µs once per second during the
                     // time update. The Windows HAL polls this in a tight loop to
@@ -394,6 +398,11 @@ impl IoHandler for Cmos {
                     #[cfg(feature = "host_test")]
                     if idx == 0x0A || idx == 0x0B {
                         cmos_log(format_args!("write reg {:02X} = {:02X}", idx, byte));
+                    }
+                    if idx == 0x0B && byte & 0x80 != 0 {
+                        // Cancel any pending update even if the guest never
+                        // polls status A before releasing SET.
+                        self.uip_counter = 0;
                     }
                     self.data[idx] = byte;
                 }
@@ -518,5 +527,79 @@ mod calendar_tests {
             [0, 0, 12, 2, 2, 1, 23, 20],
         );
         check(4, [59, 59, 12, 2, 2, 1, 23, 20], [0, 0, 1, 2, 2, 1, 23, 20]);
+    }
+
+    fn write_reg(c: &mut Cmos, reg: usize, value: u8) {
+        c.write(0x70, 1, reg as u32 | 0x80).unwrap();
+        c.write(0x71, 1, value.into()).unwrap();
+    }
+
+    fn read_reg(c: &mut Cmos, reg: usize) -> u8 {
+        c.write(0x70, 1, reg as u32 | 0x80).unwrap();
+        c.read(0x71, 1).unwrap() as u8
+    }
+
+    #[test]
+    fn set_clears_active_uip_and_preserves_rate() {
+        let mut c = Cmos::new(16 << 20);
+        for _ in 0..512 {
+            read_reg(&mut c, 0x0a);
+        }
+        assert_eq!(read_reg(&mut c, 0x0a), 0xa6);
+        write_reg(&mut c, 0x0b, 0xc2);
+        assert_eq!(read_reg(&mut c, 0x0b), 0xc2);
+        assert_eq!(read_reg(&mut c, 0x0a), 0x26);
+        write_reg(&mut c, 0x0a, 0xa7);
+        for _ in 0..2048 {
+            assert_eq!(read_reg(&mut c, 0x0a), 0x27);
+        }
+    }
+
+    #[test]
+    fn set_blocks_carry_during_calendar_programming() {
+        let mut c = Cmos::new(16 << 20);
+        write_reg(&mut c, 0x0b, 0x82);
+        let date = [0x59, 0x59, 0x23, 4, 0x28, 2, 0x24, 0x20];
+        for (reg, byte) in FIELDS.into_iter().zip(date) {
+            write_reg(&mut c, reg, byte);
+            for _ in 0..1024 {
+                read_reg(&mut c, 0x0a);
+            }
+        }
+        for _ in 0..2048 {
+            read_reg(&mut c, 0x0a);
+        }
+        assert_eq!(FIELDS.map(|reg| read_reg(&mut c, reg)), date);
+        write_reg(&mut c, 0x0b, 2);
+        for _ in 0..1024 {
+            read_reg(&mut c, 0x0a);
+        }
+        assert_eq!(
+            FIELDS.map(|reg| read_reg(&mut c, reg)),
+            [0, 0, 0, 5, 0x29, 2, 0x24, 0x20]
+        );
+    }
+
+    #[test]
+    fn set_aborts_pending_update_and_restarts_one_full_cycle() {
+        let mut c = Cmos::new(16 << 20);
+        for _ in 0..1023 {
+            read_reg(&mut c, 0x0a);
+        }
+        write_reg(&mut c, 0x0b, 0x86);
+        for (reg, byte) in FIELDS.into_iter().zip([59, 59, 23, 7, 31, 12, 99, 20]) {
+            write_reg(&mut c, reg, byte);
+        }
+        // No status A read between setting and clearing SET.
+        write_reg(&mut c, 0x0b, 6);
+        for n in 1..1024 {
+            assert_eq!(read_reg(&mut c, 0x0a) & 0x80 != 0, n >= 512);
+            assert_eq!(read_reg(&mut c, 0), 59);
+        }
+        assert_eq!(read_reg(&mut c, 0x0a) & 0x80, 0);
+        assert_eq!(
+            FIELDS.map(|reg| read_reg(&mut c, reg)),
+            [0, 0, 0, 1, 1, 1, 0, 21]
+        );
     }
 }

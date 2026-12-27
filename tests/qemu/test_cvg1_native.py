@@ -1,4 +1,5 @@
 """Offline-only. The fake test process and worker have no VM or device code."""
+from contextlib import ExitStack
 from functools import partial
 import fcntl
 import json
@@ -118,7 +119,7 @@ class FirstStatus(unittest.TestCase):
 class Native(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.env = {'COREVM_CVG1_LIMIT_BYTES': '65536', 'COREVM_CVG1_PERCENT': '10',
+        self.env = {'COREVM_CVG1_POOL_BYTES': '131072', 'COREVM_CVG1_LIMIT_BYTES': '65536', 'COREVM_CVG1_PERCENT': '10',
                     'COREVM_CVG1_LAB': str(self.base)}
         self.fake = self.base/'fixture'
         self.view = Mock()
@@ -140,11 +141,81 @@ print({RELEASE!r}, file=sys.stderr)
 with open(os.environ['COREVM_CVG1_LAB']+'/com1.raw','x') as f:
     f.write({SERIAL!r})
 """)
-        native.supervise(self.fake, self.env, lambda: False, self.view)
+        proof = native.supervise(self.fake, self.env, lambda: False, self.view)
+        self.assertNotIn('gpu_ns', proof)
         (self.base/'com1.raw').unlink()
         with patch.object(native.images, 'check_serial', side_effect=ValueError) as check, self.assertRaises(ValueError):
             native.supervise(self.fake, self.env, lambda: False, self.view)
         check.assert_called_once_with(SERIAL.encode())
+
+    def hardware_fixture(self, stack, serial, release):
+        self.fixture(f"""
+print({OUT!r})
+print({release!r}, file=sys.stderr)
+with open(os.environ['COREVM_CVG1_LAB']+'/com1.raw','x') as stream:
+    stream.write('private-console-data\\n')
+    stream.write({serial!r})
+""")
+        env = dict(self.env, COREVM_CVG1_ADAPTER='private-adapter', COREVM_CVG1_PERCENT='15',
+                   COREVM_CVG1_LIMIT_BYTES='16777216', COREVM_CVG1_POOL_BYTES='33554432')
+        stack.enter_context(patch.object(native.images, 'OUT', self.base))
+        stack.enter_context(patch.dict(native.single.qemu, LOCK=self.base/'test.lock', VMPreview=MagicMock()))
+        stack.enter_context(patch.object(native.single, 'accelerator'))
+        stack.enter_context(patch.object(native, 'environment', return_value=env))
+        return stack.enter_context(patch('builtins.print'))
+
+    def test_hardware_evidence_only_checked_numbers_and_com1(self):
+        release = RELEASE.replace('percent=10', 'percent=15').replace('65536', '16777216')
+        output = self.hardware_fixture(self.enterContext(ExitStack()), SERIAL, release + ' gpu_ns=12345 extra=private-session')
+        native.run(self.fake, lambda: False)
+        path, = self.base.glob('native-*/hardware.json')
+        record = path.read_text()
+        self.assertEqual(json.loads(record), dict(percent=15, limit_bytes=16777216,
+                         configured_pool_bytes=33554432, pool_used_bytes=0, pool_reserved_bytes=0,
+                         gpu_ns=12345, com1=['begin', 'frame_0_16384', 'frame_1_16384', 'pass']))
+        output.assert_any_call('CVG1 hardware', record.strip(), flush=True)
+        self.assertNotIn('private-', str(output.call_args_list))
+        self.assertTrue(native.single.qemu['VMPreview'].return_value.__enter__.return_value.finish.call_args.args[0])
+
+    def test_incomplete_hardware_evidence_stays_unpublished(self):
+        release = RELEASE.replace('percent=10', 'percent=15').replace('65536', '16777216')
+        cases = [(SERIAL.replace(line + '\n', ''), release) for line in native.images.EXPECTED]
+        cases += [(SERIAL, release.replace('percent=15', 'percent=14')),
+                  (SERIAL, release.replace('16777216', '16777215')),
+                  (SERIAL, release + ' gpu_ns=private-data'),
+                  (SERIAL, release + ' gpu_ns=' + str(2**128))]
+        for i, (serial, report) in enumerate(cases):
+            with self.subTest(case=i), ExitStack() as stack:
+                output = self.hardware_fixture(stack, serial, report)
+                with self.assertRaises(ValueError):
+                    native.run(self.fake, lambda: False)
+                self.assertFalse(list(self.base.glob('native-*/hardware.json')))
+                self.assertNotIn('CVG1 hardware', str(output.call_args_list))
+                self.assertFalse(native.single.qemu['VMPreview'].return_value.__enter__.return_value.finish.call_args.args[0])
+
+    def test_hardware_cancel_or_existing_record(self):
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel), ExitStack() as stack:
+                output = self.hardware_fixture(stack, SERIAL, RELEASE)
+                stopped = False
+
+                def completed(binary, env, *args, **kwargs):
+                    nonlocal stopped, path
+                    path = Path(env[native.PREFIX+'LAB'])/'hardware.json'
+                    stopped = cancel
+                    if not cancel:
+                        path.write_text('existing')
+                    return dict(percent=15)
+
+                path = None
+                with patch.object(native, 'supervise', side_effect=completed), self.assertRaises(
+                        RuntimeError if cancel else FileExistsError):
+                    native.run(self.fake, lambda: stopped)
+                if cancel:
+                    self.assertFalse(path.exists())
+                else:
+                    self.assertEqual(path.read_text(), 'existing')
+                self.assertNotIn('CVG1 hardware', str(output.call_args_list))
 
     def test_refuse_wrong_count_or_release(self):
         for out, err in [(OUT.replace('1 passed', '0 passed'), RELEASE), (OUT+OUT, RELEASE),
@@ -176,6 +247,7 @@ with open(os.environ['COREVM_CVG1_LAB']+'/com1.raw','x') as f:
                             self.fail('double reservation')
                     if failure:
                         raise ValueError
+                    return dict(percent=10)
                 check.side_effect = inside
                 if failure:
                     with self.assertRaises(ValueError):
@@ -423,6 +495,8 @@ print({native.CPU_PROOF.decode()!r}, file=sys.stderr)
                 patch('builtins.print') as output, patch.object(native, 'supervise') as check:
             native.run(Path(__file__), lambda: False, cpu=True)
             self.assertTrue(check.call_args.kwargs['cpu'])
+            self.assertFalse(list(self.base.glob('cpu-*/hardware.json')))
+            self.assertNotIn('CVG1 hardware', str(output.call_args_list))
             view = qemu['VMPreview'].return_value.__enter__.return_value
             self.assertIn('CPU-Gasttransport', view.finish.call_args.args[1])
             self.assertIn(native.PCI_MISSING, view.finish.call_args.args[1])
