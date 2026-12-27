@@ -6846,15 +6846,42 @@ async function migrationChecks(page, visit, button, overrides) {
   if (process.argv.includes('--migration') && process.argv.includes('--disk-link')) {
     const de = page.viewportSize().width === 320
     await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
-    overrides.set(key, [{ ...data, recovery: { cluster_start_blocked: true, ha_blocked: false,
-      storage_blocker: 'Disk inventory: assigned disk missing from the VM slots',
-      next_checks: [{ code: 'preserve_legacy_storage_and_review_ownership', host_id: null }] } }])
-    await visit('/vms/vm0?tab=migration')
     const main = page.locator('main')
     const link = main.getByRole('link', { name: de ? 'Datenträger schreibgeschützt prüfen' : 'Review disks in read-only view' })
-    await link.waitFor()
-    assert.equal(await main.locator('a[href$="?tab=storage"]').count(), 1)
-    await main.getByText(de ? /Vergleichen Sie die vollständigen Pfade/ : /Compare the full paths/).waitFor()
+    const help = main.getByText(de ? /Vergleichen Sie die vollständigen Pfade/ : /Compare the full paths/)
+    const legacy = 'Disk inventory: assigned disk missing from the VM slots'
+    const code = 'assigned_disk_missing_from_vm_slots'
+    const localized = de ? 'Zuordnung fehlt' : 'Assigned image missing'
+    async function checkReason(fields, expected, vm = 'vm0') {
+      overrides.set(key, [{ ...data, vm_id: vm, recovery: { cluster_start_blocked: true, ha_blocked: false,
+        next_checks: [{ code: 'preserve_legacy_storage_and_review_ownership', host_id: null }], ...fields } }])
+      const snapshot = main.getByText(/Snapshot retrieved/)
+      if (await snapshot.count()) {
+        const previous = await snapshot.elementHandle()
+        await button('Refresh diagnosis').press('Enter')
+        await page.waitForFunction(old => !old.isConnected, previous)
+        await previous.dispose()
+      } else await visit('/vms/vm0?tab=migration')
+      await snapshot.waitFor()
+      if (vm !== 'vm0') await main.getByText(/Inconsistent migration data/).waitFor()
+      else if (fields.storage_blocker?.trim()) {
+        await main.getByText('Storage blocker · ' + fields.storage_blocker, { exact: true }).waitFor()
+        await main.getByText(/Cluster start · Blocked/).waitFor()
+      }
+      assert.equal(await main.locator('a[href$="?tab=storage"]').count(), Number(expected))
+      assert.equal(await help.count(), Number(expected))
+      if (expected) assert.equal(await link.getAttribute('href'), '/vms/vm0?tab=storage')
+    }
+    await checkReason({ storage_blocker: legacy }, true)
+    await checkReason({ storage_blocker: legacy + '.' }, false)
+    for (const storage_blocker_code of [null, '', ' ', 'unknown']) {
+      await checkReason({ storage_blocker: legacy, storage_blocker_code }, false)
+    }
+    for (const storage_blocker of [null, '', '   ']) {
+      await checkReason({ storage_blocker, storage_blocker_code: code }, false)
+    }
+    await checkReason({ storage_blocker: localized, storage_blocker_code: code }, false, 'vm1')
+    await checkReason({ storage_blocker: localized, storage_blocker_code: code }, true)
     await checkWidth(page)
     await link.press('Enter')
     await page.waitForURL(new URL('/vms/vm0?tab=storage', page.url()).href)

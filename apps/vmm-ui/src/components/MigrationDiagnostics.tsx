@@ -1,6 +1,6 @@
 import { stopRequirement } from '../api/coldSource'
 import { emptyMigrationHistory } from '../api/migrationReceipt'
-import { canonicalUuid } from '../api/coreSan'
+import { canonicalUuid, pathPart } from '../api/coreSan'
 import { changedSource, missingSource, invalidSource, changedGeneration, missingGeneration, missingWriter, pendingWriter, targetStartStatus, writerScope, writerState } from '../api/writerEvidence'
 import { useVmStore } from '../stores/vmStore'
 import { cvgCode, cvgHelp } from '../api/haPlacement'
@@ -52,6 +52,7 @@ interface Snapshot {
     close_blocker?: string | null
     firmware_blocker?: string | null
     storage_blocker?: string | null
+    storage_blocker_code?: string | null
     next_checks: { code: string, role?: string, host_id: string | null, slot?: 'iso' | { disk: number } }[]
   }
   source: Side
@@ -196,6 +197,11 @@ function nextChecks(s: Snapshot) {
 function Checks({ recovery, bothActive, vm }: { vm?: string, bothActive: boolean, recovery: ReturnType<typeof nextChecks> }) {
   if (!recovery) return <p className="text-vmm-warning">Controller checks unavailable or inconsistent. Start permission is unknown.</p>
   const de = navigator.language.startsWith('de')
+  // Only older controllers omit the field. An explicit null or unknown code
+  // must not be reinterpreted from the human-readable reason.
+  const missingDisk = Object.hasOwn(recovery, 'storage_blocker_code')
+    ? recovery.storage_blocker_code === 'assigned_disk_missing_from_vm_slots'
+    : recovery.storage_blocker === 'Disk inventory: assigned disk missing from the VM slots'
   const checks = recovery.next_checks.filter(check => !bothActive || check.code !== 'investigate_dual_writer_risk')
   return <section className="space-y-1">
     <h4 className="font-semibold">Next checks</h4>
@@ -204,7 +210,7 @@ function Checks({ recovery, bothActive, vm }: { vm?: string, bothActive: boolean
     {recovery.close_blocker && <p role="alert" className="text-vmm-warning">CoreSAN CLOSE history · {recovery.close_blocker}</p>}
     {recovery.firmware_blocker && <p role="alert">Firmware blocker · {recovery.firmware_blocker}</p>}
     {recovery.storage_blocker && <p role="alert">Storage blocker · {recovery.storage_blocker}</p>}
-    {vm && recovery.storage_blocker === 'Disk inventory: assigned disk missing from the VM slots' &&
+    {vm && pathPart(vm) && validId(recovery.storage_blocker) && missingDisk &&
       <p lang={de ? 'de' : 'en'}>
         {de ? 'Ein zugewiesener CoreSAN-Datenträger fehlt in der VM-Konfiguration. Vergleichen Sie die vollständigen Pfade.'
           : 'An assigned CoreSAN disk is missing from the VM configuration. Compare the full paths.'}
