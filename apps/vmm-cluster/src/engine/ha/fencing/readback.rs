@@ -27,6 +27,13 @@ struct Domain {
     lease: String,
 }
 
+impl Transition {
+    // authorize bound each sole writer to the CoreSAN node, not the VM host ID.
+    pub(super) fn writer_grant(&self, domain: &str) -> Option<(&str, u64)> {
+        Some((&self.target_node, self.domains.get(domain)?.grant_index))
+    }
+}
+
 impl From<&Proof<'_>> for Transition {
     fn from(p: &Proof<'_>) -> Self {
         Self {

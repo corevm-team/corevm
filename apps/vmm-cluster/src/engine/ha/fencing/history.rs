@@ -195,10 +195,23 @@ impl Pending {
                 .get(domain)
                 .ok_or("Missing reserved membership")?;
             let members = serde_json::to_string(&group.members).map_err(|e| e.to_string())?;
+            let (writer, grant_index) = self
+                .expected
+                .transition
+                .writer_grant(domain)
+                .ok_or("Missing reserved writer grant")?;
             db.query_row(
                 "SELECT 1 FROM ha_writer_history WHERE domain=?1 AND epoch=?2 AND operation=?3
-                 AND membership=?4 AND members=?5",
-                params![domain, epoch, self.expected.operation, group.epoch, members],
+                 AND membership=?4 AND members=?5 AND writer=?6 AND grant_index=?7",
+                params![
+                    domain,
+                    epoch,
+                    self.expected.operation,
+                    group.epoch,
+                    members,
+                    writer,
+                    grant_index
+                ],
                 |_| Ok(()),
             )
             .map_err(|_| "Writer reservation unavailable or superseded")?;
@@ -334,6 +347,44 @@ mod tests {
         // Local consistency of the old record alone never authorizes a start.
         old.check_current(&reopened).unwrap();
         assert_eq!(reopened.total_changes(), 0);
+    }
+
+    fn check_changed_reservation(change: &str) {
+        let config =
+            serde_json::json!({"disk_images":["/vmm/san/demo/disk-0","/vmm/san/other/disk-1"]});
+        let request = super::super::tests::attempt(&config);
+        assert_ne!(request.target, request.target_san);
+        let now = Instant::now();
+        let mut proof = two_volume_fixture(&request, now);
+        proof.grants.get_mut(SECOND_VOLUME).unwrap().grant_index = 17;
+        let permit = authorize(&request, proof, now).unwrap();
+        let pending = permit.pending();
+        let db = Connection::open_in_memory().unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        permit.reserve(&tx).unwrap();
+        tx.commit().unwrap();
+        pending.check_current(&db).unwrap();
+
+        let tx = db.unchecked_transaction().unwrap();
+        assert_eq!(tx.execute(change, [SECOND_VOLUME]).unwrap(), 1);
+        assert_eq!(
+            pending.check_current(&tx).unwrap_err(),
+            "Writer reservation unavailable or superseded"
+        );
+        tx.rollback().unwrap();
+        pending.check_current(&db).unwrap();
+    }
+
+    #[test]
+    fn reserved_grant_rejects_host_id_in_place_of_coresan_writer() {
+        check_changed_reservation("UPDATE ha_writer_history SET writer='dst' WHERE domain=?1");
+    }
+
+    #[test]
+    fn reserved_grant_rejects_changed_index_alone() {
+        check_changed_reservation(
+            "UPDATE ha_writer_history SET grant_index=grant_index+1 WHERE domain=?1",
+        );
     }
 
     #[test]
