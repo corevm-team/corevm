@@ -286,3 +286,30 @@ nach beiden Nachweisen, Challenge, zwei exakten Gastframes, drei Zustellungen
 und vollständiger Budgetfreigabe auf `passed` wechseln. Der Test verwendet
 keinen GPU-Renderer. Die Offline-Fixtures prüfen beide Paare mit
 `python3 -B -m unittest discover -s tests/qemu -p 'test_cvg1_worker.py'`.
+
+## Optionaler nativer Ein-Gast-Lauf mit geteiltem vDRS-Worker
+
+Nur Allgemein startet den freigegebenen Hardwarelauf nach Prüfung der beiden
+Binärdateien. HV bezeichnet das native Testbinary mit vDRS-Unterstützung,
+RENDERER den absoluten Workerpfad und ADAPTER die freigegebene PCI-Kennung.
+
+```bash
+env -u COREVM_CVG1_PERCENT -u COREVM_CVG1_LIMIT_BYTES \
+  COREVM_CVG1_RENDERER="$RENDERER" COREVM_CVG1_ADAPTER="$ADAPTER" \
+  COREVM_CVG1_POOL_BYTES=32800 python3 -B tests/qemu/cvg1_native.py \
+  --authorized-kvm --gpu-worker --vdrs --binary "$HV"
+```
+
+Der Schalter setzt COREVM_CVG1_VDRS=1 nur im Kindprozess. Ohne Schalter
+entfernt der Helfer die geerbte Variable. Die 32 800 Bytes sind die logische
+Poolkapazität für einen synchronen Auftrag. Sie sagen nichts über physischen
+VRAM oder garantierte Rechenzeit aus.
+
+Im frischen privaten Laufverzeichnis bleiben worker.stderr und com1.raw.
+Der Helfer gleicht die Startkennung aus dem nativen Test, den gewarteten
+Worker-Exit, Adapter und Pool mit dem vollständigen Workerprotokoll ab.
+Nach Challenge, zwei Gastframes, drei Zustellungen, leerem Pool und allen
+vier COM1-Zeilen entsteht vdrs.json mit SHA256 des Workerlogs und drei
+GPU-Zeitdifferenzen in Ausführungsreihenfolge. Der erste Wert gehört zur
+Challenge. Die Ausgabe enthält keine Rohdaten. Ein einzelner Gast belegt
+keine Fairness unter Konkurrenz.

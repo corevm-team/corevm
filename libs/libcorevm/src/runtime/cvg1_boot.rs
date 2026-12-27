@@ -4,7 +4,7 @@ use super::{EventHandler, VmEvent, VmRuntimeConfig};
 use crate::{
     ffi::*,
     gpu::ffi::{
-        broker::{prefixes, Budget},
+        broker::{prefixes, Budget, REQUIRED_BYTES},
         Target, VerifiedWorker,
     },
     setup,
@@ -241,14 +241,184 @@ fn kvm_cvg1_linux_guest() {
     let renderer = path("RENDERER");
     let adapter = input("ADAPTER");
     let capacity: u64 = input("POOL_BYTES").parse().unwrap();
-    guest_with_worker(capacity, |session| {
-        let mut cmd = Command::new(renderer);
-        cmd.arg("--worker")
-            .arg(adapter)
-            .arg(capacity.to_string())
-            .arg(session);
-        cmd
+    let vdrs = vdrs_mode(
+        env::var_os("COREVM_CVG1_VDRS").as_deref(),
+        env::var_os("COREVM_CVG1_PERCENT").is_some()
+            || env::var_os("COREVM_CVG1_LIMIT_BYTES").is_some(),
+        capacity,
+    );
+    guest_with_worker(capacity, vdrs.then_some(adapter.as_str()), |session| {
+        renderer_command(renderer, &adapter, capacity, vdrs, session)
     });
+}
+
+fn vdrs_mode(flag: Option<&std::ffi::OsStr>, fixed: bool, capacity: u64) -> bool {
+    match flag {
+        None => false,
+        Some(value) => {
+            assert_eq!(value, "1", "expected COREVM_CVG1_VDRS=1");
+            assert!(!fixed, "vDRS excludes PERCENT and LIMIT_BYTES");
+            assert!(capacity >= REQUIRED_BYTES, "vDRS pool too small");
+            true
+        }
+    }
+}
+
+fn renderer_command(
+    renderer: PathBuf,
+    adapter: &str,
+    capacity: u64,
+    vdrs: bool,
+    session: String,
+) -> Command {
+    let mut cmd = Command::new(renderer);
+    cmd.arg("--worker").arg(adapter).arg(capacity.to_string());
+    if vdrs {
+        cmd.arg("--vdrs");
+    }
+    cmd.arg(session);
+    cmd
+}
+
+// One challenge and two guest frames. The independent lab verifier also
+// checks the complete timing and runnable history in the original byte log.
+fn vdrs_released(log: &str, adapter: &str, vm: u64, generation: u64, pool: u64) -> bool {
+    if !log.ends_with('\n') || log.len() > 8448 || log.contains('\r') {
+        return false;
+    }
+    let mut lines = log.lines();
+    let header = format!("Vulkan adapter={adapter} sessions=1 pool_bytes={pool}");
+    if lines.next() != Some(header.as_str()) {
+        return false;
+    }
+    let mut elapsed = 0u128;
+    for (index, event) in [
+        "open", "dispatch", "complete", "dispatch", "complete", "dispatch", "complete", "finish",
+    ]
+    .iter()
+    .copied()
+    .enumerate()
+    {
+        let seq = index + 1;
+        let active = u8::from(event != "finish");
+        let used = if event == "dispatch" {
+            REQUIRED_BYTES
+        } else {
+            0
+        };
+        let prefix = format!("vgpu_vdrs seq={seq} event={event} vm={vm} vm_generation={generation} generation=1 active={active} runnable=");
+        let suffix = format!(" used_bytes={used} pool_used_bytes={used} pool_bytes={pool}");
+        let Some((ready, ns)) = lines
+            .next()
+            .and_then(|line| line.strip_prefix(&prefix))
+            .and_then(|rest| rest.strip_suffix(&suffix))
+            .and_then(|rest| rest.split_once(" gpu_ns="))
+        else {
+            return false;
+        };
+        let ready_ok = match event {
+            "dispatch" => ready == "1",
+            "complete" if seq < 7 => matches!(ready, "0" | "1"),
+            _ => ready == "0",
+        };
+        let Ok(current) = ns.parse::<u128>() else {
+            return false;
+        };
+        if !ready_ok
+            || ns != current.to_string()
+            || current < elapsed
+            || (event != "complete" && current != elapsed)
+        {
+            return false;
+        }
+        elapsed = current;
+    }
+    let prefix = format!("vgpu_delivery vm={vm} generation=1 delivered=3 credit_waits=");
+    let suffix = format!(" reason=eof vm_generation={generation}");
+    let Some(waits) = lines
+        .next()
+        .and_then(|line| line.strip_prefix(&prefix))
+        .and_then(|rest| rest.strip_suffix(&suffix))
+    else {
+        return false;
+    };
+    elapsed > 0
+        && waits.parse::<u64>().is_ok_and(|n| waits == n.to_string())
+        && lines.next().is_none()
+}
+
+#[test]
+fn vdrs_requires_explicit_unmixed_pool() {
+    let flag = Some(std::ffi::OsStr::new("1"));
+    assert!(!vdrs_mode(None, true, 65536));
+    assert!(vdrs_mode(flag, false, REQUIRED_BYTES));
+    for (value, fixed, pool) in [
+        ("1", true, 65536),
+        ("1", false, REQUIRED_BYTES - 1),
+        ("0", false, 65536),
+        ("", false, 65536),
+    ] {
+        assert!(std::panic::catch_unwind(|| vdrs_mode(Some(value.as_ref()), fixed, pool)).is_err());
+    }
+}
+
+#[test]
+fn renderer_uses_one_generation_bound_session() {
+    for (dynamic, session) in [
+        (true, "4@7:/lab/worker"),
+        (false, "4@7:10:65536:cap:/lab/worker"),
+    ] {
+        let cmd = renderer_command(
+            "/lab/renderer".into(),
+            "pci:test",
+            65536,
+            dynamic,
+            session.into(),
+        );
+        let mut args = vec!["--worker", "pci:test", "65536"];
+        if dynamic {
+            args.push("--vdrs");
+        }
+        args.push(session);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), args);
+    }
+}
+
+#[test]
+fn vdrs_requires_one_complete_session_and_clean_eof() {
+    let mut log = String::from("Vulkan adapter=pci:test sessions=1 pool_bytes=65536\n");
+    for (seq, event, active, ready, ns, used) in [
+        (1, "open", 1, 0, 0, 0),
+        (2, "dispatch", 1, 1, 0, 32800),
+        (3, "complete", 1, 0, 10, 0),
+        (4, "dispatch", 1, 1, 10, 32800),
+        (5, "complete", 1, 1, 25, 0),
+        (6, "dispatch", 1, 1, 25, 32800),
+        (7, "complete", 1, 0, 40, 0),
+        (8, "finish", 0, 0, 40, 0),
+    ] {
+        log.push_str(&format!("vgpu_vdrs seq={seq} event={event} vm=4 vm_generation=7 generation=1 active={active} runnable={ready} gpu_ns={ns} used_bytes={used} pool_used_bytes={used} pool_bytes=65536\n"));
+    }
+    log.push_str(
+        "vgpu_delivery vm=4 generation=1 delivered=3 credit_waits=1 reason=eof vm_generation=7\n",
+    );
+    let ok = |s: &str| vdrs_released(s, "pci:test", 4, 7, 65536);
+    assert!(ok(&log));
+    for (field, bad) in [
+        ("sessions=1", "sessions=2"),
+        ("vm=4", "vm=5"),
+        ("vm_generation=7", "vm_generation=8"),
+        ("seq=3", "seq=2"),
+        ("pool_bytes=65536", "pool_bytes=65537"),
+        ("gpu_ns=25", "gpu_ns=9"),
+        ("pool_used_bytes=0", "pool_used_bytes=1"),
+        ("delivered=3", "delivered=2"),
+        ("reason=eof", "reason=error"),
+    ] {
+        assert!(!ok(&log.replace(field, bad)), "{field}");
+    }
+    assert!(!ok(log.trim_end()));
+    assert!(!ok(&format!("{log}vgpu_release vm=4\n")));
 }
 
 fn cpu_worker(binary: PathBuf, session: String) -> Command {
@@ -292,26 +462,43 @@ fn cpu_child_runs_only_the_session_fixture() {
 fn kvm_cvg1_linux_cpu_worker() {
     let worker = path("CPU_WORKER");
     let capacity = input("LIMIT_BYTES").parse().unwrap();
-    guest_with_worker(capacity, |session| cpu_worker(worker, session));
+    assert!(env::var_os("COREVM_CVG1_VDRS").is_none());
+    guest_with_worker(capacity, None, |session| cpu_worker(worker, session));
     eprintln!("CPU worker only: challenge, two exact guest frames, release verified");
 }
 
-fn guest_with_worker(capacity: u64, command: impl FnOnce(String) -> Command) {
-    let percent = input("PERCENT").parse().unwrap();
-    let limit = input("LIMIT_BYTES").parse().unwrap();
+fn guest_with_worker(
+    capacity: u64,
+    vdrs_adapter: Option<&str>,
+    command: impl FnOnce(String) -> Command,
+) {
+    let fixed = vdrs_adapter.is_none().then(|| {
+        let percent = input("PERCENT").parse().unwrap();
+        let limit = input("LIMIT_BYTES").parse().unwrap();
+        (percent, limit)
+    });
     let serial = fs::File::create_new(path("LAB").join("com1.raw")).unwrap();
     let dir = path("LAB").join(format!("cvg1-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let broker = Broker(dir);
     let socket = broker.0.join("worker");
-    let log = broker.0.join("stderr");
+    let log = if vdrs_adapter.is_some() {
+        path("LAB").join("worker.stderr")
+    } else {
+        broker.0.join("stderr")
+    };
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let (vm, target, pci) = prepare();
-    let budget = target.budget(percent, limit, 1);
-    let prefix = prefixes(capacity, &[budget]).unwrap();
+    let handle = vm.0;
+    let generation = target.generation();
+    let budget = fixed.map(|(percent, limit)| target.budget(percent, limit, 1));
+    let prefix = match budget {
+        Some(plan) => prefixes(capacity, &[plan]).unwrap().remove(0),
+        None => format!("{handle}@{generation}:"),
+    };
     let mut worker = Worker(
-        command(format!("{}{}", prefix[0], socket.display()))
+        command(format!("{prefix}{}", socket.display()))
             .stdin(Stdio::null())
             .stderr(Stdio::from(fs::File::create_new(&log).unwrap()))
             .spawn()
@@ -343,11 +530,21 @@ fn guest_with_worker(capacity: u64, command: impl FnOnce(String) -> Command) {
         thread::sleep(Duration::from_millis(10));
     };
     let report = fs::read_to_string(log).unwrap();
-    eprint!("{report}");
-    assert!(
-        status.success() && released(&report, budget),
-        "incomplete worker release"
-    );
+    if let Some(adapter) = vdrs_adapter {
+        let exit = status.code().expect("vDRS worker terminated by signal");
+        assert_eq!(exit, 0, "vDRS worker failed");
+        assert!(
+            vdrs_released(&report, adapter, handle, generation, capacity),
+            "incomplete vDRS accounting"
+        );
+        eprintln!("CVG1 VDRS vm={handle} vm_generation={generation} pool_bytes={capacity} exit_code={exit}");
+    } else {
+        eprint!("{report}");
+        assert!(
+            status.success() && released(&report, budget.unwrap()),
+            "incomplete worker release"
+        );
+    }
 }
 
 #[test]

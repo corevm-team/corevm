@@ -16,6 +16,7 @@ import time
 
 import cvg1_initramfs as images
 import single
+import cvg1_vdrs_log as dynamic
 
 TEST = 'runtime::cvg1_boot::kvm_cvg1_linux_guest'
 CPU = 'runtime::cvg1_boot::cpu::kvm_cvg1_linux_cpu_transport'
@@ -247,9 +248,12 @@ def check_boot_artifact(key, data, diagnostic):
         raise ValueError('Missing or duplicate CVG1 diagnostic marker')
 
 
-def environment(cpu, diagnostic=None):
+def environment(cpu, diagnostic=None, *, vdrs=False):
     env = {k: v for k, v in os.environ.items() if not cpu or not k.startswith(PREFIX)}
     env.pop(PREFIX+'CPU_WORKER', None)
+    env.pop(PREFIX+'VDRS', None)  # Only the explicit CLI switch selects dynamic accounting.
+    if vdrs and (cpu or diagnostic or any(PREFIX+k in env for k in ('PERCENT', 'LIMIT_BYTES'))):
+        raise ValueError('vDRS requires hardware without static quotas')
     boot = images.OUT / images.REOPEN
     if diagnostic:
         if not cpu:
@@ -273,6 +277,14 @@ def environment(cpu, diagnostic=None):
         return env
     if not os.access(env[PREFIX+'RENDERER'], os.X_OK) or not env.get(PREFIX+'ADAPTER', '').strip():
         raise ValueError('Missing authorized renderer or adapter')
+    if vdrs:
+        pool = env.get(PREFIX+'POOL_BYTES', '')
+        if (not re.fullmatch(r'[1-9][0-9]{0,19}', pool)
+                or not dynamic.CHARGE <= int(pool) < 2**64
+                or not re.fullmatch(r'pci:[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f][.][0-7]', env[PREFIX+'ADAPTER'])):
+            raise ValueError('Invalid vDRS pool or adapter')
+        env[PREFIX+'VDRS'] = '1'
+        return env
     pool, limit, percent = (int(env.get(PREFIX+k, '0')) for k in ('POOL_BYTES', 'LIMIT_BYTES', 'PERCENT'))
     if not (0 < limit <= pool < 2**64 and 0 < percent <= 100):
         raise ValueError('Invalid GPU budget')
@@ -330,12 +342,43 @@ def supervise(binary, env, cancelled, preview, timeout=150, *, cpu=False, worker
             return dict(budget, com1=['begin', 'frame_0_16384', 'frame_1_16384', 'pass'])
 
 
+def vdrs_proof(out, err, env):
+    # The native harness gets these pins from Target and wait(), never from worker.stderr.
+    markers = [line for line in err.split(b'\n') if b'CVG1 VDRS' in line]
+    if (len(markers) != 1 or b'CVG1 VDRS' in out or b'vgpu_' in out + err
+            or CPU_PROOF in out + err or WORKER_PROOF in out + err
+            or any(PREFIX+k in env for k in ('PERCENT', 'LIMIT_BYTES'))
+            or re.findall(rb'^test (?!result:).*$', out, re.M) != [b'test ' + TEST.encode() + b' ... ok']):
+        raise ValueError('Missing or mixed vDRS proof')
+    match = re.fullmatch(rb'CVG1 VDRS vm=([1-9][0-9]{0,19}) vm_generation=([1-9][0-9]{0,19}) '
+                         rb'pool_bytes=([1-9][0-9]{0,19}) exit_code=(0)', markers[0])
+    if not match or match[3].decode() != env[PREFIX+'POOL_BYTES']:
+        raise ValueError('Invalid vDRS native result')
+    path = Path(env[PREFIX+'LAB']) / 'worker.stderr'
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 8448:
+            raise ValueError('Invalid vDRS worker log')
+        data = stream.read(8449)
+        if len(data) != info.st_size or identity(info) != identity(path.lstat()):
+            raise ValueError('Changed vDRS worker log')
+    vm, generation, pool, code = map(int, match.groups())
+    times = dynamic.worker_account(data, adapter=env[PREFIX+'ADAPTER'], vm=vm,
+                                   vm_generation=generation, pool_bytes=pool, exit_code=code)
+    return dict(mode='vdrs', configured_pool_bytes=pool, dispatch_gpu_ns=times, gpu_ns=sum(times),
+                worker_log_sha256=hashlib.sha256(data).hexdigest(), delivered=3, pool_used_bytes=0, active=0)
+
+
 def verify(out, err, env, *, cpu=False, worker=False):
     expected = CPU_WORKER if worker else CPU if cpu else TEST
     if (out.splitlines().count(b'running 1 test') != 1 or out.count(b'test result:') != 1
             or b'test ' + expected.encode() + b' ...' not in out
             or not re.search(rb'^test result: ok\. 1 passed; 0 failed; 0 ignored;', out, re.M)):
         raise ValueError('Expected exactly one successful native guest test')
+    if env.get(PREFIX+'VDRS') == '1' and not cpu and not worker:
+        return vdrs_proof(out, err, env)
+    if b'CVG1 VDRS' in out + err or b'vgpu_vdrs' in out + err:
+        raise ValueError('Unexpected dynamic worker evidence')
     reports = [line for line in err.splitlines() if line.startswith(b'vgpu_release ')]
     if worker:
         if (not cpu or err.split(b'\n').count(WORKER_PROOF) != 1
@@ -497,7 +540,9 @@ def report_cpu(root, executable, *, require_ack=False):
     return ' · '.join(labels)
 
 
-def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None):
+def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None, vdrs=False):
+    if vdrs and (cpu or diagnostic or cpu_worker is not None):
+        raise ValueError('vDRS requires hardware')
     if cpu_worker is not None:
         if cpu or diagnostic not in (None, images.PID1_DRIVER):
             raise BinaryMismatch('CPU worker requires QZTcii10-phase only')
@@ -505,7 +550,7 @@ def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None):
     with (single.reservation('Allgemein', single.qemu['LOCK']),
           checked_pair(binary, diagnostic, cpu_worker) as (executable, worker)):
         single.accelerator('kvm')
-        env = environment(cpu, diagnostic)
+        env = environment(cpu, diagnostic, vdrs=vdrs)
         if worker is not None:
             env.update({PREFIX+k: v for k, v in WORKER_BUDGET.items()})
         if cancelled():
@@ -515,6 +560,8 @@ def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None):
         env[PREFIX+'LAB'] = str(root)
         print('CVG1 lab', root, flush=True)
         mode = 'CPU-Testworker' if worker is not None else 'CPU-Transport' if cpu else 'GPU-Worker'
+        if vdrs:
+            mode = 'GPU-Worker · vDRS'
         with single.qemu['VMPreview'](f'Allgemein · CVG1 · Debian/KVM · {mode}') as preview:
             preview.step(f'Ein nativer Gast · {mode} und Linux starten')
             try:
@@ -525,7 +572,7 @@ def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None):
                     status = report_cpu(root, executable, require_ack=worker is not None and executable[2] == NET_HV)
                 else:
                     record = json.dumps(proof, sort_keys=True, separators=(',', ':'))
-                    with (root/'hardware.json').open('x', encoding='ascii') as stream:
+                    with (root/('vdrs.json' if vdrs else 'hardware.json')).open('x', encoding='ascii') as stream:
                         stream.write(record + '\n')
             except FinalSnapshotError as exc:
                 print('PCI_ACKNOWLEDGE_VERIFIED', flush=True)
@@ -555,7 +602,7 @@ def run(binary, cancelled, *, cpu=False, diagnostic=None, cpu_worker=None):
                 print('KVM CVG1 CPU transport only, 1 guest, challenge, 2 frames, EOF.')
                 return
             preview.finish(True, 'CVG1 · zwei Frames und Worker-Freigabe bestätigt')
-    print('CVG1 hardware', record, flush=True)
+    print('CVG1 vDRS' if vdrs else 'CVG1 hardware', record, flush=True)
     print('KVM CVG1 passed, 1 guest, 2 frames, 3 deliveries, worker released.')
 
 
@@ -568,8 +615,12 @@ def main():
     mode.add_argument('--cpu-transport', action='store_true', help='KVM guest transport only, no renderer')
     mode.add_argument('--cpu-worker', type=Path, help='Pinned external CPU test worker, QZTcii10-phase only')
     mode.add_argument('--gpu-worker', action='store_true', help='Requires separate explicit GPU approval')
+    parser.add_argument('--vdrs', action='store_true',
+                        help='With --gpu-worker only. Requires dynamic worker and no PERCENT or LIMIT_BYTES')
     parser.add_argument('--driver-diagnostic', choices=DIAGNOSTICS, help='Pinned CPU diagnostic initramfs')
     args = parser.parse_args()
+    if args.vdrs and not args.gpu_worker:
+        parser.error('--vdrs requires --gpu-worker')
     if args.cpu_worker is not None and args.driver_diagnostic not in (None, images.PID1_DRIVER):
         parser.error('CPU worker requires QZTcii10-phase')
     if args.driver_diagnostic and not (args.cpu_transport or args.cpu_worker):
@@ -582,7 +633,7 @@ def main():
         signal.signal(sig, lambda number, frame: aborted.append(number))
     try:
         run(args.binary, lambda: bool(aborted), cpu=args.cpu_transport, diagnostic=args.driver_diagnostic,
-            cpu_worker=args.cpu_worker)
+            cpu_worker=args.cpu_worker, vdrs=args.vdrs)
     except BinaryMismatch as exc:
         raise SystemExit(f'CVG1 diagnostic binary rejected ({exc}). No guest started.') from None
     except (OSError, ValueError, RuntimeError):
