@@ -35,7 +35,7 @@ pub async fn migrate(
     user: AuthUser,
     Path(vm_id): Path<String>,
     Json(body): Json<MigrateRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Json<serde_json::Value>, axum::response::ErrorResponse> {
     require_operator(&user)?;
     let job = crate::services::migration::MigrationService::reserve(
         &state,
@@ -45,7 +45,14 @@ pub async fn migrate(
         Some(user.id),
         None,
     )
-    .map_err(|e| AppError(StatusCode::CONFLICT, e))?;
+    .map_err(|error| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": error, "vm_id": vm_id, "target_host_id": body.target_host_id
+            })),
+        )
+    })?;
     if let Ok(db) = state.db.lock() {
         AuditService::log(
             &db,

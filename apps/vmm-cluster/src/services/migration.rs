@@ -1273,6 +1273,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_cold_conflict_binds_vm_and_target_only_after_admission_checks() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode},
+            routing::post,
+            Router,
+        };
+        use tower::ServiceExt;
+        let mut fixture = fixture();
+        fixture.jwt_secret = "migration-test-only".into();
+        let state = Arc::new(fixture);
+        let app = Router::new()
+            .route(
+                "/api/vms/{id}/migrate",
+                post(crate::api::migration::migrate),
+            )
+            .with_state(state.clone());
+        let cold = r#"{"target_host_id":"b","migration_type":"cold"}"#;
+        for (role, payload, expected) in [
+            (None, cold, StatusCode::UNAUTHORIZED),
+            (Some("viewer"), cold, StatusCode::FORBIDDEN),
+            (Some("operator"), "{", StatusCode::BAD_REQUEST),
+            (Some("operator"), "{}", StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                Some("operator"),
+                r#"{"target_host_id":"b","migration_type":"live"}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Some("operator"),
+                r#"{"target_host_id":"b","live":true}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (Some("operator"), cold, StatusCode::CONFLICT),
+            (
+                Some("operator"),
+                r#"{"target_host_id":"b"}"#,
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let mut request =
+                Request::post("/api/vms/v/migrate").header("Content-Type", "application/json");
+            if let Some(role) = role {
+                let token =
+                    crate::auth::jwt::create_access_token(1, role, role, &state.jwt_secret, 1)
+                        .unwrap();
+                request = request.header("Authorization", format!("Bearer {token}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from(payload)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{role:?} {payload}");
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            if expected == StatusCode::CONFLICT {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    body,
+                    json!({"error":super::super::placement::MISSING_PROOF,
+                    "vm_id":"v","target_host_id":"b"})
+                );
+            } else if matches!(expected, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body.as_object().unwrap().len(), 1);
+                assert!(body["error"].is_string());
+            }
+            let db = state.db.lock().unwrap();
+            assert_eq!(
+                VmService::get(&db, "v").unwrap().host_id.as_deref(),
+                Some("a")
+            );
+            let empty: bool = db.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM migrations) AND NOT EXISTS(SELECT 1 FROM tasks)",
+                [], |r|r.get(0)).unwrap();
+            assert!(empty && state.active_vms.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn drs_apply_missing_coresan_proof_identifies_rejected_vm_and_target() {
         use axum::{
             body::{to_bytes, Body},
@@ -1669,6 +1749,7 @@ mod tests {
         use axum::{
             extract::{Path, State},
             http::StatusCode,
+            response::IntoResponse,
             Json,
         };
 
@@ -1730,20 +1811,23 @@ mod tests {
                 Json(request),
             )
             .await
-            .unwrap_err();
-            assert_eq!(conflict.0, StatusCode::CONFLICT);
+            .into_response();
+            assert_eq!(conflict.status(), StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(conflict.into_body(), 4096)
+                .await
+                .unwrap();
+            let conflict: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(conflict["vm_id"], "v");
+            assert_eq!(conflict["target_host_id"], "b");
+            let reason = conflict["error"].as_str().unwrap();
             // A missing runtime provider also maps to 409. Require the durable
             // operation guard to reject the request before reaching it.
-            assert!(
-                conflict.1.contains("VM migration or HA recovery"),
-                "{}",
-                conflict.1
-            );
+            assert!(reason.contains("VM migration or HA recovery"), "{}", reason);
             let start = crate::api::vms::start(State(retry.clone()), operator(), Path("v".into()))
                 .await
                 .unwrap_err();
             assert_eq!(start.0, StatusCode::CONFLICT);
-            assert_eq!(start.1, conflict.1);
+            assert_eq!(start.1, reason);
             assert!(retry.active_vms.is_empty());
             {
                 let db = retry.db.lock().unwrap();
