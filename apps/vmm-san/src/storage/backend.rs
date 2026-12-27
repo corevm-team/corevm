@@ -24,19 +24,16 @@ pub fn refresh_stats(path: &str) -> (u64, u64) {
 
 /// Check if a backend path is accessible and writable.
 pub fn is_healthy(path: &str) -> bool {
-    let p = Path::new(path);
-    if !p.exists() || !p.is_dir() {
+    use std::io::Write;
+    // The old fixed probe name can belong to the user. Only remove a file
+    // created exclusively by this probe.
+    let probe = Path::new(path).join(format!(".coresan_health_{}", uuid::Uuid::new_v4()));
+    let Ok(mut file) = std::fs::File::create_new(&probe) else {
         return false;
-    }
-    // Try to create and remove a test file
-    let test_file = p.join(".coresan_health_check");
-    match std::fs::write(&test_file, b"ok") {
-        Ok(_) => {
-            std::fs::remove_file(&test_file).ok();
-            true
-        }
-        Err(_) => false,
-    }
+    };
+    let written = file.write_all(b"ok").is_ok();
+    drop(file);
+    std::fs::remove_file(probe).is_ok() && written
 }
 
 /// Build the full filesystem path for a file on a backend.

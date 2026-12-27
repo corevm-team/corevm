@@ -423,3 +423,150 @@ async fn interrupted_repair_restarts_after_enospc_and_metadata_rollback() {
     assert_eq!(fs::read(&mirror).unwrap(), b"original");
     assert_eq!(fs::read_dir(mirror.parent().unwrap()).unwrap().count(), 1);
 }
+
+#[test]
+fn drain_refresh_preserves_status_and_updates_stats() {
+    let (dir, state, _rx) = fixture();
+    let offline = dir.0.join("offline");
+    fs::create_dir(&offline).unwrap();
+    {
+        let db = state.db.write();
+        db.execute("UPDATE backends SET status='draining' WHERE id='b'", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path,status) VALUES ('off','local',?1,'offline')",
+            [offline.to_str().unwrap()],
+        )
+        .unwrap();
+    }
+    crate::engine::backend_refresh::refresh_once_for_test(&state);
+    let db = state.db.read();
+    let row = |id: &str| {
+        db.query_row(
+            "SELECT status, last_check IS NOT NULL, total_bytes>0 FROM backends WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(row("b"), ("draining".into(), true, true));
+    assert_eq!(row("off"), ("offline".into(), false, false));
+}
+
+#[test]
+fn drain_refresh_cannot_revive_backend_offlined_after_selection() {
+    let (dir, state, _rx) = fixture();
+    let other = dir.0.join("other");
+    fs::create_dir(&other).unwrap();
+    {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('other','local',?1)",
+            [other.to_str().unwrap()],
+        )
+        .unwrap();
+        // Whichever row is refreshed first, take the other selected row offline.
+        db.execute_batch("CREATE TEMP TRIGGER offline_next AFTER UPDATE OF last_check ON backends
+            BEGIN UPDATE backends SET status='offline' WHERE id<>NEW.id AND last_check IS NULL; END;").unwrap();
+    }
+    crate::engine::backend_refresh::refresh_once_for_test(&state);
+    let counts: (i64, i64) = state
+        .db
+        .read()
+        .query_row(
+            "SELECT SUM(status='online' AND last_check IS NOT NULL),
+                SUM(status='offline' AND last_check IS NULL AND total_bytes=0) FROM backends",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (1, 1));
+}
+
+#[test]
+fn drain_ignored_target_insert_keeps_last_synced_source() {
+    let (dir, state, _rx) = fixture();
+    let g = seed(&state, b"original");
+    assert!(g.dedup.is_none());
+    let source = g.path(dir.0.to_str().unwrap()).unwrap();
+    let other = dir.0.join("other");
+    let target = g.path(other.to_str().unwrap()).unwrap();
+    {
+        let db = state.db.write();
+        db.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES ('m','local',?1)",
+            [other.to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "UPDATE backends SET status='draining' WHERE id='b';
+            CREATE TEMP TRIGGER skip_target BEFORE INSERT ON chunk_replicas
+            WHEN NEW.backend_id='m' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    }
+    rebalancer::run_rebalance(&state);
+    // Prove the copy reached disk. Verified bytes alone cannot release the source.
+    g.verify(&fs::read(&target).unwrap()).unwrap();
+    let mapping = || {
+        state.db.read().query_row(
+            "SELECT status,
+             (SELECT COUNT(*) FROM chunk_replicas WHERE chunk_id=?1 AND backend_id='b' AND state='synced'),
+             (SELECT COUNT(*) FROM chunk_replicas WHERE chunk_id=?1 AND backend_id='m' AND state='synced')
+             FROM backends WHERE id='b'", [g.id],
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap()
+    };
+    assert_eq!(mapping(), ("draining".into(), 1, 0));
+    g.verify(&fs::read(&source).unwrap()).unwrap();
+    state
+        .db
+        .write()
+        .execute_batch("DROP TRIGGER skip_target")
+        .unwrap();
+    rebalancer::run_rebalance(&state);
+    assert_eq!(mapping(), ("offline".into(), 0, 1));
+    g.verify(&fs::read(&target).unwrap()).unwrap();
+    assert!(!source.try_exists().unwrap());
+}
+
+#[test]
+fn refresh_rechecks_path_after_probe_and_preserves_existing_files() {
+    let (dir, state, _rx) = fixture();
+    let existing = dir.0.join(".coresan_health_check");
+    fs::write(&existing, b"preserve").unwrap();
+    let before = fs::read_dir(&dir.0).unwrap().count();
+    assert!(crate::storage::backend::is_healthy(dir.0.to_str().unwrap()));
+    assert_eq!(fs::read(&existing).unwrap(), b"preserve");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), before);
+
+    let new_path = dir.0.join("replacement");
+    crate::engine::backend_refresh::refresh_using(&state, |_| {
+        // The writer is available while the slow probe runs.
+        state
+            .db
+            .write()
+            .execute(
+                "UPDATE backends SET path=?1, total_bytes=500,free_bytes=300 WHERE id='b'",
+                [new_path.to_str().unwrap()],
+            )
+            .unwrap();
+        (false, (1, 0))
+    })
+    .unwrap();
+    let saved: (String, u64, u64) = state
+        .db
+        .read()
+        .query_row(
+            "SELECT status, total_bytes, free_bytes FROM backends WHERE id='b'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(saved, ("online".into(), 500, 300));
+}

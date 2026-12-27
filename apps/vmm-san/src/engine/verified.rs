@@ -229,6 +229,24 @@ impl Generation {
             params![self.id, backend, state.node_id],
         )
         .map_err(|e| e.to_string())?;
+        if evacuate.is_some() {
+            // A successful statement may have affected no rows (RAISE(IGNORE)).
+            // Check the final mapping before the caller can retire the source.
+            let confirmed: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM chunk_replicas r JOIN backends b
+                     ON b.id=r.backend_id AND b.node_id=r.node_id
+                     WHERE r.chunk_id=?1 AND r.node_id=?2 AND r.backend_id=?3
+                       AND r.state='synced' AND b.status='online' AND b.path=?4)",
+                    params![self.id, state.node_id, backend, root],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !confirmed {
+                return Err("evacuation target unconfirmed".into());
+            }
+            self.current(&tx)?;
+        }
         tx.commit().map_err(|e| e.to_string())
     }
 }
