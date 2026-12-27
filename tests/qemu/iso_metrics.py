@@ -1048,6 +1048,20 @@ def boot_failure_summary(rows):
     return summary
 
 
+def check_pair_hashes(rows, agent, service):
+    """Additional independent pins for a fully verified two-slot CoreSAN run."""
+    result = rows[-1]
+    if (result.get('schema') != 'corevm.coresan.v1'
+            or scenario_name(result) not in ('restart_target_pair', 'restart_target_confirm',
+                                             'restart_target_drain', 'restart_target_local_identity')
+            or agent == service):
+        raise ValueError('Expected a CoreSAN pair and two distinct binary hashes')
+    for key, expected in (('agent_sha256', agent), ('san_sha256', service)):
+        if (not re.fullmatch('[0-9a-f]{64}', expected) or result.get(key) != expected
+                or any(key in row and row[key] != expected for row in rows)):
+            raise ValueError('CoreSAN pair binary hash mismatch')
+
+
 def unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -1068,7 +1082,11 @@ if __name__ == '__main__':
     parser.add_argument('--require-first-boot-marker', action='store_true',
                         help='Require pre-boot installer marker and confirmed absence after both boots')
     parser.add_argument('--require-accel', choices=('kvm', 'tcg'))
+    parser.add_argument('--require-pair-sha256', nargs=2, action='append', metavar=('AGENT', 'SAN'),
+                        help='Require both independent lowercase SHA256 values (agent-tests, vmm-san)')
     args = parser.parse_args()
+    if args.require_pair_sha256 and len(args.require_pair_sha256) != 1:
+        parser.error('Supply --require-pair-sha256 exactly once')
     try:
         lines = args.log.read_text().splitlines()
         events = [line.split(' ', 1)[1] for line in lines if line.startswith(('ISO_METRIC ', 'SAN_METRIC '))]
@@ -1089,6 +1107,11 @@ if __name__ == '__main__':
                         check_guest_ovmf=args.check_guest_ovmf)
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         parser.error('Failed or incomplete lab run. Inspect phase and result records.')
+    if args.require_pair_sha256:
+        try:
+            check_pair_hashes(rows, *args.require_pair_sha256[0])
+        except ValueError as exc:
+            parser.error(str(exc))
     if result['schema'] == 'corevm.coresan.v1':
         print('CoreSAN replication verified, migration and HA blocked', scenario_name(result),
               result['accel'], result['duration_ms'], 'ms')

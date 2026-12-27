@@ -41,6 +41,11 @@ class PairRestart(TestCase):
                     if label == fault:
                         raise RuntimeError('Invalid pair socket')
                 return ''
+            if 'guest_coresan_pair_target' in command:
+                events.append(fault)
+                if fault == 'process_error':
+                    raise RuntimeError('Private guest command failed')
+                return 'AGENT_PAIR_TARGET_OK slots=2' if fault == 'legacy_marker' else ''
             self.assertIn('/api/replication/v1/verify', command)
             receipt, = [r for r in old + current if r['receipt_id'] in command]
             group = 'old' if receipt in old else 'current'
@@ -64,17 +69,24 @@ class PairRestart(TestCase):
                 patch.object(pair, 'confirm_once', side_effect=confirm), \
                 patch.object(pair.slots, 'finish_source', side_effect=lambda a: events.append('close')), \
                 patch.object(san, 'quorum', side_effect=lambda guests: events.append('quorum')), \
-                patch.object(pair.slots, 'check_target') as check, \
+                patch.object(pair.slots, '_prepare'), patch.object(pair, 'pair_digests') as digests, \
+                patch.object(pair.slots, 'check_target', wraps=pair.slots.check_target) as check, \
                 patch.object(pair, 'agent_input') as inputs, patch.object(pair, 'evidence') as success, \
                 redirect_stdout(output), self.assertRaisesRegex(RuntimeError, error):
             pair.replicate_pair([source, target], volume, ('a'*64, 'b'*64))
 
         order = ['close', 'restart', 'socket', 'quorum', 'old0', 'old2', 'current0', 'current2', 'pre_open']
-        self.assertEqual(events, order[:order.index(fault)+1])
-        check.assert_not_called()
+        reached_agent = fault in ('process_error', 'legacy_marker', 'empty_marker')
+        if reached_agent:
+            self.assertEqual(events, order + [fault])
+            check.assert_called_once()
+            digests.assert_called_once()  # restart_verify only, no target success
+        else:
+            self.assertEqual(events, order[:order.index(fault)+1])
+            check.assert_not_called()
         target.io.assert_not_called()
         markers = [(), ('AGENT_PAIR_SOURCE_OK slots=2',)]
-        if fault == 'pre_open':
+        if fault == 'pre_open' or reached_agent:
             markers.append(())  # target input hash only, never a success marker
         self.assertEqual([c.args[1:] for c in inputs.call_args_list], markers)
         success.assert_not_called()
@@ -94,3 +106,11 @@ class PairRestart(TestCase):
 
     def test_bad_socket_before_target_agent(self):
         self.exercise('pre_open', 'Invalid pair socket')
+
+    def test_target_process_failure_never_publishes_success(self):
+        self.exercise('process_error', 'Private guest command failed')
+
+    def test_target_success_without_inspect_marker_never_publishes_success(self):
+        for fault in ('legacy_marker', 'empty_marker'):
+            with self.subTest(fault=fault):
+                self.exercise(fault, 'Missing CoreSAN pair marker')

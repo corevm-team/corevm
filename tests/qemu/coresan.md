@@ -71,10 +71,15 @@ for role in source target; do
   "$agent" --exact "$name" --ignored --list | grep -Fx "$name: test"
 done
 run="dist/qemu-lab/QEMU/pair-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+agent_sha=$(sha256sum "$agent" | cut -d' ' -f1)
+san_sha=$(sha256sum "${CARGO_TARGET_DIR:-target}/debug/vmm-san" | cut -d' ' -f1)
 python3 -B tests/qemu/lab.py --accel kvm --coresan "${CARGO_TARGET_DIR:-target}/debug/vmm-san" \
   --restart-target --coresan-agent "$agent" --coresan-pair --metrics "$run"
-python3 -B tests/qemu/iso_metrics.py --require-accel kvm --require-scenario restart_target_local_identity "$run"
+python3 -B tests/qemu/iso_metrics.py --require-accel kvm --require-scenario restart_target_local_identity \
+  --require-pair-sha256 "$agent_sha" "$san_sha" "$run"
 ```
+
+Keep both expected hashes with the build records for later verification. Derive them directly from the binaries before launching the guests. Copying the hashes from the run log would discard this independent check. The verifier expects the agent test binary first and the CoreSAN service second.
 
 One source agent writes distinct data across a 4 KiB boundary on `Disk(0)` and `Disk(2)` in the same volume. The lab checks both OPEN sessions and collects two baseline receipts for one preflight checkpoint. It signals the writer through `drain.go` to flush both disks again. The writer and the lab independently read the updated OPENs. Both sessions must stay the same and all four FLUSH IDs must be distinct, even for unchanged data.
 
