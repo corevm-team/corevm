@@ -54,6 +54,22 @@ export function migrationRisk(status: number | undefined, data: unknown, vm: str
     return 'An earlier migration or CoreSAN CLOSE still needs review.'
   if (record.vm_operation_active !== false || record.migration_blocked !== false ||
       (record.status !== 'completed' && record.status !== 'failed') || record.owner_host_id !== source) return unknown
+  function observedHost(side: unknown) {
+    const host = side as { host_id?: string, error?: unknown, observation?: { vm?: string, node?: string, writer_handoff_pending?: boolean } }
+    if (typeof host?.host_id !== 'string' || !host.host_id.trim() || host.error !== null ||
+        host.observation?.vm !== vm || host.observation.node !== host.host_id) return
+    return { id: host.host_id, pending: host.observation.writer_handoff_pending }
+  }
+  const previous = observedHost(record.source)
+  const destination = observedHost(record.target)
+  if (!previous || !destination || previous.id === destination.id ||
+      (record.status === 'completed' ? destination.id !== source : previous.id !== source)) return unknown
+  if (previous.pending === true || destination.pending === true)
+    return 'CoreSAN writer handoff is pending. Check write ownership on both hosts in the migration diagnosis.'
+  if (previous.pending !== false || destination.pending !== false) {
+    const where = previous.pending === false ? 'the destination' : destination.pending === false ? 'the source' : 'both hosts'
+    return `CoreSAN writer evidence is missing or invalid on ${where}. Check the agent versions and refresh the migration diagnosis. Both hosts must report writer_handoff_pending = false.`
+  }
   const recovery = record.recovery as Record<string, unknown> | null
   if (!recovery || !Array.isArray(recovery.next_checks)) return unknown
   if (recovery.cluster_start_blocked !== false || recovery.ha_blocked !== false || recovery.target_start != null ||
@@ -61,15 +77,4 @@ export function migrationRisk(status: number | undefined, data: unknown, vm: str
       // The controller lists UDS binding checks for every CoreSAN slot, even on settled records.
       recovery.next_checks.some(check => check?.code !== 'verify_coresan_uds_binding'))
     return 'Review recovery and CoreSAN write ownership before another migration.'
-  function observedHost(side: unknown) {
-    const host = side as { host_id?: string, error?: unknown, observation?: { vm?: string, node?: string, writer_handoff_pending?: boolean } }
-    if (typeof host?.host_id !== 'string' || !host.host_id.trim() || host.error !== null ||
-        host.observation?.vm !== vm || host.observation.node !== host.host_id ||
-        host.observation.writer_handoff_pending !== false) return
-    return host.host_id
-  }
-  const previous = observedHost(record.source)
-  const destination = observedHost(record.target)
-  if (!previous || !destination || previous === destination ||
-      (record.status === 'completed' ? destination !== source : previous !== source)) return unknown
 }

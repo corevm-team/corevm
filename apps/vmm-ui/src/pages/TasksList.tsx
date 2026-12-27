@@ -165,7 +165,7 @@ function TaskResults({ id, vm, origin, restore }: { id: string, vm: string, orig
                 <Link className="block text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}?tab=ha`}>Review HA</Link>}
               {operator && backendMode === 'cluster' && t.task_type === 'vm.migrate' &&
                 (t.status === 'completed' && haHolds.get(t.target_id)?.close
-                  ? <CloseNotice vm={t.target_id} task />
+                  ? <CloseNotice vm={t.target_id} task focusId={id ? 'migration-diagnosis' : undefined} />
                   : !id && <Link className="block text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}?tab=migration`}>Migration diagnosis</Link>)}
             </div>
             : <span>{t.target_type} · {t.target_id || '—'}</span>],

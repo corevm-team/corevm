@@ -11,7 +11,7 @@ for (const name of ['coreSan', 'cpuProfile', 'firmwareEvidence', 'stopEvidence',
   urls.set(name, 'data:text/javascript,' + encodeURIComponent(code))
 }
 const { currentTarget, cvgSource, placementKey } = await import(urls.get('haPlacement'))
-const { evidence, taskSelection, mirrorSummary, drsStatus } = await import(urls.get('haEvidence'))
+const { evidence, taskSelection, mirrorSummary, drsStatus, verifiedCloseClear } = await import(urls.get('haEvidence'))
 const gap = { code: 'verify_cvg1_quiescence', role: 'source', host_id: 'a' }
 const target = { code: 'atomic_activation', role: 'target', host_id: 'c' }
 const host = { id: 'c', status: 'online', cluster_id: 'production' }
@@ -162,4 +162,14 @@ test('CPU snapshot binds exact VM, both endpoints and canonical start, negative 
     assert.equal(cpuFinding(bound, status, body), undefined)
     assert.doesNotMatch(cpuFailure(status), /incompatible/)
   }
+})
+
+test('retiring a remembered CLOSE hold requires complete current evidence for the same VM', () => {
+  const base = { vm_id: 'vm0', recovery_needs_review: false, missing_evidence: [], ram_mirror: { missing_evidence: [] } }
+  const close = { code: 'verify_coresan_flush_and_close', role: 'source', host_id: 'a' }
+  assert.equal(verifiedCloseClear('vm0', base), true)
+  for (const change of [{ error: 'failed' }, { vm_id: 'vm01' }, { recovery_needs_review: true },
+    { missing_evidence: [close] }, { ram_mirror: { missing_evidence: [close] } },
+    { missing_evidence: null }, { ram_mirror: {} }])
+    assert.equal(verifiedCloseClear('vm0', { ...base, ...change }), false)
 })

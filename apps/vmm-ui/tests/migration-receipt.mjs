@@ -77,3 +77,25 @@ test('fresh migration check distinguishes an empty journal from failed reads and
     { recovery: { ...settled.recovery, next_checks: [{ code: 'inspect_coresan_close_history' }] } },
     { recovery: { ...settled.recovery, cluster_start_blocked: true } }]) assert.ok(read({ ...settled, ...change }))
 })
+
+test('legacy agents need explicit CoreSAN writer evidence on both hosts', () => {
+  const side = (node, pending) => ({ host_id: node, error: null, observation: {
+    node, vm: 'vm1', ...(pending === undefined ? {} : { writer_handoff_pending: pending }),
+  } })
+  const read = (a, b, status = 200, next_checks = []) => migrationRisk(status, {
+    vm_id: 'vm1', migration_type: 'cold', migration_blocked: false, vm_operation_active: false,
+    status: 'completed', owner_host_id: 'h1', source: side('h0', a), target: side('h1', b),
+    recovery: next_checks && { cluster_start_blocked: false, ha_blocked: false, next_checks },
+  }, 'vm1', 'h1')
+  assert.match(read(undefined, false), /CoreSAN writer evidence.*the source/)
+  assert.match(read(undefined, undefined, 200, null), /CoreSAN writer evidence.*both hosts/)
+  assert.ok(read(false, false, 200, null))
+  assert.match(read(false, null), /CoreSAN writer evidence.*the destination/)
+  assert.match(read(undefined, undefined, 200, [{ code: 'missing_writer_handoff_status' }]),
+    /both hosts.*agent versions.*writer_handoff_pending = false/)
+  assert.match(read('false', false), /invalid on the source/)
+  assert.match(read(false, true), /handoff is pending/)
+  assert.equal(read(false, false), undefined)
+  for (const status of [403, 404]) assert.match(read(undefined, undefined, status), /controller access/)
+  assert.equal(migrationRisk(404, { error: 'No cold migration for VM' }, 'vm1', 'h1'), undefined)
+})

@@ -58,7 +58,7 @@ export default function ClusterDashboard() {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap gap-3 justify-between items-center">
-        <h1 className="text-2xl font-bold text-vmm-text">Cluster Overview</h1>
+        <h1 id="cluster-overview" tabIndex={-1} className="text-2xl font-bold text-vmm-text">Cluster Overview</h1>
         {admin && <Link className="text-sm text-vmm-accent" to="/cluster/setup">Guided setup →</Link>}
       </div>
       {unavailable && <p role="alert" className="text-vmm-warning">Some cluster data is unavailable. Displayed values may be out of date. Retrying…</p>}
@@ -105,7 +105,7 @@ export default function ClusterDashboard() {
       </details>
 
       {operator && affected.size > 0 && <section aria-label="CoreSAN holds" className="space-y-2">
-        {Array.from(affected, vm => <CloseNotice key={vm} vm={vm} />)}
+        {Array.from(affected, vm => <CloseNotice key={vm} vm={vm} focusId="cluster-overview" />)}
       </section>}
 
       {/* Warnings / Alerts */}

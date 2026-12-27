@@ -3,7 +3,7 @@ import { closeHold } from '../api/stopEvidence'
 import MirrorStatus from './MirrorStatus'
 import { useEffect, useState } from 'react'
 import api from '../api/client'
-import { evidence, type Gap, type MirrorReport } from '../api/haEvidence'
+import { evidence, verifiedCloseClear, type Gap, type MirrorReport } from '../api/haEvidence'
 import { currentTarget, unavailableCode } from '../api/haPlacement'
 import type { Task } from '../api/types'
 import { useClusterStore } from '../stores/clusterStore'
@@ -29,6 +29,7 @@ export default function CurrentHaTarget({ task }: { task: Task }) {
     const controller = new AbortController()
     const current = () => !controller.signal.aborted && useClusterStore.getState().placementRevision === revision
     const id = task.target_id
+    const previous = useVmStore.getState().haHolds.get(id)
     api.get('/api/vms/' + encodeURIComponent(id) + '/ha', { signal: controller.signal, timeout: 4500 })
       .then(({ data }) => {
         if (!current()) return
@@ -36,7 +37,8 @@ export default function CurrentHaTarget({ task }: { task: Task }) {
         const ram = data?.ram_mirror?.missing_evidence
         if (data?.vm_id !== id || !evidence(gaps) || (ram !== undefined && !evidence(ram))) throw Error('Invalid HA status')
         useVmStore.getState().updateHaHolds(id, {
-          close: closeHold(gaps, ram) ? true : undefined,
+          close: closeHold(gaps, ram) ? true
+            : previous?.close && previous === useVmStore.getState().haHolds.get(id) && verifiedCloseClear(id, data) ? false : undefined,
           review: data.recovery_needs_review === true ? true : undefined,
         })
         const all = [...gaps, ...(ram ?? [])]

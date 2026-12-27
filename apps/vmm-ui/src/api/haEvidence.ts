@@ -104,3 +104,10 @@ export function drsStatus(vmId: string, data: unknown) {
     close: [current, ram].some(list => Array.isArray(list) && list.some(g => g?.code === closeCode)),
   }
 }
+
+// A clean policy read can retire the CLOSE warning only. Other holds remain independent.
+export function verifiedCloseClear(vm: string, data: unknown) {
+  const check = drsStatus(vm, data)
+  return check.complete && !check.review && !check.close &&
+    !!data && typeof data === 'object' && !('error' in data)
+}
