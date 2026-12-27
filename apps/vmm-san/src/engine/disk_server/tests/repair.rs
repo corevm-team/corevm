@@ -1052,6 +1052,61 @@ async fn online_return_without_restart_checks_existing_workers() {
 }
 
 #[tokio::test]
+async fn online_return_busy_backend_cannot_starve_next_target() {
+    let (dir, state, _rx) = fixture();
+    // Prepare distinct, valid chunks before scheduling any repairs.
+    let g = seed(&state, b"original".repeat(10).as_slice());
+    let mut ids: Vec<_> = (0..10)
+        .map(|i| chunk::deterministic_chunk_id(g.file, i))
+        .collect();
+    ids.sort_unstable();
+    for backend in ["a", "z"] {
+        state
+            .db
+            .write()
+            .execute(
+                "INSERT INTO backends(id,node_id,path) VALUES (?1,'local',?2)",
+                params![backend, dir.0.join(backend).to_str().unwrap()],
+            )
+            .unwrap();
+    }
+    let queue = |id, backend: &str| {
+        let job = Generation::load(&state.db.read(), id).unwrap();
+        chunk::FAIL_SYNC.with(|f| f.set(Some("space")));
+        assert!(job.install(&state, backend, b"original").is_err());
+    };
+    let client = crate::peer::client::PeerClient::new("");
+    let mut cursor = crate::engine::verified::RepairCursor::default();
+    let mut serviced = Vec::new();
+    for round in 0..4 {
+        // At least LIMIT new, higher IDs for A before every tick.
+        for &id in &ids[round * 2..round * 2 + 2] {
+            queue(id, "a");
+        }
+        if round % 2 == 0 {
+            queue(ids[8 + round / 2], "z");
+        }
+        cursor.retry(&state, &client).await.unwrap();
+        let db = state.db.read();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM chunk_replicas
+            WHERE backend_id='z' AND node_id='local' AND state='synced'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serviced.push(count);
+    }
+    assert_eq!(serviced, [0, 1, 1, 2]);
+    for &id in &ids[8..] {
+        let job = Generation::load(&state.db.read(), id).unwrap();
+        job.verify(&fs::read(job.path(dir.0.join("z").to_str().unwrap()).unwrap()).unwrap())
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn online_return_bounds_work_and_rotates_past_failure() {
     let (dir, state, _rx) = fixture();
     let g = pending_local_copy(&state, &dir);

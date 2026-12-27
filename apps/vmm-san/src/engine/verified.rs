@@ -428,33 +428,83 @@ async fn resume_one(
     Err("no verified repair source".into())
 }
 
-// Keep one cursor per existing repair worker. The composite key remains stable
-// when publish replaces an intent before an I/O failure.
+// Rotate targets independently of chunk arrivals. Keep progress only for the
+// current and previous traversal, never per intent.
 #[derive(Default)]
-pub(super) struct RepairCursor(Option<(i64, String)>);
+pub(super) struct RepairCursor {
+    after: String,
+    previous: std::collections::BTreeMap<String, (i64, i64)>,
+    visited: std::collections::BTreeMap<String, (i64, i64)>,
+}
 
 impl RepairCursor {
     const LIMIT: usize = 2;
+    const TARGETS: usize = 8;
+    const ONLINE: &'static str = "SELECT id FROM backends
+        WHERE node_id=?1 AND status='online' AND id>?2 ORDER BY id LIMIT ?3";
+    const LAST: &'static str = "SELECT MAX(chunk_id) FROM repair_intents_v1
+        WHERE node_id=?1 AND backend_id=?2";
+    // Invalid rows consume a bounded probe slot and advance the cursor. Filtering
+    // them in WHERE would let LIMIT walk an arbitrarily long invalid prefix.
+    const PAGE: &'static str = "SELECT i.chunk_id,
+        CASE WHEN b.id IS NOT NULL AND c.id IS NOT NULL AND f.id IS NOT NULL THEN i.root END
+        FROM repair_intents_v1 i
+        LEFT JOIN backends b ON b.id=i.backend_id AND b.node_id=i.node_id AND b.path=i.root AND b.status='online'
+        LEFT JOIN file_chunks c ON c.id=i.chunk_id AND c.file_id=i.file_id AND c.sha256=i.sha256
+        LEFT JOIN file_map f ON f.id=i.file_id AND f.content_tag=i.content_tag AND f.version=i.version
+        WHERE i.node_id=?1 AND i.backend_id=?2 AND i.chunk_id BETWEEN ?3 AND ?4
+        ORDER BY i.chunk_id LIMIT ?5";
 
-    fn page(&self, state: &CoreSanState) -> rusqlite::Result<Vec<(i64, String, String)>> {
+    fn page(&mut self, state: &CoreSanState) -> rusqlite::Result<Vec<(i64, String, String)>> {
         let db = state.db.read();
-        let mut stmt = db.prepare(
-            "SELECT i.chunk_id,i.backend_id,i.root FROM repair_intents_v1 i
-             JOIN file_chunks c ON c.id=i.chunk_id AND c.file_id=i.file_id AND c.sha256=i.sha256
-             JOIN file_map f ON f.id=i.file_id AND f.content_tag=i.content_tag AND f.version=i.version
-             JOIN backends b ON b.id=i.backend_id AND b.path=i.root AND b.node_id=i.node_id
-             WHERE i.node_id=?1 AND b.status='online'
-               AND (i.chunk_id,i.backend_id) > (?2,?3)
-             ORDER BY i.chunk_id,i.backend_id LIMIT ?4",
-        )?;
-        let (chunk, backend) = self
-            .0
-            .as_ref()
-            .map_or((i64::MIN, ""), |(id, b)| (*id, b.as_str()));
-        let rows = stmt.query_map(params![state.node_id, chunk, backend, Self::LIMIT], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?;
-        rows.collect()
+        let mut online = db.prepare_cached(Self::ONLINE)?;
+        let mut last = db.prepare_cached(Self::LAST)?;
+        let mut chunks = db.prepare_cached(Self::PAGE)?;
+        let mut jobs = Vec::new();
+        let mut targets = online.query(params![state.node_id, self.after, Self::TARGETS + 1])?;
+        // Inspect one extra ID to wrap without wasting a tick on an empty page.
+        for index in 0..=Self::TARGETS {
+            let Some(row) = targets.next()? else {
+                self.after.clear();
+                self.previous = std::mem::take(&mut self.visited);
+                break;
+            };
+            if index == Self::TARGETS || jobs.len() == Self::LIMIT {
+                break;
+            }
+            let backend: String = row.get(0)?;
+            self.after.clone_from(&backend);
+            // Freeze the upper bound so a failed low chunk also gets another
+            // turn under a continuous stream of higher IDs.
+            let (start, end) = match self.previous.remove(&backend) {
+                Some(range) => range,
+                None => {
+                    let max: Option<i64> =
+                        last.query_row(params![state.node_id, backend], |r| r.get(0))?;
+                    let Some(max) = max else { continue };
+                    (i64::MIN, max)
+                }
+            };
+            let mut rows = chunks.query(params![
+                state.node_id,
+                backend,
+                start,
+                end,
+                Self::LIMIT - jobs.len()
+            ])?;
+            let mut next = None;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                next = id.checked_add(1).filter(|n| *n <= end);
+                if let Some(root) = row.get::<_, Option<String>>(1)? {
+                    jobs.push((id, backend.clone(), root));
+                }
+            }
+            if let Some(start) = next {
+                self.visited.insert(backend, (start, end));
+            }
+        }
+        Ok(jobs)
     }
 
     pub(super) async fn retry(
@@ -473,24 +523,83 @@ impl RepairCursor {
         if !allowed() {
             return Ok(());
         }
-        let mut page = self.page(state)?;
-        if page.is_empty() && self.0.take().is_some() {
-            page = self.page(state)?;
-        }
-        let last = page.len() < Self::LIMIT;
-        for (id, backend, root) in page {
+        for (id, backend, root) in self.page(state)? {
             if !allowed() {
                 return Ok(());
             }
-            // Advance even when this particular target remains unavailable.
-            self.0 = Some((id, backend.clone()));
             if let Err(e) = resume_one(state, client, id, &backend, root, false).await {
                 tracing::warn!("Repair {id} on {backend} still pending: {e}");
             }
         }
-        if last {
-            self.0 = None;
-        }
         Ok(())
+    }
+}
+
+#[test]
+fn repair_page_skips_inactive_backend_ranges() {
+    use rusqlite::StatementStatus;
+    let db = Connection::open_in_memory().unwrap();
+    crate::db::init(&db).unwrap();
+    db.execute_batch("INSERT INTO volumes(id,name,status) VALUES('v','v','online');
+        INSERT INTO file_map(id,volume_id,rel_path,version) VALUES(1,'v','disk',1);
+        WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<256)
+        INSERT INTO file_chunks(id,file_id,chunk_index,offset_bytes,size_bytes,sha256)
+        SELECT i,1,i-1,8*(i-1),8,'hash' FROM seq;
+        INSERT INTO backends(id,node_id,path,status)
+        SELECT printf('b%03d',id),'local',printf('p%03d',id),'offline' FROM file_chunks WHERE id<=16;
+        INSERT INTO repair_intents_v1
+        SELECT c.id,b.id,b.node_id,f.id,f.content_tag,f.version,c.sha256,b.path
+        FROM file_chunks c JOIN file_map f ON f.id=c.file_id CROSS JOIN backends b;").unwrap();
+    let bounded = |stmt: &rusqlite::Statement| {
+        let steps = stmt.get_status(StatementStatus::VmStep);
+        eprintln!("{steps} SQLite VM steps");
+        assert!(steps < 1000);
+        assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+        assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+    };
+    for sql in [RepairCursor::ONLINE, RepairCursor::LAST, RepairCursor::PAGE] {
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args = vec![rusqlite::types::Value::Null; plan.parameter_count()];
+        for row in plan
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap()
+        {
+            eprintln!("{}", row.unwrap());
+        }
+    }
+    let mut online = db.prepare(RepairCursor::ONLINE).unwrap();
+    let mut last = db.prepare(RepairCursor::LAST).unwrap();
+    let mut page = db.prepare(RepairCursor::PAGE).unwrap();
+    assert!(online
+        .query(params!["local", "", RepairCursor::TARGETS + 1])
+        .unwrap()
+        .next()
+        .unwrap()
+        .is_none());
+    bounded(&online);
+    db.execute_batch(
+        "UPDATE backends SET status='online' WHERE id='b016';
+        UPDATE repair_intents_v1 SET version=2 WHERE chunk_id<255;",
+    )
+    .unwrap();
+    let max: i64 = last
+        .query_row(params!["local", "b016"], |r| r.get(0))
+        .unwrap();
+    assert_eq!(max, 256);
+    bounded(&last);
+    for start in [1, 255] {
+        let rows: Vec<(i64, Option<String>)> = page
+            .query_map(params!["local", "b016", start, max, 2], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, start);
+        assert!(rows
+            .iter()
+            .all(|(_, root)| root.is_some() == (start == 255)));
+        bounded(&page);
     }
 }

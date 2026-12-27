@@ -350,6 +350,8 @@ CREATE TABLE IF NOT EXISTS repair_intents_v1 (
     PRIMARY KEY (chunk_id,backend_id,node_id)
 );
 CREATE INDEX IF NOT EXISTS idx_repair_intent_file ON repair_intents_v1(file_id);
+CREATE INDEX IF NOT EXISTS idx_repair_target_chunk ON repair_intents_v1(node_id,backend_id,chunk_id);
+CREATE INDEX IF NOT EXISTS idx_repair_online ON backends(node_id,id) WHERE status='online';
 
 -- One current disk receipt per target file. This is not a VM checkpoint.
 CREATE TABLE IF NOT EXISTS replication_receipts_v1 (
