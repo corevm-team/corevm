@@ -266,3 +266,92 @@ async fn allocation_preserves_conflicts_and_never_retries_uncertain_responses() 
     }
     assert_eq!(events.lock().unwrap().len(), 5);
 }
+
+async fn backend_host(
+    state: &Arc<ClusterState>,
+    host: &'static str,
+    reply: Value,
+    status: StatusCode,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    state.db.lock().unwrap().execute(
+        "UPDATE hosts SET san_enabled=1, san_node_id=?1, san_address=?2, status='online' WHERE id=?1",
+        [host, &addr],
+    ).unwrap();
+    let service = Router::new().route(
+        "/api/volumes/{id}/backends",
+        get(move || async move { (status, Json(reply)) }),
+    );
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+}
+
+async fn inventory(state: &Arc<ClusterState>, coverage: &str) -> Value {
+    let mut q = scope();
+    q.volume_name = None;
+    let response = san::list_backends(State(state.clone()), user(), Query(q), Path(ID.into()))
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(response.headers()["x-corevm-inventory"], coverage);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn backend_inventory_distinguishes_empty_failed_and_offline_pools() {
+    let (state, _) = fixture(report("b", ID), false).await;
+    let row = json!({"node_id":"b","id":"one","path":"/pool","_host_id":"wrong"});
+    backend_host(&state, "b", json!([row]), StatusCode::OK).await;
+    backend_host(&state, "a", json!([]), StatusCode::OK).await;
+    let rows = inventory(&state, "complete").await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["_host_id"], "b");
+    assert!(rows[0].get("volume_id").is_none());
+    backend_host(&state, "a", json!([]), StatusCode::SERVICE_UNAVAILABLE).await;
+    assert_eq!(inventory(&state, "partial").await, rows);
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE hosts SET status='offline' WHERE id='a'", [])
+        .unwrap();
+    assert_eq!(inventory(&state, "partial").await, rows);
+    backend_host(&state, "b", json!([]), StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert_eq!(inventory(&state, "partial").await, json!([]));
+}
+
+#[tokio::test]
+async fn backend_inventory_checks_node_ids_duplicates_and_changed_routes() {
+    let (state, _) = fixture(report("b", ID), false).await;
+    backend_host(&state, "b", json!([]), StatusCode::OK).await;
+    assert_eq!(inventory(&state, "complete").await, json!([]));
+    let row = json!({"node_id":"b","id":"one","path":"/pool"});
+    for bad in [
+        json!({}),
+        json!([null]),
+        json!([{"id":"one","path":"/pool","node_id":"d"}]),
+    ] {
+        backend_host(&state, "b", bad, StatusCode::OK).await;
+        assert_eq!(inventory(&state, "partial").await, json!([]));
+    }
+    backend_host(&state, "b", json!([row, row]), StatusCode::OK).await;
+    assert_eq!(
+        inventory(&state, "partial").await.as_array().unwrap().len(),
+        1
+    );
+    let route = VolumeQuery {
+        volume_name: None,
+        ..scope()
+    };
+    let before = route.hosts(&state, Some(ID)).ok().unwrap();
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE hosts SET san_address='changed' WHERE id='b'", [])
+        .unwrap();
+    assert!(route.backend_coverage(&state, ID, &before).is_err());
+}

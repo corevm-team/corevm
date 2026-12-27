@@ -89,13 +89,17 @@ pub async fn add(
 pub async fn list(
     State(state): State<Arc<CoreSanState>>,
     Path(_volume_id): Path<String>,
-) -> Json<Vec<BackendResponse>> {
-    let db = state.db.read();
+) -> Result<Json<Vec<BackendResponse>>, StatusCode> {
+    list_pool(&state.db.read())
+}
+
+fn list_pool(db: &rusqlite::Connection) -> Result<Json<Vec<BackendResponse>>, StatusCode> {
+    let db_error = |_| StatusCode::INTERNAL_SERVER_ERROR;
 
     let mut stmt = db.prepare(
         "SELECT id, node_id, path, total_bytes, free_bytes, status, last_check, claimed_disk_id
          FROM backends ORDER BY path"
-    ).unwrap();
+    ).map_err(db_error)?;
 
     let backends = stmt.query_map([], |row| {
         Ok(BackendResponse {
@@ -108,9 +112,11 @@ pub async fn list(
             last_check: row.get(6)?,
             claimed_disk_id: row.get(7)?,
         })
-    }).unwrap().filter_map(|r| r.ok()).collect();
+    }).map_err(db_error)?
+      .collect::<rusqlite::Result<Vec<_>>>()
+      .map_err(db_error)?;
 
-    Json(backends)
+    Ok(Json(backends))
 }
 
 /// DELETE /api/volumes/{volume_id}/backends/{backend_id} — remove backend (drains first).
@@ -170,5 +176,78 @@ pub fn get_fs_stats(path: &str) -> (u64, u64) {
         } else {
             (0, 0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    fn pool() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        db
+    }
+
+    #[test]
+    fn backend_list_empty_is_success() {
+        let db = pool();
+        assert!(list_pool(&db).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn backend_list_preserves_complete_pool_in_path_order() {
+        let db = pool();
+        db.execute_batch(
+            "INSERT INTO backends(id,node_id,path,total_bytes,free_bytes,status,last_check,claimed_disk_id)
+             VALUES ('b','other','/z',90,20,'offline','2026-01-02','disk-b'),
+                    ('a','local','/a',80,70,'online',NULL,'');"
+        ).unwrap();
+        let rows = list_pool(&db).unwrap().0;
+        assert_eq!(
+            serde_json::to_value(rows).unwrap(),
+            json!([
+                {"id":"a","node_id":"local","path":"/a","total_bytes":80,"free_bytes":70,
+                 "status":"online","last_check":null,"claimed_disk_id":""},
+                {"id":"b","node_id":"other","path":"/z","total_bytes":90,"free_bytes":20,
+                 "status":"offline","last_check":"2026-01-02","claimed_disk_id":"disk-b"}
+            ])
+        );
+    }
+
+    #[test]
+    fn backend_list_rejects_bad_second_row() {
+        let db = pool();
+        db.execute_batch(
+            "INSERT INTO backends(id,node_id,path,free_bytes)
+             VALUES ('a','local','/a',10), ('b','local','/b',-1);",
+        )
+        .unwrap();
+        assert!(matches!(
+            list_pool(&db),
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        ));
+    }
+
+    #[test]
+    fn backend_list_rejects_sql_errors() {
+        let db = Connection::open_in_memory().unwrap();
+        assert!(matches!(
+            list_pool(&db),
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        ));
+        // A valid query that fails during sqlite3_step, after preparation.
+        db.execute_batch(
+            "CREATE VIEW backends AS SELECT 'a' AS id,'local' AS node_id,'/a' AS path,
+             abs(-9223372036854775808) AS total_bytes,0 AS free_bytes,'online' AS status,
+             NULL AS last_check,'' AS claimed_disk_id;",
+        )
+        .unwrap();
+        assert!(matches!(
+            list_pool(&db),
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        ));
     }
 }

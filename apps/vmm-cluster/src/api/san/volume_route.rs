@@ -17,7 +17,7 @@ pub(super) struct Endpoint {
     pub host_id: String,
     pub hostname: String,
     pub san_address: String,
-    node: String,
+    pub(super) node: String,
     cluster: String,
     registration: Option<String>,
 }
@@ -109,8 +109,36 @@ impl VolumeQuery {
                 "Inventory unavailable".into(),
             )
         })?;
-        let cluster = self.cluster(&db)?;
-        let registration = self.registration(&db, &cluster, id)?;
+        self.select_hosts(&db, id)
+    }
+
+    /// The unregistered administration view can omit unavailable nodes.
+    /// Check the full enabled roster after HTTP, under the same inventory lock.
+    pub(super) fn backend_coverage(
+        &self,
+        state: &ClusterState,
+        id: &str,
+        queried: &[Endpoint],
+    ) -> Result<bool, AppError> {
+        let db = state.db.lock().map_err(|_| stale())?;
+        let current = self.select_hosts(&db, Some(id))?;
+        if current != queried {
+            return Err(stale());
+        }
+        let enabled: usize = db
+            .query_row(
+                "SELECT COUNT(*) FROM hosts WHERE cluster_id=?1 AND san_enabled=1",
+                [&current.first().ok_or_else(stale)?.cluster],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let mut nodes = std::collections::HashSet::new();
+        Ok(current.len() == enabled && current.iter().all(|h| nodes.insert(&h.node)))
+    }
+
+    fn select_hosts(&self, db: &Connection, id: Option<&str>) -> Result<Vec<Endpoint>, AppError> {
+        let cluster = self.cluster(db)?;
+        let registration = self.registration(db, &cluster, id)?;
         let mut stmt = db.prepare(
             "SELECT h.id,h.hostname,h.san_address,h.san_node_id FROM hosts h
              LEFT JOIN datastore_hosts m ON m.host_id=h.id AND m.datastore_id=?2

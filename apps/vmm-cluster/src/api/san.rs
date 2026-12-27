@@ -182,32 +182,44 @@ pub async fn list_backends(
     _user: AuthUser,
     Query(scope): Query<VolumeQuery>,
     Path(id): Path<String>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<axum::response::Response, AppError> {
+    use axum::response::IntoResponse;
+
     let hosts = scope.hosts(&state, Some(&id))?;
+    let replies = futures::future::join_all(
+        hosts
+            .iter()
+            .map(|host| async { SanClient::new(&host.san_address).list_backends(&id).await }),
+    )
+    .await;
 
-    let futures: Vec<_> = hosts.iter().map(|h| {
-        let client = SanClient::new(&h.san_address);
-        let host_id = h.host_id.clone();
-        let hostname = h.hostname.clone();
-        let vol_id = id.clone();
-        async move {
-            match client.list_backends(&vol_id).await {
-                Ok(Value::Array(backends)) => {
-                    backends.into_iter().map(|mut b| {
-                        if let Some(obj) = b.as_object_mut() {
-                            obj.insert("_host_id".into(), Value::String(host_id.clone()));
-                            obj.insert("_host_name".into(), Value::String(hostname.clone()));
-                        }
-                        b
-                    }).collect::<Vec<_>>()
-                }
-                _ => Vec::new(),
+    let mut complete = scope.backend_coverage(&state, &id, &hosts)?;
+    let mut all = Vec::new();
+    for (host, reply) in hosts.iter().zip(replies) {
+        let Ok(Value::Array(rows)) = reply else {
+            complete = false;
+            continue;
+        };
+        let mut ids = std::collections::HashSet::new();
+        for mut row in rows {
+            // Each response is a node pool. Never infer volume ownership from the URL.
+            let valid = row["node_id"].as_str() == Some(host.node.as_str())
+                && row["path"].as_str().is_some_and(|p| !p.trim().is_empty())
+                && row["id"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty() && ids.insert(id.to_owned()));
+            if !valid {
+                complete = false;
+                continue;
             }
+            row["_host_id"] = Value::String(host.host_id.clone());
+            row["_host_name"] = Value::String(host.hostname.clone());
+            all.push(row);
         }
-    }).collect();
+    }
 
-    let all: Vec<Value> = futures::future::join_all(futures).await.into_iter().flatten().collect();
-    Ok(Json(Value::Array(all)))
+    let coverage = if complete { "complete" } else { "partial" };
+    Ok(([("x-corevm-inventory", coverage)], Json(all)).into_response())
 }
 
 #[derive(Deserialize)]
