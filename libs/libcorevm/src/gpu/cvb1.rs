@@ -1,9 +1,10 @@
 //! Blocking CVB1 controller for one authenticated worker control socket.
-//! No request IDs exist on this stream. Never share or clone its descriptor.
+//! No request IDs exist on this stream. Only Client can read or write.
 use super::booking::{release::Key, Booking};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +33,20 @@ pub enum Error {
     Closed,
 }
 
+/// Shutdown only. Does not duplicate the descriptor, extend its lifetime
+/// or let the observer consume a pending reply.
+pub struct Interrupt(Weak<UnixStream>);
+
+impl Interrupt {
+    pub fn shutdown(self) {
+        if let Some(socket) = self.0.upgrade() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 pub struct Client {
-    socket: UnixStream,
+    socket: Arc<UnixStream>,
     process: u64,
     timeout: Duration,
     pending: Option<(Key, Booking, Instant)>,
@@ -48,12 +61,16 @@ impl Client {
         }
         socket.set_nonblocking(false)?;
         Ok(Self {
-            socket,
+            socket: Arc::new(socket),
             process,
             timeout,
             pending: None,
             closed: false,
         })
+    }
+
+    pub fn interrupt_handle(&self) -> Interrupt {
+        Interrupt(Arc::downgrade(&self.socket))
     }
 
     /// Returns only the matching confirmed key and absolute limits.
@@ -64,7 +81,7 @@ impl Client {
 
     /// Sending alone never confirms a booking. Finish before the deadline.
     pub fn begin(&mut self, key: Key, budget: Booking) -> Result<(), Error> {
-        self.begin_with(key, budget, Instant::now, UnixStream::write)
+        self.begin_with(key, budget, Instant::now, |mut s, buf| s.write(buf))
     }
 
     fn remaining(&mut self, deadline: Instant, now: Instant) -> Result<Duration, Error> {
@@ -80,7 +97,7 @@ impl Client {
         key: Key,
         budget: Booking,
         now: impl Fn() -> Instant,
-        mut write: impl FnMut(&mut UnixStream, &[u8]) -> io::Result<usize>,
+        mut write: impl FnMut(&UnixStream, &[u8]) -> io::Result<usize>,
     ) -> Result<(), Error> {
         if self.closed {
             return Err(Error::Closed);
@@ -108,7 +125,7 @@ impl Client {
                 .set_write_timeout(Some(left))
                 .map_err(|e| self.retire(e.kind()))?;
             self.remaining(deadline, now())?;
-            let result = write(&mut self.socket, unsent);
+            let result = write(self.socket.as_ref(), unsent);
             self.remaining(deadline, now())?;
             match result {
                 Ok(0) => return Err(self.retire(ErrorKind::WriteZero)),
@@ -122,13 +139,13 @@ impl Client {
     }
 
     pub fn finish(&mut self) -> Result<(Key, Booking), Error> {
-        self.finish_with(Instant::now, UnixStream::read)
+        self.finish_with(Instant::now, |mut s, buf| s.read(buf))
     }
 
     fn finish_with(
         &mut self,
         now: impl Fn() -> Instant,
-        mut read: impl FnMut(&mut UnixStream, &mut [u8]) -> io::Result<usize>,
+        mut read: impl FnMut(&UnixStream, &mut [u8]) -> io::Result<usize>,
     ) -> Result<(Key, Booking), Error> {
         if self.closed {
             return Err(Error::Closed);
@@ -142,7 +159,7 @@ impl Client {
                 .set_read_timeout(Some(remaining))
                 .map_err(|e| self.retire(e.kind()))?;
             self.remaining(deadline, now())?;
-            let result = read(&mut self.socket, &mut buf[used..]);
+            let result = read(self.socket.as_ref(), &mut buf[used..]);
             self.remaining(deadline, now())?;
             match result {
                 Ok(0) => return Err(self.retire(ErrorKind::UnexpectedEof)),
@@ -223,7 +240,7 @@ mod tests {
                     KEY,
                     BUDGET,
                     || clock.get(),
-                    |socket, buf| {
+                    |mut socket, buf| {
                         let sent = socket.write(buf)?;
                         clock.set(start + LIMIT / 2);
                         Ok(sent)
@@ -236,7 +253,7 @@ mod tests {
             let mut calls = 0;
             let response = client.finish_with(
                 || clock.get(),
-                |socket, buf| {
+                |mut socket, buf| {
                     let n = socket.read(&mut buf[..1])?;
                     calls += 1;
                     if calls == 3 {
@@ -266,7 +283,7 @@ mod tests {
                 KEY,
                 BUDGET,
                 || clock.get(),
-                |socket, buf| {
+                |mut socket, buf| {
                     calls += 1;
                     let n = if calls == 1 { 9 } else { buf.len() };
                     let sent = socket.write(&buf[..n])?;

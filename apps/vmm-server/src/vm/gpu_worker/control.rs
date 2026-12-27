@@ -86,29 +86,39 @@ pub(super) fn supervise_controlled(
     listener.set_nonblocking(true)?;
     let keys: Vec<_> = plan.iter().map(|(key, _)| *key).collect();
     let keys = keys.as_slice();
-    super::run(command, binding, keys, Some(plan), move |pid| {
-        let socket = loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+    super::run(
+        command,
+        binding,
+        keys,
+        Some(plan),
+        move |pid, observation| {
+            let socket = loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if observation.lock().unwrap().failed {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                        std::thread::sleep(left.min(Duration::from_millis(1)));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            check_worker_peer(&socket, pid as i32).map_err(|_| io::ErrorKind::PermissionDenied)?;
+            if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(left.min(Duration::from_millis(1)));
-                }
-                Err(e) => return Err(e),
-            }
-        };
-        check_worker_peer(&socket, pid as i32).map_err(|_| io::ErrorKind::PermissionDenied)?;
-        if Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let mut control = Control::new(Client::new(socket, process, timeout)?, limits, keys);
-        drive(&mut control);
-        Ok(Some(control))
-    })
+            let mut control = Control::new(Client::new(socket, process, timeout)?, limits, keys);
+            observation.lock().unwrap().attach(&control.client)?;
+            drive(&mut control);
+            Ok(Some(control))
+        },
+    )
 }
 
 #[cfg(test)]

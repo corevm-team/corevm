@@ -8,6 +8,8 @@ use libcorevm::gpu::booking::{
 };
 use std::io::{self, BufReader};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 
 pub(crate) mod control;
 pub(crate) mod pool;
@@ -127,12 +129,54 @@ pub(crate) fn supervise(
     binding: Binding,
     keys: &[Key],
 ) -> io::Result<ExitEvidence> {
-    run(command, binding, keys, None, |_| Ok(None))
+    run(command, binding, keys, None, |_, _| Ok(None))
+}
+
+// A damaged session stream can precede the control handshake or arrive
+// while the broker is blocked waiting for an ACK. Serialize both cases
+// without holding a lock across the control transaction.
+#[derive(Default)]
+struct Observation {
+    failed: bool,
+    interrupt: Option<libcorevm::gpu::cvb1::Interrupt>,
+}
+
+impl Observation {
+    fn attach(&mut self, client: &libcorevm::gpu::cvb1::Client) -> io::Result<()> {
+        if self.failed {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.interrupt = Some(client.interrupt_handle());
+        Ok(())
+    }
+
+    fn fail(&mut self) {
+        self.failed = true;
+        if let Some(interrupt) = self.interrupt.take() {
+            interrupt.shutdown();
+        }
+    }
 }
 
 // Keep the PID reserved until the socket handshake has finished. Only the
 // child launched here may be terminated if startup or the callback fails.
 struct OwnedWorker(Child);
+
+impl OwnedWorker {
+    fn reap_failed(&mut self) -> io::Result<ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                self.0.kill()?;
+                return self.0.wait();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
 
 impl Drop for OwnedWorker {
     fn drop(&mut self) {
@@ -148,7 +192,7 @@ fn run(
     binding: Binding,
     keys: &[Key],
     initial: Option<&[(Key, Booking)]>,
-    connect: impl FnOnce(u32) -> io::Result<Option<control::Control>>,
+    connect: impl FnOnce(u32, &Mutex<Observation>) -> io::Result<Option<control::Control>>,
 ) -> io::Result<ExitEvidence> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid CVG1 launch binding");
     if keys.is_empty()
@@ -175,20 +219,34 @@ fn run(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    std::thread::scope(move |scope| {
+    let observation = Mutex::new(Observation::default());
+    std::thread::scope(|scope| {
         let mut child = OwnedWorker(child);
         let mut pipe = BufReader::new(child.0.stderr.take().expect("piped stderr"));
         // Consume stderr concurrently with updates. Otherwise a full pipe can
         // block the same worker that must send the control acknowledgement.
+        let (done, outcome) = mpsc::sync_channel(1);
+        let state = &observation;
         let observer = scope.spawn(move || {
             let releases = read_sessions(&mut reader, &mut pipe, &mut sessions, initial);
+            if releases.is_none() {
+                state.lock().unwrap().fail();
+            }
+            // Report the failure before draining. The child may keep stderr
+            // open until its control connection closes or it is terminated.
+            let _ = done.send(releases.is_some());
             if releases.is_none() {
                 let _ = io::copy(&mut pipe, &mut io::sink());
             }
             (reader.last_booking().cloned(), releases)
         });
-        let control = connect(child.0.id())?;
-        let status = child.0.wait()?;
+        let mut control = connect(child.0.id(), &observation)?;
+        let status = if outcome.recv() == Ok(true) {
+            child.0.wait()?
+        } else {
+            drop(control.take());
+            child.reap_failed()?
+        };
         let (last_booking, releases) = observer
             .join()
             .map_err(|_| io::Error::other("CVG1 observation failed"))?;
@@ -576,6 +634,85 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(pool.held(&owner.bdf).unwrap(), Some((binding(), latest)));
+    }
+
+    #[test]
+    fn invalid_group_interrupts_pending_update_before_drain_and_holds_the_card() {
+        use std::io::{Read, Write};
+        const FIXTURE: &str = "COREVM_TEST_BAD_GROUP_SOCKET";
+        if let Some(path) = std::env::var_os(FIXTURE) {
+            let mut socket = std::os::unix::net::UnixStream::connect(path).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            socket.read_exact(&mut [0; 36]).unwrap();
+            // A missing second session row, then a worker that waits for
+            // control EOF before writing more than a pipe's capacity.
+            eprint!("{}", START.replace("count=1", "count=2"));
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            std::io::stderr().write_all(&[b'x'; 262144]).unwrap();
+            return;
+        }
+        let (lab, listener) = Lab::listener();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "vm::gpu_worker::tests::invalid_group_interrupts_pending_update_before_drain_and_holds_the_card",
+            "--nocapture",
+            "--test-threads=1",
+        ]).env(FIXTURE, lab.0.join("ctl"));
+        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16, &[], &[]).unwrap();
+        let initial = Booking {
+            percent: 35,
+            bytes: 2 * GIB,
+        };
+        let start = Instant::now();
+        let result = pool
+            .supervise(
+                &mut cmd,
+                binding(),
+                &[(FIRST, initial)],
+                listener,
+                Duration::from_secs(5),
+                |control| {
+                    let new = Booking {
+                        percent: 17,
+                        bytes: 3 * GIB,
+                    };
+                    assert!(matches!(
+                        control.update(FIRST, new),
+                        Err(libcorevm::gpu::cvb1::Error::Unconfirmed(_))
+                    ));
+                    assert_eq!(
+                        control.update(FIRST, new),
+                        Err(libcorevm::gpu::cvb1::Error::Closed)
+                    );
+                },
+            )
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(result.status.success());
+        assert!(result.last_booking.is_none() && result.releases.is_none());
+        assert_eq!(
+            pool.held(&binding().bdf).unwrap(),
+            Some((binding(), initial))
+        );
+    }
+
+    #[test]
+    fn unresponsive_worker_after_invalid_group_is_reaped() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"printf '%s' "$1" >&2; exec /bin/sleep 8"#,
+            "fixture",
+            &START.replace("count=1", "count=2"),
+        ]);
+        let start = Instant::now();
+        let result = supervise(&mut cmd, binding(), &[FIRST]).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!result.status.success());
+        assert!(result.last_booking.is_none() && result.releases.is_none());
     }
 
     #[test]
