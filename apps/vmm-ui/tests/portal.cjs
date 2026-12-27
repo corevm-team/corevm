@@ -249,6 +249,46 @@ async function exercise(page, mode) {
       console.log(width, 'unreadable disk slots, retained match, incomplete empty result and valid unrelated paths')
       return
     }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--volume-escape')) {
+      role = 'viewer'
+      assert.equal(width, 320)
+      const name = 'archive-' + 'production'.repeat(5)
+      const selected = { ...volume, name }
+      overrides.set('san/volumes:c1', [[{ ...volume, id: other.mount_source.slice('coresan://'.length) }, selected]])
+      overrides.set('san/volumes/' + id + '/browse', [[]])
+      await page.addInitScript(() => document.addEventListener('DOMContentLoaded', () => {
+        document.documentElement.style.fontSize = '200%'
+      }, { once: true }))
+      await visit('/storage/coresan?cluster_id=c1')
+      const select = button('Select volume ' + name + ' ' + id)
+      await select.press('Enter')
+      await page.locator('#volume-heading:focus').waitFor()
+      for (const action of ['Health', 'Allocation Details', 'Browse']) {
+        await page.keyboard.press('Tab')
+        await button(action).and(page.locator(':focus')).waitFor()
+      }
+      const opener = await button('Browse').elementHandle()
+      await page.keyboard.press('Enter')
+      const dialog = page.getByRole('dialog', { name: 'Browse: ' + name, exact: true })
+      await dialog.getByText('No files in this volume').waitFor()
+      assert.doesNotMatch(await dialog.innerText(), /upload|new folder/i)
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
+      assert(await opener.evaluate(el => {
+        const rect = el.getBoundingClientRect()
+        const area = el.closest('main').getBoundingClientRect()
+        return document.activeElement === el && getComputedStyle(document.documentElement).fontSize === '32px' &&
+          rect.top >= Math.max(0, area.top) && rect.bottom <= Math.min(innerHeight, area.bottom) &&
+          rect.left >= 0 && rect.right <= innerWidth &&
+          el.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))
+      }), 'Escape must restore visible focus to the original Browse button')
+      await opener.dispose()
+      assert.equal(await select.getAttribute('aria-pressed'), 'true')
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'viewer Escape returns to the original Browse button at 200% font size')
+      return
+    }
     if (process.argv.includes('--volume-return') && process.argv.includes('--volume-race')) {
       role = 'viewer'
       const name = 'archive-' + 'production'.repeat(5)
@@ -344,6 +384,28 @@ async function exercise(page, mode) {
       assert.deepEqual(writes, [])
       assert.deepEqual(errors, [])
       console.log(width, 'viewer keyboard return preserves the cluster and volume despite identical long names')
+      return
+    }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--volume-empty')) {
+      role = 'viewer'
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      overrides.set('san/volumes:c1', [[{ ...volume, backend_count: 0, ftt: 1 }]])
+      const main = page.locator('main')
+      await open()
+      await main.locator('#volume-heading:focus').waitFor()
+      await main.getByText(de ? /Kein Speicher zugeordnet.*Storage Backends/ : /No storage attached.*Storage Backends/).waitFor()
+      await main.getByText(de ? /FTT=1 benötigt 2 Knoten/ : /FTT=1 requires 2 nodes/).waitFor()
+      await main.getByRole('button', { name: /Storage Backends.*0/i }).press('Enter')
+      await main.getByText('No backends configured.').waitFor()
+      assert.doesNotMatch(await main.innerText(), /add (more )?(cluster )?hosts|create a new one|upload/i)
+      await checkWidth(page)
+      await button('Disks & Nodes').press('Enter')
+      await main.getByText(de ? /Nur ein Knoten/ : /Single node. Ask an administrator/).waitFor()
+      assert.doesNotMatch(await main.innerText(), /add cluster hosts above/i)
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'empty volume gives viewers read-only storage and redundancy guidance')
       return
     }
     if (process.argv.includes('--volume-return') && process.argv.includes('--volume-access')) {
@@ -7682,6 +7744,7 @@ async function main() {
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     const checkFocus = ['--task-return', '--migration-viewer', '--focus-visibility'].every(arg => process.argv.includes(arg))
     if (checkFocus) widths.splice(0, widths.length, 320, 640)
+    if (process.argv.includes('--volume-return') && process.argv.includes('--volume-escape')) widths.splice(0, widths.length, 320)
     if (process.argv.includes('--ha-readonly-disks')) {
       if (process.argv.includes('--disk-font')) widths.splice(0, widths.length, 320)
       else widths.push(640)

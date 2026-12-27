@@ -42,6 +42,7 @@ export default function StorageCoresan() {
 
 function VolumeInventory({ clusterId, operator }: { clusterId: string, operator: boolean }) {
   const [query, setQuery] = useSearchParams()
+  const de = navigator.language.startsWith('de')
   const navigate = useNavigate()
   const { backendMode, hosts, fetchHosts, fetchClusters } = useClusterStore()
   const isCluster = backendMode === 'cluster'
@@ -61,6 +62,14 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
   const [benchmarkMatrix, setBenchmarkMatrix] = useState<CoreSanBenchmarkMatrix | null>(null)
   const [disks, setDisks] = useState<DiscoveredDisk[]>([])
   const [loading, setLoading] = useState(true)
+  const unavailable = useRef<HTMLParagraphElement>(null)
+  useEffect(() => {
+    // A role change removes the dialog and its opener. If the selected volume
+    // cannot be restored, focus the reason unless the user has moved on.
+    if (requested && !loading && !selectedVolume && document.activeElement === document.body) {
+      unavailable.current?.focus()
+    }
+  }, [requested, loading, selectedVolume])
   const [sanAvailable, setSanAvailable] = useState(true)
   const [sanHealth, setSanHealth] = useState<{ hosts: { hostname: string; resyncing: boolean; is_leader: boolean; health: string; stale_chunks: number }[] } | null>(null)
 
@@ -523,7 +532,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
               <WifiOff size={32} className="text-vmm-danger" />
             </div>
             <h2 className="text-lg font-bold text-vmm-text">CoreSAN Not Available</h2>
-            <p className="text-sm text-vmm-text-dim text-center max-w-md">
+            <p ref={unavailable} tabIndex={-1} className="text-sm text-vmm-text-dim text-center max-w-md">
               Cannot reach CoreSAN. Check the service and access permissions before managing volumes.
             </p>
             <Button onClick={reloadInventory}>Retry</Button>
@@ -844,7 +853,8 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
           })}
           {peers.length === 0 && (
             <p className="text-xs text-vmm-text-muted py-2 px-3">
-              Single-node mode — {isCluster ? 'add cluster hosts above for redundancy.' : 'add peers for redundancy.'}
+              {operator ? <>Single-node mode — {isCluster ? 'add cluster hosts above for redundancy.' : 'add peers for redundancy.'}</>
+                : <span lang={de ? 'de' : 'en'}>{de ? 'Nur ein Knoten. Lassen Sie die Redundanz prüfen.' : 'Single node. Ask an administrator to check redundancy.'}</span>}
             </p>
           )}
         </div>
@@ -902,7 +912,10 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                   </div>
                   {needsWarning ? (
                     <div className="flex items-center gap-2 py-1 text-xs text-vmm-warning">
-                      <AlertTriangle size={12} /> No backends — add hosts to provide storage
+                      <AlertTriangle size={12} />
+                      {operator ? 'No backends — add hosts to provide storage'
+                        : <span lang={de ? 'de' : 'en'}>{de ? 'Kein Speicher zugeordnet. Prüfen Sie „Storage Backends“ in den Volume-Details.'
+                          : 'No storage attached. Review Storage Backends in the volume details.'}</span>}
                     </div>
                   ) : (
                     <>
@@ -964,8 +977,11 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                 {sel.ftt > 0 && totalNodes < (sel.ftt + 1) && (
                   <div className="flex items-center gap-2 p-3 mb-4 rounded-lg bg-vmm-warning/10 border border-vmm-warning/30 text-sm text-vmm-warning">
                     <AlertTriangle size={16} />
-                    FTT={sel.ftt} requires {sel.ftt + 1} nodes, but only {totalNodes} available.
-                    {isCluster ? ' Add more cluster hosts to CoreSAN.' : ' Add more peers.'}
+                    {operator ? <>FTT={sel.ftt} requires {sel.ftt + 1} nodes, but only {totalNodes} available.
+                      {isCluster ? ' Add more cluster hosts to CoreSAN.' : ' Add more peers.'}</>
+                      : <span lang={de ? 'de' : 'en'}>{de
+                        ? `FTT=${sel.ftt} benötigt ${sel.ftt + 1} Knoten. Verfügbar sind ${totalNodes}. Lassen Sie die Redundanz prüfen.`
+                        : `FTT=${sel.ftt} requires ${sel.ftt + 1} nodes. Available: ${totalNodes}. Ask an administrator to check redundancy.`}</span>}
                   </div>
                 )}
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
@@ -1144,7 +1160,7 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
             </>
           ) : (
             <Card>
-              {checkError ? null : isCluster && requested ? <p role="alert">Volume selection changed or is unavailable. Verify the name and UUID before selecting a volume again.</p>
+              {checkError ? null : isCluster && requested ? <p ref={unavailable} tabIndex={-1} role="alert">Volume selection changed or is unavailable. Verify the name and UUID before selecting a volume again.</p>
                 : <p className="text-sm text-vmm-text-dim text-center py-8">Select a volume to view its details{operator ? ', or create a new one.' : '.'}</p>}
             </Card>
           )}
