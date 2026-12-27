@@ -40,7 +40,19 @@ trap stop_service EXIT
 trap 'exit 1' INT TERM
 loader=(./ld-linux-x86-64.so.2 --library-path .)
 export VMM_SAN_SOCK_DIR=/lab/reset-sockets
-for phase in bootstrap disk; do
+phases=(bootstrap disk)
+prepare_args=()
+if [[ -x ./ram-tests ]]; then
+    test ! -e ./hv-tests
+    phases=(bootstrap write read)
+    prepare_args=(--ram)
+fi
+for phase in "${phases[@]}"; do
+    if [[ $phase = write || $phase = read ]]; then
+        export VMM_SAN_SOCK_DIR="/lab/$phase-sockets"
+        mkdir "$VMM_SAN_SOCK_DIR"
+        ln -s "$VMM_SAN_SOCK_DIR/hv-test.sock" /run/vmm-san/hv-test.sock
+    fi
     "${loader[@]}" ./vmm-san --config hv.toml >"$phase.log" 2>&1 &
     pid=$!
     for _ in {1..150}; do
@@ -53,7 +65,19 @@ for phase in bootstrap disk; do
     if [[ $phase = bootstrap ]]; then
         grep -q 'Listening on' "$phase.log" || { tail -20 "$phase.log"; exit 1; }
         stop_service
-        "${loader[@]}" ./prepare
+        "${loader[@]}" ./prepare "${prepare_args[@]}"
+    elif [[ $phase = write || $phase = read ]]; then
+        test -S "$VMM_SAN_SOCK_DIR/hv-test.sock" || { tail -20 "$phase.log"; exit 1; }
+        COREVM_RAM_PHASE=$phase "${loader[@]}" ./ram-tests --exact \
+            checkpoint::coresan_guest::guest_coresan_ram_restart \
+            --ignored --nocapture --test-threads 1 2>&1 | tee "/lab/$phase.result"
+        grep -Fq "CoreSAN RAM $phase frames=4 pages=3,1,1,0 close=1" "/lab/$phase.result"
+        grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "/lab/$phase.result"
+        kill -INT "$pid"
+        wait "$pid"
+        pid=
+        unlink /run/vmm-san/hv-test.sock
+        if [[ $phase = read ]]; then exit 0; fi
     fi
 done
 test -S "$VMM_SAN_SOCK_DIR/hv-test.sock" || { tail -20 disk.log; exit 1; }

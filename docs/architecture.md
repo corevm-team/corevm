@@ -104,9 +104,13 @@ When an operator edits a stopped VM, the controller preserves the previous HA ch
 
 A RAM-only restore or a successful QEMU transfer does not meet these criteria. Never silently replace a requested memory takeover with a reboot.
 
+The [RAM mirror](../libs/libcorevm/src/checkpoint.rs) accepts a complete baseline followed by consecutive deltas. `apply_ram_with_previous` returns the predecessor only once the entire frame has passed validation. A delta with zero changed pages still advances the generation. `accepted_ram` exposes the committed generation, changed page count and full reconstructed bytes. Bind the stream, sequence and contents to an independently authenticated manifest before acknowledging a generation. The [single-guest restart test](../tests/qemu/coresan.md#ram-frames-across-a-coresan-restart) checks recovery of these bytes from a real CoreSAN service.
+
 For component tests, distinguish a frame accepted into local RAM from a verified register import and from a durable replica acknowledgement. Read the registers back on every parked vCPU for the same frame and target instance. Discard the local observation after a stop, replacement or change of pause. If a quorum check fails or is interrupted, invalidate pending acknowledgements for that attempt. Recheck authority before activating a newly reserved attempt.
 
 ## Diagnosing a blocked move
+
+After a lost response the portal keeps a per-VM warning across manual and DRS navigation in the open application. A full reload clears browser memory. Consult the controller before retrying. It checks active operations, orphaned writer reservations and incomplete migration journals. Heartbeat updates use the same SQLite transaction as those checks. A historical completed task with a stop intent and no verified CoreSAN CLOSE remains on hold. Preserve the journal and reconcile the writer independently.
 
 The portal shows two independent reasons to keep a VM on hold. Follow the VM link to review the current HA policy and migration journal. A completed task, an acknowledged alarm or a changed host inventory cannot establish the state of a writer.
 

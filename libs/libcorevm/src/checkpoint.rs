@@ -6,6 +6,9 @@
 //! destination based on a successful RAM import.
 use crate::{backend::kvm::dirty::RamSlot, vm::Vm, GuestMemory};
 
+#[cfg(test)]
+mod coresan_guest;
+
 const MAGIC: &[u8; 8] = b"CVRAM\0\0\0";
 pub const RAM_VERSION: u64 = 1;
 const PAGE: usize = 4096;

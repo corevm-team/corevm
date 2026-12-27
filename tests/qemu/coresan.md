@@ -67,3 +67,18 @@ python3 -B tests/qemu/single.py --thread Allgemein --accel kvm --timeout 100 \
 ```
 
 If the system lacks SQLite headers, add the include directory from the matching cached `libsqlite3-sys` source to the compiler command. The guest script checks that the payload is read-only and only loopback is present. Require exit status zero, one successful test and the marker `held=1 stale_dma=0 stale_irq=0 completed=1 close=1`. A stale write already sent to storage requires separate reconciliation.
+
+## RAM frames across a CoreSAN restart
+
+Use the single-guest procedure above with a fresh directory. Name the stripped Linux test binary `ram-tests` and supply that file in place of `hv-tests`. The two names select different tests in the same guest helper. Use the fixture compiled from the same revision.
+
+```sh
+strip -o "$d/ram-tests" "$bin"
+python3 -B tests/qemu/single.py --thread Allgemein --accel kvm --timeout 100 \
+    tests/qemu/ahci_reset_guest.sh "$d"/{prepare,vmm-san,libsqlite3.so.0,ram-tests} \
+    "$(readlink -f "$lib/libfuse3.so.4")" "$lib"/{libgcc_s.so.1,libm.so.6,libc.so.6,ld-linux-x86-64.so.2}
+```
+
+The [test](../../libs/libcorevm/src/checkpoint/coresan_guest.rs) writes a three-page CVRAM baseline, zeros one page, changes the final byte, then sends an unchanged generation. Each unaligned frame crosses a CoreSAN chunk boundary or follows a frame that does. The writer flushes each frame and confirms CLOSE. After a clean daemon restart on the guest's disposable storage, a separate process reads the frames through a fresh socket. It compares all bytes to independently generated expectations and verifies predecessor generations, truncated input and replay rejection.
+
+Require both `CoreSAN RAM write frames=4 pages=3,1,1,0 close=1` and `CoreSAN RAM read frames=4 pages=3,1,1,0 close=1`, exit zero and guest cleanup. This covers one daemon restart with synthetic memory contents. A running workload, abrupt power loss, remote durability and writer fencing require separate tests.
