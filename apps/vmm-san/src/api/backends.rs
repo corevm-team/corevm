@@ -124,23 +124,56 @@ pub async fn remove(
     State(state): State<Arc<CoreSanState>>,
     Path((volume_id, backend_id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let db = state.db.write();
+    remove_from_pool(&state.db.write(), &volume_id, &backend_id)
+}
 
+fn remove_from_pool(
+    db: &rusqlite::Connection,
+    volume_id: &str,
+    backend_id: &str,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // Check if backend has files that need to be replicated elsewhere
-    let replica_count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM chunk_replicas WHERE backend_id = ?1 AND state = 'synced'",
-        rusqlite::params![&backend_id], |row| row.get(0),
-    ).unwrap_or(0);
+    let replica_count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM chunk_replicas WHERE backend_id = ?1 AND state = 'synced'",
+            rusqlite::params![backend_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to count backend replicas".to_owned(),
+            )
+        })?;
 
     if replica_count > 0 {
-        // Mark as draining — the repair engine will move data to other backends
-        db.execute(
-            "UPDATE backends SET status = 'draining' WHERE id = ?1",
-            rusqlite::params![&backend_id],
-        ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{}", e)))?;
+        // A stale local replica needs an online backend to finish repair.
+        // Do not change its status even if another replica is already synced.
+        let changed = db.execute(
+            "UPDATE backends SET status = 'draining' WHERE id = ?1
+             AND status IN ('online', 'draining')
+             AND (SELECT COUNT(*) FROM chunk_replicas WHERE backend_id = ?1) = ?2
+             AND NOT EXISTS (SELECT 1 FROM chunk_replicas WHERE backend_id = ?1 AND state != 'synced')
+             AND NOT EXISTS (SELECT 1 FROM file_replicas WHERE backend_id = ?1 AND state != 'synced')
+             AND NOT EXISTS (SELECT 1 FROM repair_intents_v1 WHERE backend_id = ?1)",
+            rusqlite::params![backend_id, replica_count],
+        ).map_err(|_| (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to verify backend before draining".to_owned(),
+        ))?;
+        if changed != 1 {
+            return Err((
+                StatusCode::CONFLICT,
+                "Backend unavailable or repair pending. Check replica health before draining."
+                    .to_owned(),
+            ));
+        }
 
-        tracing::info!("Backend {} marked as draining ({} replicas to relocate)",
-            backend_id, replica_count);
+        tracing::info!(
+            "Backend {} marked as draining ({} replicas to relocate)",
+            backend_id,
+            replica_count
+        );
 
         return Ok(Json(serde_json::json!({
             "success": true,
@@ -149,14 +182,36 @@ pub async fn remove(
         })));
     }
 
-    db.execute(
-        "DELETE FROM backends WHERE id = ?1",
-        rusqlite::params![&backend_id],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{}", e)))?;
+    // A missing synced replica does not mean the backend is empty. Check
+    // references in the DELETE itself, before any foreign-key cascades run.
+    let removed = db
+        .execute(
+            "DELETE FROM backends WHERE id = ?1 AND claimed_disk_id = ''
+         AND NOT EXISTS (SELECT 1 FROM claimed_disks WHERE backend_id = ?1)
+         AND NOT EXISTS (SELECT 1 FROM chunk_replicas WHERE backend_id = ?1)
+         AND NOT EXISTS (SELECT 1 FROM file_replicas WHERE backend_id = ?1)
+         AND NOT EXISTS (SELECT 1 FROM repair_intents_v1 WHERE backend_id = ?1)
+         AND NOT EXISTS (SELECT 1 FROM dedup_store WHERE backend_id = ?1)",
+            [backend_id],
+        )
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to verify and remove backend".to_owned(),
+            )
+        })?;
+    if removed != 1 {
+        return Err((
+            StatusCode::CONFLICT,
+            "Backend unavailable, claimed or still referenced. Refresh the node pool.".to_owned(),
+        ));
+    }
 
     tracing::info!("Removed backend {} from volume {}", backend_id, volume_id);
 
-    Ok(Json(serde_json::json!({ "success": true, "draining": false })))
+    Ok(Json(
+        serde_json::json!({ "success": true, "draining": false }),
+    ))
 }
 
 /// Get filesystem stats (total, free) for a path using statvfs.
@@ -249,5 +304,119 @@ mod tests {
             list_pool(&db),
             Err(StatusCode::INTERNAL_SERVER_ERROR)
         ));
+    }
+
+    fn removal_pool() -> Connection {
+        let db = pool();
+        db.execute_batch(
+            "INSERT INTO backends(id,node_id,path) VALUES('b','local','/b');
+             INSERT INTO volumes(id,name) VALUES('v','volume');
+             INSERT INTO file_map(id,volume_id,rel_path) VALUES(1,'v','disk');
+             INSERT INTO file_chunks(id,file_id,chunk_index,offset_bytes,size_bytes)
+                 VALUES(2,1,0,0,8);
+             INSERT INTO chunk_replicas(chunk_id,backend_id,node_id,state)
+                 VALUES(2,'b','local','synced');
+             INSERT INTO file_replicas(file_id,backend_id,state) VALUES(1,'b','synced');
+             INSERT INTO repair_intents_v1(chunk_id,backend_id,node_id,file_id,content_tag,version,sha256,root)
+                 VALUES(2,'b','local',1,zeroblob(16),1,'test','/b');"
+        ).unwrap();
+        db
+    }
+
+    #[test]
+    fn backend_remove_count_error_preserves_backend_and_references() {
+        let db = removal_pool();
+        // Shadow the replica table for this connection only. Evaluating the
+        // state predicate fails, while the real rows and DELETE remain usable.
+        db.execute_batch(
+            "CREATE TEMP VIEW chunk_replicas AS
+             SELECT backend_id, abs(-9223372036854775808) AS state
+             FROM main.chunk_replicas;",
+        )
+        .unwrap();
+        let before = db.total_changes();
+        let result = remove_from_pool(&db, "v", "b");
+        assert!(matches!(
+            result,
+            Err((StatusCode::INTERNAL_SERVER_ERROR, _))
+        ));
+        assert_eq!(db.total_changes(), before);
+        let intact: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM backends b
+             JOIN main.chunk_replicas c ON c.backend_id=b.id
+             JOIN file_replicas f ON f.backend_id=b.id
+             JOIN repair_intents_v1 i ON i.backend_id=b.id
+             WHERE b.id='b' AND b.status='online' AND c.state='synced')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(intact);
+    }
+
+    #[test]
+    fn backend_remove_preserves_each_remaining_reference_independently() {
+        for reference in [
+            "INSERT INTO chunk_replicas(chunk_id,backend_id,node_id,state) VALUES(2,'spare','local','stale')",
+            "INSERT INTO file_replicas(file_id,backend_id,state) VALUES(1,'spare','stale')",
+            "INSERT INTO repair_intents_v1 SELECT chunk_id,'spare',node_id,file_id,content_tag,version,sha256,root FROM repair_intents_v1 WHERE backend_id='b'",
+            "INSERT INTO dedup_store(sha256,volume_id,backend_id,size_bytes) VALUES('test','v','spare',8)",
+            "UPDATE backends SET claimed_disk_id='claim' WHERE id='spare'",
+            "INSERT INTO claimed_disks(id,device_path,mount_path,backend_id) VALUES('claim','test','/fixture','spare')",
+        ] {
+            let db = removal_pool();
+            db.execute("INSERT INTO backends(id,node_id,path) VALUES('spare','local','/spare')", []).unwrap();
+            db.execute(reference, []).unwrap();
+            let before = db.total_changes();
+            assert!(matches!(
+                remove_from_pool(&db, "v", "spare"),
+                Err((StatusCode::CONFLICT, _))
+            ), "{reference}");
+            assert_eq!(db.total_changes(), before, "{reference}");
+        }
+    }
+
+    #[test]
+    fn backend_remove_rejects_pending_repair_and_mixed_replicas_before_drain() {
+        for update in [
+            "SELECT 1",
+            "DELETE FROM repair_intents_v1; UPDATE file_replicas SET state='syncing'",
+            "DELETE FROM repair_intents_v1; UPDATE backends SET status='offline'",
+            "DELETE FROM repair_intents_v1; INSERT INTO chunk_replicas(chunk_id,backend_id,node_id,state) VALUES(2,'b','peer','stale')",
+            "DELETE FROM repair_intents_v1; INSERT INTO chunk_replicas(chunk_id,backend_id,node_id,state) VALUES(2,'b','peer','error')",
+            "DELETE FROM repair_intents_v1; INSERT INTO chunk_replicas(chunk_id,backend_id,node_id,state) VALUES(2,'b','peer','unknown')",
+        ] {
+            let db = removal_pool();
+            db.execute_batch(update).unwrap();
+            let before = db.total_changes();
+            assert!(matches!(
+                remove_from_pool(&db, "v", "b"),
+                Err((StatusCode::CONFLICT, _))
+            ), "{update}");
+            assert_eq!(db.total_changes(), before, "{update}");
+        }
+    }
+
+    #[test]
+    fn backend_remove_drains_synced_and_deletes_empty_backend() {
+        let db = removal_pool();
+        db.execute("DELETE FROM repair_intents_v1", []).unwrap();
+        let reply = remove_from_pool(&db, "v", "b").unwrap().0;
+        assert_eq!(
+            reply,
+            json!({"success":true,"draining":true,"replicas_to_relocate":1})
+        );
+        db.execute(
+            "INSERT INTO backends(id,node_id,path) VALUES('empty','local','/e')",
+            [],
+        )
+        .unwrap();
+        let reply = remove_from_pool(&db, "v", "empty").unwrap().0;
+        assert_eq!(reply, json!({"success":true,"draining":false}));
+        let rows = list_pool(&db).unwrap().0;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "b");
+        assert_eq!(rows[0].status, "draining");
     }
 }

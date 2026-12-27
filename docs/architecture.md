@@ -92,6 +92,8 @@ The [volume proxy](../apps/vmm-cluster/src/api/san/volume_route.rs) takes `clust
 
 The [backend list](../apps/vmm-cluster/src/api/san.rs) returns the selected cluster’s node pools as a flat array. A volume’s `backend_count` describes a single pool. Only `X-CoreVM-Inventory: complete` confirms reply coverage for all enabled hosts at the inventory recheck. An offline host, a failed request or inconsistent row identities produce `partial`. Valid rows from responding hosts remain visible. A changed route invalidates the response. Treat a missing header as unconfirmed. Coverage alone establishes neither volume ownership nor permission to remove storage.
 
+A backend belongs to the node pool shared by all volumes. A failed replica count stops removal. Pending repairs or unsynced copies block a drain, even when other chunks are synced. An online backend with synced replicas can enter the draining state. A drain request does not confirm relocation. The final delete checks for disk claims, chunk and file replicas in any state, repair intents and deduplicated data in the same SQL statement. A conflict requires checking the node pool before retrying.
+
 Disk creation checks the expected name and reserves the relative path in the same CoreSAN transaction as the quota check. An existing path returns HTTP 409 and keeps its data. A commit must precede the replication notification. A lost response or a mismatched path or size leaves the result unconfirmed (HTTP 502). Inspect the directory before retrying.
 
 The agent rejects local, mixed, duplicate and invalid image paths before starting a managed guest. A failed CoreSAN socket open aborts startup and releases previously attached images. Standalone local images retain the normal file-backed path.

@@ -317,16 +317,20 @@ pub async fn create(
 /// GET /api/volumes — list all volumes with capacity stats.
 pub async fn list(
     State(state): State<Arc<CoreSanState>>,
-) -> Json<Vec<VolumeResponse>> {
-    let db = state.db.read();
+) -> Result<Json<Vec<VolumeResponse>>, StatusCode> {
+    list_with_capacity(&state.db.read())
+}
 
-    let backends = capacity_backends(&db).unwrap_or_default();
+fn list_with_capacity(db: &rusqlite::Connection) -> Result<Json<Vec<VolumeResponse>>, StatusCode> {
+    let db_error = |_| StatusCode::INTERNAL_SERVER_ERROR;
+
+    let backends = capacity_backends(db).map_err(db_error)?;
     let backend_count = backends.len() as u32;
 
     let mut stmt = db.prepare(
         "SELECT id, name, ftt, local_raid, chunk_size_bytes, status, created_at, max_size_bytes, access_protocols, dedup
          FROM volumes ORDER BY name"
-    ).unwrap();
+    ).map_err(db_error)?;
 
     let volumes = stmt.query_map([], |row| {
         let vol_id: String = row.get(0)?;
@@ -336,7 +340,7 @@ pub async fn list(
         let protocols_json: String = row.get::<_, String>(8).unwrap_or_else(|_| "[\"fuse\"]".into());
         let access_protocols: Vec<String> = serde_json::from_str(&protocols_json).unwrap_or_else(|_| vec!["fuse".into()]);
         let dedup = row.get::<_, i32>(9).unwrap_or(0) != 0;
-        let dedup_stats = query_dedup_stats(&db, &vol_id, dedup);
+        let dedup_stats = query_dedup_stats(db, &vol_id, dedup);
         Ok(VolumeResponse {
             id: vol_id,
             name: row.get(1)?,
@@ -353,9 +357,11 @@ pub async fn list(
             dedup,
             dedup_stats,
         })
-    }).unwrap().filter_map(|r| r.ok()).collect();
+    }).map_err(db_error)?
+      .collect::<rusqlite::Result<Vec<_>>>()
+      .map_err(db_error)?;
 
-    Json(volumes)
+    Ok(Json(volumes))
 }
 
 /// GET /api/volumes/{id} — volume detail.
@@ -1085,4 +1091,40 @@ pub(super) fn compute_raid_capacity(backends: &[(u64, u64)], local_raid: &str) -
             (sum_total, sum_free)
         }
     }
+}
+
+#[test]
+fn volume_list_distinguishes_empty_pool_from_capacity_failure() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::init(&db).unwrap();
+    db.execute_batch("INSERT INTO volumes(id,name) VALUES('v','volume')")
+        .unwrap();
+    let rows = list_with_capacity(&db).unwrap().0;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].backend_count,
+            rows[0].total_bytes,
+            rows[0].free_bytes
+        ),
+        (0, 0, 0)
+    );
+    db.execute_batch(
+        "INSERT INTO backends(id,node_id,path,total_bytes,free_bytes,claimed_disk_id)
+         VALUES('a','local','/a',10,5,'one'),('b','local','/b',20,-1,'two');",
+    )
+    .unwrap();
+    assert!(matches!(
+        list_with_capacity(&db),
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    ));
+    db.execute_batch("UPDATE backends SET status='offline' WHERE id='b'")
+        .unwrap();
+    assert_eq!(list_with_capacity(&db).unwrap().0[0].backend_count, 1);
+    db.execute_batch("ALTER TABLE backends RENAME TO unavailable")
+        .unwrap();
+    assert!(matches!(
+        list_with_capacity(&db),
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    ));
 }

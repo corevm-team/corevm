@@ -186,7 +186,7 @@ async fn allocate_disk_reports_only_committed_capacity() {
         .await
         .unwrap()
         .0;
-    let list = volumes::list(State(state.clone())).await.0;
+    let list = volumes::list(State(state.clone())).await.unwrap().0;
     for vol in [&detail, &list[0]] {
         assert_eq!(
             (vol.backend_count, vol.total_bytes, vol.free_bytes),

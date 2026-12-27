@@ -657,3 +657,76 @@ async fn thin_overflow_after_commit_keeps_fenced_work_for_separate_reconciliatio
         result = timeout(Duration::from_secs(5),check) => result.unwrap(),
     }
 }
+
+#[tokio::test]
+async fn thin_restart_with_offline_cursor_serves_target_across_wrap() {
+    let (dir, mut src, rx) = fixture();
+    drop(rx);
+    let (_dst_dir, mut dst, _ry) = fixture();
+    identify(&mut src, "source");
+    identify(&mut dst, "target");
+    for state in [&src, &dst] {
+        state
+            .db
+            .write()
+            .execute_batch(
+                "UPDATE volumes SET chunk_size_bytes=3072;
+             UPDATE backends SET claimed_disk_id='fixture',free_bytes=68719476736;",
+            )
+            .unwrap();
+    }
+    let healthy = Server::start(&dst).await;
+    link(&src, "target", &healthy.url);
+    link(&dst, "source", "http://127.0.0.1:1");
+    link(&src, "unavailable", "http://127.0.0.1:1");
+    let mut ids = Vec::new();
+    for i in 0..18 {
+        ids.push(create(&src, &format!("restart-{i}.raw")).await);
+    }
+    ids.sort_unstable();
+    // Model a persisted cursor whose peer went offline before restart.
+    // "target" sorts before "unavailable", so exactly 16 targets follow.
+    {
+        let db = src.db.write();
+        db.execute(
+            "INSERT INTO thin_cursor_v1(singleton,file_id,peer) VALUES(1,?1,'unavailable')",
+            [ids[1]],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE peers SET status='offline' WHERE node_id='unavailable'",
+            [],
+        )
+        .unwrap();
+    }
+    src.peers.get_mut("unavailable").unwrap().status = PeerStatus::Offline;
+    Arc::get_mut(&mut src).unwrap().db =
+        crate::state::DbPool::new(&dir.0.join("test.sqlite")).unwrap();
+    crate::db::init(&src.db.write()).unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        worker_once(src.clone()).await;
+        for (index, &id) in ids.iter().enumerate() {
+            assert_eq!(delivered(&src, id), index >= 2);
+        }
+        worker_once(src.clone()).await;
+    })
+    .await
+    .unwrap();
+    for id in ids {
+        assert!(delivered(&src, id));
+        assert_eq!(identity_of(&dst, id).0, identity_of(&src, id).0);
+    }
+    let pending: i64 = src
+        .db
+        .read()
+        .query_row(
+            "SELECT COUNT(*) FROM thin_allocations_v1 a JOIN peers p ON p.node_id='unavailable'
+         WHERE p.status='offline' AND a.origin=1 AND NOT EXISTS
+         (SELECT 1 FROM thin_delivered_v1 d WHERE d.peer=p.node_id AND d.file_id=a.file_id)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 18);
+}
