@@ -2,6 +2,7 @@ import { useCallback } from 'react'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
 import { useClusterStore } from '../stores/clusterStore'
 import { useVmStore } from '../stores/vmStore'
+import { useUiStore } from '../stores/uiStore'
 import TreeNode from './TreeNode'
 import { Monitor, HardDrive, Network, Server, Workflow, Boxes, Database, Disc } from 'lucide-react'
 import type { Host, VmSummary } from '../api/types'
@@ -25,6 +26,7 @@ interface InventoryTreeProps {
 }
 
 export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
+  const { clusterTreeOpen, setClusterTreeOpen } = useUiStore()
   const { hosts, clusters, datastores, backendMode, clusterName, fetchHosts, fetchClusters, fetchDatastores } = useClusterStore()
   const { vms, fetchVms } = useVmStore()
   const isCluster = backendMode === 'cluster'
@@ -107,7 +109,7 @@ export default function InventoryTree({ onNavigate }: InventoryTreeProps) {
   return (
     <div className="py-1 space-y-px">
       {notice}
-      <TreeNode icon={Workflow} label={clusterName || 'CoreVM Cluster'} defaultExpanded onNavigate={onNavigate} depth={0}>
+      <TreeNode icon={Workflow} label={clusterName || 'CoreVM Cluster'} defaultExpanded={clusterTreeOpen} onExpand={setClusterTreeOpen} onNavigate={onNavigate} depth={0}>
 
         {/* Clusters → Hosts → VMs */}
         {clusters.map(cluster => {

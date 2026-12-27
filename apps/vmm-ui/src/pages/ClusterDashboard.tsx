@@ -1,21 +1,19 @@
 import CloseNotice from '../components/CloseNotice'
 import { useVmStore } from '../stores/vmStore'
 import { useEffect, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import { Server, Monitor, HardDrive, Activity, AlertTriangle, Circle } from 'lucide-react'
 import { useClusterStore } from '../stores/clusterStore'
 import { useUiStore } from '../stores/uiStore'
 import useAccess from '../hooks/useAccess'
 import MetricCard from '../components/MetricCard'
 import Card from '../components/Card'
-import SectionLabel from '../components/SectionLabel'
 import { formatBytes, formatRam } from '../utils/format'
 
 export default function ClusterDashboard() {
   const { admin, operator } = useAccess()
   const holds = useVmStore(state => state.haHolds)
   const [unavailable, setUnavailable] = useState(false)
-  const navigate = useNavigate()
   const { dashboardRefreshSecs } = useUiStore()
   const {
     clusterStats, fetchClusterStats,
@@ -56,9 +54,9 @@ export default function ClusterDashboard() {
   ].filter((vm): vm is string => !!vm && !!holds.get(vm)?.close))
 
   return (
-    <div className="space-y-5">
+    <div className="overview max-w-6xl mx-auto space-y-6 sm:space-y-8">
       <div className="flex flex-wrap gap-3 justify-between items-center">
-        <h1 id="cluster-overview" tabIndex={-1} className="text-2xl font-bold text-vmm-text">Cluster Overview</h1>
+        <h1 id="cluster-overview" tabIndex={-1} className="text-2xl sm:text-3xl font-bold text-vmm-text">Cluster Overview</h1>
         {admin && <Link className="text-sm text-vmm-accent" to="/cluster/setup">Guided setup →</Link>}
       </div>
       {unavailable && <p role="alert" className="text-vmm-warning">Some cluster data is unavailable. Displayed values may be out of date. Retrying…</p>}
@@ -72,7 +70,7 @@ export default function ClusterDashboard() {
       </Card>}
 
       {/* Top metrics */}
-      {s && <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      {s && <div className="overview-stats">
         <MetricCard label="Hosts" value={`${onlineHosts}/${totalHosts} Online`}
           subtitle={`${s?.maintenance_hosts || 0} maintenance, ${s?.offline_hosts || 0} offline`}
           icon={<Server size={18} />} progress={totalHosts > 0 ? Math.round((onlineHosts / totalHosts) * 100) : 0}
@@ -91,19 +89,6 @@ export default function ClusterDashboard() {
           color={diskPct > 90 ? 'danger' : diskPct > 70 ? 'warning' : 'accent'} />
       </div>}
 
-      <details className="text-sm text-vmm-text-dim wrap-anywhere">
-        <summary className="cursor-pointer text-vmm-accent">Live migration · CPU profile guidance</summary>
-        <p className="mt-2">Live migration is not approved. Matching CPU model names do not prove compatibility.
-          Open a running or paused VM and choose CPU profile diagnosis to check a destination. A DRS proposal can only be applied to a confirmed stopped VM.</p>
-        <p className="mt-2">How to read a controller’s CPU profile report</p>
-        <ul className="list-disc pl-5">
-          <li><code>unavailable</code> · No verified source measurement.</li>
-          <li><code>source_only</code> · Source measured. No target measurement was returned, so comparison is pending.</li>
-          <li><code>incompatible</code> · The controller compared two measured profiles and found a mismatch.</li>
-        </ul>
-        <p>Without a profile report, compatibility is unknown.</p>
-      </details>
-
       {operator && affected.size > 0 && <section aria-label="CoreSAN holds" className="space-y-2">
         {Array.from(affected, vm => <CloseNotice key={vm} vm={vm} focusId="cluster-overview" />)}
       </section>}
@@ -113,7 +98,7 @@ export default function ClusterDashboard() {
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {triggeredAlarms.length > 0 && (
             <Card padding={false}>
-              <div onClick={() => navigate('/operations/alarms')} className="p-4 cursor-pointer hover:bg-vmm-surface-hover rounded-lg">
+              <Link to="/operations/alarms" className="block p-4 cursor-pointer hover:bg-vmm-surface-hover rounded-lg">
                 <div className="flex items-center gap-2 text-vmm-danger mb-2">
                   <AlertTriangle size={16} />
                   <span className="text-sm font-semibold">{triggeredAlarms.length} Active Alarms</span>
@@ -121,7 +106,7 @@ export default function ClusterDashboard() {
                 {triggeredAlarms.slice(0, 3).map(a => (
                   <div key={a.id} className="text-xs text-vmm-text-muted py-0.5">{a.name} ({a.severity})</div>
                 ))}
-              </div>
+              </Link>
             </Card>
           )}
           {pendingDrs > 0 && (
@@ -141,8 +126,8 @@ export default function ClusterDashboard() {
       <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)] gap-5">
         {/* Hosts overview */}
         <div>
-          <SectionLabel className="mb-2"><Link className="hover:text-vmm-accent" to="/cluster/hosts">Hosts →</Link></SectionLabel>
-          <div className="space-y-2 mt-2">
+          <h2 className="mb-3 text-base font-semibold"><Link className="hover:text-vmm-accent" to="/cluster/hosts">Hosts →</Link></h2>
+          <div className="overview-list mt-3">
             {!hosts.length && <p className="text-sm text-vmm-text-muted">No hosts to display.</p>}
             {hosts.map(host => {
               const hostRamPct = host.total_ram_mb > 0
@@ -176,7 +161,7 @@ export default function ClusterDashboard() {
 
         {/* Recent events */}
         <div>
-          <SectionLabel className="mb-2"><Link className="hover:text-vmm-accent" to="/operations/events">Recent Events →</Link></SectionLabel>
+          <h2 className="mb-3 text-base font-semibold"><Link className="hover:text-vmm-accent" to="/operations/events">Recent Events →</Link></h2>
           <Card>
             <div className="divide-y divide-vmm-border">
               {recentEvents.length === 0 ? (
@@ -202,8 +187,8 @@ export default function ClusterDashboard() {
           </Card>
 
           <div className="mt-4">
-            <SectionLabel className="mb-2"><Link className="hover:text-vmm-accent" to="/cluster/datastores">Datastores →</Link></SectionLabel>
-            <div className="space-y-2 mt-2">
+            <h2 className="mb-3 text-base font-semibold"><Link className="hover:text-vmm-accent" to="/cluster/datastores">Datastores →</Link></h2>
+            <div className="overview-list mt-3">
               {!datastores.length && <p className="text-sm text-vmm-text-muted">No datastores to display.</p>}
               {datastores.map(ds => {
                 const dsPct = ds.total_bytes > 0 ? Math.round(((ds.total_bytes - ds.free_bytes) / ds.total_bytes) * 100) : 0
@@ -230,6 +215,18 @@ export default function ClusterDashboard() {
         </div>
       </div>
 
+      <details className="text-sm text-vmm-text-dim wrap-anywhere">
+        <summary className="cursor-pointer text-vmm-accent">Live migration · CPU profile guidance</summary>
+        <p className="mt-2">Live migration is not approved. Matching CPU model names do not prove compatibility.
+          Open a running or paused VM and choose CPU profile diagnosis to check a destination. A DRS proposal can only be applied to a confirmed stopped VM.</p>
+        <p className="mt-2">How to read a controller’s CPU profile report</p>
+        <ul className="list-disc pl-5">
+          <li><code>unavailable</code> · No verified source measurement.</li>
+          <li><code>source_only</code> · Source measured. No target measurement was returned, so comparison is pending.</li>
+          <li><code>incompatible</code> · The controller compared two measured profiles and found a mismatch.</li>
+        </ul>
+        <p>Without a profile report, compatibility is unknown.</p>
+      </details>
     </div>
   )
 }

@@ -79,15 +79,6 @@ const clusterNavItems: NavItem[] = [
     ],
   },
   {
-    to: '/storage', icon: HardDrive, label: 'Storage Services',
-    children: [
-      { to: '/storage/coresan', icon: Boxes, label: 'CoreSAN' },
-      { to: '/storage/object-storage', icon: Globe, label: 'Object Storage' },
-      { to: '/storage/block-storage', icon: Server, label: 'Block Storage' },
-      { to: '/storage/disks', icon: Disc, label: 'Disk Management' },
-    ],
-  },
-  {
     to: '/operations', icon: Activity, label: 'Operations',
     children: [
       { to: '/operations/logs', icon: FileText, label: 'Logs' },
@@ -124,12 +115,24 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
     { to: '/', icon: LayoutDashboard, label: 'Overview' },
     ...(isClusterMode ? [{ to: '/cluster/hosts', icon: Server, label: 'Hosts' }] : []),
     { to: '/machines/list', icon: Monitor, label: 'Virtual Machines' },
-    { to: '/storage/overview', icon: HardDrive, label: 'Storage' },
+    isClusterMode ? {
+      to: '/storage', icon: HardDrive, label: 'Storage',
+      children: [
+        { to: '/storage/overview', icon: HardDrive, label: 'Storage overview' },
+        { to: '/cluster/datastores', icon: Database, label: 'Datastores' },
+        { to: '/storage/coresan', icon: Boxes, label: 'CoreSAN' },
+        { to: '/storage/object-storage', icon: Globe, label: 'Object Storage' },
+        { to: '/storage/block-storage', icon: Server, label: 'Block Storage' },
+        { to: '/storage/disks', icon: Disc, label: 'Disk Management' },
+      ],
+    } : { to: '/storage/overview', icon: HardDrive, label: 'Storage' },
     ...(isClusterMode ? [
-      { to: '/cluster/datastores', icon: Database, label: 'Datastores' },
       { to: '/operations/tasks', icon: CheckSquare, label: 'Tasks' },
     ] : []),
   ]
+
+  const [storageOpen, setStorageOpen] = useState(() =>
+    location.pathname.startsWith('/storage/') || location.pathname === '/cluster/datastores')
 
   const [expandedSections, setExpandedSections] = useState<Set<string>>(
     () => new Set(navItems.filter(i => i.children && (location.pathname.startsWith(i.to + '/') || location.pathname === i.to)).map(i => i.to))
@@ -154,23 +157,38 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
   }
 
   return (
-    <aside className="w-64 max-w-[88vw] bg-vmm-sidebar border-r border-vmm-border flex flex-col h-full overflow-y-auto">
-      <nav aria-label="Workspace" className="p-3 space-y-0.5 border-b border-vmm-border">
-        {shortcuts.map(({ to, icon: Icon, label }) => (
+    <aside className="w-60 max-w-[88vw] bg-vmm-sidebar border-r border-vmm-border flex flex-col h-full overflow-y-auto">
+      <nav aria-label="Workspace" className="px-3 pt-5 pb-2 space-y-1">
+        {shortcuts.map(({ to, icon: Icon, label, children }) => children ? (
+          <div key={to}>
+            <button type="button" aria-expanded={storageOpen} onClick={() => setStorageOpen(!storageOpen)}
+              className="flex items-center gap-3 px-3 py-2.5 text-sm rounded-xl font-medium text-vmm-text-dim hover:bg-vmm-surface-hover w-full cursor-pointer">
+              <Icon size={18} strokeWidth={1.7} />{label}
+              <ChevronDown size={14} className={storageOpen ? 'ml-auto rotate-180' : 'ml-auto'} />
+            </button>
+            {storageOpen && children.map(({ to, label }) => (
+              <NavLink key={to} to={to} onClick={onNavigate}
+                className={({ isActive }) => `block pl-10 py-2 text-sm rounded-lg ${isActive
+                  ? 'bg-vmm-sidebar-active text-vmm-accent' : 'text-vmm-text-dim hover:bg-vmm-surface-hover'}`}>
+                {label}
+              </NavLink>
+            ))}
+          </div>
+        ) : (
           <NavLink key={to} to={to} onClick={onNavigate}
-            className={({ isActive }) => `flex items-center gap-3 px-3 py-2 text-sm rounded-md font-medium ${isActive || (to === '/machines/list' && location.pathname.startsWith('/vms/'))
+            className={({ isActive }) => `flex items-center gap-3 px-3 py-2.5 text-sm rounded-xl font-medium ${isActive || (to === '/machines/list' && location.pathname.startsWith('/vms/'))
               ? 'bg-vmm-sidebar-active text-vmm-accent' : 'text-vmm-text-dim hover:bg-vmm-surface-hover'}`}>
-            <Icon size={16} />{label}
+            <Icon size={18} strokeWidth={1.7} />{label}
           </NavLink>
         ))}
       </nav>
       <div className="p-3">
-        <div className="flex rounded-lg bg-vmm-bg/50 p-0.5 border border-vmm-border/50">
+        <div className="flex rounded-xl bg-vmm-border/70 p-1">
           <button
             aria-pressed={sidebarMode === 'modules'} onClick={() => setSidebarMode('modules')}
-            className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium transition-all duration-200 cursor-pointer
+            className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium cursor-pointer
               ${sidebarMode === 'modules'
-                ? 'bg-vmm-accent/15 text-vmm-accent shadow-sm'
+                ? 'bg-vmm-surface text-vmm-text shadow-sm'
                 : 'text-vmm-text-muted hover:text-vmm-text'
               }`}
           >
@@ -179,9 +197,9 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
           </button>
           <button
             aria-pressed={sidebarMode === 'inventory'} onClick={() => setSidebarMode('inventory')}
-            className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium transition-all duration-200 cursor-pointer
+            className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium cursor-pointer
               ${sidebarMode === 'inventory'
-                ? 'bg-vmm-accent/15 text-vmm-accent shadow-sm'
+                ? 'bg-vmm-surface text-vmm-text shadow-sm'
                 : 'text-vmm-text-muted hover:text-vmm-text'
               }`}
           >
@@ -282,8 +300,8 @@ export default function Sidebar({ onNavigate }: SidebarProps) {
           <button
             onClick={handleUpgradeCluster}
             className="w-full flex items-center justify-center gap-2 px-4 py-2.5
-              bg-vmm-accent/10 hover:bg-vmm-accent/20 border border-vmm-accent/30
-              rounded-lg text-sm font-medium text-vmm-accent transition-colors cursor-pointer"
+              hover:bg-vmm-surface-hover
+              rounded-lg text-sm font-medium text-vmm-text-dim transition-colors cursor-pointer"
           >
             <Zap size={14} />
             Open Cluster Portal

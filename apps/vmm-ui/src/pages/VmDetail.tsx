@@ -1,3 +1,4 @@
+import { VmDrsSettings } from '../components/DrsSettings'
 import { CpuProfilePicker } from '../components/CpuProfile'
 import ClusterIdentity from '../components/coresan/ClusterIdentity'
 import PowerNotice from '../components/PowerNotice'
@@ -368,6 +369,9 @@ export default function VmDetail() {
 
           {/* Right column */}
           <div className="min-w-0 space-y-5">
+            {isCluster && admin && !pending && vm.cluster_id && vm.id === id && (
+              <VmDrsSettings key={JSON.stringify([vm.id, vm.cluster_id])} vm={vm.id} cluster={vm.cluster_id} />
+            )}
             {isCluster && !pending && !showMigrateDialog && vm.host_id && (isRunning || vm.state === 'paused') &&
               <Card><CpuProfilePicker key={JSON.stringify([vm.id, vm.cluster_id, vm.host_id])} vm={vm} /></Card>}
             <Card>

@@ -1,6 +1,6 @@
 import { registeredVolumes, StorageHostLost } from '../api/registeredVolumes'
 import { volumeRoot } from '../api/coreSan'
-import { useCallback, useEffect, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Info, Monitor, SlidersHorizontal, HardDrive, Cpu, MemoryStick, Search, Plus, Workflow, Boxes } from 'lucide-react'
 import api from '../api/client'
@@ -76,6 +76,25 @@ const cacheOptions = [
   { value: 'writeback', label: 'Write Back' },
   { value: 'writethrough', label: 'Write Through' },
 ]
+
+function SettingsDetails({ compact, title, description, reveal, children }: {
+  compact: boolean
+  title: string
+  description: string
+  reveal?: boolean
+  children: ReactNode
+}) {
+  if (!compact) return children
+  return (
+    <details open={reveal} className="mt-4 rounded-xl border border-vmm-border bg-vmm-surface">
+      <summary className="cursor-pointer rounded-xl p-4 text-sm font-medium">
+        {title}
+        <span className="block mt-1 text-vmm-text-dim font-normal wrap-anywhere">{description}</span>
+      </summary>
+      <div className="space-y-3 px-3 pb-3">{children}</div>
+    </details>
+  )
+}
 
 export default function VmCreate() {
   const { id } = useParams<{ id: string }>()
@@ -299,9 +318,10 @@ export default function VmCreate() {
   if (loading) return <div className="text-vmm-text-muted py-12 text-center">Loading configuration...</div>
 
   return (
-    <div className="space-y-5">
+    <div className={isEdit ? 'max-w-3xl mx-auto space-y-5' : 'space-y-5'}>
       <div className="flex items-center justify-between flex-wrap gap-3">
         <h1 className="text-2xl">{isEdit ? 'VM Settings' : 'Create VM'}</h1>
+        {isEdit && <span className="wrap-anywhere text-vmm-text-dim">{form.name}</span>}
         {!isEdit && <Button variant="outline" size="sm" disabled={saving} onClick={() => {
           if (activeTab === 'review') go('general')
           setGuided(!guided)
@@ -315,7 +335,17 @@ export default function VmCreate() {
           'Attach existing disks or create one. New disks are allocated immediately and remain if you cancel.',
           'Check placement, resources and boot media. The VM is created only when you confirm.',
         ][step]}
-      </StepHeading> : <TabBar tabs={tabs} active={activeTab} onChange={go} />}
+      </StepHeading> : isEdit ? (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 bg-vmm-border/60 rounded-xl p-1">
+          {tabs.map(tab => (
+            <button type="button" key={tab.id} aria-pressed={tab.id === activeTab} onClick={() => go(tab.id)}
+              className={`cursor-pointer py-2 rounded-lg text-sm font-medium ${tab.id === activeTab
+                ? 'bg-vmm-surface text-vmm-text shadow-sm' : 'text-vmm-text-dim hover:text-vmm-text'}`}>
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      ) : <TabBar tabs={tabs} active={activeTab} onChange={go} />}
       {isCluster && !isEdit && placement === 'loading' && <p role="status">Loading placement options…</p>}
       {isCluster && !isEdit && placement === 'error' && <p role="alert">Cannot load placement options. Check the cluster connection and reload.</p>}
       {isCluster && !isEdit && placement === 'ready' && !clusters.length && <p>No clusters available. <Link className="text-vmm-accent" to="/">Open cluster overview</Link></p>}
@@ -366,7 +396,7 @@ export default function VmCreate() {
             </SectionCard>
           )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-5">
+          <div className={isEdit ? 'space-y-4' : 'grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-5'}>
             <SectionCard icon={<Info size={18} />} title="Basic Information">
               <div className="space-y-5">
                 <FormField label="Machine Name">
@@ -381,47 +411,53 @@ export default function VmCreate() {
                 </FormField>
               </div>
             </SectionCard>
-            <SectionCard icon={<Monitor size={18} />} title="Firmware">
-              <FormField label="BIOS Type">
-                <Select aria-label="BIOS Type" options={biosOptions} value={form.bios_type} onChange={(e) => set('bios_type', e.target.value)} />
-              </FormField>
-              <p className="text-xs text-vmm-text-muted mt-3 leading-relaxed">
-                {form.bios_type === 'uefi'
-                  ? 'Modern 64-bit firmware. Supports large disks and secure boot. Recommended for Windows 11.'
-                  : form.bios_type === 'seabios'
-                  ? 'Traditional BIOS. Compatible with all guest operating systems.'
-                  : 'CoreVM minimal BIOS. Fast boot, limited compatibility.'}
-              </p>
-            </SectionCard>
+            <SettingsDetails compact={isEdit} title="Firmware"
+              description={biosOptions.find(option => option.value === form.bios_type)?.label || form.bios_type}>
+              <SectionCard icon={<Monitor size={18} />} title="Firmware">
+                <FormField label="BIOS Type">
+                  <Select aria-label="BIOS Type" options={biosOptions} value={form.bios_type} onChange={(e) => set('bios_type', e.target.value)} />
+                </FormField>
+                <p className="text-xs text-vmm-text-muted mt-3 leading-relaxed">
+                  {form.bios_type === 'uefi'
+                    ? 'Modern 64-bit firmware. Supports large disks and secure boot. Recommended for Windows 11.'
+                    : form.bios_type === 'seabios'
+                    ? 'Traditional BIOS. Compatible with all guest operating systems.'
+                    : 'CoreVM minimal BIOS. Fast boot, limited compatibility.'}
+                </p>
+              </SectionCard>
+            </SettingsDetails>
           </div>
-          <SectionCard icon={<SlidersHorizontal size={18} />} title="Boot Options">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-8">
-              <FormField label="Boot Order">
-                <div className="space-y-2">
-                  {bootOptions.map((opt) => (
-                    <button type="button" aria-pressed={form.boot_order === opt.value} key={opt.value} onClick={() => set('boot_order', opt.value)}
-                      className={`flex w-full items-center gap-3 px-4 py-3 rounded-lg border cursor-pointer transition-colors
-                        ${form.boot_order === opt.value ? 'border-vmm-accent/50 bg-vmm-accent/5' : 'border-vmm-border bg-vmm-bg-alt hover:border-vmm-border-light'}`}>
-                      <HardDrive size={14} className="text-vmm-text-muted" />
-                      <span className="text-sm text-vmm-text">{opt.label}</span>
-                      {form.boot_order === opt.value && (
-                        <span className="ml-auto px-2 py-0.5 bg-vmm-accent/20 text-vmm-accent text-[10px] font-bold rounded">1ST</span>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              </FormField>
-              <FormField label="ISO Image">
-                <div className="flex flex-wrap gap-2">
-                  <TextInput aria-label="ISO Image" readOnly={isCluster} value={form.iso_image} onChange={(e) => set('iso_image', e.target.value)}
-                    placeholder={isCluster ? 'Browse CoreSAN' : '/path/to/image.iso'} className="min-w-0 flex-1" />
-                  <Button variant="outline" size="md" icon={<Search size={14} />}
-                    disabled={isCluster && !selectedClusterId} onClick={() => setIsoBrowserOpen(true)}>Browse</Button>
-                  {isCluster && form.iso_image && <Button variant="ghost" onClick={() => set('iso_image', '')}>Detach ISO</Button>}
-                </div>
-              </FormField>
-            </div>
-          </SectionCard>
+          <SettingsDetails compact={isEdit} title="Boot options and ISO"
+            description={[bootOptions.find(option => option.value === form.boot_order)?.label, form.iso_image].filter(Boolean).join(' · ')}>
+            <SectionCard icon={<SlidersHorizontal size={18} />} title="Boot Options">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-8">
+                <FormField label="Boot Order">
+                  <div className="space-y-2">
+                    {bootOptions.map((opt) => (
+                      <button type="button" aria-pressed={form.boot_order === opt.value} key={opt.value} onClick={() => set('boot_order', opt.value)}
+                        className={`flex w-full items-center gap-3 px-4 py-3 rounded-lg border cursor-pointer transition-colors
+                          ${form.boot_order === opt.value ? 'border-vmm-accent/50 bg-vmm-accent/5' : 'border-vmm-border bg-vmm-bg-alt hover:border-vmm-border-light'}`}>
+                        <HardDrive size={14} className="text-vmm-text-muted" />
+                        <span className="text-sm text-vmm-text">{opt.label}</span>
+                        {form.boot_order === opt.value && (
+                          <span className="ml-auto px-2 py-0.5 bg-vmm-accent/20 text-vmm-accent text-[10px] font-bold rounded">1ST</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </FormField>
+                <FormField label="ISO Image">
+                  <div className="flex flex-wrap gap-2">
+                    <TextInput aria-label="ISO Image" readOnly={isCluster} value={form.iso_image} onChange={(e) => set('iso_image', e.target.value)}
+                      placeholder={isCluster ? 'Browse CoreSAN' : '/path/to/image.iso'} className="min-w-0 flex-1" />
+                    <Button variant="outline" size="md" icon={<Search size={14} />}
+                      disabled={isCluster && !selectedClusterId} onClick={() => setIsoBrowserOpen(true)}>Browse</Button>
+                    {isCluster && form.iso_image && <Button variant="ghost" onClick={() => set('iso_image', '')}>Detach ISO</Button>}
+                  </div>
+                </FormField>
+              </div>
+            </SectionCard>
+          </SettingsDetails>
         </div>
       )}
 
@@ -438,21 +474,24 @@ export default function VmCreate() {
               </FormField>
             </div>
           </SectionCard>
-          <SectionCard icon={<Monitor size={18} />} title="Display">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
-              <FormField label="GPU Model">
-                <Select aria-label="GPU Model" options={gpuOptions} value={form.gpu_model} onChange={(e) => set('gpu_model', e.target.value)} />
-              </FormField>
-              <FormField label="Video RAM (MB)">
-                <TextInput aria-label="Video RAM (MB)" type="number" min={8} max={256} value={form.vram_mb} onChange={(e) => set('vram_mb', Number(e.target.value))} />
-              </FormField>
-            </div>
-          </SectionCard>
-          <SectionCard icon={<MemoryStick size={18} />} title="Peripherals">
-            <Toggle label="Audio (AC97)" description="Enable virtual sound card." enabled={form.audio_enabled} onChange={(v) => set('audio_enabled', v)} />
-            <Toggle label="USB Tablet" description="Absolute mouse positioning (recommended for web console)." enabled={form.usb_tablet} onChange={(v) => set('usb_tablet', v)} />
-            <Toggle label="Diagnostics" description="Enable detailed logging for troubleshooting." enabled={form.diagnostics} onChange={(v) => set('diagnostics', v)} />
-          </SectionCard>
+          <SettingsDetails compact={isEdit} title="Display and peripherals" reveal={!!error}
+            description={[gpuOptions.find(option => option.value === form.gpu_model)?.label, form.vram_mb + ' MB'].join(' · ')}>
+            <SectionCard icon={<Monitor size={18} />} title="Display">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
+                <FormField label="GPU Model">
+                  <Select aria-label="GPU Model" options={gpuOptions} value={form.gpu_model} onChange={(e) => set('gpu_model', e.target.value)} />
+                </FormField>
+                <FormField label="Video RAM (MB)">
+                  <TextInput aria-label="Video RAM (MB)" type="number" min={8} max={256} value={form.vram_mb} onChange={(e) => set('vram_mb', Number(e.target.value))} />
+                </FormField>
+              </div>
+            </SectionCard>
+            <SectionCard icon={<MemoryStick size={18} />} title="Peripherals">
+              <Toggle label="Audio (AC97)" description="Enable virtual sound card." enabled={form.audio_enabled} onChange={(v) => set('audio_enabled', v)} />
+              <Toggle label="USB Tablet" description="Absolute mouse positioning (recommended for web console)." enabled={form.usb_tablet} onChange={(v) => set('usb_tablet', v)} />
+              <Toggle label="Diagnostics" description="Enable detailed logging for troubleshooting." enabled={form.diagnostics} onChange={(v) => set('diagnostics', v)} />
+            </SectionCard>
+          </SettingsDetails>
         </div>
       )}
 
@@ -560,15 +599,18 @@ export default function VmCreate() {
                     <TextInput aria-label="Host Bridge Interface" value={form.net_host_nic} onChange={(e) => set('net_host_nic', e.target.value)} placeholder="br0" />
                   </FormField>
                 )}
-                <FormField label="MAC Address">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <Select aria-label="MAC mode" options={[{ value: 'dynamic', label: 'Dynamic (auto)' }, { value: 'static', label: 'Static' }]}
-                      value={form.mac_mode} onChange={(e) => set('mac_mode', e.target.value)} />
-                    {form.mac_mode === 'static' && (
-                      <TextInput aria-label="MAC address" value={form.mac_address} onChange={(e) => set('mac_address', e.target.value)} placeholder="52:54:00:XX:XX:XX" />
-                    )}
-                  </div>
-                </FormField>
+                <SettingsDetails compact={isEdit} title="MAC address" reveal={!!error}
+                  description={form.mac_mode === 'static' ? form.mac_address : 'Automatic'}>
+                  <FormField label="MAC Address">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <Select aria-label="MAC mode" options={[{ value: 'dynamic', label: 'Dynamic (auto)' }, { value: 'static', label: 'Static' }]}
+                        value={form.mac_mode} onChange={(e) => set('mac_mode', e.target.value)} />
+                      {form.mac_mode === 'static' && (
+                        <TextInput aria-label="MAC address" value={form.mac_address} onChange={(e) => set('mac_address', e.target.value)} placeholder="52:54:00:XX:XX:XX" />
+                      )}
+                    </div>
+                  </FormField>
+                </SettingsDetails>
               </div>
             )}
           </SectionCard>
@@ -608,14 +650,17 @@ export default function VmCreate() {
               </Button>}
             </div>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mt-5 pt-5 border-t border-vmm-border">
-            <FormField label="Disk Cache (MB)">
-              <TextInput aria-label="Disk Cache (MB)" type="number" min={0} value={form.disk_cache_mb} onChange={(e) => set('disk_cache_mb', parseInt(e.target.value) || 0)} />
-            </FormField>
-            <FormField label="Cache Mode">
-              <Select aria-label="Cache Mode" options={cacheOptions} value={form.disk_cache_mode} onChange={(e) => set('disk_cache_mode', e.target.value)} />
-            </FormField>
-          </div>
+          <SettingsDetails compact={isEdit} title="Disk cache" reveal={!!error}
+            description={cacheOptions.find(option => option.value === form.disk_cache_mode)?.label || form.disk_cache_mode}>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mt-5 pt-5 border-t border-vmm-border">
+              <FormField label="Disk Cache (MB)">
+                <TextInput aria-label="Disk Cache (MB)" type="number" min={0} value={form.disk_cache_mb} onChange={(e) => set('disk_cache_mb', parseInt(e.target.value) || 0)} />
+              </FormField>
+              <FormField label="Cache Mode">
+                <Select aria-label="Cache Mode" options={cacheOptions} value={form.disk_cache_mode} onChange={(e) => set('disk_cache_mode', e.target.value)} />
+              </FormField>
+            </div>
+          </SettingsDetails>
         </SectionCard>
       )}
 

@@ -1,3 +1,4 @@
+import { ClusterDrsSettings } from '../components/DrsSettings'
 import useInventoryRefresh from '../hooks/useInventoryRefresh'
 import { useCallback } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
@@ -55,10 +56,12 @@ export default function ClusterDetail() {
           </span>
           <span className="flex items-center gap-1 px-2 py-1 rounded-full bg-vmm-surface">
             <Activity size={11} className={cluster.drs_enabled ? 'text-vmm-accent' : 'text-vmm-text-muted'} />
-            DRS {cluster.drs_enabled ? 'On' : 'Off'}
+            DRS {typeof cluster.drs_enabled === 'boolean' ? cluster.drs_enabled ? 'On' : 'Off' : '—'}
           </span>
         </div>
       </div>
+
+      {admin && typeof cluster.drs_enabled === 'boolean' && <ClusterDrsSettings key={cluster.id} cluster={cluster} />}
 
       {/* Cluster metrics */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">

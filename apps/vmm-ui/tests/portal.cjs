@@ -1,5 +1,7 @@
 const {chromium}=require('playwright')
 const assert=require('node:assert/strict')
+// The return path is part of the read-only volume fixture.
+if (process.argv.includes('--host-guide-back') && !process.argv.includes('--volume-return')) process.argv.push('--volume-return')
 const GiB=1024**3
 const vms=['billing-db','gateway','build-runner','qa-linux','mail','backup'].map((name,i)=>({name,id:'vm'+i,guest_os:'Debian 12',cpu_cores:i+2,ram_mb:4096,cluster_id:'c1',host_id:'h'+i%2,resource_group_id:i%2+1,state:i%3?'running':'stopped',created_at:'2026-04-04'}))
 const hosts=['berlin-01','berlin-02'].map((hostname,i)=>({hostname,id:'h'+i,address:'10.0.4.'+(12+i),cluster_id:'c1',cpu_usage_pct:23,cpu_cores:16,cpu_threads:32,total_ram_mb:65536,free_ram_mb:24576,version:'1.0',vm_count:3,status:'online'}))
@@ -23,6 +25,12 @@ const policy = {
 }
 
 // All network requests are intercepted. No real credentials or running guests.
+async function expandClusterInventory(page) {
+  const tree = page.locator('aside button[title="Berlin"]')
+  await tree.waitFor()
+  if (await tree.getAttribute('aria-expanded') === 'false') await tree.press('Enter')
+}
+
 async function readerDisks(page, de) {
   const main = page.locator('main')
   const help = main.locator('#ha-reader-help')
@@ -86,6 +94,7 @@ async function exercise(page, mode) {
   const overrides = new Map()
   const setupPosts = []
   const setupResponses = []
+  let reviewAfterStart
   let failTasks = false
   let empty = false
   page.on('pageerror', e => errors.push(e.message))
@@ -158,6 +167,7 @@ async function exercise(page, mode) {
       }
       if (key === 'vms/vm0/migrate') {
         assert.deepEqual(req.postDataJSON(), { target_host_id: 'h1' })
+        if (reviewAfterStart) overrides.set('vms/vm0/migration/status', [reviewAfterStart])
         return respond({ task_id: 'older-task', migration_type: 'cold' })
       }
       if (key === 'vms/vm0/ha') {
@@ -2263,6 +2273,7 @@ async function exercise(page, mode) {
     await page.locator('header').getByText('second').waitFor({ state: 'attached' })
     if (width < 1024) await button('Open navigation').press('Enter')
     if (await button('Inventory').getAttribute('aria-pressed') === 'false') await button('Inventory').press('Enter')
+    await expandClusterInventory(page)
     await page.locator('aside a[href="/vms/vm0"]').first().press('Enter')
     await submit(false)
     await dialog.getByRole('alert').filter({ hasText: /earlier migration.*No migration was requested/ }).waitFor()
@@ -2339,6 +2350,7 @@ async function exercise(page, mode) {
     assert.equal(await button('Cold migrate').count(), 0)
     if (width < 1024) await button('Open navigation').press('Enter')
     if (await button('Inventory').getAttribute('aria-pressed') === 'false') await button('Inventory').press('Enter')
+    await expandClusterInventory(page)
     await page.locator('aside').getByRole('link', { name: twins[1].name + ' · ' + second, exact: true }).press('Enter')
     await main.getByText('Loading machine…').waitFor()
     assert.equal(await button('Power On').count(), 0)
@@ -2785,6 +2797,106 @@ async function exercise(page, mode) {
     assert.deepEqual(errors, [])
     return
   }
+  if (process.argv.includes('--vm-edit')) {
+    overrides.set('vms/vm0', [{ vm: { ...vms[0], host_id: 'h0', cluster_id: 'c1' },
+      config: { name: vms[0].name, bios_type: 'uefi', boot_order: 'cdfirst', guest_os: 'debian',
+        cpu_cores: 2, ram_mb: 2048, disk_images: [], iso_image: '/vmm/san/archive/install.iso' } }])
+    await visit('/vms/vm0/settings')
+    const main = page.locator('main')
+    await main.getByRole('heading', { name: 'VM Settings' }).waitFor()
+    const detail = text => main.locator('summary').filter({ hasText: text })
+    assert.equal(await main.locator('details[open]').count(), 0)
+    assert.match(await detail('Boot options').innerText(), /install.iso/)
+    assert.ok(await main.evaluate(el => el.scrollWidth <= el.clientWidth))
+    if (process.env.PORTAL_CAPTURE) await page.screenshot({ path: process.env.PORTAL_CAPTURE + '/settings-' + mode + '-' + width + '.png' })
+    await detail('Firmware').press('Enter')
+    assert.equal(await main.getByLabel('BIOS Type').inputValue(), 'uefi')
+    await main.getByLabel('BIOS Type').selectOption('seabios')
+    await button('Hardware').press('Enter')
+    await detail('Display and peripherals').press('Space')
+    await main.getByLabel('Video RAM (MB)').fill('7')
+    await button('General').press('Enter')
+    assert.match(await detail('Firmware').innerText(), /SeaBIOS/)
+    await button('Save Configuration').press('Enter')
+    await main.getByRole('alert').filter({ hasText: 'video memory' }).waitFor()
+    await main.getByLabel('Video RAM (MB)').waitFor()
+    assert.equal(await main.getByLabel('Video RAM (MB)').inputValue(), '7')
+    await button('Network').press('Enter')
+    await detail('MAC address').press('Enter')
+    await main.getByLabel('MAC mode').waitFor()
+    await main.getByRole('button', { name: 'Storage', exact: true }).press('Enter')
+    await detail('Disk cache').press('Enter')
+    await main.getByLabel('Cache Mode').waitFor()
+    assert.ok(await main.evaluate(el => el.scrollWidth <= el.clientWidth))
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    console.log(mode, width, 'VM settings, draft, hidden validation and keyboard details')
+    return
+  }
+  if (process.argv.includes('--drs-settings')) {
+    if (!cluster) return
+    const de = width === 320
+    await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+    const t = (a,b) => de ? a : b
+    const key = 'vms/vm0/drs'
+    const rule = { mode: 'manual', cpu_threshold_pct: 80, ram_threshold_pct: 85, cooldown_secs: 900, allowed_host_ids: [] }
+    const report = { last_reason: 'CPU load', last_blocker: null, last_evaluated_at: '2026-12-27T05:30:00Z' }
+    const group = { ...datasets.clusters[0], drs_enabled: false }
+    overrides.set('clusters', [[group]])
+    overrides.set(key, [{ ...rule, ...report }])
+    const calls = []
+    await page.route(/\/api\/(vms\/vm0\/drs|clusters\/c1)$/, route => {
+      const req = route.request()
+      if (req.method() === 'GET') return route.fallback()
+      calls.push([req.method(), new URL(req.url()).pathname, req.postDataJSON()])
+      if (req.url().endsWith('/clusters/c1')) {
+        group.drs_enabled = true
+        return route.fulfill({ json: { ok: true } })
+      }
+      return route.fulfill({ json: { ...req.postDataJSON(), ...report } })
+    })
+    const main = page.locator('main')
+    const open = main.locator('summary').filter({ hasText: '(DRS)' })
+    const saved = main.getByText(t('Einstellungen gespeichert.', 'Settings saved.'))
+    await visit('/vms/vm0')
+    await open.press('Enter')
+    const mode = main.getByLabel(t('Modus für diese VM', 'Mode for this VM'))
+    await mode.selectOption('automatic')
+    await main.getByText(/CoreSAN.*(Migration|migration)/).waitFor()
+    await main.locator('summary').filter({ hasText: t('Regeln und Zielhosts', 'Rules and destinations') }).press('Space')
+    const save = button(t('Regel speichern', 'Save rule'))
+    const cpu = main.getByLabel('CPU (%)')
+    await cpu.fill('101')
+    assert(await save.isDisabled())
+    await cpu.fill('70')
+    await main.getByRole('checkbox', { name: 'berlin-02' }).press('Space')
+    await save.press('Enter')
+    await saved.waitFor()
+    assert.deepEqual(calls, [['PUT', '/api/' + key, { ...rule, mode: 'automatic', cpu_threshold_pct: 70, allowed_host_ids: ['h1'] }]])
+    await checkWidth(page)
+    await main.getByRole('link', { name: /Cluster öffnen|Open cluster/ }).press('Enter')
+    await page.waitForURL('**/cluster/detail/c1')
+    await main.getByRole('heading', { name: group.name, exact: true }).waitFor()
+    await open.press('Enter')
+    await button(t('DRS einschalten', 'Turn on DRS')).press('Enter')
+    await saved.waitFor()
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[1], ['PUT', '/api/clusters/c1', { drs_enabled: true }])
+    await checkWidth(page)
+    overrides.set(key, [{}, 403])
+    await visit('/vms/vm0')
+    await open.press('Enter')
+    await main.getByRole('alert').filter({ hasText: /Berechtigung|cannot access/ }).waitFor()
+    assert.equal(await save.count(), 0)
+    role = 'viewer'
+    await visit('/vms/vm0')
+    await main.locator('h1').waitFor()
+    assert.equal(await open.count(), 0)
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    console.log(width, 'DRS VM and cluster controls, validation and access')
+    return
+  }
   if (process.argv.includes('--navigation')) {
     await visit('/vms/create')
     await page.getByLabel('Machine Name').waitFor()
@@ -2806,6 +2918,72 @@ async function exercise(page, mode) {
     assert.deepEqual(writes, [])
     assert.deepEqual(errors, [])
     console.log(mode, width, 'vGPU guide, two overbooked limits, guided and direct focus, one POST, same-model switch and refresh warning')
+    return
+  }
+  if (process.argv.includes('--calm-ui')) {
+    await page.addInitScript(theme => { if (!localStorage.getItem('vmm_ui')) localStorage.setItem('vmm_ui', JSON.stringify({ theme })) }, width === 390 ? 'dark' : 'light')
+    await visit('/')
+    const main = page.locator('main')
+    await main.getByText(cluster ? 'berlin-01' : 'billing-db', { exact: true }).first().waitFor()
+    await main.locator('.overview-stats').waitFor()
+    assert.ok(await main.evaluate(el => el.scrollWidth <= el.clientWidth))
+    const capture = async suffix => {
+      if (process.env.PORTAL_CAPTURE) await page.screenshot({ path: process.env.PORTAL_CAPTURE + '/' + mode + '-' + width + suffix + '.png' })
+    }
+    await capture('')
+    const expert = main.locator('summary').filter({ hasText: cluster ? 'CPU profile guidance' : 'System Journal' })
+    await expert.press('Enter')
+    assert.ok(await expert.evaluate(el => el.parentElement.open))
+    await expert.press('Space')
+    if (width < 1024) await button('Open navigation').press('Enter')
+    await button('Manage').press('Enter')
+    const settings = page.locator('aside').getByRole('button', { name: 'Settings', exact: true })
+    await settings.press('Enter')
+    await page.keyboard.press('Tab')
+    assert.ok(await page.locator('aside a:focus').count())
+    const checkMode = async active => {
+      for (const name of ['Manage', 'Inventory']) {
+        const tab = button(name)
+        assert.equal(await tab.getAttribute('aria-pressed'), String(name === active))
+        const background = await tab.evaluate(el => getComputedStyle(el).backgroundColor)
+        assert.equal(background, name === active ? (width === 390 ? 'rgb(35, 35, 38)' : 'rgb(255, 255, 255)') : 'rgba(0, 0, 0, 0)')
+      }
+    }
+    await checkMode('Manage')
+    await capture('-menu')
+    await button('Inventory').press('Enter')
+    await checkMode('Inventory')
+    if (cluster) {
+      const nav = page.getByRole('navigation', { name: 'Workspace' })
+      assert.equal(await nav.locator('a[href="/cluster/datastores"]').count(), 0)
+      const storage = nav.getByRole('button', { name: 'Storage', exact: true })
+      await storage.press('Enter')
+      await page.keyboard.press('Tab')
+      assert.equal(await page.locator(':focus').getAttribute('href'), '/storage/overview')
+      await page.keyboard.press('Tab')
+      assert.equal(await page.locator(':focus').getAttribute('href'), '/cluster/datastores')
+      await page.keyboard.press('Tab')
+      assert.equal(await page.locator(':focus').getAttribute('href'), '/storage/coresan')
+      await storage.press('Space')
+      const tree = page.locator('aside button[title="Berlin"]')
+      assert.equal(await tree.getAttribute('aria-expanded'), 'false')
+      await capture('-compact')
+      await expandClusterInventory(page)
+      await page.locator('aside a[href="/vms/vm0"]').waitFor()
+      await visit('/')
+      if (width < 1024) await button('Open navigation').press('Enter')
+      await page.locator('aside a[href="/vms/vm0"]').waitFor()
+      await tree.press('Space')
+      assert.equal(await tree.getAttribute('aria-expanded'), 'false')
+    }
+    if (width < 1024) {
+      await page.keyboard.press('Escape')
+      await button('Close navigation').waitFor({ state: 'hidden' })
+      await page.waitForFunction(() => document.activeElement === document.querySelector('header button[aria-label="Open navigation"]'))
+    }
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    console.log(mode, width, 'overview, expert details and keyboard navigation')
     return
   }
   if (process.argv.includes('--gpu-unmeasured')) {
@@ -3337,6 +3515,7 @@ async function exercise(page, mode) {
     async function navigate(i) {
       if (width < 1024) await button('Open navigation').press('Enter')
       if (await button('Inventory').getAttribute('aria-pressed') === 'false') await button('Inventory').press('Enter')
+      await expandClusterInventory(page)
       const link = page.locator('aside').getByRole('link', { name: 'billing-db · vm' + i, exact: true })
       assert.equal(await link.getAttribute('href'), '/vms/vm' + i)
       await link.press('Enter')
@@ -4027,6 +4206,7 @@ async function exercise(page, mode) {
         assert.equal(await alert.count(), 0)
         if (width < 1024) await button('Open navigation').press('Enter')
         if (await button('Inventory').getAttribute('aria-pressed') === 'false') await button('Inventory').press('Enter')
+        await expandClusterInventory(page)
         await page.locator('aside').getByRole('link', { name: 'billing-db · vm1', exact: true }).press('Enter')
         await page.waitForURL(origin + '/vms/vm1')
         await expert('vm1')
@@ -5078,7 +5258,7 @@ async function exercise(page, mode) {
   }
   if (cluster) {
     role = 'operator'
-    await migrationChecks(page, visit, button, overrides)
+    reviewAfterStart = await migrationChecks(page, visit, button, overrides)
     role = 'viewer'
     await visit('/vms/vm0')
     await page.locator('main h1').waitFor()
@@ -5248,6 +5428,7 @@ async function exercise(page, mode) {
   await navigationChecks(page, button)
   if (cluster) {
     await button('Open navigation').click()
+    await expandClusterInventory(page)
     await page.locator('aside').getByTitle('berlin-01', { exact: true }).click()
     await page.waitForURL('**/cluster/hosts/h0')
     await visit('/cluster/setup')
@@ -5304,7 +5485,11 @@ async function exercise(page, mode) {
     await button('Next').click()
     await page.getByRole('checkbox').check()
     await button('Start cold migration').click()
-    await page.getByRole('link', { name: 'View task' }).click()
+    const task = page.getByRole('link', { name: 'View task' })
+    await task.waitFor()
+    assert.equal(await task.getAttribute('href'), '/operations/tasks?id=older-task')
+    assert.equal(writes.filter(key => key === 'vms/vm0/migrate').length, 1)
+    await task.press('Enter')
     await page.getByText(/Check the source and destination/).waitFor()
     await visit('/operations/tasks?id=missing')
     await page.getByText(/Task not found/).waitFor()
@@ -6586,6 +6771,7 @@ async function allocationChecks(page, visit, button, overrides, path, key) {
     if (nextKey === key) await button('Refresh GPUs').press('Enter')
     else {
       if (width < 1024) await button('Open navigation').press('Enter')
+      await expandClusterInventory(page)
       await page.locator('aside').getByTitle('berlin-02', { exact: true }).press('Enter')
       await page.waitForURL('**/cluster/hosts/h1')
       await page.getByRole('heading', { name: 'berlin-02', exact: true }).waitFor()
@@ -7086,6 +7272,7 @@ async function vgpuChecks(page, visit, button, overrides, path, key) {
     await check.press('Enter')
     assert.equal((await sent).postDataJSON().assignments.length, 2)
     if (page.viewportSize().width < 1024) await button('Open navigation').press('Enter')
+    await expandClusterInventory(page)
     await page.locator('aside').getByTitle('berlin-02', { exact: true }).press('Enter')
     await page.waitForURL('**/cluster/hosts/h1')
     // Layout keys the workspace by pathname. Each host opens on Overview.
@@ -7902,6 +8089,7 @@ async function haVmSwitch(page, visit, button, overrides) {
   await started
   await page.getByText('Loading HA policy…').waitFor()
   if (page.viewportSize().width < 1024) await button('Open navigation').press('Enter')
+  await expandClusterInventory(page)
   await page.locator('aside').getByTitle('gateway', { exact: true }).press('Enter')
   await page.waitForURL('**/vms/vm1')
   await main.getByRole('heading', { name: 'gateway', exact: true }).waitFor()
@@ -8268,7 +8456,7 @@ async function migrationChecks(page, visit, button, overrides) {
   await page.getByText('No cold migration found for this VM.').waitFor()
   for (const name of ['Storage', 'Network', 'Logs', 'HA information', 'Refresh diagnosis']) {
     await page.keyboard.press('Tab')
-    assert(await button(name).evaluate(el => el === document.activeElement), 'Expected focus on ' + name)
+    assert(await page.getByRole('main').getByRole('button', { name, exact: true }).evaluate(el => el === document.activeElement), 'Expected focus on ' + name)
   }
   const stop = { ...data, last_confirmed_step: 'preflight_running', pending_step: 'stop',
     ack_journal: journal(steps.slice(0, 8)), recovery: { cluster_start_blocked: true, ha_blocked: false,
@@ -8287,7 +8475,7 @@ async function migrationChecks(page, visit, button, overrides) {
   assert.equal(await page.getByRole('region', { name: 'CoreSAN stop checkpoint' }).count(), 0)
   assert.equal(await button('Power On').count(), 0)
   assert.equal(await button('Cold migrate').count(), 0)
-  if (width === 320 || process.argv.includes('--close')) { overrides.delete(key); return }
+  if (width === 320 || process.argv.includes('--close')) { overrides.delete(key); return data }
   await page.getByText('Source · berlin-01 (h0)').waitFor()
   await page.getByText('Install destination definition · No acknowledgement yet').waitFor()
   await page.getByText(/Absent. This does not confirm a stop/).waitFor()
@@ -8364,7 +8552,9 @@ async function migrationChecks(page, visit, button, overrides) {
   await show({}, /Cannot load migration diagnosis/, 503)
   assert.equal(await page.getByText('Source definition retired').count(), 0)
   console.log(width, 'migration diagnosis, keyboard, history, task identity and conflicts')
-  overrides.set(key, [data])
+  // The next independent request starts without a prior migration hold.
+  overrides.delete(key)
+  return data
 }
 
 async function diskConflictChecks(page, visit, button, overrides, posts) {
@@ -8794,7 +8984,9 @@ async function storageChecks(page, visit, button, overrides, posts, setRole) {
   await page.goBack()
   await main.getByText(/No linked VM records/).waitFor()
   assert.equal(await selectVolume.getAttribute('aria-pressed'), 'true')
-  assert(await main.getByRole('heading', { name: 'Volume · archive' }).evaluate(el => el === document.activeElement))
+  await main.getByRole('heading', { name: 'Volume · archive', exact: true }).waitFor()
+  await button('Check VM configurations').and(page.locator(':focus')).waitFor()
+  assert.equal(await button('Check VM configurations').getAttribute('aria-describedby'), 'volume-check-help')
   await button('Check VM configurations').press('Enter')
   await machine.press('Enter')
   await back.waitFor()
@@ -8952,6 +9144,9 @@ async function main() {
       : process.argv.includes('--gpu') || process.argv.includes('--mobile') ? [320]
       : modes.length === 1 || process.argv.includes('--links') ? [390, 1366] : [320, 1366, 390]
     const checkFocus = ['--task-return', '--migration-viewer', '--focus-visibility'].every(arg => process.argv.includes(arg))
+    if (process.argv.includes('--calm-ui')) widths.splice(0, widths.length, 320, 390, 1366)
+    if (process.argv.includes('--vm-edit')) widths.splice(0, widths.length, 320, 390, 1366)
+    if (process.argv.includes('--drs-settings')) widths.splice(0, widths.length, 320, 390, 1366)
     if (checkFocus) widths.splice(0, widths.length, 320, 640)
     if (process.argv.includes('--volume-return') && process.argv.includes('--volume-escape')) widths.splice(0, widths.length, 320)
     if (process.argv.includes('--ha-readonly-disks')) {

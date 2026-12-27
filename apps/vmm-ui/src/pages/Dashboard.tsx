@@ -10,7 +10,6 @@ import type { DashboardStats, AuditEntry, NetworkStats } from '../api/types'
 import MetricCard from '../components/MetricCard'
 import VmTable from '../components/VmTable'
 import Card from '../components/Card'
-import SectionLabel from '../components/SectionLabel'
 import { formatBytes, formatRam } from '../utils/format'
 import { formatJournalLine, getActionSeverity } from '../utils/auditLabels'
 import { useUiStore } from '../stores/uiStore'
@@ -48,13 +47,13 @@ export default function Dashboard() {
   const totalVms = stats?.total_vms || 0
 
   return (
-    <div className="space-y-5">
+    <div className="overview max-w-6xl mx-auto space-y-6 sm:space-y-8">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <h1 className="text-2xl">Overview</h1>
+        <h1 className="text-2xl sm:text-3xl">Overview</h1>
         {admin && standalone && <button className="text-sm text-vmm-accent" aria-expanded={showGpu} onClick={() => setShowGpu(!showGpu)}>GPU diagnostics</button>}
       </div>
       {admin && standalone && showGpu && <GpuDiagnostics />}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="overview-stats">
         <MetricCard label="Memory" value={stats ? formatRam(usedRamMb) : '—'}
           subtitle={stats ? `Used of ${formatRam(totalRamMb)}` : undefined}
           icon={<MemoryStick size={18} />} progress={ramPercent} />
@@ -73,14 +72,9 @@ export default function Dashboard() {
         </div>
         {vmError ? <p role="alert">Cannot load machines. Retrying…</p> : <VmTable items={vms} />}
       </div>
-      <div>
-        {/* System Journal */}
-        <Card padding={false}>
-          <div className="flex items-center justify-between px-5 py-3 border-b border-vmm-border">
-            <div className="flex items-center gap-2">
-              <SectionLabel>System Journal</SectionLabel>
-            </div>
-          </div>
+      <Card padding={false}>
+        <details>
+          <summary className="cursor-pointer px-5 py-4 font-medium">System Journal</summary>
           <div className="px-5 py-3 font-mono text-xs leading-6 max-h-[180px] overflow-y-auto text-vmm-text-dim">
             {activities.length > 0 ? activities.map((a) => {
               const sev = getActionSeverity(a.action)
@@ -96,9 +90,8 @@ export default function Dashboard() {
               <div className="text-vmm-text-muted">No log entries yet.</div>
             )}
           </div>
-        </Card>
-
-      </div>
+        </details>
+      </Card>
     </div>
   )
 }

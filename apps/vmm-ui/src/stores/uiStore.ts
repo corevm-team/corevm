@@ -8,6 +8,8 @@ interface UiState {
   brandName: string
   brandSubtitle: string
   dashboardRefreshSecs: number
+  clusterTreeOpen: boolean
+  setClusterTreeOpen: (open: boolean) => void
   sidebarMode: SidebarMode
   setTheme: (t: 'dark' | 'light' | 'system') => void
   setAccentColor: (c: string) => void
@@ -72,6 +74,11 @@ export const useUiStore = create<UiState>((set) => ({
   brandName: 'CoreVM',
   brandSubtitle: 'Management',
   dashboardRefreshSecs: 10,
+  clusterTreeOpen: false,
+  setClusterTreeOpen: open => {
+    set({ clusterTreeOpen: open })
+    persist({ ...getStored(), clusterTreeOpen: open })
+  },
   sidebarMode: 'inventory',
 
   setTheme: (t) => {
@@ -118,6 +125,7 @@ export const useUiStore = create<UiState>((set) => ({
       brandName: stored.brandName || 'CoreVM',
       brandSubtitle: stored.brandSubtitle || 'Management',
       dashboardRefreshSecs: stored.dashboardRefreshSecs || 10,
+      clusterTreeOpen: stored.clusterTreeOpen === true,
       sidebarMode: (stored.sidebarMode as SidebarMode) || 'inventory',
     })
   },

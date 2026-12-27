@@ -9,6 +9,7 @@ export interface TreeNodeProps {
   statusDot?: 'green' | 'yellow' | 'red' | 'gray'
   children?: React.ReactNode
   defaultExpanded?: boolean
+  onExpand?: (open: boolean) => void
   onNavigate?: () => void
   depth?: number
   count?: number
@@ -21,7 +22,7 @@ const dotColors: Record<string, string> = {
   gray: 'bg-gray-500',
 }
 
-export default function TreeNode({ icon: Icon, label, to, statusDot, children, defaultExpanded = false, onNavigate, depth = 0, count }: TreeNodeProps) {
+export default function TreeNode({ icon: Icon, label, to, statusDot, children, defaultExpanded = false, onExpand, onNavigate, depth = 0, count }: TreeNodeProps) {
   const [expanded, setExpanded] = useState(defaultExpanded)
   const location = useLocation()
   const active = to === location.pathname + location.search || (!to?.includes('?') && to !== '/cluster/datastores' && to === location.pathname)
@@ -42,7 +43,10 @@ export default function TreeNode({ icon: Icon, label, to, statusDot, children, d
 
   const paddingLeft = depth * 14 + 8
 
-  const toggle = () => setExpanded(!expanded)
+  const toggle = () => {
+    setExpanded(!expanded)
+    onExpand?.(!expanded)
+  }
   return (
     <div>
       <div style={{ paddingLeft }} className="flex items-center text-[13px] text-vmm-text-dim rounded-md hover:bg-vmm-surface-hover">

@@ -34,7 +34,7 @@ export default function Layout() {
           {mobileMenuOpen && <button aria-label="Close navigation" className="self-end p-3" onClick={closeMenu}><X size={18} /></button>}
           <Sidebar onNavigate={closeMenu} />
         </div>
-        <main inert={mobileMenuOpen} key={pathname} className="min-w-0 flex-1 overflow-y-auto p-3 sm:p-4 lg:p-6">
+        <main inert={mobileMenuOpen} key={pathname} className="min-w-0 flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
           <Suspense fallback={<p role="status" className="text-vmm-text-dim">Loading page…</p>}>
             <Outlet />
           </Suspense>
