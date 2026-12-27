@@ -1,5 +1,7 @@
-//! Compare the actual AHCI attachments without serializing file descriptors,
-//! reconnecting disks or changing leases. This is not a replication receipt.
+#[path = "barrier.rs"]
+pub(crate) mod barrier;
+// Compare the actual AHCI attachments without serializing file descriptors,
+// reconnecting disks or changing leases. This is not a replication receipt.
 use super::{Ahci, AhciDriveKind};
 use crate::{
     backend::kvm::register_state::Generation, checkpoint::component_header,
@@ -12,6 +14,11 @@ pub const VERSION: u32 = 1;
 pub enum BindingError {
     NoCoreSanDisk,
     PendingIo,
+    UncertainIo(u8),
+    WriteFailed(u8),
+    FlushFailed(u8),
+    Aborted,
+    CloseUnconfirmed(u8),
     DirtyCache(u8),
     InvalidLayout,
     NotCoreSan(u8),
@@ -81,7 +88,23 @@ pub(crate) fn required_disks(hba: Option<&Ahci>) -> Result<Vec<CoreSanPort>, Bin
 }
 
 fn inventory(hba: &Ahci) -> Result<Vec<CoreSanPort>, BindingError> {
-    if !hba.pending_io.is_empty() {
+    inspect(hba, false)
+}
+
+// A file ID is local to a volume. A second OPEN may also return a
+// different ID for the same path. Neither alias is a separate attachment.
+fn push_unique(disks: &mut Vec<CoreSanPort>, disk: CoreSanPort) -> Result<(), BindingError> {
+    if disks.iter().any(|d| {
+        d.volume_id == disk.volume_id && (d.file_id == disk.file_id || d.rel_path == disk.rel_path)
+    }) {
+        return Err(BindingError::Identity(disk.port));
+    }
+    disks.push(disk);
+    Ok(())
+}
+
+fn inspect(hba: &Ahci, allow_dirty: bool) -> Result<Vec<CoreSanPort>, BindingError> {
+    if hba.dispatched_io != 0 || !hba.pending_io.is_empty() {
         return Err(BindingError::PendingIo);
     }
     let count = (hba.cap & 31) + 1;
@@ -95,7 +118,12 @@ fn inventory(hba: &Ahci) -> Result<Vec<CoreSanPort>, BindingError> {
             return Err(BindingError::PendingIo);
         }
         let d = &p.drive;
-        if d.cache.dirty_count() != 0 {
+        if d.cache.uncertain {
+            return Err(BindingError::UncertainIo(port));
+        }
+        if d.cache.dirty_count() != 0
+            && (!allow_dirty || !d.present || d.kind != AhciDriveKind::AtaDisk)
+        {
             return Err(BindingError::DirtyCache(port));
         }
         if d.present != (hba.pi & (1 << i) != 0) {
@@ -122,19 +150,17 @@ fn inventory(hba: &Ahci) -> Result<Vec<CoreSanPort>, BindingError> {
         {
             return Err(BindingError::Identity(port));
         }
-        if disks.iter().any(|d: &CoreSanPort| {
-            d.volume_id == san.volume_id && (d.file_id == san.file_id || d.rel_path == san.rel_path)
-        }) {
-            return Err(BindingError::Identity(port));
-        }
-        disks.push(CoreSanPort {
-            port,
-            kind: d.kind,
-            volume_id: san.volume_id.clone(),
-            rel_path: san.rel_path.clone(),
-            file_id: san.file_id,
-            size: san.disk_size,
-        });
+        push_unique(
+            &mut disks,
+            CoreSanPort {
+                port,
+                kind: d.kind,
+                volume_id: san.volume_id.clone(),
+                rel_path: san.rel_path.clone(),
+                file_id: san.file_id,
+                size: san.disk_size,
+            },
+        )?;
     }
     Ok(disks)
 }
@@ -157,6 +183,37 @@ pub(crate) fn verify(
     Ok(())
 }
 
+/// Exercise the real queue and completion bookkeeping without disk access.
+/// The failed completion is intentional and must never establish durability.
+#[cfg(test)]
+pub(crate) fn cancel_during_dispatch(cancel: impl FnOnce()) {
+    let mut guest = [0u8; 512];
+    let mut hba = Ahci::new(1);
+    hba.set_guest_memory(guest.as_mut_ptr(), guest.len());
+    hba.pending_io.push(super::DeferredIo {
+        fd: -1,
+        disk_offset: 0,
+        buf: Vec::new(),
+        is_write: false,
+        is_flush: true,
+        failed: false,
+        port_idx: 0,
+        slot: 0,
+        cmd_hdr_addr: 32,
+        prdt_base: 0,
+        prdtl: 0,
+        total: 0,
+        io_backend: None,
+    });
+    let mut pending = hba.take_pending_io();
+    assert_eq!(inventory(&hba), Err(BindingError::PendingIo));
+    cancel();
+    assert_eq!(inventory(&hba), Err(BindingError::PendingIo));
+    pending[0].failed = true;
+    hba.complete_io(&pending[0]);
+    assert_eq!(inventory(&hba), Err(BindingError::UncertainIo(0)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +224,54 @@ mod tests {
         },
         sequence: 1,
     };
+
+    #[test]
+    fn native_san_slot_rejects_missing_or_occupied_port() {
+        let mut hba = Ahci::new(2);
+        assert!(hba.check_san_slot(1).is_ok());
+        assert!(hba.check_san_slot(2).is_err());
+        assert!(hba.check_san_slot(usize::MAX).is_err());
+        hba.attach_disk(1, vec![0; 512], AhciDriveKind::AtapiCdrom);
+        assert!(hba.check_san_slot(1).is_err());
+        assert!(hba.check_san_slot(0).is_ok());
+    }
+
+    #[test]
+    fn native_san_inventory_rejects_handle_and_path_aliases_across_slots() {
+        let first = CoreSanPort {
+            port: 0,
+            kind: AhciDriveKind::AtaDisk,
+            volume_id: "a".into(),
+            file_id: 7,
+            rel_path: "disk.raw".into(),
+            size: 4096,
+        };
+        let mut disks = vec![first.clone()];
+        for (port, kind) in [(1, AhciDriveKind::AtapiCdrom), (2, AhciDriveKind::AtaDisk)] {
+            for (file_id, path) in [(7, "other.raw"), (8, "disk.raw"), (7, "disk.raw")] {
+                let alias = CoreSanPort {
+                    port,
+                    kind,
+                    file_id,
+                    rel_path: path.into(),
+                    ..first.clone()
+                };
+                assert_eq!(
+                    push_unique(&mut disks, alias),
+                    Err(BindingError::Identity(port))
+                );
+                assert_eq!(disks, [first.clone()]);
+            }
+        }
+        // Separate volumes have independent file ID and path namespaces.
+        let other = CoreSanPort {
+            port: 2,
+            volume_id: "b".into(),
+            ..first
+        };
+        push_unique(&mut disks, other).unwrap();
+        assert_eq!(disks.len(), 2);
+    }
 
     #[test]
     fn dirty_cache_below_flush_threshold_blocks_capture() {
@@ -242,21 +347,126 @@ mod tests {
         assert_eq!(disks[0].rel_path, path);
         assert_eq!(disks[0].volume_id, id);
         assert_eq!(disks[0].size, size);
+        src.configure_cache(2, 1, crate::devices::disk_cache::CacheMode::WriteBack);
+        let mut block = [0x5a; 4096];
+        block[4093..].copy_from_slice(&payload[..3]);
+        assert!(src.ports[2].drive.cache.write(0, &block));
+        let plan = barrier::plan(Some(&src)).unwrap();
+        assert_eq!(plan.ports(), disks);
+        let mut wrong = plan.clone();
+        wrong.ports[0].file_id ^= 1;
+        assert_eq!(
+            barrier::barrier::<()>(&mut src, &wrong, || true, |_| panic!(), || panic!()),
+            Err(BindingError::Mismatch)
+        );
+        assert_eq!(src.ports[2].drive.cache.dirty_count(), 1);
+        assert_eq!(
+            barrier::barrier::<()>(
+                &mut src,
+                &plan,
+                || true,
+                |actual| {
+                    assert_eq!(actual, disks);
+                    None
+                },
+                || panic!()
+            ),
+            Err(BindingError::Aborted)
+        );
+        assert_eq!(src.ports[2].drive.cache.dirty_count(), 0);
+        let mut readback = [0; 4096];
+        assert_eq!(
+            src.ports[2]
+                .drive
+                .io_backend
+                .as_ref()
+                .unwrap()
+                .read_at(&mut readback, 0)
+                .unwrap(),
+            block.len()
+        );
+        assert_eq!(readback, block);
         let frame = encode(Some(&src), G).unwrap();
+        assert_eq!(
+            barrier::barrier(&mut src, &plan, || true, |_| Some(()), || false),
+            Err(BindingError::Aborted)
+        );
+        assert_eq!(required_disks(Some(&src)).unwrap(), disks);
+        assert_eq!(
+            barrier::barrier(&mut src, &plan, || true, |_| Some(()), || true),
+            Ok(())
+        );
+        assert!(src.ports[2].drive.io_backend.is_none());
         drop(src);
         let mut dst = Ahci::new(6);
         let conn = open();
         let mut buf = [0; 17];
         assert_eq!(conn.pread(&mut buf, 4093).unwrap(), payload.len());
         assert_eq!(&buf, payload);
+        readback.fill(0);
+        assert_eq!(conn.pread(&mut readback, 0).unwrap(), block.len());
+        assert_eq!(readback, block);
         dst.attach_san_backend(2, size, Box::new(conn));
         verify(&frame, Some(&dst), G).unwrap();
+        assert_eq!(
+            barrier::barrier::<()>(&mut dst, &plan, || true, |_| panic!(), || panic!()),
+            Err(BindingError::Mismatch)
+        );
         assert_eq!(disks, required_disks(Some(&dst)).unwrap());
         for i in [8, 12, 36, 44, 45, 49, 50, 51, 59, 69, frame.len() - 1] {
             let mut bad = frame.clone();
             bad[i] ^= 1;
             assert!(verify(&bad, Some(&dst), G).is_err(), "{i}");
         }
+        let current = barrier::plan(Some(&dst)).unwrap();
+        // A separate pair of real sessions can lose the service between
+        // FLUSH and CLOSE while the first disk is still open for the FLUSH test.
+        let pair = || {
+            let mut hba = Ahci::new(6);
+            let ata = SanDiskConnection::open(id, "close.raw").unwrap();
+            let atapi = SanDiskConnection::open(id, "close.iso").unwrap();
+            hba.attach_san_backend(0, ata.disk_size, Box::new(ata));
+            hba.attach_san_cdrom(4, atapi.disk_size, Box::new(atapi));
+            hba
+        };
+        let mut both = pair();
+        let both_plan = barrier::plan(Some(&both)).unwrap();
+        assert_eq!(
+            barrier::barrier(
+                &mut both,
+                &both_plan,
+                || true,
+                |ports| Some(ports.len()),
+                || true
+            ),
+            Ok(2)
+        );
+        assert!(both.ports.iter().all(|p| p.drive.io_backend.is_none()));
+        let mut lost = pair();
+        let lost_plan = barrier::plan(Some(&lost)).unwrap();
+        let outcome = barrier::barrier(
+            &mut lost,
+            &lost_plan,
+            || true,
+            |_| {
+                std::fs::write("/lab/stop-for-flush", b"").unwrap();
+                for _ in 0..200 {
+                    if std::path::Path::new("/lab/service-ended").exists() {
+                        return Some(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                panic!("test service did not exit");
+            },
+            || true,
+        );
+        assert_eq!(outcome, Err(BindingError::CloseUnconfirmed(0)));
+        assert!(lost.ports.iter().all(|p| p.drive.io_backend.is_none()));
+        assert_eq!(
+            barrier::barrier::<()>(&mut dst, &current, || true, |_| panic!(), || panic!()),
+            Err(BindingError::FlushFailed(2))
+        );
+        assert!(dst.ports[2].drive.io_backend.is_some());
         dst.ports[2].drive.total_bytes -= 1;
         assert_eq!(
             verify(&frame, Some(&dst), G),

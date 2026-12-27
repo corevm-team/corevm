@@ -82,3 +82,18 @@ python3 -B tests/qemu/single.py --thread Allgemein --accel kvm --timeout 100 \
 The [test](../../libs/libcorevm/src/checkpoint/coresan_guest.rs) writes a three-page CVRAM baseline, zeros one page, changes the final byte, then sends an unchanged generation. Each unaligned frame crosses a CoreSAN chunk boundary or follows a frame that does. The writer flushes each frame and confirms CLOSE. After a clean daemon restart on the guest's disposable storage, a separate process reads the frames through a fresh socket. It compares all bytes to independently generated expectations and verifies predecessor generations, truncated input and replay rejection.
 
 Require both `CoreSAN RAM write frames=4 pages=3,1,1,0 close=1` and `CoreSAN RAM read frames=4 pages=3,1,1,0 close=1`, exit zero and guest cleanup. This covers one daemon restart with synthetic memory contents. A running workload, abrupt power loss, remote durability and writer fencing require separate tests.
+
+## AHCI FLUSH and CLOSE across a service failure
+
+Use the single-guest procedure above with `barrier-tests` as the sole test executable name. The monitor distinguishes this test from the RAM restart and AHCI reset. Recompile the fixture for this revision.
+
+```sh
+strip -o "$d/barrier-tests" "$bin"
+python3 -B tests/qemu/single.py --thread Allgemein --accel kvm --timeout 100 \
+    tests/qemu/ahci_reset_guest.sh "$d"/{prepare,vmm-san,libsqlite3.so.0,barrier-tests} \
+    "$(readlink -f "$lib/libfuse3.so.4")" "$lib"/{libgcc_s.so.1,libm.so.6,libc.so.6,ld-linux-x86-64.so.2}
+```
+
+The [device test](../../libs/libcorevm/src/devices/ahci/binding.rs) verifies an unaligned write, dirty-cache drain, readback after reopening and rejection of a stale plan. It exercises both ATA and ATAPI sessions. The guest stops its private daemon after FLUSH and before CLOSE. The sealed pair must report an unconfirmed close and detach both backends. A separate port must fail its next FLUSH before sealing. Require one passing `guest_coresan_ahci_binding`, the guest's `service-ended` check and a clean exit.
+
+The guest tests the AHCI model with a live local CoreSAN data path. The confirmation and seal callbacks are test inputs. A native paused VM, a replicated grant and the cluster's ownership transaction each need their own evidence.

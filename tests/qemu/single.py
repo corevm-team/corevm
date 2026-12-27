@@ -55,6 +55,18 @@ def pack(destination, script, files):
             tar.add(path, arcname=name, recursive=False)
 
 
+def display_name(script, files):
+    if script.name == 'ahci_reset_guest.sh':
+        variants = {'ram-tests', 'hv-tests', 'barrier-tests'}.intersection(path.name for path in files)
+        if variants == {'barrier-tests'}:
+            return 'CoreSAN · AHCI FLUSH/CLOSE'
+        if variants == {'ram-tests'}:
+            return 'CoreSAN · RAM-Neustart'
+        if variants == {'hv-tests'}:
+            return 'CoreSAN · AHCI-Reset'
+    return script.name
+
+
 def run_guest(console, timeout):
     # Use a fresh delimiter, since script output can contain generic test markers.
     tag = secrets.token_hex(16)
@@ -90,7 +102,7 @@ def main():
         payload = Path(tmp) / 'test.tar'
         pack(payload, args.script, args.files)
         qemu['overlay'](args.image, disk)
-        title = f'{args.thread} · Debian {accel.upper()} · {args.script.name}'
+        title = f'{args.thread} · Debian {accel.upper()} · {display_name(args.script, args.files)}'
         print(title, flush=True)
         vm, console = qemu['node'](stack, disk, accel, title, [
             '-no-reboot', '-drive', f'file={payload},if=virtio,format=raw,readonly=on'])

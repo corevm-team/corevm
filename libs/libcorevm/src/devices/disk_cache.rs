@@ -49,6 +49,7 @@ pub struct DiskCache {
     max_blocks: usize,
     tick: u64,
     dirty_count: usize,
+    pub(crate) uncertain: bool,
     /// Maximum dirty blocks before forced flush.
     max_dirty: usize,
     /// Stats
@@ -77,6 +78,7 @@ impl DiskCache {
             max_blocks,
             tick: 0,
             dirty_count: 0,
+            uncertain: false,
             max_dirty,
             read_hits: 0,
             read_misses: 0,
@@ -155,7 +157,7 @@ impl DiskCache {
             let last_block = (offset + buf.len() as u64 - 1) / BLOCK_SIZE_U64;
             for bi in first_block..=last_block {
                 if let Some(b) = self.blocks.remove(&bi) {
-                    if b.dirty { self.dirty_count = self.dirty_count.saturating_sub(1); }
+                    if b.dirty { self.uncertain = true; self.dirty_count = self.dirty_count.saturating_sub(1); }
                 }
             }
             return false;
@@ -193,6 +195,27 @@ impl DiskCache {
 
         // In WriteBack mode, skip the host write (return true)
         self.mode == CacheMode::WriteBack
+    }
+
+    /// Do not clear any dirty flag until the same backend has acknowledged FLUSH.
+    #[cfg(feature = "linux")]
+    pub(crate) fn checkpoint_drain<E>(
+        &mut self,
+        mut write: impl FnMut(u64, &[u8]) -> Result<(), E>,
+        flush: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        for (&idx, block) in &self.blocks {
+            if block.dirty {
+                write(idx * BLOCK_SIZE_U64, &block.data)?;
+            }
+        }
+        flush()?;
+        for block in self.blocks.values_mut() {
+            block.dirty = false;
+        }
+        self.dirty_count = 0;
+        self.flushes = self.flushes.saturating_add(1);
+        Ok(())
     }
 
     /// Collect all dirty blocks that need flushing.
@@ -250,6 +273,7 @@ impl DiskCache {
             }
             if let Some(idx) = oldest_idx {
                 if self.blocks.get(&idx).map_or(false, |b| b.dirty) {
+                    self.uncertain = true;
                     self.dirty_count = self.dirty_count.saturating_sub(1);
                 }
                 self.blocks.remove(&idx);

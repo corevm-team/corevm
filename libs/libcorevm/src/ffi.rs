@@ -2613,6 +2613,7 @@ pub fn ahci_attach_san_backend(
     let mut access = setup_vm(handle);
     let vm = access.as_deref_mut().ok_or("Invalid VM handle")?;
     let ahci = vm.ahci().ok_or("AHCI not initialized")?;
+    ahci.check_san_slot(port)?;
     ahci.attach_san_backend(port, size, backend);
     Ok(())
 }
@@ -2626,6 +2627,7 @@ pub fn ahci_attach_san_cdrom(
     let mut access = setup_vm(handle);
     let vm = access.as_deref_mut().ok_or("Invalid VM handle")?;
     let ahci = vm.ahci().ok_or("AHCI not initialized")?;
+    ahci.check_san_slot(port)?;
     ahci.attach_san_cdrom(port, size, backend);
     Ok(())
 }

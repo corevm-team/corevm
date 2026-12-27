@@ -459,6 +459,7 @@ impl AhciDrive {
         #[cfg(feature = "std")]
         if let Some(ref backend) = self.io_backend {
             if let Err(e) = backend.write_at(buf, offset) {
+                self.cache.uncertain = true;
                 eprintln!("[ahci] SAN WRITE ERROR at offset=0x{:X} len={}: {}", offset, buf.len(), e);
             }
             return;
@@ -648,6 +649,9 @@ pub struct Ahci {
     /// Deferred I/O queue — filled by process_commands, drained by caller
     /// outside AHCI_LOCK. deferred_ci excludes commands already in flight.
     pending_io: Vec<DeferredIo>,
+    dispatched_io: usize,
+    #[cfg(feature = "linux")]
+    attachment: alloc::sync::Arc<()>,
     /// Diagnostic counters
     pub diag_inline_cmds: u64,
     pub diag_deferred_cmds: u64,
@@ -684,6 +688,9 @@ impl Ahci {
             io_activity_cb: None,
             io_activity_ctx: core::ptr::null_mut(),
             pending_io: Vec::new(),
+            dispatched_io: 0,
+            #[cfg(feature = "linux")]
+            attachment: alloc::sync::Arc::new(()),
             diag_inline_cmds: 0,
             diag_deferred_cmds: 0,
             diag_completions: 0,
@@ -764,6 +771,19 @@ impl Ahci {
             self.pending_io.len());
     }
 
+    /// Initial CoreSAN setup must not silently skip a slot or overwrite an
+    /// earlier attachment, including an ATA/ATAPI collision.
+    #[cfg(feature = "std")]
+    pub(crate) fn check_san_slot(&self, port: usize) -> core::result::Result<(), &'static str> {
+        if port >= self.ports.len() || port > (self.cap & 31) as usize {
+            return Err("CoreSAN port outside configured AHCI controller");
+        }
+        if self.ports[port].drive.present || self.pi & (1 << port) != 0 {
+            return Err("CoreSAN AHCI port already occupied");
+        }
+        Ok(())
+    }
+
     /// Attach a SAN disk backend to a port. The backend handles all I/O.
     #[cfg(feature = "std")]
     pub fn attach_san_backend(&mut self, port: usize, size: u64, backend: alloc::boxed::Box<dyn DiskIoBackend>) {
@@ -784,6 +804,8 @@ impl Ahci {
         p.drive.total_bytes = size;
         p.drive.present = true;
         p.drive.kind = kind;
+        #[cfg(feature = "linux")]
+        { self.attachment = alloc::sync::Arc::new(()); }
         p.drive.io_backend = Some(backend);
         p.sig = match kind {
             AhciDriveKind::AtaDisk => 0x0000_0101,
@@ -816,6 +838,10 @@ impl Ahci {
         for io in &batch.requests {
             if self.ports[io.port_idx].io_epoch != batch.epochs[io.port_idx] {
                 // Never touch a reused slot, its DMA targets, FIS or IRQ.
+                self.dispatched_io = self.dispatched_io.saturating_sub(1);
+                if io.failed || io.is_write {
+                    self.ports[io.port_idx].drive.cache.uncertain = true;
+                }
                 continue;
             }
             self.complete_io(io);
@@ -823,6 +849,7 @@ impl Ahci {
     }
 
     fn take_pending_io(&mut self) -> Vec<DeferredIo> {
+        self.dispatched_io += self.pending_io.len();
         core::mem::take(&mut self.pending_io)
     }
 
@@ -832,6 +859,8 @@ impl Ahci {
         if io.port_idx >= MAX_PORTS { return; }
         let dma = self.dma();
         let port = &mut self.ports[io.port_idx];
+        self.dispatched_io = self.dispatched_io.saturating_sub(1);
+        if io.failed { port.drive.cache.uncertain = true; }
 
         // Write read data to guest memory
         if !io.failed && !io.is_write && io.prdtl > 0 {
@@ -887,7 +916,10 @@ impl Ahci {
     /// `mode`: caching strategy.
     pub fn configure_cache(&mut self, port: usize, cache_mb: u32, mode: super::disk_cache::CacheMode) {
         if port < MAX_PORTS {
-            self.ports[port].drive.cache = super::disk_cache::DiskCache::new(cache_mb, mode);
+            let cache = &mut self.ports[port].drive.cache;
+            let uncertain = cache.uncertain || cache.dirty_count() != 0;
+            *cache = super::disk_cache::DiskCache::new(cache_mb, mode);
+            cache.uncertain = uncertain;
         }
     }
 

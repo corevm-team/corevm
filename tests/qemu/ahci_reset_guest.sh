@@ -36,13 +36,25 @@ stop_service() {
         pid=
     fi
 }
-trap stop_service EXIT
+tester=
+cleanup() {
+    if [[ -n $tester ]]; then
+        kill -TERM "$tester" 2>/dev/null || true
+        wait "$tester" || true
+    fi
+    stop_service
+}
+trap cleanup EXIT
 trap 'exit 1' INT TERM
 loader=(./ld-linux-x86-64.so.2 --library-path .)
 export VMM_SAN_SOCK_DIR=/lab/reset-sockets
 phases=(bootstrap disk)
 prepare_args=()
-if [[ -x ./ram-tests ]]; then
+if [[ -x ./barrier-tests ]]; then
+    test ! -e ./hv-tests && test ! -e ./ram-tests || exit 1
+    export VMM_SAN_SOCK_DIR=/run/vmm-san
+    prepare_args=(--barrier)
+elif [[ -x ./ram-tests ]]; then
     test ! -e ./hv-tests
     phases=(bootstrap write read)
     prepare_args=(--ram)
@@ -81,6 +93,29 @@ for phase in "${phases[@]}"; do
     fi
 done
 test -S "$VMM_SAN_SOCK_DIR/hv-test.sock" || { tail -20 disk.log; exit 1; }
+if [[ -x ./barrier-tests ]]; then
+    test ! -e stop-for-flush && test ! -e service-ended || exit 1
+    "${loader[@]}" ./barrier-tests --exact devices::ahci::binding::tests::guest_coresan_ahci_binding \
+        --ignored --nocapture --test-threads 1 >result 2>&1 &
+    tester=$!
+    for _ in {1..600}; do
+        if [[ -f stop-for-flush ]]; then
+            kill -INT "$pid"
+            wait "$pid"
+            pid=
+            touch service-ended
+            break
+        fi
+        kill -0 "$tester" 2>/dev/null || break
+        sleep 0.1
+    done
+    wait "$tester" || { tester=; cat result; exit 1; }
+    tester=
+    cat result
+    test -f service-ended
+    grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' result
+    exit 0
+fi
 "${loader[@]}" ./hv-tests --exact devices::ahci::coresan_reset::guest_coresan_ahci_reset \
     --ignored --nocapture --test-threads 1 2>&1 | tee /lab/result
 grep -Fxq 'CoreSAN AHCI reset verified port=2 slot=0 held=1 stale_dma=0 stale_irq=0 completed=1 close=1' /lab/result ||

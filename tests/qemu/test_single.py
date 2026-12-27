@@ -51,6 +51,31 @@ class SingleGuest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     single.pack(archive, script, invalid)
 
+    def test_monitor_uses_only_known_script_and_binary_pairs(self):
+        helper = 'ahci_reset_guest.sh'
+        cases = [
+            (helper, ['barrier-tests'], 'CoreSAN · AHCI FLUSH/CLOSE'),
+            (helper, ['barrier-tests', 'ram-tests'], helper),
+            (helper, ['ram-tests'], 'CoreSAN · RAM-Neustart'),
+            (helper, ['hv-tests'], 'CoreSAN · AHCI-Reset'),
+            ('custom.sh', ['ram-tests'], 'custom.sh'),
+            (helper, ['ram-tests', 'hv-tests'], helper),
+            (helper, ['other-ram-tests'], helper),
+        ]
+        for script, binaries, label in cases:
+            args = ['single.py', '--thread', 'Allgemein', '--accel', 'tcg', '/private/'+script,
+                    '/private/prepare', *('/private/'+name for name in binaries), '/private/extra']
+            node = Mock(return_value=(Mock(), Mock()))
+            with self.subTest(script=script, binaries=binaries), patch('sys.argv', args), \
+                    patch.object(single.signal, 'signal'), patch.object(single, 'reservation'), \
+                    patch.object(single, 'pack'), patch.object(single, 'run_guest', return_value=0), \
+                    patch.dict(single.qemu, overlay=Mock(), node=node, login=Mock(), expect=Mock()), \
+                    patch('builtins.print') as output:
+                self.assertEqual(single.main(), 0)
+                title = 'Allgemein · Debian TCG · ' + label
+                self.assertEqual(node.call_args.args[3], title)
+                output.assert_called_once_with(title, flush=True)
+
     def test_no_silent_fallback_for_hardware_tests(self):
         with patch('builtins.open', side_effect=PermissionError):
             self.assertEqual(single.accelerator('auto'), 'tcg')
