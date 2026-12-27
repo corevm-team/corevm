@@ -1,8 +1,10 @@
 # vmm-cluster — User Guide
 
-vmm-cluster is the cluster orchestration authority for CoreVM. It manages multiple vmm-server nodes, providing centralized VM management, automatic load balancing, restart HA and cold migration.
+vmm-cluster is the cluster orchestration authority for CoreVM. It manages multiple vmm-server nodes, providing centralized VM management, placement recommendations, restart HA and CoreSAN cold migration.
 
 Think of it as analogous to VMware vCenter — a single control plane for your entire virtualization infrastructure.
+
+See [Operations monitoring](operations.md) for measurements, forecasts, data gaps and alarm acknowledgement.
 
 ## Architecture
 
@@ -140,35 +142,28 @@ If accepted, the response includes a task ID. Check `GET /api/tasks/{id}` until 
 
 ## Distributed Resource Scheduler (DRS)
 
-DRS automatically balances VM workloads across nodes.
-
-- **Interval:** Runs every 5 minutes
-- **Algorithm:** Evaluates CPU and memory utilization across all nodes
-- **Actions:** Recommends or automatically migrates VMs to balance load
-
-### DRS Modes
+Enable DRS in the cluster settings. Open a VM to choose a policy. The controller checks placement every five minutes. It considers fresh host CPU and RAM readings, cluster rules, allowed hosts, target capacity and CoreSAN inventory. A VM policy change invalidates pending recommendations for that VM.
 
 | Mode | Behavior |
 |------|----------|
-| **Manual** | DRS provides recommendations only |
-| **Automatic** | DRS automatically migrates VMs |
+| Manual | Review recommendations before acting. Explicitly applying one requests a cold move and can interrupt a running VM. |
+| Automatic | Saves the preference for live migration. The controller reports the blocker until a verified CoreSAN live handover is available. It cannot fall back to an automatic cold move. |
+| Excluded | Prevents DRS placement for this VM. |
 
-### DRS Exclusions
+Read `GET /api/vms/{id}/drs` for the policy, last evaluation time, reason and blocker. Administrators can replace the five policy fields with `PUT /api/vms/{id}/drs`. For example, the following policy considers a VM when its source reaches either threshold and limits destinations to two hosts.
 
-Exclude specific VMs or resource groups from DRS rebalancing:
+```json
+{"mode":"manual","cpu_threshold_pct":80,"ram_threshold_pct":85,"allowed_host_ids":["host-a","host-b"],"cooldown_secs":900}
+```
 
-```bash
-# Exclude a VM
-curl -X POST http://cluster:9443/api/cluster/drs-exclusions \
-  -H "Authorization: Bearer <token>" \
-  -H "Content-Type: application/json" \
-  -d '{"type":"vm","target_id":"<vm-id>"}'
+Choose integer thresholds from 1 to 100 and a cooldown from 60 to 86400 seconds. An empty host list permits all eligible destinations. If a listed host leaves the cluster, review the entire list. An invalid list blocks placement. Changing a policy does not move a VM.
 
-# Exclude a resource group
-curl -X POST http://cluster:9443/api/cluster/drs-exclusions \
-  -H "Authorization: Bearer <token>" \
-  -H "Content-Type: application/json" \
-  -d '{"type":"resource_group","target_id":"<group-id>"}'
+### DRS exclusions
+
+Administrators can exclude a VM or resource group with `POST /api/drs/exclusions`. Set `exclusion_type` to `vm` or `resource_group` and supply the matching ID as a string.
+
+```json
+{"cluster_id":"cluster-a","exclusion_type":"vm","target_id":"vm-a","reason":"Maintenance window"}
 ```
 
 ## High Availability (HA)

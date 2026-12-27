@@ -34,6 +34,10 @@ VirtIO Net and Input each expose one shared PCI notification address. The guest 
 
 The [queue tests](../libs/libcorevm/src/vm/virtio_notify_tests.rs) populate both rings at once and check which used index changes. A guest test must also verify interrupt delivery and retry after buffer exhaustion.
 
+## Monitoring boundary
+
+[Operations](apps/vmm-cluster/operations.md) reads identity-checked heartbeat replies after each polling round. The controller stores bounded samples and alarm state in SQLite. An alarm transition commits together with its local event and completed evaluation task. Monitoring has no actuator, notification dispatch, placement decision or storage authority.
+
 ## Who may change a VM?
 
 The [controller database](../apps/vmm-cluster/src/db/mod.rs) enables WAL, foreign keys and at least `synchronous=FULL` before schema initialization or recovery. Set the synchronization level on every new connection. SQLite persists WAL mode across restarts but the synchronization level is connection-specific. This protects local journal commits. A durable local record alone cannot prove exclusive access to a CoreSAN volume.
@@ -239,7 +243,23 @@ Before sending a budget change, the supervisor projects the new total for the ca
 
 On recovery the supervisor compares two trusted inputs from the same inventory. One lists every outstanding worker binding and the confirmed budget of each authorized session, including its connection generation. The other supplies the original plans, ordered acknowledgements, recorded totals and uncertainty flags. A matching card total can hide a swap between two VMs, so the per-session checkpoint must be independent of the replay data. The [ledger](../libs/libcorevm/src/gpu/booking/ledger.rs) replays each plan before the pool admits a new owner. A missing or duplicate binding blocks construction. Recovered plans hold their cards and accept no control updates. The caller must establish that both inputs are complete. An unavailable record source must never become an empty list.
 
-The supervisor is tested with a CPU worker. Production startup still needs durable controller ownership and a binding to the native guest device. Keep reservations until the controller reconciles the current generation and per-VM limits. GPU time share and buffer bytes are independent. Neither establishes a guaranteed application throughput.
+The CVB1 supervisor is tested with a CPU worker. Keep reservations until the controller reconciles the current generation and per-VM limits. Durable recovery of the CVB1 control stream remains a separate requirement from the host-local startup path below.
+
+### Assign a shared GPU
+
+Administrators read and replace one policy per PCI function through `GET` and `PUT` on `/api/system/gpus/{bdf}/allocation` or the cluster proxy `/api/hosts/{id}/gpus/{bdf}/allocation`. Use the latest returned revision and the IDs from the VM list. For example, two VMs can share the card on demand with vDRS.
+
+```json
+{"revision":7,"policy":{"mode":"vdrs","vm_ids":["vm-a","vm-b"]}}
+```
+
+In vDRS mode, list 1–32 members without individual quotas. In `fixed` mode, supply `assignments` with independent `time_percent` and `vram_bytes` fields per `vm_id`. Budget validation checks both totals. Use `{"mode":"off"}` as the policy to remove the assignment. A revision conflict or an in-use pool returns 409. Invalid budgets return 422. Read the current policy again before retrying.
+
+The [Linux broker](../apps/vmm-server/src/vm/allocation/broker.rs) attaches a private VirtIO channel at VM startup, with one shared worker per card. The saved VM configuration stays intact. A saved policy can be pending until a member connects. Active sessions are reported separately. Stop members before replacing an active policy and remove the host-local assignment before migration. Install the worker alongside `vmm-server`. The Vulkan loader also needs a working device driver on the host.
+
+For vDRS, runtime `time_percent` reports a relative share of recorded GPU time among connected members. The shared capacity appears on each session and must be counted only once. The worker releases the logical buffer charge after readback. Neither fixed budgets nor observed shares promise compute throughput or physical VRAM isolation. CVG1 currently demonstrates the tile operation below. Full guest desktop acceleration remains open.
+
+### Renderer validation
 
 CoreVM vGPU targets hardware with a host Vulkan driver, including consumer cards. The guest sends work to a host renderer. The host keeps its display driver. The experimental [worker](../apps/vmm-vgpu/src/main.rs) accepts one fixed-length operation over standard input. The [Debian lab](../tests/qemu/vgpu.py) bridges a private VirtIO serial port to the worker. A request contains the four ASCII bytes `CVG1` followed by a 64 × 64 RGBA8 tile in row order. The worker inverts RGB on the selected GPU, preserves alpha and returns the raw tile. The guest cannot supply executable shader code. The lab checks every channel on the host and compares the SHA-256 digest computed inside Debian.
 

@@ -1,0 +1,35 @@
+# Operations monitoring
+
+## Inspect a series
+
+In the cluster portal, open **Operations → Operations overview**. Select a warning to focus its series and expand the history for five-minute buckets. Refresh manually or enable the 15-second interval. The next interval starts when the last request finishes. A failed refresh marks the snapshot stale and hides its forecast. The displayed age belongs to the retrieved snapshot. Reopen an expanded history to fetch newer buckets.
+
+Use the authenticated cluster API. Read `GET /api/operations` for the controller clock, available sources and series. Match a series by `scope`, `target_id` and `metric`. Use its numeric `id` with `GET /api/operations/history?id=1&bucket_s=300&limit=144`. The ID can change after retention expires. Rediscover it on 404. Invalid ranges return 400.
+
+History returns ascending UTC Unix seconds and min, max, avg and count per occupied time bucket. Choose raw seconds (0, default), 60, 300 or 3600. The newest 1 through 720 buckets are available, with a default limit of 144. Empty buckets are omitted. Each series retains 720 observations, about two hours at a ten-second cadence. Aggregates use only those observations. SQLite tables ops_series and ops_points are initialized on startup. A poll removes series unseen for a day unless their alarm is still active.
+
+| Scope | Metric | Evidence |
+|---|---|---|
+| host | ram_used_pct | 100 × (total − available) / total from a fresh host report |
+| host | cpu_usage_pct | Linux CPU time between two reads of `/proc/stat`, excluding idle and I/O wait. Guest time is counted once. A measured zero is valid. The first reading, a reset, a gap beyond 30 seconds or an older agent without `cpu_usage_valid` supplies no sample. |
+| cluster | ram_used_pct | Sum used RAM divided by sum total across all registered members. A partial poll produces no cluster point. |
+| vm | running, uptime_s | Current assigned host only. Running is binary. Uptime is recorded while running. The agent reports configured RAM and a CPU placeholder, both excluded. |
+| coresan | used_pct | Highest observed utilization across all bound members. Requires fresh online CoreSAN reports matching cluster, SAN node, volume UUID and name. Shared capacity is never summed. |
+| corenet | link_used_pct | Requires a measured link percentage from CoreNET via monitoring::link_utilization. The source remains unavailable until confirmed samples arrive. |
+| vgpu | active_sessions | Only active shared runtime sessions returned by existing admin allocation reads. Admin only. This is an opportunistic observation. Quotas and fallback values provide no utilization evidence. |
+
+The oldest contributing receipt time dates a combined sample. A source is available when it has at least one fresh visible series. Check individual series for missing targets. A never-observed target may have a missing row or no row. Repeated, older, future, invalid and more than 30 seconds late timestamps or values outside the percentage range cannot create a fresh point. No gaps are filled. Missing counts estimate skipped ten-second intervals over the latest 36 observations, capped at 36. A missing row with no observation reports one missing measurement. For opportunistic sources, inspect age directly.
+
+## Interpret warnings
+
+Check last_ts, age_s and status before using value. A percentage sensor missing two expected ticks (25 seconds with scheduling tolerance) reports missing and drops its forecast. After 30 seconds any series is stale. A gap of at least 25 seconds starts a new percentage window. Late readings cannot bridge the gap or refresh an already expired forecast. Reopening the database derives age from the last accepted timestamp. Alarm state and acknowledgement persist. Non-percentage series describe state only. Percentage series must accumulate at least 12 fresh readings spanning 110 seconds before evaluation or recovery can begin. The latest point is compared with the median of up to 35 preceding observations. The bounds extend by the larger of three percentage points and 4.5 × 1.4826 × median absolute deviation. An observation outside those bounds or at 100 percent is anomalous. The reference stays fixed through a sustained anomaly to avoid treating it as normal.
+
+For an in-range sample, forecasting needs at least 12 observations spanning 110 seconds. The Theil–Sen slope is the median of all pairwise changes divided by elapsed seconds. The lower slope quartile must be positive. The current fitted level is the median of the observations projected to last_ts with that slope. Divide remaining headroom to 100 percent by the slope to obtain lead_s. Add lead_s to last_ts for the projected UTC crossing. The API reports slope_per_hour in percentage points per hour. Earliest and latest estimates use the upper and lower slope quartiles. They express sensitivity to trend variation and have no probability guarantee. Forecasts beyond one day are suppressed. A null latest_s means the slower estimate exceeds that horizon. Within one hour status becomes forecast. A CPU or link crossing indicates possible saturation. Validate demand and recent changes before acting.
+
+## Handle an incident
+
+Three consecutive abnormal or imminent readings open one alarm per series. A single spike can be visible in status without a triggered alarm. A gap of 15 seconds or more interrupts confirmation. An operator or admin can use `POST /api/alarms/{id}/acknowledge` with the alarm ID. Acknowledgement persists through restart. Three subsequent normal readings clear the alarm. Missing data cannot clear it. A recurrence reuses the alarm ID and resets acknowledgement.
+
+Each transition writes one local operations event and a completed operations.evaluate task with the observation and analysis. No webhook, email or remediation is issued. Review the existing alarms, events and tasks APIs for the history of transitions. A failed transition rolls back the sample transaction. Check the controller log for Operations sample failures.
+
+Run `cargo test --offline -p vmm-cluster -j 1 monitoring:: -- --test-threads=1` for deterministic, guest-free checks. The router test uses the controller routes and an in-memory database. It covers the overview, history and alarm acknowledgement.
