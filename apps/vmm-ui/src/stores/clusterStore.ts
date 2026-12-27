@@ -1,3 +1,4 @@
+import { migrationTaskId } from '../api/migrationReceipt'
 import { placementKey } from '../api/haPlacement'
 import { create } from 'zustand'
 import axios from 'axios'
@@ -175,14 +176,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
 
   migrateVm: async (vmId, targetHostId) => {
     const { data } = await api.post(`/api/vms/${encodeURIComponent(vmId)}/migrate`, { target_host_id: targetHostId }, { timeout: 30000 })
-    // Older controllers may omit ok/action. A missing or contradictory receipt
-    // cannot establish whether the reservation took effect.
-    if (typeof data?.task_id !== 'string' || !data.task_id.trim() || data.error ||
-      (data.ok !== undefined && data.ok !== true) ||
-      (data.action !== undefined && data.action !== 'migration_started') ||
-      (data.migration_type !== undefined && data.migration_type !== 'cold') ||
-      (data.vm_id !== undefined && data.vm_id !== vmId)) return
-    return data.task_id
+    return migrationTaskId(data, 'manual', vmId, targetHostId)
   },
 
   decideDrs: async (rec, apply, check) => {
@@ -203,12 +197,11 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       mark('submitting')
       try {
         const { data } = await api.post('/api/drs/' + rec.id + (apply ? '/apply' : '/dismiss'), undefined, { timeout: 30000 })
-        if (!apply && data?.ok === true) {
-          mark('dismissed')
-        } else if (apply && data?.ok === true && data.action === 'migration_started' && data.migration_type === 'cold' &&
-          typeof data.task_id === 'string' && data.task_id.trim()) {
-          mark('requested', data.task_id)
-        } else mark('unknown')
+        if (apply) {
+          const task = migrationTaskId(data, 'drs', vm, rec.target_host_id)
+          if (task) mark('requested', task)
+          else mark('unknown')
+        } else mark(data?.ok === true ? 'dismissed' : 'unknown')
       } catch (error) {
         mark(axios.isAxiosError(error) && error.response?.status === 409 ? 'rejected' : 'unknown')
         throw error
