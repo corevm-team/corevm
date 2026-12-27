@@ -116,7 +116,7 @@ und spielt die zugehörige ältere Momentaufnahme verspätet ein.
 lab=dist/qemu-lab/GPU/worker
 "$lab/vgpu-tests" live_broker_updates_are_generation_bound --test-threads=1 \
     --nocapture > "$lab/booking.log" 2>&1 &&
-python3 -B apps/vmm-vgpu/check-booking.py "$lab/booking.log"
+python3 -B apps/vmm-vgpu/check-booking.py "$lab/booking.log" --sessions
 ```
 
 Bei `--control` zählt `vgpu_booking` mit `seq` ab 1 je Worker-Prozess.
@@ -127,6 +127,51 @@ bestätigt keine fehlende Freigabe. Bei einem Neustart beginnt eine neue
 Prozessgeneration mit eigenem Zähler. Die Ereignisse `open` und `finish`
 benennen VM, Startgeneration und Verbindung. Ausschließlich ein passender
 vollständiger `vgpu_release` bestätigt den Sitzungsabschluss.
+
+### Einzelbudgets im selben stderr-Strom
+
+Mit `--control` schreibt der Worker unmittelbar vor jeder bisherigen
+`vgpu_booking`-Zeile die Einzelbudgets aus demselben Scheduler-Stand.
+Beispiel für einen Reconnect mit unveränderter Summe
+
+```text
+vgpu_session seq=7 index=1 count=2 vm=1 vm_generation=41 generation=2 percent=10 limit_bytes=3221225472
+vgpu_session seq=7 index=2 count=2 vm=2 vm_generation=42 generation=1 percent=90 limit_bytes=3221225472
+vgpu_booking booked_percent=100 booked_bytes=6442450944 seq=7 event=open vm=1 vm_generation=41 generation=2
+```
+
+Der vorhandene `Reader::read_next` überspringt die Zusatzzeilen. Für die
+künftige Auswertung muss derselbe Leser die Zeilen vor diesem Überspringen
+verarbeiten. Keinen zweiten Leser auf die Pipe setzen. Die Logausgabe kann
+mehrere Lesevorgänge erfordern. stderr laufend parallel zum Steuerkanal leeren.
+
+1. Pro Prozess bei seq 1 beginnen. Jede LF-terminierte Zeile ist höchstens
+   513 Bytes inklusive LF lang. Je Gruppe maximal 32 Zeilen mit identischen
+   seq und count, index von 1 bis count. Genau ein Eintrag pro reservierter
+   VM in aufsteigender numerischer Reihenfolge nach VM und Startgeneration.
+   Bei der letzten ungenutzten Reservierung kann `unused` mit beiden Summen
+   null und ohne Einzelzeilen auftreten. Dies erfordert gesonderten Abgleich.
+2. seq, vm, vm_generation und limit_bytes sind dezimale u64. generation ist
+   u32 und bezeichnet die zuletzt geöffnete Verbindung, auch nach finish.
+   Vor dem ersten open steht hier 0, ausschließlich als Reservierungsmarker.
+   percent ist der gebuchte Anteil als u8. Ein gültiger Verbindungsschlüssel
+   benötigt eine positive generation und die extern gebundene Prozessgeneration.
+3. Erst bei unmittelbar folgender vollständiger Buchung mit gleicher seq
+   und korrekten Summen die gesamte Gruppe übernehmen. Autorisierte Schlüssel,
+   Ereignis, unabhängige Limits, Reihenfolge und überlaufsichere Summen prüfen.
+   Fehlende, doppelte, vermischte oder abgeschnittene Zeilen lassen den Stand
+   ungeklärt. Bei EOF bleibt der letzte vollständige Stand historisch.
+4. Über alle Gruppen die Werte je Verbindung aufbewahren. Beim Reconnect das
+   frühere Budget erhalten. Eine einzelne Gruppe enthält nur die jeweils letzte
+   Generation. Ungeöffnete Nachfolger erben den aktuellen Planwert.
+5. Die Ausgabe belegt die Anwendung im Worker. Sie kann dem Empfang von
+   `OK` vorausgehen. Die ACK-Ordinalzahl zählt nur bestätigte Änderungen.
+   Bei fehlender Bestätigung keine Übernahme als gesicherter Kontrollstand.
+   Keine Gruppe belegt eine Freigabe oder einen erfolgreichen Prozessabschluss.
+
+Der Schalter `--sessions` prüft die zehn Gruppen der obigen CPU-Fixture
+mit zwei VMs und drei Verbindungen einschließlich fehlerhafter Varianten.
+Für ältere Aufzeichnungen ohne Einzelzeilen den Schalter weglassen.
 
 ## Typisierter Controller unter Linux
 

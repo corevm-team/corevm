@@ -356,9 +356,7 @@ fn process<B>(
                         },
                     );
                     if let Some(controller) = control.as_mut() {
-                        controller.log_booking(format_args!(
-                            "open vm={vm} vm_generation={vm_generation} generation={generation}"
-                        ))?;
+                        controller.opened(vm, vm_generation, generation)?;
                     }
                 }
                 Event::Frame(vm, frame) => {

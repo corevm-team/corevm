@@ -10,7 +10,8 @@ pub(in crate::worker) struct Control {
     sequence: u64,
     // Includes disconnected clients so a change cannot steal a reconnect slot.
     pub(super) policy: Scheduler,
-    allocations: BTreeMap<(u64, u64), Allocation>,
+    // Last opened connection. Zero denotes a pre-open reservation only.
+    allocations: BTreeMap<(u64, u64), (Allocation, u32)>,
     request: [u8; 36],
     received: usize,
     response: Vec<u8>,
@@ -31,7 +32,7 @@ impl Control {
             let epoch = c.epoch.ok_or("Missing VM generation")?;
             allocations.insert(
                 (c.vm, epoch),
-                ids.remove(&c.vm).ok_or("Unknown reservation")?,
+                (ids.remove(&c.vm).ok_or("Unknown reservation")?, 0),
             );
         }
         Ok(Self {
@@ -49,11 +50,16 @@ impl Control {
 
     // One immutable borrow of the plan between commands. Include pre-open
     // and reconnect slots even when the execution pool is completely idle.
-    fn booking(&self) -> Result<Booking, String> {
+    fn snapshot(&self, seq: u64) -> Result<(Booking, String), String> {
+        use std::fmt::Write as _;
+        let mut rows = String::new();
+        let count = self.allocations.len();
         let mut percent = 0u8;
         let mut bytes = 0u64;
-        for &(vm, _) in self.allocations.keys() {
+        for (i, (&(vm, epoch), &(_, generation))) in self.allocations.iter().enumerate() {
             let usage = schedule(self.policy.usage(vm))?;
+            writeln!(rows, "vgpu_session seq={seq} index={} count={count} vm={vm} vm_generation={epoch} generation={generation} percent={} limit_bytes={}", i+1, usage.weight, usage.limit_bytes)
+                .expect("format into String");
             percent = percent.checked_add(usage.weight).ok_or("Weight overflow")?;
             bytes = bytes
                 .checked_add(usage.limit_bytes)
@@ -62,20 +68,40 @@ impl Control {
         if percent > 100 || bytes != self.policy.reserved_bytes() {
             return Err("Inconsistent worker reservation".into());
         }
-        Ok(Booking { percent, bytes })
+        Ok((Booking { percent, bytes }, rows))
+    }
+
+    #[cfg(test)]
+    fn booking(&self) -> Result<Booking, String> {
+        self.snapshot(self.sequence).map(|(total, _)| total)
+    }
+
+    pub(super) fn opened(&mut self, vm: u64, epoch: u64, generation: u32) -> Result<(), String> {
+        let (_, prior) = self
+            .allocations
+            .get_mut(&(vm, epoch))
+            .ok_or("Unknown reservation")?;
+        if generation <= *prior {
+            return Err("Stale connection".into());
+        }
+        *prior = generation;
+        self.log_booking(format_args!(
+            "open vm={vm} vm_generation={epoch} generation={generation}"
+        ))
     }
 
     // Sequence numbers order complete observations on this worker stream only.
     // Reconnects retain the plan, so equal totals must still advance the sequence.
     pub(super) fn log_booking(&mut self, event: std::fmt::Arguments<'_>) -> Result<(), String> {
-        let Booking { percent, bytes } = self.booking()?;
         let seq = self
             .sequence
             .checked_add(1)
             .ok_or("Booking sequence exhausted")?;
+        let (Booking { percent, bytes }, rows) = self.snapshot(seq)?;
         self.sequence = seq;
+        // One stderr lock across the bounded rows and their legacy commit line.
         eprintln!(
-            "vgpu_booking booked_percent={percent} booked_bytes={bytes} seq={seq} event={event}"
+            "{rows}vgpu_booking booked_percent={percent} booked_bytes={bytes} seq={seq} event={event}"
         );
         Ok(())
     }
@@ -97,7 +123,7 @@ impl Control {
         if fd.revents != 0 {
             return Err("Broker control disconnected".into());
         }
-        let id = self
+        let (id, _) = self
             .allocations
             .remove(&(vm, epoch))
             .ok_or("Unknown reservation")?;
@@ -306,6 +332,46 @@ mod tests {
                 released: None,
             },
         )])
+    }
+
+    #[test]
+    fn session_rows_are_ordered_and_follow_policy_across_reconnect() {
+        let configs = [
+            Config::parse("8@52:60:2147483648:weighted:/b").unwrap(),
+            Config::parse("7@51:20:4294967296:cap:/a").unwrap(),
+        ];
+        let (peer, socket) = UnixStream::pair().unwrap();
+        let mut c = Control::new(socket, 6 << 30, &configs).unwrap();
+        let (total, start) = c.snapshot(1).unwrap();
+        assert_eq!(
+            total,
+            Booking {
+                percent: 80,
+                bytes: 6 << 30
+            }
+        );
+        assert_eq!(start, concat!(
+            "vgpu_session seq=1 index=1 count=2 vm=7 vm_generation=51 generation=0 percent=20 limit_bytes=4294967296\n",
+            "vgpu_session seq=1 index=2 count=2 vm=8 vm_generation=52 generation=0 percent=60 limit_bytes=2147483648\n"
+        ));
+        c.log_booking(format_args!("start")).unwrap();
+        c.opened(7, 51, 1).unwrap();
+        c.policy.reconfigure(7, 35, 3 << 30).unwrap();
+        c.log_booking(format_args!("update")).unwrap();
+        c.opened(7, 51, 2).unwrap();
+        assert!(c.opened(7, 51, 1).is_err());
+        assert_eq!(c.sequence, 4);
+        c.release_unused(8, 52).unwrap();
+        let (total, rows) = c.snapshot(5).unwrap();
+        assert_eq!(
+            total,
+            Booking {
+                percent: 35,
+                bytes: 3 << 30
+            }
+        );
+        assert_eq!(rows,"vgpu_session seq=5 index=1 count=1 vm=7 vm_generation=51 generation=2 percent=35 limit_bytes=3221225472\n");
+        drop(peer);
     }
 
     #[test]
@@ -565,9 +631,7 @@ mod tests {
         pool.complete(ticket, 100_000_000).unwrap();
         let usage = pool.usage(1).unwrap();
         assert_eq!((usage.used_bytes, usage.gpu_ns), (PAYLOAD, 100_000_000));
-        controller
-            .log_booking(format_args!("open vm=1 vm_generation=41 generation=1"))
-            .unwrap();
+        controller.opened(1, 41, 1).unwrap();
         let published = controller.booking().unwrap();
         assert_eq!(
             published,
