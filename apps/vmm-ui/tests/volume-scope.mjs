@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 // Use the project's TypeScript compiler even on Node builds without native TS support.
 const source = readFileSync(new URL('../src/api/coreSan.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { adminVolumeUrl, volumeQuery, matchRegisteredVolumes, coldBlocker, diskAssignmentHelp, volumeReferences, indexedMachines } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { adminVolumeUrl, volumeQuery, matchRegisteredVolumes, coldBlocker, diskAssignmentHelp, volumeReferences, indexedMachines, configuredMedia } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const cluster = 'West + & #1/ß'
 const name = 'media + ? & = #'
@@ -117,4 +117,18 @@ test('HA disk assignment guidance preserves the reported slot and leaves other r
   }
   assert.match(diskAssignmentHelp('Disk inventory: assigned disk missing from the VM slots'), /Compare the registered disk paths/)
   assert.equal(diskAssignmentHelp('Disk(1): unrecognized reason'), undefined)
+})
+
+test('ISO references use unambiguous roots and combine disk inventory and VM paths', () => {
+  const { roots } = volumeReferences(selected, cluster, [current, former], [selected])
+  const iso = { disk_images: [], iso_image: '/vmm/san/old/dir/boot.iso' }
+  assert.deepEqual(configuredMedia(roots, iso, false), { disk: false, iso: true, incomplete: false })
+  assert.deepEqual(configuredMedia(roots, iso, true), { disk: true, iso: true, incomplete: false })
+  assert.deepEqual(configuredMedia(roots, { ...iso, disk_images: ['/vmm/san/archive/vm.raw'] }, false),
+    { disk: true, iso: true, incomplete: false })
+  for (const stores of [[current, former, other], [current, { ...former, cluster_id: 'else' }]]) {
+    assert(!configuredMedia(volumeReferences(selected, cluster, stores, [selected]).roots, iso, false).iso)
+  }
+  for (const iso_image of ['', '/vmm/san/old-extra/file.iso', '/vmm/san/old/../file.iso', null])
+    assert(!configuredMedia(roots, { disk_images: [], iso_image }, false).iso)
 })

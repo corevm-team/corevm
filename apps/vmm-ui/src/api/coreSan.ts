@@ -95,6 +95,18 @@ export function volumeReferences(volume: CoreSanVolume, cluster: string, stores:
   return { roots, pools, incomplete: incomplete || !roots.has('/vmm/san/' + volume.name) }
 }
 
+// Configuration references are independent of disk index rows and write ownership.
+export function configuredMedia(roots: Set<string>, config: { disk_images?: unknown, iso_image?: unknown }, indexed: boolean) {
+  const matches = (path: unknown) => roots.has(volumeRoot(path) ?? '')
+  const disks = config.disk_images
+  const iso = config.iso_image
+  return {
+    disk: indexed || (Array.isArray(disks) && disks.some(matches)),
+    iso: matches(iso),
+    incomplete: !Array.isArray(disks) || (iso !== undefined && typeof iso !== 'string'),
+  }
+}
+
 // GET /api/storage/images uses datastore-relative paths and nullable LEFT JOIN fields.
 export type ClusterImageRef = { pool_id: string | null, vm_id: string | null, vm_name: string | null, path: string }
 

@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
+import axios from 'axios'
 import api from '../../api/client'
-import { indexedMachines, volumeReferences, volumeRoot, type ClusterImageRef } from '../../api/coreSan'
+import { configuredMedia, indexedMachines, volumeReferences, type ClusterImageRef } from '../../api/coreSan'
 import type { ClusterVmSummary, CoreSanVolume, Datastore } from '../../api/types'
 
 type Context = { clusterId: string, volume: CoreSanVolume, live: CoreSanVolume[] }
-type Result = { machines: Map<string, string>, incomplete: boolean }
+type Machine = { name: string, disk: boolean, iso: boolean }
+type Result = { machines: Map<string, Machine>, incomplete: boolean, registration: string, stale?: boolean }
 
 export default function VolumeMachines({ volume, clusterId, live }: Context) {
-  const matches = (context?: Context) => context?.live === live && context.volume === volume && context.clusterId === clusterId
+  function matches(context?: Context) {
+    return context?.live === live && context.volume === volume && context.clusterId === clusterId
+  }
   const [snapshot, setSnapshot] = useState<Context & { result: Result | null }>()
   const result = matches(snapshot) ? snapshot?.result : undefined
   const [progress, setProgress] = useState('')
@@ -22,11 +26,18 @@ export default function VolumeMachines({ volume, clusterId, live }: Context) {
     const { signal } = controller
     setChecking(!!check)
     setProgress(check ? 'Reading the VM inventory…' : '')
+    const context = { live, volume, clusterId }
     async function read() {
       const { data: stores } = await api.get<Datastore[]>('/api/storage/datastores', { signal })
       const refs = volumeReferences(volume, clusterId, stores, live)
+      if (signal.aborted) return
+      const registration = JSON.stringify(stores.filter(s => refs.pools.has(s.id))
+        .map(s => [s.id, s.mount_path]).sort(([a], [b]) => a.localeCompare(b)))
+      // A new mapping invalidates old links even if the VM list fails next.
+      setSnapshot(previous => previous?.result && previous.result.registration !== registration
+        ? { ...context, result: null } : previous)
       const candidates = new Map<string, string>()
-      const machines = new Map<string, string>()
+      const machines = new Map<string, Machine>()
       let incomplete = refs.incomplete
       if (refs.pools.size) {
         const { data: vms } = await api.get<ClusterVmSummary[]>('/api/vms', { signal })
@@ -40,11 +51,14 @@ export default function VolumeMachines({ volume, clusterId, live }: Context) {
           }
           seen.add(vm.id)
         }
+        if (signal.aborted) return
+        setSnapshot(previous => previous?.result && [...previous.result.machines.keys()].some(id => !candidates.has(id))
+          ? { ...context, result: null } : previous)
         try {
           const { data } = await api.get<ClusterImageRef[]>('/api/storage/images', { signal })
           const indexed = indexedMachines(refs.pools, data, candidates)
           incomplete ||= indexed.incomplete
-          indexed.machines.forEach((name, id) => machines.set(id, name))
+          indexed.machines.forEach((name, id) => machines.set(id, { name, disk: true, iso: false }))
         } catch { incomplete = true }
       }
       // A VM configuration can reference an image missing from the index.
@@ -56,8 +70,22 @@ export default function VolumeMachines({ volume, clusterId, live }: Context) {
           if (signal.aborted) return
           try {
             const { data: { vm, config } } = await api.get('/api/vms/' + encodeURIComponent(id), { signal, timeout: 10000 })
-            if (vm?.id !== id || vm.cluster_id !== clusterId || !Array.isArray(config?.disk_images)) throw Error()
-            if (config.disk_images.some((path: unknown) => refs.roots.has(volumeRoot(path) ?? ''))) machines.set(id, name)
+            if (signal.aborted) return
+            if (vm?.id !== id || vm.cluster_id !== clusterId) {
+              machines.delete(id)
+              incomplete = true
+              // Cancellation must not restore a link contradicted by a detail response.
+              setSnapshot(previous => {
+                if (!previous?.result?.machines.has(id)) return previous
+                const retained = new Map(previous.result.machines)
+                retained.delete(id)
+                return { ...previous, result: { ...previous.result, machines: retained, incomplete: true } }
+              })
+            } else {
+              const media = configuredMedia(refs.roots, config, machines.has(id))
+              incomplete ||= media.incomplete
+              if (media.disk || media.iso) machines.set(id, { name, disk: media.disk, iso: media.iso })
+            }
           } catch { incomplete = true }
           if (signal.aborted) return
           processed++
@@ -65,12 +93,16 @@ export default function VolumeMachines({ volume, clusterId, live }: Context) {
         }
         setProgress('VM configurations processed · ' + processed + ' of ' + candidates.size)
       }
-      setSnapshot({ live, volume, clusterId, result: { machines, incomplete } })
+      setSnapshot({ ...context, result: { machines, incomplete, registration } })
       setChecking(false)
     }
-    read().catch(() => {
+    read().catch(error => {
       if (signal.aborted) return
-      setSnapshot({ live, volume, clusterId, result: null })
+      const transient = axios.isAxiosError(error) && (!error.response || error.response.status >= 500)
+      setSnapshot(previous => {
+        const keep = transient && previous?.live === live && previous.volume === volume && previous.clusterId === clusterId
+        return { ...context, result: keep && previous.result ? { ...previous.result, stale: true } : null }
+      })
       setProgress('')
       setChecking(false)
     })
@@ -87,15 +119,18 @@ export default function VolumeMachines({ volume, clusterId, live }: Context) {
     }
   }
   return <section className="text-sm space-y-2 mb-4">
-    <h3 className="font-semibold">{check ? 'VMs in the disk inventory or with matching disk paths' : 'VMs in the disk inventory'}</h3>
+    <h3 className="font-semibold">{check ? 'VMs in the disk inventory or with matching disk or ISO paths' : 'VMs in the disk inventory'}</h3>
     <p>This includes earlier and offline registrations of this volume. These references do not establish which VM has the disk open or can write to it.</p>
     {check && progress && <p role="status">{progress}</p>}
+    {result?.stale && <p role="alert" className="text-vmm-warning">
+      Inventory refresh failed. These VM references are out of date. Check VM configurations again to verify them.
+    </p>}
     {result === undefined ? <p role="status">Reading VM references…</p>
-      : result === null ? <p>The VM inventory is incomplete. Check cluster access and volume registrations.</p>
-      : !result.machines.size && !result.incomplete && !checking ? <p>No linked VM records. This does not confirm the volume is unused.</p>
-      : [...result.machines].map(([id, name]) => <Link key={id} className="block text-vmm-accent wrap-anywhere"
+      : result === null ? <p role="alert">The VM inventory is incomplete. Check cluster access and volume registrations.</p>
+      : !result.machines.size && !result.incomplete && !checking && !result.stale ? <p>No linked VM records. This does not confirm the volume is unused.</p>
+      : [...result.machines].map(([id, { name, disk, iso }]) => <Link key={id} className="block text-vmm-accent wrap-anywhere"
         to={'/vms/' + encodeURIComponent(id) + '?' + new URLSearchParams({ cluster_id: clusterId, volume: volume.id, name: volume.name })}>
-        {name} · {id}
+        {name} · {id}{iso && <span className="text-vmm-text-dim"> · {disk ? 'Disk and ISO' : 'ISO'}</span>}
       </Link>)}
     {result?.incomplete && <p role="alert">VM inventory is incomplete. Check missing or conflicting CoreSAN registrations and VM records in this cluster.</p>}
     <button type="button" className="text-vmm-accent" disabled={result === undefined && !checking} onClick={toggleCheck}>
