@@ -42,6 +42,12 @@ The [controller database](../apps/vmm-cluster/src/db/mod.rs) enables WAL, foreig
 
 Heartbeat reports update only VMs assigned to the reporting host. Reconciliation checks ownership under the same reservation. A database lookup failure cannot justify stopping an unknown VM. An unresolved handover requires inspection of both agents, the task history and the actual storage writer. Do not clear the row or boot a second copy to make the dashboard green.
 
+### Recovery after a lost HA task
+
+The [restart journal](../apps/vmm-cluster/src/engine/ha/fencing/history.rs) records the operation, VM and target host when the controller commits the writer reservation. Only one restart reservation can remain open per VM. Losing the task, changing its status manually or advancing the volume epoch leaves the open reservation in force.
+
+The controller requires a matching activation reply and a fresh authority readback. It commits the target assignment, task completion and reservation completion together. If the commit fails, the previous owner and the open reservation survive. Completed operation IDs remain reserved against reuse. Older writer records have no reliable VM association after task loss. Never infer one from the current volume owner.
+
 ## Moving a VM
 
 The [migration service](../apps/vmm-cluster/src/services/migration.rs) implements **cold** migration. Manual requests, maintenance and DRS share admission checks. Only CoreSAN images qualify. Each slot needs the actual CoreSAN Unix socket binding and matching replica evidence. Local, mixed and foreign storage must be rejected. An unavailable proof provider blocks handover. Expect downtime. Inspect the returned task ID via `GET /api/tasks/{id}`, including when the task has left the recent list.
@@ -110,7 +116,9 @@ For component tests, distinguish a frame accepted into local RAM from a verified
 
 ## Diagnosing a blocked move
 
-After a lost response the portal keeps a per-VM warning across manual and DRS navigation in the open application. A full reload clears browser memory. Consult the controller before retrying. It checks active operations, orphaned writer reservations and incomplete migration journals. Heartbeat updates use the same SQLite transaction as those checks. A historical completed task with a stop intent and no verified CoreSAN CLOSE remains on hold. Preserve the journal and reconcile the writer independently.
+After a lost response the portal keeps a per-VM warning across manual and DRS navigation. Reloading or signing in again clears that local state. Before another manual move or DRS approval the portal [reads the controller diagnosis](../apps/vmm-ui/src/api/migrationCheck.ts). Only the controller's specific empty-history response establishes that no cold migration is recorded. If prior history exists, missing writer observations on either side keep a retry blocked. Older agents may lack these observations.
+
+The controller checks active operations, orphaned writer reservations and incomplete migration journals. Heartbeat updates use the same SQLite transaction as those checks. A historical completed task with a stop intent and no verified CoreSAN CLOSE remains on hold. Preserve the journal and reconcile the writer independently.
 
 The portal shows two independent reasons to keep a VM on hold. Follow the VM link to review the current HA policy and migration journal. A completed task, an acknowledged alarm or a changed host inventory cannot establish the state of a writer.
 
@@ -156,6 +164,8 @@ Keep a record of the exact source revision and local changes in the tested ISO. 
 If the run stops after the CoreSAN checks, inspect `registration_progress` in the final metrics record. A successful `host_reboot` and an `unobserved` registration mean the controller has yet to confirm the restarted host. A failed `registered_after` identifies an attempted check on that host. In both cases the restart test remains incomplete. Confirm cleanup before scheduling a new run. Keep each run's metrics separate.
 
 ## Consumer GPUs and CoreVM vGPU
+
+Server-owned workers must emit a [complete per-session budget group](../libs/libcorevm/src/gpu/booking/strict.rs) before each aggregate booking. The pool compares each initial time share and VRAM allocation against the host plan. An aggregate-only worker cannot supply release evidence. Retain the prior connection's limits across reconnects and check each final release against its own generation. A final total cannot prove the order of intermediate updates.
 
 The Linux [worker supervisor](../apps/vmm-server/src/vm/gpu_worker.rs) reads the original stderr pipe of one child and waits for that child to exit. The caller supplies the host, PCI address, inventory generation, worker generation, pool ceilings and expected session keys before launch. A reconnect changes the session generation. An open, finish and matching release must arrive for every expected session. A sequence gap, truncated record, unmatched release or unsuccessful process exit leaves the plan unresolved. The last booking is historical even after a clean exit.
 
