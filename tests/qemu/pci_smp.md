@@ -8,7 +8,7 @@ gleichzeitig laufende Dispatch-Vorgänge vor der PCI-Serialisierung.
 
 ```bash
 python3 -B tests/qemu/pci_smp.py --check-inputs
-python3 -B -m unittest discover -s tests/qemu -p 'test_pci_smp.py'
+python3 -B -m unittest discover -s tests/qemu -p 'test_pci_smp*.py'
 ```
 
 Der Helfer bindet die Pfade und SHA-256-Werte in `INPUTS` für
@@ -16,6 +16,30 @@ Der Helfer bindet die Pfade und SHA-256-Werte in `INPUTS` für
 `dist/qemu-lab/Hypervisor/smp/smp.cpio`, `dist/qemu-lab/QEMU/cvg1-bzImage`,
 linuxboot_dma.bin und beide BIOS-Dateien. Der Testname ist fest auf
 `runtime::loop_core::pci_smp::kvm_linux_pci_smp` begrenzt.
+
+## Initramfs separat reproduzieren
+
+Der Builder benötigt Python 3, GCC für x86-64, Binutils und die statische
+glibc mit Entwicklungsheadern. Er kompiliert ausschließlich
+`libs/libcorevm/src/runtime/loop_core/pci_smp/guest.c` aus dem Checkout.
+Zum Erzeugen genügt ein frisches Ausgabeverzeichnis. Für den optionalen
+Bytevergleich mit `cmp` wird das geprüfte Archiv benötigt.
+
+```bash
+work=$(mktemp -d ./pci-smp-check.XXXXXXXX)
+python3 -B tests/qemu/pci_smp_initramfs.py --output "$work/smp.cpio"
+cmp "$work/smp.cpio" dist/qemu-lab/Hypervisor/smp/smp.cpio
+```
+
+Der Builder lehnt vorhandene Ausgabepfade ab. Er erzeugt den Konsolenknoten
+ausschließlich als CPIO-Metadaten. Die temporären Compilerdateien werden
+entfernt. Das Archiv bleibt zum Vergleich im Ausgabeverzeichnis. Es gibt
+keine automatische Installation oder Änderung der SHA-256-Vorgaben.
+
+Der Bytevergleich gelang mit gcc-15 15.2.0-16ubuntu1, binutils 2.46-3ubuntu2.2
+und libc6-dev:amd64 2.43-2ubuntu2.9. Andere Toolchains können ein abweichendes
+statisches Programm liefern. SHA-256 des geprüften Archivs mit 959920 Byte
+ist `eb13cbc38d9329d59729ac9c7080ef5184bbaf78c5f871ed861827d30cd20253`.
 
 ## Einmaliger Lauf durch Allgemein
 
