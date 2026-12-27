@@ -2991,8 +2991,11 @@ async function exercise(page, mode) {
     const de = width === 320
     await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
     const t = (a,b) => de ? a : b
+    await page.clock.install()
+    let reads = 0
     const history = []
     page.on('request', req => {
+      if (req.url() === origin + '/api/operations') reads++
       if (req.url().includes('/api/operations/history')) history.push([req.method(), req.url()])
     })
     const now = 1798331460
@@ -3031,8 +3034,38 @@ async function exercise(page, mode) {
     assert.deepEqual(history, [['GET', origin + '/api/operations/history?id=1&bucket_s=300&limit=144']])
     await checkWidth(page)
     if (process.env.PORTAL_CAPTURE) await page.screenshot({ path: process.env.PORTAL_CAPTURE + '/operations-' + width + '.png' })
-    overrides.set('operations', [{}, 503])
-    await button(t('Aktualisieren', 'Refresh')).press('Enter')
+    const toggle = main.getByRole('checkbox', { name: t('Alle 15 Sekunden', 'Every 15 seconds') })
+    const refresh = button(t('Aktualisieren', 'Refresh'))
+    assert.equal(await toggle.isChecked(), false)
+    const snapshot = overrides.get('operations')[0]
+    let release
+    overrides.set('operations', new Promise(resolve => { release = resolve }))
+    await toggle.press('Space')
+    const plot = main.getByRole('region', { name: t('Zeitverlauf', 'History') })
+    await plot.focus()
+    const position = await plot.evaluate(el => el.getBoundingClientRect().top)
+    const request = page.waitForRequest(req => req.url() === origin + '/api/operations')
+    await page.clock.fastForward(15100)
+    await request
+    await refresh.evaluate(el => el.click())
+    assert.equal(await refresh.getAttribute('aria-disabled'), 'true')
+    release([{}, 503])
+    await main.getByRole('alert').filter({ hasText: /Stand veraltet|snapshot is stale/ }).waitFor()
+    await main.locator('#series-1').getByText(/Keine aktuelle Prognose|No current forecast/).waitFor()
+    assert.equal(await main.getByText(/Obergrenze offen|No upper bound/).count(), 0)
+    await plot.and(page.locator(':focus')).waitFor()
+    assert.ok(Math.abs((await plot.evaluate(el => el.getBoundingClientRect().top)) - position) < 2)
+    assert.equal(reads, 2)
+    overrides.set('operations', [{ ...snapshot, now: now + 30, series: [{ ...row, value: 88 }, ...snapshot.series.slice(1)] }])
+    await page.clock.fastForward(15100)
+    await main.locator('#series-1 summary').getByText(/88 %/).waitFor()
+    await plot.and(page.locator(':focus')).waitFor()
+    assert.equal(history.length, 1)
+    await toggle.press('Space')
+    await page.clock.fastForward(31000)
+    assert.equal(reads, 3)
+    overrides.set('operations', [{}, 403])
+    await refresh.press('Enter')
     await main.getByRole('alert').waitFor()
     assert.equal(await main.locator('#series-1').count(), 0)
     assert.deepEqual(writes, [])

@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import axios from 'axios'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import Button from '../components/Button'
 import api from '../api/client'
@@ -65,12 +66,12 @@ function History({ series }: { series: Series }) {
   </div>
 }
 
-function Reading({ row, snapshot }: { row: Series, snapshot: Overview }) {
+function Reading({ row, snapshot, outdated }: { row: Series, snapshot: Overview, outdated: boolean }) {
   const [history, setHistory] = useState(false)
   const f = row.forecast
   const weak = row.samples < snapshot.min_samples || row.missing > 0 || row.status === 'warming' || f?.latest_s === null
   const absent = row.value == null || row.status === 'missing'
-  const stale = row.status === 'stale' || row.age_s == null || row.age_s < 0 || row.age_s > snapshot.stale_after_s
+  const stale = outdated || row.status === 'stale' || row.age_s == null || row.age_s < 0 || row.age_s > snapshot.stale_after_s
   return <details className="p-4 space-y-3 text-sm" id={'series-' + row.id}>
     <summary className="cursor-pointer rounded">
       <span className="font-medium">{label(row.metric)} · {row.target_id}</span>
@@ -97,12 +98,47 @@ export default function OperationsOverview() {
   const [data, setData] = useState<Overview>()
   const [error, setError] = useState(false)
   const [attempt, reload] = useState(0)
+  const [auto, setAuto] = useState(false)
+  const [busy, setBusy] = useState(true)
+  const anchor = useRef<{ element: HTMLElement, top: number } | null>(null)
+  function refresh() {
+    setBusy(true)
+    reload(n => n + 1)
+  }
+  useEffect(() => {
+    if (!auto || busy) return
+    const timer = window.setTimeout(refresh, 15000)
+    return () => window.clearTimeout(timer)
+  }, [auto, busy])
+  useLayoutEffect(() => {
+    const last = anchor.current
+    anchor.current = null
+    if (last?.element.isConnected && document.activeElement === last.element) {
+      last.element.closest('main')?.scrollBy(0, last.element.getBoundingClientRect().top - last.top)
+    }
+  }, [busy])
   useEffect(() => {
     const controller = new AbortController()
     api.get<Overview>('/api/operations', { timeout: 10000, signal: controller.signal }).then(({ data }) => {
       if (!Array.isArray(data?.series) || !Array.isArray(data.sources) || !Number.isFinite(data.now)) throw new Error()
-      if (!controller.signal.aborted) setData(data)
-    }).catch(() => { if (!controller.signal.aborted) setError(true) })
+      if (controller.signal.aborted) return
+      setData(data)
+      setError(false)
+    }).catch(reason => {
+      if (controller.signal.aborted) return
+      if (axios.isAxiosError(reason) && [401, 403].includes(reason.response?.status ?? 0)) {
+        setData(undefined)
+        setAuto(false)
+      }
+      setError(true)
+    }).finally(() => {
+      if (controller.signal.aborted) return
+      const element = document.activeElement
+      if (element instanceof HTMLElement && element.closest('details[open]')) {
+        anchor.current = { element, top: element.getBoundingClientRect().top }
+      }
+      setBusy(false)
+    })
     return () => controller.abort()
   }, [attempt])
   const urgent = data?.series.filter(row => row.alarm?.triggered || ['anomaly', 'forecast'].includes(row.status)) || []
@@ -112,15 +148,22 @@ export default function OperationsOverview() {
   return <div className="max-w-4xl mx-auto space-y-6 wrap-anywhere" lang={de ? 'de' : 'en'}>
     <div className="flex items-center justify-between flex-wrap gap-3">
       <h1 className="text-2xl">{t('Betriebsübersicht', 'Operations overview')}</h1>
-      <Button variant="outline" disabled={!error && !data} onClick={() => { setData(undefined); setError(false); reload(attempt + 1) }}>
+      <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={auto} onChange={event => setAuto(event.target.checked)} />
+        {t('Alle 15 Sekunden', 'Every 15 seconds')}
+      </label>
+      <Button variant="outline" aria-disabled={busy} onClick={() => { if (!busy) refresh() }}>
         {t('Aktualisieren', 'Refresh')}
       </Button>
     </div>
-    {error ? <p role="alert">{t('Messreihen nicht verfügbar. Zugriff und Verbindung prüfen.', 'Metrics unavailable. Check access and connectivity.')}</p>
+    {error && data && <p role="alert" className="text-vmm-warning">
+      {t('Aktualisierung fehlgeschlagen. Letzter Stand veraltet. Prognosen ausgeblendet.',
+        'Refresh failed. Last snapshot is stale. Forecasts hidden.')}
+    </p>}
+    {error && !data ? <p role="alert">{t('Messreihen nicht verfügbar. Zugriff und Verbindung prüfen.', 'Metrics unavailable. Check access and connectivity.')}</p>
       : !data ? <p role="status">{t('Lädt…', 'Loading…')}</p> : <>
         <p className="text-sm text-vmm-text-dim">{t('Stand und Datenalter zum Abrufzeitpunkt', 'Snapshot and data ages at retrieval')} · {date(data.now)}</p>
         <section className="space-y-2">
-          <h2 className="text-lg font-semibold">{t('Handlungsbedarf', 'Needs attention')}</h2>
+          <h2 className="text-lg font-semibold">{error ? t('Letzter Stand', 'Previous snapshot') : t('Handlungsbedarf', 'Needs attention')}</h2>
           {unavailable.map(source => <p key={source.scope} className="text-vmm-warning">{label(source.scope)} · {t('Quelle fehlt', 'Source unavailable')} {source.reason}</p>)}
           {urgent.map(row => <button key={row.id} className="block text-left text-vmm-accent cursor-pointer" onClick={() => {
             const detail = document.getElementById('series-' + row.id)
@@ -128,7 +171,7 @@ export default function OperationsOverview() {
               detail.open = true
               detail.querySelector('summary')?.focus()
             }
-          }}>{row.alarm?.triggered ? t('Alarm', 'Alarm') : label(row.status)} · {label(row.metric)} · {row.target_id} →</button>)}
+          }}>{error ? label('stale') : row.alarm?.triggered ? 'Alarm' : label(row.status)} · {label(row.metric)} · {row.target_id} →</button>)}
           {gaps > 0 && <p className="text-vmm-warning">{t('Fehlende oder veraltete Messreihen', 'Missing or stale metrics')} · {gaps}</p>}
           {!data.series.length ? <p>{t('Keine Messreihen gemeldet.', 'No metrics reported.')}</p>
             : !urgent.length && !unavailable.length && !gaps && <p>{t('Keine Alarme oder Abweichungen gemeldet.', 'No alarms or anomalies reported.')}</p>}
@@ -137,7 +180,7 @@ export default function OperationsOverview() {
         {Array.from(scopes, scope => <section key={scope}>
           <h2 className="font-semibold mb-2">{label(scope)}</h2>
           <div className="rounded-2xl bg-vmm-surface divide-y divide-vmm-border">
-            {data.series.filter(row => row.scope === scope).map(row => <Reading key={row.id} row={row} snapshot={data} />)}
+            {data.series.filter(row => row.scope === scope).map(row => <Reading key={row.id} row={row} snapshot={data} outdated={error} />)}
           </div>
         </section>)}
       </>}
