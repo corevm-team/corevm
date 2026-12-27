@@ -105,6 +105,46 @@ class Builder(unittest.TestCase):
                 for service in roles:
                     self.assertEqual((wants / service).readlink().name, service)
 
+    def test_final_san_unit_check_rejects_late_cache_changes(self):
+        # Run the real post-package checks without entering a chroot.
+        start = BUILDER.index('# Check again after package scripts have run.')
+        end = BUILDER.index('# Pack rootfs tarball', start)
+        script = """
+            ROOTFS_DIR="$1"
+            SCRIPT_DIR="$2"
+            chroot() { :; }
+            check_cached_san() { :; }
+        """ + BUILDER[start:end]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'var/lib/vmm-san').mkdir(parents=True)
+            unit = root / 'etc/systemd/system/vmm-san.service'
+            unit.parent.mkdir(parents=True)
+            source = ISO / unit.name
+            original = source.read_text()
+
+            def verify():
+                return subprocess.run(['bash', '-euc', script, 'verify', root, ISO.parent],
+                                      text=True, capture_output=True)
+
+            unit.write_text(original)
+            self.assertEqual(verify().returncode, 0)
+            for directive in ('RequiresMountsFor=/var/lib/vmm-san',
+                              'ExecStartPost=/opt/vmm/vmm-appliance --mode confirm-san'):
+                with self.subTest(directive=directive):
+                    self.assertIn(directive, original)
+                    stale = original.replace(directive, '')
+                    unit.write_text(stale)
+                    result = verify()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(unit.name, result.stderr)
+                    self.assertEqual(unit.read_text(), stale)
+            unit.unlink()
+            self.assertNotEqual(verify().returncode, 0)
+            unit.symlink_to(source)
+            self.assertNotEqual(verify().returncode, 0)
+            self.assertTrue(unit.is_symlink())
+
     def test_cache_must_not_ship_node_state(self):
         start = BUILDER.index('check_cached_san()')
         end = BUILDER.index('check_cached_san "$BUILD_DIR/rootfs-coresan"')
