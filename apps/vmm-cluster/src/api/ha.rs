@@ -97,6 +97,7 @@ fn status(id: &str, p: &Policy) -> Json<Value> {
         "source":if p.updated_at.is_some() {"policy"}else{"legacy"},
         "ha_protected":p.protected,"cluster_ha_enabled":p.cluster_enabled,"host_monitoring":p.monitoring,
         "recovery_needs_review":p.recovery_needs_review,
+        "activation_review":p.activation_review,
         "blockers":blockers,"missing_evidence":p.evidence_gaps(p.mode),
         "ram_mirror":{"available":mirror.is_empty(),"blockers":mirror,
             "missing_evidence":p.evidence_gaps(Some(Mode::RamMirror))},
@@ -639,6 +640,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{}", e.1))
                 .0;
             assert_eq!(status["vm_id"], vm);
+            assert_eq!(status["activation_review"], !restart);
             assert_eq!(status["recovery_needs_review"], true);
             assert!(!status.to_string().contains("private-"));
             assert!(!status.to_string().contains("missing-restore"));
@@ -683,6 +685,7 @@ mod tests {
             };
             let status = read_status(&state).await;
             assert_eq!(status["recovery_needs_review"], true);
+            assert_eq!(status["activation_review"], true);
             let reasons = status["blockers"].to_string();
             assert!(reasons.contains("Restart reservation unresolved"));
             assert!(reasons.contains("HA activation uncertain"));

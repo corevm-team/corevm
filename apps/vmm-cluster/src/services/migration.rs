@@ -676,6 +676,20 @@ impl Migration {
     async fn transfer(&mut self, state: &ClusterState) -> Result<(), String> {
         let source = Remote::new(&self.source)?;
         let target = Remote::new(&self.target)?;
+        // This protocol cannot bind STOP to the original source generation.
+        // Probe before even CheckTarget, which can persist agent state.
+        self.review = true;
+        let status = source
+            .client
+            .cold_status(&source.node_id, &self.vm, None)
+            .await
+            .map_err(|e| format!("Source migration status unavailable: {e}"))?;
+        // A confirmed ordinary running VM is a safe rejection. Keep the
+        // review hold if the source, fence or writer state was ambiguous.
+        if status.runtime == ColdRuntime::Running && Remote::unencumbered(&status) {
+            self.review = false;
+        }
+        Remote::require_stopped(&status)?;
         self.handoff(state, &source, &target).await
     }
 
@@ -786,6 +800,23 @@ struct Remote {
 }
 
 impl Remote {
+    fn unencumbered(status: &ColdStatus) -> bool {
+        status.defined
+            && status.fence == ColdFence::Clear
+            && status.writer_handoff_pending == Some(false)
+    }
+
+    fn require_stopped(status: &ColdStatus) -> Result<(), String> {
+        if !status.defined || status.runtime != ColdRuntime::Stopped {
+            return Err(format!("Source must be stopped before migration (defined={}, runtime={:?}). Task-bound STOP unavailable", status.defined, status.runtime));
+        }
+        if !Self::unencumbered(status) {
+            return Err("Source fence and writer handoff must both be confirmed clear".into());
+        }
+        // Only a runtime check. The normal CoreSAN and fence checks still apply.
+        Ok(())
+    }
+
     fn new(node: &NodeConnection) -> Result<Self, String> {
         Ok(Self {
             client: NodeClient::for_migration(&node.address, &node.agent_token)?,
@@ -803,10 +834,11 @@ impl Agent for Remote {
     }
     async fn power(
         &self,
-        vm: &str,
-        start: bool,
+        _vm: &str,
+        _start: bool,
     ) -> Result<vmm_core::cluster::AgentResponse, String> {
-        self.client.cold_power(vm, start).await
+        // Never fall back to lifecycle POST, even if the source restarted.
+        Err("Unbound migration power operation refused".into())
     }
     async fn command(&self, job: &Migration, action: ColdAction) -> Result<(), String> {
         self.client
@@ -840,6 +872,9 @@ impl Agent for Remote {
         let value = matches.next().map(|v| v.state);
         if matches.next().is_some() {
             return Err("Duplicate VM in agent status".into());
+        }
+        if self.node_id == job.source.node_id && value.as_deref() != Some("stopped") {
+            return Err("Source no longer confirmed stopped after preflight".into());
         }
         Ok(value)
     }
@@ -915,6 +950,114 @@ mod tests {
         drs: Option<i64>,
     ) -> Result<Migration, String> {
         MigrationService::reserve_with_proof(state, vm, requested, evacuate, user, drs, test_proof)
+    }
+
+    #[test]
+    fn remote_requires_defined_stopped_source() {
+        let mut status: ColdStatus = serde_json::from_value(json!({
+            "node":"a","vm":"v","defined":true,"runtime":"stopped","fence":{"state":"unknown"}
+        }))
+        .unwrap();
+        assert_eq!(status.writer_handoff_pending, None);
+        assert!(Remote::require_stopped(&status).is_err());
+        status.writer_handoff_pending = Some(false);
+        assert!(Remote::require_stopped(&status).is_err());
+        status.fence = ColdFence::Clear;
+        status.writer_handoff_pending = None;
+        assert!(Remote::require_stopped(&status).is_err());
+        status.writer_handoff_pending = Some(false);
+        Remote::require_stopped(&status).unwrap();
+        status.defined = false;
+        assert!(Remote::require_stopped(&status).is_err());
+        status.defined = true;
+        for runtime in [
+            ColdRuntime::Running,
+            ColdRuntime::Paused,
+            ColdRuntime::Stopping,
+            ColdRuntime::Absent,
+            ColdRuntime::Unknown,
+        ] {
+            status.runtime = runtime;
+            assert!(Remote::require_stopped(&status).is_err());
+        }
+        status.runtime = ColdRuntime::Stopped;
+        status.writer_handoff_pending = Some(true);
+        assert!(Remote::require_stopped(&status).is_err());
+        status.writer_handoff_pending = Some(false);
+        status.fence = ColdFence::Held { task: "old".into() };
+        assert!(Remote::require_stopped(&status).is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_running_source_only_receives_read_only_probe() {
+        use axum::{extract::Request, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let app = Router::new().fallback(move |req: Request| {
+            seen.lock()
+                .unwrap()
+                .push(format!("{} {}", req.method(), req.uri()));
+            async {
+                (
+                    [("x-corevm-cold-stop", "v1"), ("x-corevm-cold-start", "v1")],
+                    axum::Json(json!({
+                        "vm":"v","node":"a","defined":true,"runtime":"running",
+                        "fence":{"state":"clear"},"writer_handoff_pending":false
+                    })),
+                )
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = fixture();
+        for id in ["a", "b"] {
+            let address = format!("{base}/{id}");
+            state.nodes.get_mut(id).unwrap().address = address.clone();
+            state
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE hosts SET address=?1 WHERE id=?2",
+                    params![address, id],
+                )
+                .unwrap();
+        }
+        let mut job = reserve_test(&state, "v", Some("b"), None, None, None).unwrap();
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=ON")
+            .unwrap();
+        let err = job.transfer(&state).await.unwrap_err();
+        assert!(
+            err.contains("Running") && err.contains("Task-bound STOP unavailable"),
+            "{err}"
+        );
+        let source = Remote::new(&job.source).unwrap();
+        assert!(source.power(&job.vm, false).await.is_err());
+        server.abort();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["GET /a/agent/vms/v/migration/status?receipt=v1&slots=v1"]
+        );
+        assert_eq!(job.history(&state.db.lock().unwrap()).unwrap().len(), 1);
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=OFF")
+            .unwrap();
+        assert_eq!(job.finalize(&state, Err(err.clone())), Err(err));
+        drop(job);
+        let db = state.db.lock().unwrap();
+        let value = |sql| db.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(value("SELECT status FROM migrations"), "failed");
+        assert_eq!(value("SELECT host_id FROM vms WHERE id='v'"), "a");
+        drop(db);
+        assert!(VmOperation::acquire(&state, "v").is_ok());
     }
 
     #[test]

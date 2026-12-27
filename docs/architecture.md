@@ -116,6 +116,10 @@ For component tests, distinguish a frame accepted into local RAM from a verified
 
 ## Diagnosing a blocked move
 
+Before contacting the target, the remote cold migration path reads the source status. It requires a defined, stopped VM, a clear fence and explicit evidence that no writer handoff is pending. A confirmed running source with clear writer state leaves ownership in place and the request fails without a power command. Missing or contradictory observations require review. The generic power endpoint cannot bind a stop or start to a specific VM generation. This check grants no CoreSAN transfer authority.
+
+The HA status field `activation_review` records uncertain RAM activation independently of an orphaned restart reservation. When both warnings are present, reconcile both before another attempt.
+
 After a lost response the portal keeps a per-VM warning across manual and DRS navigation. Reloading or signing in again clears that local state. Before another manual move or DRS approval the portal [reads the controller diagnosis](../apps/vmm-ui/src/api/migrationCheck.ts). Only the controller's specific empty-history response establishes that no cold migration is recorded. If prior history exists, missing writer observations on either side keep a retry blocked. Older agents may lack these observations.
 
 The controller checks active operations, orphaned writer reservations and incomplete migration journals. Heartbeat updates use the same SQLite transaction as those checks. A historical completed task with a stop intent and no verified CoreSAN CLOSE remains on hold. Preserve the journal and reconcile the writer independently.
