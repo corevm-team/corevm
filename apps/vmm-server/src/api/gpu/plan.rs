@@ -39,8 +39,11 @@ pub(super) fn inspect(host: &Inventory, bdf: &str, assignments: &[GpuAssignment]
     if time > 100 {
         block("TimeOverbooked");
     }
-    match host.devices.iter().find(|d| d.bdf == bdf) {
+    // Only a unique address can supply a capacity for this plan.
+    let mut matches = host.devices.iter().filter(|d| d.bdf == bdf);
+    match matches.next() {
         None => block("DeviceNotFound"),
+        Some(_) if matches.next().is_some() => block("AmbiguousDevice"),
         Some(device) => match device.vram_bytes {
             None | Some(0) => block("VramUnknown"),
             Some(cap) if bytes > u128::from(cap) => block("VramOverbooked"),
@@ -72,24 +75,28 @@ mod tests {
         }
     }
 
+    fn device(cap: Option<u64>) -> Device {
+        Device {
+            bdf: BDF.into(),
+            vendor: 0x10de,
+            device: 1,
+            model: None,
+            driver: Some("nvidia".into()),
+            boot_vga: Some(true),
+            vram_bytes: cap,
+            group: None,
+            sriov_total_vfs: None,
+            sriov_num_vfs: None,
+            physical_function: None,
+            profiles: Some(vec![]),
+        }
+    }
+
     fn check(cap: Option<u64>, assignments: Vec<GpuAssignment>) -> Value {
         let host = Inventory {
             vfio_control: false,
             unsafe_noiommu: None,
-            devices: vec![Device {
-                bdf: BDF.into(),
-                vendor: 0x10de,
-                device: 1,
-                model: None,
-                driver: Some("nvidia".into()),
-                boot_vga: Some(true),
-                vram_bytes: cap,
-                group: None,
-                sriov_total_vfs: None,
-                sriov_num_vfs: None,
-                physical_function: None,
-                profiles: Some(vec![]),
-            }],
+            devices: vec![device(cap)],
         };
         super::super::inspect(
             &host,
@@ -98,6 +105,46 @@ mod tests {
                 assignments,
             }),
         )
+    }
+
+    #[test]
+    fn duplicate_address_never_selects_capacity_by_inventory_order() {
+        for (first, second) in [(8, 4), (4, 8), (8, 8)] {
+            let host = Inventory {
+                vfio_control: false,
+                unsafe_noiommu: None,
+                devices: vec![device(Some(first * GIB)), device(Some(second * GIB))],
+            };
+            for (time, mem) in [(15, 3), (65, 3), (65, 5)] {
+                let plan = [proposal("a", time, mem * GIB), proposal("b", 25, 2 * GIB)];
+                assert_eq!(
+                    inspect(&host, BDF, &plan),
+                    json!({"planning_only":true, "blockers":["AmbiguousDevice"],
+                           "total_time_percent":time + 25, "total_vram_bytes":(mem + 2) * GIB})
+                );
+            }
+            let over = [proposal("a", 76, GIB), proposal("b", 25, GIB)];
+            assert_eq!(
+                inspect(&host, BDF, &over)["blockers"],
+                json!(["TimeOverbooked", "AmbiguousDevice"])
+            );
+        }
+    }
+
+    #[test]
+    fn only_duplicates_of_the_requested_address_block_the_plan() {
+        let other = || Device {
+            bdf: "0000:02:00.0".into(),
+            ..device(None)
+        };
+        let host = Inventory {
+            vfio_control: false,
+            unsafe_noiommu: None,
+            devices: vec![other(), device(Some(4 * GIB)), other()],
+        };
+        let reasons = |bytes| inspect(&host, BDF, &[proposal("a", 100, bytes)])["blockers"].clone();
+        assert_eq!(reasons(4 * GIB), json!([]));
+        assert_eq!(reasons(4 * GIB + 1), json!(["VramOverbooked"]));
     }
 
     #[test]
