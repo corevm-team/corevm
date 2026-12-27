@@ -7,7 +7,9 @@ import { useVmStore } from '../stores/vmStore'
 import { Link } from 'react-router-dom'
 
 // The hold is VM-wide. The unresolved CLOSE may belong to a different task.
-export default function CloseNotice({ vm, task = false, focusId }: { vm: string, task?: boolean, focusId?: string }) {
+export default function CloseNotice({ vm, task = false, focusId, taskOrigin }: {
+  vm: string, task?: boolean, focusId?: string, taskOrigin?: { vm: string, task: string }
+}) {
   const { admin } = useAccess()
   const notice = useRef<HTMLDivElement>(null)
   const request = useRef<AbortController | null>(null)
@@ -51,7 +53,7 @@ export default function CloseNotice({ vm, task = false, focusId }: { vm: string,
   return <div ref={notice} className="text-sm text-vmm-warning wrap-anywhere">
     <p>{task ? 'Migration task completed.' : 'A completed task does not clear a VM hold.'}
       {' '}VM start blocked · CoreSAN CLOSE remains unverified for {vm}. Do not repeat the migration.</p>
-    <Link className="underline text-vmm-accent" to={'/vms/' + encodeURIComponent(vm) + '?tab=migration'}>
+    <Link className="underline text-vmm-accent" state={taskOrigin && { migrationOrigin: taskOrigin }} to={'/vms/' + encodeURIComponent(vm) + '?tab=migration'}>
       Review migration diagnosis for {vm}
     </Link>
     {admin && focusId && <button type="button" className="block text-vmm-accent underline py-1"

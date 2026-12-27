@@ -8,7 +8,7 @@ import { firmwareCode } from '../api/firmwareEvidence'
 import { closeHistory, historyCode, readCheckpoint } from '../api/stopEvidence'
 import axios from 'axios'
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation, useNavigationType } from 'react-router-dom'
 import api from '../api/client'
 import type { Task } from '../api/types'
 import { useClusterStore, type MigrationHold } from '../stores/clusterStore'
@@ -193,8 +193,9 @@ function nextChecks(s: Snapshot) {
   return r
 }
 
-function Checks({ recovery }: { recovery: ReturnType<typeof nextChecks> }) {
+function Checks({ recovery, bothActive }: { bothActive: boolean, recovery: ReturnType<typeof nextChecks> }) {
   if (!recovery) return <p className="text-vmm-warning">Controller checks unavailable or inconsistent. Start permission is unknown.</p>
+  const checks = recovery.next_checks.filter(check => !bothActive || check.code !== 'investigate_dual_writer_risk')
   return <section className="space-y-1">
     <h4 className="font-semibold">Next checks</h4>
     <p>Cluster start · {recovery.cluster_start_blocked ? 'Blocked' : 'No block reported. This is not authorization to start.'}
@@ -202,8 +203,8 @@ function Checks({ recovery }: { recovery: ReturnType<typeof nextChecks> }) {
     {recovery.close_blocker && <p role="alert" className="text-vmm-warning">CoreSAN CLOSE history · {recovery.close_blocker}</p>}
     {recovery.firmware_blocker && <p role="alert">Firmware blocker · {recovery.firmware_blocker}</p>}
     {recovery.storage_blocker && <p role="alert">Storage blocker · {recovery.storage_blocker}</p>}
-    {!!recovery.next_checks.length && <ul className="list-disc pl-5 text-vmm-text-dim space-y-1">
-      {recovery.next_checks.map(({ code, host_id, slot }, index) => <li key={index}
+    {!!checks.length && <ul className="list-disc pl-5 text-vmm-text-dim space-y-1">
+      {checks.map(({ code, host_id, slot }, index) => <li key={index}
         className={code === 'investigate_dual_writer_risk' ? 'text-vmm-danger font-semibold' : undefined}>
         {code === cvgCode
           ? <strong>CVG1 source · {host_id ? <HostName id={host_id} /> : 'Host unknown'} · </strong>
@@ -297,12 +298,16 @@ function HostObservation({ label, side, info, targetStart }: {
   </div>
 }
 
-function JournalWarning() {
+function HandoverWarning({ bothActive, missing }: { bothActive: boolean, missing: boolean }) {
   const de = navigator.language.startsWith('de')
-  return <div role="alert" lang={de ? 'de' : 'en'} className="space-y-1 text-vmm-warning">
-    <p className="font-semibold">{de
+  return <div role="alert" lang={de ? 'de' : 'en'} tabIndex={bothActive ? 0 : undefined}
+    className={bothActive ? 'space-y-1 rounded border border-vmm-danger p-2 text-vmm-danger focus-visible:outline-2' : 'space-y-1 text-vmm-warning'}>
+    {bothActive && <p className="font-semibold">{de
+      ? 'Beide Hosts melden eine aktive VM. Informieren Sie sofort die Cluster- und Speicheradministratoren.'
+      : 'Both hosts report an active VM. Alert the cluster and storage administrators immediately.'}</p>}
+    {missing && <p className="font-semibold">{de
       ? 'Das Migrationsprotokoll fehlt oder ist widersprüchlich. Die Übergabe ist ungeklärt.'
-      : 'Migration journal unavailable or inconsistent. Handover is unverified.'}</p>
+      : 'Migration journal unavailable or inconsistent. Handover is unverified.'}</p>}
     <p>{de
       ? 'Keine Kopie starten, die Migration nicht wiederholen und keine Sperren aufheben.'
       : 'Do not start either copy, retry migration or clear locks.'}</p>
@@ -387,11 +392,10 @@ function Report({ data: s, vm, task, hold }: { data: Snapshot, hold?: MigrationH
         s.source.observation?.fence?.state === 'clear' && s.target.observation?.fence?.state === 'clear' ? hold : undefined}
       settled={!uncertain && s.source.observation?.writer_handoff_pending === false &&
       s.target.observation?.writer_handoff_pending === false} />
+    {bothActive || !steps ? <HandoverWarning bothActive={!!bothActive} missing={!steps} /> : uncertain && <Warning />}
     <p>Migration #{s.migration_id} · {s.status === 'needs_review' ? 'Manual review required' : s.status.replaceAll('_', ' ')}
       {!task && s.task && <> · <Link className="text-vmm-accent" to={'/operations/tasks?id=' + encodeURIComponent(s.task.task_id)}>View migration task</Link></>}
     </p>
-    {bothActive && <p className="font-semibold text-vmm-danger">Both hosts report an active VM. Escalate immediately to the storage and cluster administrators.</p>}
-    {!steps ? <JournalWarning /> : uncertain && <Warning />}
     <dl className="grid grid-cols-1 md:grid-cols-2 gap-3">
       <div><dt className="text-vmm-text-muted">Last confirmation</dt>
         <dd>{steps?.last ?? 'Unknown'}{steps?.time && <div className="text-xs">{steps.time}</div>}</dd></div>
@@ -426,12 +430,14 @@ function Report({ data: s, vm, task, hold }: { data: Snapshot, hold?: MigrationH
       <HostObservation label="Destination" side={s.target} info={target}
         targetStart={open || s.recovery?.target_start != null ? targetStart : undefined} />
     </div>
-    <Checks recovery={recovery} />
+    <Checks recovery={recovery} bothActive={!!bothActive} />
     <p className="text-vmm-text-muted">Agent receipts and host observations do not replace controller confirmations. Neither registration nor local locks prove exclusive storage access.</p>
   </div>
 }
 
 export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, haSource, currentHost, refusedTarget }: { vm: string, refusedTarget?: string, currentHost?: string | null, task?: string, taskStatus?: string, haTarget?: string | null, haSource?: string | null }) {
+  const { state } = useLocation()
+  const origin = useNavigationType() === 'PUSH' && !task ? state?.migrationOrigin : undefined
   const [revision, setRevision] = useState(0)
   const holds = useVmStore(state => state.haHolds.get(vm))
   return <Card className="space-y-3 text-sm wrap-anywhere">
@@ -439,6 +445,10 @@ export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, h
       <h3 id="migration-diagnosis" tabIndex={-1} className="font-semibold text-base">Cold migration diagnosis</h3>
       <Button size="sm" variant="outline" onClick={() => setRevision(n => n + 1)}>Refresh diagnosis</Button>
     </div>
+    {origin?.vm === vm && validId(origin.task) && <Link className="block text-vmm-accent underline"
+      to={'/operations/tasks?vm=' + encodeURIComponent(vm)} state={{ vmTasks: { vm, task: origin.task } }}>
+      Back to tasks for VM · {vm}
+    </Link>}
     {holds?.review && <p role="alert" className="text-vmm-warning">HA activation requires review. A completed migration cannot confirm HA write ownership.
       Do not start either copy. Verify both hosts and refresh the VM’s HA policy.</p>}
     {holds?.close && <p className="text-vmm-warning">CoreSAN FLUSH and CLOSE remain unverified for this VM. Review HA and earlier migration records.</p>}

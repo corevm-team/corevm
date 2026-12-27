@@ -169,8 +169,10 @@ function TaskResults({ id, vm, origin, restore, expected }: { expected: string, 
                 <Link className="block text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}?tab=ha`}>Review HA</Link>}
               {operator && backendMode === 'cluster' && t.task_type === 'vm.migrate' &&
                 (t.status === 'completed' && haHolds.get(t.target_id)?.close
-                  ? <CloseNotice vm={t.target_id} task focusId={id ? 'migration-diagnosis' : undefined} />
-                  : !id && <Link className="block text-vmm-accent" to={`/vms/${encodeURIComponent(t.target_id)}?tab=migration`}>Migration diagnosis</Link>)}
+                  ? <CloseNotice vm={t.target_id} task taskOrigin={vm || origin ? { vm: vm || origin, task: t.id } : undefined}
+                      focusId={id ? 'migration-diagnosis' : undefined} />
+                  : !id && <Link className="block text-vmm-accent" state={vm ? { migrationOrigin: { vm, task: t.id } } : undefined}
+                      to={`/vms/${encodeURIComponent(t.target_id)}?tab=migration`}>Migration diagnosis</Link>)}
             </div>
             : <span>{t.target_type} · {t.target_id || '—'}</span>],
           ['Progress', t => t.status === 'running' && Number.isFinite(t.progress_pct) && t.progress_pct >= 0 && t.progress_pct <= 100 ? <div>{t.progress_pct}%
