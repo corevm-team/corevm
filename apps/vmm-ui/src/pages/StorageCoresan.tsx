@@ -890,7 +890,7 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
                   aria-pressed={selectedVolume === vol.id}
                   onClick={() => isCluster ? setQuery({ cluster_id: clusterId, volume: vol.id, name: vol.name }) : setLocalSelection(vol.id)}>
                   <div className="flex flex-wrap items-center justify-between mb-2">
-                    <span className="text-sm font-bold text-vmm-text">{vol.name}</span>
+                    <span className="min-w-0 wrap-anywhere text-sm font-bold text-vmm-text">{vol.name}</span>
                     <div className="flex items-center gap-1.5">
                       <Badge label={vol.status} color={statusColors[vol.status] || statusColors.offline} />
                       <Badge label={`FTT=${vol.ftt}`} color={fttColors[vol.ftt] || fttColors[0]} />
@@ -929,8 +929,8 @@ function VolumeInventory({ clusterId }: { clusterId: string }) {
             <>
               <Card>
                 <div className="flex flex-wrap gap-2 items-center justify-between mb-4">
-                  <div className="flex items-center gap-2">
-                    <h2 id="volume-heading" tabIndex={-1} ref={detail} className="font-semibold">Volume · {sel.name}</h2>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <h2 id="volume-heading" tabIndex={-1} ref={detail} className="min-w-0 wrap-anywhere font-semibold">Volume · {sel.name}</h2>
                     <button onClick={openEditVolume} className="p-1 rounded hover:bg-vmm-accent/10 text-vmm-text-muted hover:text-vmm-accent transition-colors cursor-pointer" title="Edit Volume">
                       <Pencil size={13} />
                     </button>

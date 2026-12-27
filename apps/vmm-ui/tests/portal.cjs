@@ -249,6 +249,46 @@ async function exercise(page, mode) {
       console.log(width, 'unreadable disk slots, retained match, incomplete empty result and valid unrelated paths')
       return
     }
+    if (process.argv.includes('--volume-return') && process.argv.includes('--viewer-volume')) {
+      role = 'viewer'
+      const name = 'archive-' + 'production'.repeat(5)
+      const otherId = other.mount_source.slice('coresan://'.length)
+      overrides.set('clusters', [[{ ...datasets.clusters[0], id: 'c2' }, datasets.clusters[0]]])
+      overrides.set('san/volumes:c2', [[{ ...volume, id: otherId, name }]])
+      overrides.set('san/volumes:c1', [[{ ...volume, name }]])
+      const mount_path = '/vmm/san/' + name
+      overrides.set('storage/datastores', [[{ ...current, mount_path }, { ...other, cluster_id: 'c2', mount_path }]])
+      overrides.set('storage/images', [[{ ...image, pool_id: current.id }]])
+      overrides.set('vms/vm0', [{ vm: vms[0], config: { ...vms[0], disk_images: [mount_path + '/' + image.path] } }])
+      const scope = new URLSearchParams({ cluster_id: 'c1', volume: id, name })
+      const selected = button('Select volume ' + name + ' ' + id)
+      const link = section.getByRole('link', { name: 'billing-db · vm0', exact: true })
+      await visit('/storage/coresan?cluster_id=c1')
+      await selected.press('Enter')
+      await link.waitFor()
+      assert.equal(await link.getAttribute('href'), '/vms/vm0?' + scope)
+      await link.press('Enter')
+      const back = page.locator('main').getByRole('link', { name: /Return to CoreSAN/ })
+      await back.waitFor()
+      assert.equal(await back.getAttribute('href'), '/storage/coresan?' + scope)
+      assert((await back.innerText()).includes(name))
+      await checkWidth(page)
+      await back.press('Enter')
+      await page.waitForURL(origin + '/storage/coresan?' + scope)
+      const title = page.locator('#volume-heading:focus')
+      await title.waitFor()
+      assert.equal(await title.innerText(), 'Volume · ' + name)
+      assert.equal(await page.getByLabel('CoreSAN cluster', { exact: true }).inputValue(), 'c1')
+      assert.equal(await selected.getAttribute('aria-pressed'), 'true')
+      assert.equal(await button('Select volume ' + name + ' ' + otherId).count(), 0)
+      await link.waitFor()
+      assert.equal(await links.count(), 1)
+      await checkWidth(page)
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'viewer keyboard return preserves the cluster and volume despite identical long names')
+      return
+    }
     if (process.argv.includes('--volume-return')) {
       const iso = '/vmm/san/former/boot.iso'
       const only = section.getByRole('link', { name: 'gateway · vm1 · ISO', exact: true })
