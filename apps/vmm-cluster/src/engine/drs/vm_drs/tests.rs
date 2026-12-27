@@ -407,3 +407,94 @@ fn stored_cluster_rule_rejects_unknown_or_removed_targets() {
         assert!(DrsService::list_pending(&db).unwrap().is_empty(),"{change}");
     }
 }
+
+#[tokio::test]
+async fn maintenance_after_recommendation_never_retargets_or_revives_pending() {
+    use axum::extract::{Path, State};
+    use std::sync::Arc;
+    let state = Arc::new(fixture(Mode::Manual));
+    state.nodes.get_mut("a").unwrap().status = NodeStatus::Online;
+    state.nodes.get_mut("a").unwrap().missed_heartbeats = 0;
+    evaluate(
+        &state,
+        "UPDATE hosts SET status='online',connection_state='connected',
+       last_heartbeat=datetime('now'),cpu_cores=8,cpu_usage_pct=97 WHERE id='a'",
+        1,
+    );
+    let list = || DrsService::list_pending(&state.db.lock().unwrap()).unwrap();
+    let before = list();
+    assert_eq!(before[0].target_host_id, "b");
+    let id = before[0].id;
+    for maintenance in [true, false] {
+        HostService::set_maintenance(&state.db.lock().unwrap(), "b", maintenance).unwrap();
+        assert!(list().is_empty(), "maintenance={maintenance}");
+        let admin = crate::auth::middleware::AuthUser {
+            id: 1,
+            username: "admin".into(),
+            role: "admin".into(),
+        };
+        let result = crate::api::drs::apply(State(state.clone()), admin, Path(id)).await;
+        assert_eq!(axum::response::IntoResponse::into_response(result).status(), axum::http::StatusCode::CONFLICT);
+        let mut db = state.db.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(DrsService::check_reservation(&tx, id, "vm", "c", "b").is_err());
+        assert!(tx
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM tasks) AND NOT EXISTS(SELECT 1 FROM migrations)
+            AND NOT EXISTS(SELECT 1 FROM drs_recommendations WHERE target_host_id='a')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+        tx.commit().unwrap();
+        drop(db);
+        if maintenance {
+            evaluate(
+                &state,
+                "UPDATE drs_vm_policy SET last_recommendation=NULL",
+                0,
+            );
+        }
+    }
+    evaluate(&state, "UPDATE hosts SET cpu_usage_valid=0 WHERE id='b'", 0);
+    evaluate(&state, "UPDATE hosts SET cpu_usage_valid=1 WHERE id='b'", 1);
+    let next = list();
+    assert_eq!(next[0].target_host_id, "b");
+    assert_ne!(next[0].id, id);
+}
+
+#[test]
+fn restarted_agent_never_mixes_prior_cpu_with_new_ram() {
+    let heartbeat = |s: &ClusterState, id: &str, uptime: u64, cpu: f32, valid: bool, free: i64| {
+        let status: vmm_core::cluster::HostStatus = serde_json::from_value(serde_json::json!({
+            "node_id":id,"hostname":id,"version":"test","uptime_secs":uptime,
+            "hardware":{"cpu_model":"test","cpu_cores":8,"cpu_threads":8,
+                        "total_ram_mb":8000,"hw_virtualization":true},
+            "free_ram_mb":free,"cpu_usage_pct":cpu,"cpu_usage_valid":valid,"vms":[],"datastores":[]
+        }))
+        .unwrap();
+        HostService::update_heartbeat(&s.db.lock().unwrap(), id, &status).unwrap();
+    };
+    let s = fixture(Mode::Manual);
+    heartbeat(&s, "c", 600, 99., true, 7800);
+    heartbeat(&s, "c", 1, 99., false, 7800);
+    evaluate(
+        &s,
+        "INSERT INTO drs_rules(cluster_id,name,metric,threshold) VALUES
+        ('c','cpu-peak','cpu_usage',50),('c','ram-peak','ram_usage',70)",
+        0,
+    );
+    heartbeat(&s, "c", 2, 99., false, 2000);
+    heartbeat(&s, "b", 1, 0., false, 7800);
+    evaluate(&s, "", 0);
+    heartbeat(&s, "b", 2, 5., true, 7800);
+    let reason = evaluate(&s, "", 1).last_reason.unwrap();
+    assert!(reason.contains("ram-peak") && !reason.contains("cpu-peak"));
+    assert!(reason.contains("CPU unavailable") && reason.contains("RAM 75.0%"));
+    heartbeat(&s, "c", 3, 65., true, 7800);
+    let reason = evaluate(&s, "UPDATE drs_vm_policy SET last_recommendation=NULL", 1)
+        .last_reason
+        .unwrap();
+    assert!(reason.contains("cpu-peak") && !reason.contains("ram-peak"));
+    assert!(reason.contains("CPU 65.0%"));
+}

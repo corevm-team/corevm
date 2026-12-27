@@ -34,7 +34,17 @@ pub fn init(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS drs_vm_policy(
         vm_id TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE,
         policy TEXT, reason TEXT, blocker TEXT, evaluated TEXT,
-        last_recommendation INTEGER, recommendation_id INTEGER, recommendation_cooldown INTEGER)",
+        last_recommendation INTEGER, recommendation_id INTEGER, recommendation_cooldown INTEGER);
+        -- A complete maintenance interval can fall between two DRS ticks.
+        -- Retire only outstanding proposals for the affected destination.
+        CREATE TRIGGER IF NOT EXISTS drs_expire_maintenance_target
+        AFTER UPDATE OF maintenance_mode,status ON hosts
+        WHEN (NEW.maintenance_mode<>0 OR NEW.status='maintenance')
+          AND OLD.maintenance_mode=0 AND OLD.status<>'maintenance'
+        BEGIN
+            UPDATE drs_recommendations SET status='expired'
+            WHERE target_host_id=NEW.id AND status='pending';
+        END;",
     )
 }
 
@@ -97,7 +107,7 @@ impl Policy {
         }
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM vms v JOIN hosts h ON h.cluster_id=v.cluster_id
-             WHERE v.id=?1 AND h.id=?2 AND trim(h.id)<>'')",
+             WHERE v.id=?1 AND h.id=?2 AND trim(h.id)<>'' AND h.maintenance_mode=0 AND h.status<>'maintenance')",
             [id, target],
             |r| r.get(0),
         )
@@ -205,6 +215,7 @@ impl super::DrsService {
              JOIN clusters c ON c.id=v.cluster_id AND c.drs_enabled=1
              JOIN hosts h ON h.id=r.target_host_id AND h.cluster_id=v.cluster_id
              WHERE r.id=?1 AND r.vm_id=?2 AND r.source_host_id=?3 AND r.target_host_id=?4
+             AND h.maintenance_mode=0 AND h.status<>'maintenance'
              AND r.status='pending' AND r.source_host_id<>r.target_host_id)",
                 params![recommendation, vm, source, target],
                 |r| r.get(0),

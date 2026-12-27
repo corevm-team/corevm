@@ -21,8 +21,6 @@ fn fresh(state: &ClusterState, h: &HostInfo) -> bool {
         && h.connection_state == "connected"
         && h.total_ram_mb > 0
         && (0..=h.total_ram_mb).contains(&h.free_ram_mb)
-        && h.cpu_usage_valid
-        && (0.0..=100.0).contains(&h.cpu_usage_pct)
         && h.last_heartbeat
             .as_deref()
             .and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok())
@@ -32,6 +30,10 @@ fn fresh(state: &ClusterState, h: &HostInfo) -> bool {
         && state.nodes.get(&h.id).is_some_and(|n| {
             n.status == NodeStatus::Online && n.missed_heartbeats == 0 && n.node_id == h.id
         })
+}
+
+fn measured_cpu(h: &HostInfo) -> Option<f64> {
+    (h.cpu_usage_valid && (0.0..=100.0).contains(&h.cpu_usage_pct)).then_some(h.cpu_usage_pct)
 }
 
 fn ram(h: &HostInfo) -> f64 {
@@ -149,9 +151,24 @@ impl<'a> Snapshot<'a> {
                     && fresh(self.state, h)
             })
             .ok_or("Source unavailable, in maintenance or stale telemetry")?;
-        let cpu = src.cpu_usage_pct;
+        let cpu = measured_cpu(src);
         let memory = ram(src);
-        let load = cpu >= p.cpu_threshold_pct as f64 || memory >= p.ram_threshold_pct as f64;
+        // After agent restart RAM may already be current while CPU still needs
+        // a second sample. Only a measured RAM trigger may justify a manual
+        // recommendation in that interval. Both metrics are required on targets.
+        let cpu_high = cpu.is_some_and(|pct| pct >= p.cpu_threshold_pct as f64);
+        let ram_high = memory >= p.ram_threshold_pct as f64;
+        if cpu.is_none()
+            && (p.mode != Mode::Manual
+                || !(ram_high
+                    || self
+                        .rules
+                        .iter()
+                        .any(|r| r.metric == "ram_usage" && memory >= r.threshold)))
+        {
+            return Err("Source CPU measurement unavailable".into());
+        }
+        let load = cpu_high || ram_high;
         let outside = !p.allows(&src.id);
         let mut targets: Vec<_> = self
             .hosts
@@ -161,6 +178,7 @@ impl<'a> Snapshot<'a> {
                     && h.id != src.id
                     && p.allows(&h.id)
                     && fresh(self.state, h)
+                    && measured_cpu(h).is_some()
                     && i64::from(h.cpu_cores) >= i64::from(vm.cpu_cores)
                     && h.free_ram_mb >= i64::from(vm.ram_mb)
             })
@@ -176,8 +194,8 @@ impl<'a> Snapshot<'a> {
             for r in self.rules {
                 let value = match r.metric.as_str() {
                     "cpu_usage" => cpu,
-                    "ram_usage" => memory,
-                    "vm_count_imbalance" => (src.vm_count - target.vm_count) as f64,
+                    "ram_usage" => Some(memory),
+                    "vm_count_imbalance" => Some((src.vm_count - target.vm_count) as f64),
                     _ => return Err("Unsupported cluster rule".into()),
                 };
                 if !r.threshold.is_finite()
@@ -187,7 +205,7 @@ impl<'a> Snapshot<'a> {
                 {
                     return Err("Invalid cluster rule".into());
                 }
-                if value >= r.threshold {
+                if value.is_some_and(|v| v >= r.threshold) {
                     matched.push(r)
                 }
             }
@@ -201,14 +219,13 @@ impl<'a> Snapshot<'a> {
             let projected_cpu =
                 target.cpu_usage_pct + 100. * vm.cpu_cores as f64 / target.cpu_cores as f64;
             // Keep at least five percentage points of improvement on a triggered metric.
-            let cpu_better = (cpu >= p.cpu_threshold_pct as f64
-                || matched.iter().any(|r| r.metric == "cpu_usage"))
-                && projected_cpu + 5. <= cpu;
-            let ram_better = (memory >= p.ram_threshold_pct as f64
-                || matched.iter().any(|r| r.metric == "ram_usage"))
+            let cpu_better = (cpu_high || matched.iter().any(|r| r.metric == "cpu_usage"))
+                && cpu.is_some_and(|pct| projected_cpu + 5. <= pct);
+            let ram_better = (ram_high || matched.iter().any(|r| r.metric == "ram_usage"))
                 && projected_ram + 5. <= memory;
             if projected_ram >= p.ram_threshold_pct as f64
                 || projected_cpu >= p.cpu_threshold_pct as f64
+                || (cpu.is_none() && !ram_better)
                 || !(outside || count || cpu_better || ram_better)
             {
                 why = "Insufficient projected headroom or improvement".into();
@@ -277,8 +294,9 @@ impl<'a> Snapshot<'a> {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let source_cpu = cpu.map_or_else(|| "unavailable".into(), |pct| format!("{pct:.1}%"));
             let reason=format!(
-                "{} -> {}: CPU {cpu:.1}%, RAM {memory:.1}%, projected target CPU {projected_cpu:.1}%, RAM {projected_ram:.1}%; {trigger}",
+                "{} -> {}: CPU {source_cpu}, RAM {memory:.1}%, projected target CPU {projected_cpu:.1}%, RAM {projected_ram:.1}%; {trigger}",
                 src.id,target.id
             );
             let action = if p.mode == Mode::Manual {
