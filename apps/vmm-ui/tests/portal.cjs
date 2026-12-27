@@ -2818,6 +2818,7 @@ async function exercise(page, mode) {
     ] }])
     await visit(gpuPath)
     await button('GPU diagnostics').press('Enter')
+  await buttonDetails(page)
     const select = page.getByRole('combobox', { name: 'GPU for budget planning' })
     const plan = page.getByRole('form', { name: 'CoreVM vGPU budget' })
     const time = plan.getByLabel('Time limit 1 (%)', { exact: true })
@@ -4970,6 +4971,12 @@ async function exercise(page, mode) {
     assert.deepEqual(writes, [])
     return
   }
+  if (process.argv.includes('--vdrs') || process.argv.includes('--vdrs-switch')) {
+    await allocationChecks(page, visit, button, overrides, gpuPath, gpuKey)
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
+    return
+  }
   if (process.argv.includes('--vgpu-mixed') || process.argv.includes('--vgpu-ambiguous') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows')) {
     await vgpuChecks(page, visit, button, overrides, gpuPath, gpuKey)
     assert.deepEqual(errors, [])
@@ -5096,11 +5103,13 @@ async function exercise(page, mode) {
     overrides.set(gpuKey, [{ devices: [gpu] }])
     await visit(gpuPath)
     await button('GPU diagnostics').press('Enter')
-    await page.getByText(/RTX 5090/).waitFor()
+  await buttonDetails(page)
+    await page.getByRole('heading', { name: /RTX 5090 · 0000:01:00/ }).waitFor()
     await page.getByText('No manufacturer profiles reported.').waitFor()
-    await page.getByText(/independent of manufacturer profiles.*not yet available inside guests/).waitFor()
+    await page.getByText(/independently of manufacturer profiles.*performance is not guaranteed|unabhängig von Herstellerprofilen.*nicht garantiert/).waitFor()
     await page.getByText(/not bound to the vfio-pci/).waitFor()
-    assert(gpuRequests.length && gpuRequests.every(([key, method]) => key === gpuKey && method === 'GET'))
+    await page.getByRole('region', { name: /vGPU allocation|vGPU-Zuteilung/ }).getByRole('alert').waitFor()
+    assert.deepEqual(gpuRequests, [[gpuKey, 'GET'], [gpuKey + '/' + encodeURIComponent(gpu.bdf) + '/allocation', 'GET']])
     const compute = page.getByLabel('GPU time (%)')
     const memory = page.getByLabel('VRAM', { exact: true })
     const unit = page.getByLabel('VRAM unit')
@@ -6066,6 +6075,7 @@ async function vgpuGuideEdgeChecks(page, visit, button, overrides, path, key) {
     profiles: [], group_members: [], exclusive_blockers: [], iommu_group: null, vram_bytes: 64 * GiB }] }])
   await visit(path)
   await button('GPU diagnostics').press('Enter')
+  await buttonDetails(page)
   await button('Guide me').press('Enter')
   await button('Next').press('Enter')
   const plan = page.getByRole('form', { name: 'CoreVM vGPU budget' })
@@ -6176,6 +6186,7 @@ async function vgpuGuideChecks(page, visit, button, overrides, path, key) {
   overrides.set(key, [{ devices: [known, unknown] }])
   await visit(path)
   await button('GPU diagnostics').press('Enter')
+  await buttonDetails(page)
   const plan = page.getByRole('form', { name: 'CoreVM vGPU budget' })
   const field = name => plan.getByLabel(name, { exact: true })
   const select = page.getByRole('combobox', { name: 'GPU for budget planning' })
@@ -6298,7 +6309,7 @@ async function vgpuGuideChecks(page, visit, button, overrides, path, key) {
   await plan.getByText('1% of scheduled time left in this plan.', { exact: true }).waitFor()
   assert.equal(await timeLink.count(), 0)
   const refresh = button('Refresh GPUs')
-  const warning = page.getByText(/Refreshing the inventory clears unsaved vGPU plans/)
+  const warning = page.getByText(/Refreshing the inventory clears unsaved vGPU plans|Beim Aktualisieren gehen ungespeicherte Zuteilungen/)
   await warning.waitFor({ state: 'visible' })
   const description = await warning.getAttribute('id')
   assert(description)
@@ -6332,6 +6343,7 @@ async function gpuSwitchChecks(page, visit, button, overrides, path, key) {
   overrides.set(key, [{ devices: [{ ...gpu, bdf: large, vram_bytes: 16 * GiB }, { ...gpu, bdf: small, vram_bytes: 8 * GiB }] }])
   await visit(path)
   await button('GPU diagnostics').press('Enter')
+  await buttonDetails(page)
   const select = page.getByRole('combobox', { name: 'GPU for budget planning' })
   const plan = page.getByRole('form', { name: 'CoreVM vGPU budget' })
   const field = name => plan.getByLabel(name, { exact: true })
@@ -6462,6 +6474,7 @@ async function gpuLossChecks(page, visit, button, overrides, path, key, cluster)
   overrides.set(key + '/check', [{ planning_only: true, blockers: [], total_time_percent: 36, total_vram_bytes: 2 * GiB }])
   await visit(path)
   await button('GPU diagnostics').press('Enter')
+  await buttonDetails(page)
   async function submit() {
     await plan.getByLabel('VM ID 1').fill('budget-a')
     await plan.getByLabel('Time limit 1 (%)').fill('36')
@@ -6515,6 +6528,228 @@ async function gpuLossChecks(page, visit, button, overrides, path, key, cluster)
   console.log(page.viewportSize().width, key, 'GPU disappearance, connectivity, missing VRAM and keyboard recovery')
 }
 
+async function buttonDetails(page) {
+  const details = page.getByRole('button', { name: /Details und Expertenplanung|Details and expert planning/ })
+  await details.waitFor()
+  if (await details.getAttribute('aria-expanded') === 'false') await details.press('Enter')
+}
+
+async function allocationChecks(page, visit, button, overrides, path, key) {
+  const width = page.viewportSize().width
+  const de = width === 320
+  const t = (german, english) => de ? german : english
+  await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), t('de-DE', 'en-US'))
+  const bdf = '0000:01:00.0'
+  const gpu = { bdf, model: 'Test GPU', vendor: '10de', device: '2b85', driver: 'test', profiles: [],
+    vram_bytes: 8 * GiB, group_members: [], exclusive_blockers: [], iommu_group: null }
+  const other = { ...gpu, bdf: '0000:02:00.0' }
+  overrides.set(key, [{ devices: [other, gpu, { ...other, vram_bytes: GiB }] }])
+  const vms = [{ id: 'alpha', name: 'Design' }, { id: 'beta', name: 'Rendering' },
+    { id: 'gamma', name: 'Research-' + 'abcdef'.repeat(14) }]
+  const inactive = { state: 'inactive', sessions: [] }
+  const pending = { state: 'pending', sessions: [] }
+  const off = { mode: 'off' }
+  const dynamic = { mode: 'vdrs', vm_ids: ['alpha', 'beta'] }
+  const fixed = { mode: 'fixed', assignments: [
+    { vm_id: 'alpha', time_percent: 35, vram_bytes: 1.5 * GiB },
+    { vm_id: 'beta', time_percent: 65, vram_bytes: 2 * GiB },
+  ] }
+  let snapshot = { bdf, revision: 0, vms, policy: off, runtime: inactive }
+  const url = '/api/' + key + '/' + encodeURIComponent(bdf) + '/allocation'
+  if (process.argv.includes('--vdrs-switch')) {
+    const nextKey = key.startsWith('hosts/') ? 'hosts/h1/gpus' : key
+    const next = nextKey === key ? other : gpu
+    const nextUrl = '/api/' + nextKey + '/' + encodeURIComponent(next.bdf) + '/allocation'
+    overrides.set(key, [{ devices: [gpu] }])
+    const target = { bdf: next.bdf, revision: 12, vms: Array.from({ length: 33 }, (_, i) => ({
+      id: 'guest-' + i, name: 'Guest ' + i,
+    })), policy: off, runtime: inactive }
+    let release
+    const hold = new Promise(resolve => { release = resolve })
+    const sent = []
+    await page.route(u => u.hostname === 'portal.test' && u.pathname.endsWith('/allocation'), async route => {
+      const req = route.request()
+      const path = new URL(req.url()).pathname
+      if (req.method() === 'GET') return route.fulfill({ json: path === url ? snapshot : target })
+      sent.push([req.method(), path, req.postDataJSON()])
+      await hold
+      await route.fulfill({ json: { ...snapshot, policy: { mode: 'vdrs', vm_ids: ['alpha'] }, revision: 1, runtime: pending } })
+    })
+    await visit(path)
+    await button('GPU diagnostics').press('Enter')
+    await page.getByRole('radio', { name: 'vDRS' }).press('Space')
+    await page.getByRole('checkbox', { name: 'Design' }).press('Space')
+    const started = page.waitForRequest(req => req.method() === 'PUT')
+    await button(t('Zuteilung speichern', 'Save allocation')).press('Enter')
+    await started
+    overrides.set(nextKey, [{ devices: [next] }])
+    if (nextKey === key) await button('Refresh GPUs').press('Enter')
+    else {
+      if (width < 1024) await button('Open navigation').press('Enter')
+      await page.locator('aside').getByTitle('berlin-02', { exact: true }).press('Enter')
+      await page.waitForURL('**/cluster/hosts/h1')
+      await page.getByRole('heading', { name: 'berlin-02', exact: true }).waitFor()
+      await button('GPU diagnostics').press('Enter')
+    }
+    const panel = page.getByRole('region', { name: t('vGPU-Zuteilung', 'vGPU allocation') + ' · ' + next.bdf })
+    await panel.getByRole('radio', { name: 'vDRS' }).press('Space')
+    const first = panel.getByRole('checkbox', { name: 'Guest 0', exact: true })
+    await first.press('Space')
+    release()
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    await first.and(page.locator(':focus')).waitFor()
+    assert(await first.isChecked())
+    for (let i = 1; i < 32; i++) await panel.getByRole('checkbox', { name: 'Guest ' + i, exact: true }).press('Space')
+    assert(await panel.getByRole('checkbox', { name: 'Guest 32' }).isDisabled())
+    assert.match(await panel.innerText(), /32 \/ 32/)
+    assert.doesNotMatch(await panel.innerText(), /Pending|Ausstehend|Design|Changes saved|Änderungen gespeichert/)
+    assert.deepEqual(sent, [['PUT', url, { revision: 0, policy: { mode: 'vdrs', vm_ids: ['alpha'] } }]])
+    await checkWidth(page)
+    console.log(width, key, 'late allocation cannot cross host or GPU, 32 VM limit')
+    return
+  }
+  const requests = []
+  let respond
+  await page.route(u => u.hostname === 'portal.test' && u.pathname.endsWith('/allocation'), async route => {
+    const req = route.request()
+    requests.push([new URL(req.url()).pathname, req.method(), req.postData() && req.postDataJSON()])
+    if (req.method() === 'GET') return route.fulfill({ json: snapshot })
+    if (!respond) return route.abort()
+    const reply = respond
+    respond = null
+    return route.fulfill(await reply)
+  })
+  await visit(path)
+  await button('GPU diagnostics').press('Enter')
+  const box = page.getByRole('region', { name: t('vGPU-Zuteilung', 'vGPU allocation') + ' · ' + bdf })
+  const radio = name => box.getByRole('radio', { name, exact: true })
+  const save = button(t('Zuteilung speichern', 'Save allocation'))
+  const reload = () => box.getByRole('button', { name: /Neu laden|neu laden|Reload|reload/ })
+  const press = key => page.keyboard.press(key)
+  const status = box.getByRole('status')
+  const message = box.getByRole('alert')
+  const get = () => requests.filter(([, method]) => method === 'GET')
+  const puts = () => requests.filter(([, method]) => method === 'PUT').map(([, , body]) => body)
+  const input = (name, label) => box.getByRole('textbox', { name: name + ' · ' + label })
+  const time = t('GPU-Zeit (%)', 'GPU time (%)')
+  const vram = 'VRAM (GiB)'
+  const disabled = async () => assert(await save.isDisabled())
+  const waitPending = async () => {
+    await status.getByText(de ? /Laufzeit.*Ausstehend/ : /Runtime.*Pending/).waitFor()
+    assert.doesNotMatch(await status.innerText(), /Aktiv|Active/)
+  }
+  await radio(t('Aus', 'Off')).waitFor()
+  assert.equal(await page.getByRole('region', { name: /vGPU allocation|vGPU-Zuteilung/ }).count(), 1)
+  assert.equal(await page.getByRole('form', { name: 'CoreVM vGPU budget' }).count(), 0)
+  assert.doesNotMatch(await page.locator('main').innerText(), /PCI ID|Manufacturer profiles|Exclusive passthrough/)
+  await disabled()
+  await radio(t('Aus', 'Off')).focus()
+  await press('ArrowRight')
+  await press('ArrowRight')
+  assert(await radio('vDRS').isChecked())
+  await disabled()
+  await press('Tab')
+  await press('Space')
+  await press('Tab')
+  await press('Space')
+  assert.equal(await box.getByRole('checkbox', { checked: true }).count(), 2)
+  assert.equal(await box.getByRole('textbox').count(), 0)
+  assert.match(await box.innerText(), /vDRS verteilt GPU-Zeit|vDRS automatically shares/)
+  await checkWidth(page)
+  await radio('vDRS').press('ArrowLeft')
+  await input('Design', time).fill('37')
+  await input('Design', vram).fill('2')
+  await radio(t('Fest', 'Fixed')).press('ArrowRight')
+  assert.equal(await box.getByRole('textbox').count(), 0)
+  await radio('vDRS').press('ArrowLeft')
+  assert.equal(await input('Design', time).inputValue(), '37')
+  assert.equal(await input('Design', vram).inputValue(), '2')
+  await button(t('Abbrechen', 'Cancel')).press('Enter')
+  await radio(t('Aus', 'Off')).and(page.locator(':focus')).waitFor()
+  assert.equal(puts().length, 0)
+  await radio(t('Aus', 'Off')).press('ArrowRight')
+  await box.getByRole('checkbox', { name: 'Design' }).press('Space')
+  await box.getByRole('checkbox', { name: 'Rendering' }).press('Space')
+  assert.equal(await input('Design', time).inputValue(), '')
+  await input('Design', time).fill('37')
+  await input('Design', vram).fill('2')
+  await radio(t('Fest', 'Fixed')).press('ArrowRight')
+  let release
+  respond = new Promise(resolve => { release = resolve })
+  const sent = page.waitForRequest(r => r.method() === 'PUT' && r.url().endsWith(url))
+  await save.press('Enter')
+  await sent
+  await press('Enter')
+  assert.deepEqual(puts(), [{ revision: 0, policy: dynamic }])
+  snapshot = { ...snapshot, policy: dynamic, revision: 1, runtime: pending }
+  release({ json: snapshot })
+  await waitPending()
+  await disabled()
+  await radio('vDRS').press('ArrowLeft')
+  assert(await radio(t('Fest', 'Fixed')).isChecked())
+  await input('Design', time).fill('35')
+  await input('Design', vram).fill(t('1,5', '1.5'))
+  await input('Rendering', time).fill('66')
+  await input('Rendering', vram).fill('2')
+  await disabled()
+  await input('Rendering', time).fill('65')
+  await input('Rendering', vram).fill('7')
+  await disabled()
+  await input('Rendering', vram).fill('2')
+  await checkWidth(page)
+  respond = { status: 422, json: { error: 'invalid' } }
+  await save.press('Enter')
+  await message.filter({ hasText: /abgelehnt|rejected/ }).waitFor()
+  assert.deepEqual(puts()[1], { revision: 1, policy: fixed })
+  await disabled()
+  assert.equal(await input('Rendering', time).inputValue(), '65')
+  await input('Rendering', time).fill('60')
+  respond = { status: 409, json: { error: 'conflict' } }
+  await save.press('Enter')
+  await message.filter({ hasText: /Konflikt|Allocation conflict/ }).waitFor()
+  await disabled()
+  snapshot = { ...snapshot, revision: 2 }
+  await reload().press('Enter')
+  await waitPending()
+  assert(await radio('vDRS').isChecked())
+  await radio('vDRS').press('ArrowLeft')
+  for (const [name, percent, amount] of [['Design', '35', '1.5'], ['Rendering', '65', '2']]) {
+    await input(name, time).fill(percent)
+    await input(name, vram).fill(amount)
+  }
+  snapshot = { ...snapshot, revision: 3, policy: fixed }
+  respond = { json: snapshot }
+  await save.press('Enter')
+  await status.getByText(/Gespeichert.*Fest|Saved.*Fixed/).waitFor()
+  await waitPending()
+  assert.deepEqual(puts()[3], { revision: 2, policy: fixed })
+  snapshot = { ...snapshot, policy: dynamic, revision: 4, runtime: { state: 'active', sessions: [{ ...fixed.assignments[0], used_bytes: GiB }] } }
+  await reload().press('Enter')
+  await status.getByText(de ? /Laufzeit.*Aktiv/ : /Runtime.*Active/).waitFor()
+  await box.getByText(/Design.*35%.*1 GiB.*1[.,]5 GiB/).waitFor()
+  assert.match(await box.innerText(), de ? /gemessener Anteil.*Puffer belegt/ : /measured share.*Buffer used/)
+  assert(await radio('vDRS').isDisabled())
+  await box.locator('summary').press('Enter')
+  assert.match(await box.innerText(), de ? /nächsten VM-Start.*VirtIO-GPU.*Gast muss CVG1.*nicht garantiert/ : /next VM start.*VirtIO-GPU.*guest needs CVG1.*not guaranteed/)
+  await checkWidth(page)
+  snapshot = { ...snapshot, runtime: inactive }
+  await reload().press('Enter')
+  await status.getByText(de ? /Laufzeit.*Inaktiv/ : /Runtime.*Inactive/).waitFor()
+  await radio('vDRS').press('ArrowLeft')
+  await radio(t('Fest', 'Fixed')).press('ArrowLeft')
+  assert.equal(await box.getByRole('checkbox').count(), 0)
+  respond = { json: { ...snapshot, revision: 5, policy: off, runtime: inactive, bdf: other.bdf } }
+  await save.press('Enter')
+  await message.filter({ hasText: /nicht bestätigt|unconfirmed/ }).waitFor()
+  await disabled()
+  assert.deepEqual(puts()[4], { revision: 4, policy: off })
+  assert.equal(puts().length, 5)
+  assert.equal(get().length, 4)
+  assert(requests.every(([target, method]) => target === url && ['GET', 'PUT'].includes(method)))
+  await checkWidth(page)
+  console.log(width, key, 'shared allocation modes, pending, live sessions, revision conflict and invalid receipts')
+}
+
 async function vgpuChecks(page, visit, button, overrides, path, key) {
   const de = page.viewportSize().width === 320
   if (process.argv.includes('--vgpu-mixed') || process.argv.includes('--vgpu-ambiguous')) {
@@ -6526,6 +6761,7 @@ async function vgpuChecks(page, visit, button, overrides, path, key) {
   overrides.set(key, [{ devices: [gpu] }])
   await visit(path)
   await button('GPU diagnostics').press('Enter')
+  await buttonDetails(page)
   await page.getByText('No manufacturer profiles reported.').waitFor()
   const plan = page.getByRole('form', { name: 'CoreVM vGPU budget' })
   const field = name => plan.getByLabel(name, { exact: true })
@@ -6858,6 +7094,7 @@ async function vgpuChecks(page, visit, button, overrides, path, key) {
     assert.equal(await plan.count(), 0)
     const inventory = page.waitForRequest(req => req.method() === 'GET' && req.url().endsWith('/api/' + other))
     await button('GPU diagnostics').press('Enter')
+  await buttonDetails(page)
     await inventory
     assert.equal(await button('GPU diagnostics').getAttribute('aria-pressed'), 'true')
     await page.getByRole('heading', { name: 'Other host GPU · ' + bdf, exact: true }).waitFor()

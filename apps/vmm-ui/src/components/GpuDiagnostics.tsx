@@ -1,3 +1,4 @@
+import GpuAllocation from './GpuAllocation'
 import VgpuPlanner from './VgpuPlanner'
 import axios from 'axios'
 import { useCallback, useId, useLayoutEffect, useState } from 'react'
@@ -71,7 +72,7 @@ function isCodes(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(item => typeof item === 'string')
 }
 
-function GpuCard({ gpu, endpoint, single }: { gpu: Device, endpoint: string, single: boolean }) {
+function GpuCard({ gpu, endpoint, single, number }: { gpu: Device, endpoint: string, single: boolean, number?: number }) {
   const knownMemory = Number.isSafeInteger(gpu.vram_bytes) && (gpu.vram_bytes ?? 0) > 0
   const [profile, setProfile] = useState(gpu.profiles?.[0]?.id ?? '')
   const id = useId()
@@ -108,10 +109,11 @@ function GpuCard({ gpu, endpoint, single }: { gpu: Device, endpoint: string, sin
   return <article className="wrap-anywhere">
     <Card className="space-y-4">
       <div>
+        {number && <p className="text-xs text-vmm-text-muted">GPU {number}</p>}
         <h3 className="text-base font-semibold">{gpu.model || 'GPU'} · {gpu.bdf}</h3>
         <p className="text-vmm-text-muted">PCI ID {gpu.vendor}:{gpu.device} · Driver {gpu.driver || 'unknown'} · VRAM {knownMemory ? ((gpu.vram_bytes ?? 0) / GiB).toLocaleString() + ' GiB' : 'unknown'}</p>
       </div>
-      {single && <VgpuPlanner endpoint={endpoint} devices={[gpu]} />}
+      {single && <ExpertPlan endpoint={endpoint} devices={[gpu]} />}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 border-t border-vmm-border pt-4">
         <section className="space-y-2 min-w-0">
           <h4 className="font-semibold">Manufacturer profiles</h4>
@@ -166,6 +168,15 @@ function GpuCard({ gpu, endpoint, single }: { gpu: Device, endpoint: string, sin
   </article>
 }
 
+function ExpertPlan(props: Parameters<typeof VgpuPlanner>[0]) {
+  return <div className="space-y-3 border-t border-vmm-border pt-4">
+    <p className="text-xs font-semibold text-vmm-text-muted">{navigator.language.startsWith('de')
+      ? 'Expertenplanung · Änderungen hier werden nicht gespeichert'
+      : 'Expert planning · Changes here are never saved'}</p>
+    <VgpuPlanner {...props} />
+  </div>
+}
+
 export default function GpuDiagnostics({ hostId, disconnected, refreshHost }: {
   hostId?: string, disconnected?: boolean, refreshHost?: () => Promise<void>
 }) {
@@ -174,6 +185,8 @@ export default function GpuDiagnostics({ hostId, disconnected, refreshHost }: {
   const [reconnecting, setReconnecting] = useState(false)
   const [retryFailed, setRetryFailed] = useState(false)
   const refreshId = useId()
+  const [expanded, setExpanded] = useState(false)
+  const de = navigator.language.startsWith('de')
   async function refresh() {
     if (reconnecting) return
     if (!disconnected || !refreshHost) return setRevision(n => n + 1)
@@ -183,22 +196,21 @@ export default function GpuDiagnostics({ hostId, disconnected, refreshHost }: {
   }
   return <section className="space-y-3 text-sm" aria-label="GPU diagnostics">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 className="font-semibold text-lg">GPU diagnostics</h2>
-      <Button id={refreshId} aria-describedby={disconnected ? undefined : refreshId + '-draft'} variant="outline" size="sm" aria-disabled={reconnecting} onClick={refresh}>Refresh GPUs</Button>
+      <h2 className="font-semibold text-lg">CoreVM vGPU</h2>
+      <Button id={refreshId} aria-describedby={disconnected ? undefined : refreshId + '-draft'} variant="outline" size="sm" aria-disabled={reconnecting} onClick={refresh} aria-label="Refresh GPUs">{de ? 'Aktualisieren' : 'Refresh GPUs'}</Button>
     </div>
-    {!disconnected && <p id={refreshId + '-draft'} className="text-vmm-text-dim">Refreshing the inventory clears unsaved vGPU plans and check results on this page.</p>}
-    <p>Diagnostics only. Checks do not reserve resources, assign a GPU or change host drivers.</p>
-    <div className="border-l-2 border-vmm-accent pl-3">
-      <h3 className="font-semibold">CoreVM vGPU · Experimental</h3>
-      <p className="text-vmm-text-dim">CoreVM’s own scheduler plans GPU time and video memory, including for consumer GPUs. It is independent of manufacturer profiles. CoreVM vGPU is not yet available inside guests.</p>
-    </div>
+    {!disconnected && <p id={refreshId + '-draft'} className="text-xs text-vmm-text-muted">{de
+      ? 'Beim Aktualisieren gehen ungespeicherte Zuteilungen, Entwürfe und Prüfergebnisse verloren.'
+      : 'Refreshing the inventory clears unsaved vGPU plans, allocation edits and check results.'}</p>}
     {disconnected ? <p role="alert">Host connection unavailable. Previous GPU results were cleared.
       {' '}{reconnecting ? 'Checking host connectivity…' : retryFailed ? 'Cannot refresh hosts. Check access and connectivity.' : 'Check the host agent, then use Refresh GPUs.'}</p>
-      : <GpuList key={endpoint + revision} endpoint={endpoint} refreshId={refreshId} />}
+      : <GpuList key={endpoint + revision} endpoint={endpoint} refreshId={refreshId} expanded={expanded} toggle={() => setExpanded(!expanded)} />}
   </section>
 }
 
-function GpuList({ endpoint, refreshId }: { endpoint: string, refreshId: string }) {
+function GpuList({ endpoint, refreshId, expanded, toggle }: {
+  endpoint: string, refreshId: string, expanded: boolean, toggle: () => void
+}) {
   // Restore focus only if the disappearing card itself held it.
   useLayoutEffect(() => {
     const refresh = document.getElementById(refreshId)
@@ -232,10 +244,26 @@ function GpuList({ endpoint, refreshId }: { endpoint: string, refreshId: string 
   }
   const unique = devices.filter(device => counts.get(device.bdf.trim().toLowerCase()) === 1)
   const duplicates = [...counts].filter(([, count]) => count > 1).map(([address]) => address)
+  const de = navigator.language.startsWith('de')
   return <>
-    {devices.length > 1 && <article className="wrap-anywhere"><Card className="space-y-3">
-      <VgpuPlanner endpoint={endpoint} devices={unique} duplicate={duplicates.join(', ') || undefined} />
-    </Card></article>}
-    {unique.map(gpu => <GpuCard key={gpu.bdf} gpu={gpu} endpoint={endpoint} single={devices.length === 1} />)}
+    {unique.map((gpu, index) => <GpuAllocation key={gpu.bdf} endpoint={endpoint} bdf={gpu.bdf}
+      title={unique.length > 1 ? `GPU ${index + 1} · ${gpu.model || gpu.bdf}` : gpu.model || 'GPU'}
+      capacity={gpu.vram_bytes} />)}
+    {!!duplicates.length && !expanded && <p role="alert" className="text-vmm-warning wrap-anywhere">
+      {de ? 'Mehrdeutige GPUs sind ausgeschlossen. Prüfen Sie die PCI-Adressen unter Details.'
+        : 'Ambiguous GPUs are excluded. Check PCI addresses under Details.'}
+    </p>}
+    <Button type="button" size="sm" variant="ghost" aria-expanded={expanded} onClick={toggle}>
+      {de ? 'Details und Expertenplanung' : 'Details and expert planning'}
+    </Button>
+    {expanded && <div className="space-y-3">
+      <p>{de ? 'CoreVM teilt GPU-Zeit und Videospeicher unabhängig von Herstellerprofilen. Eine feste Rechenleistung ist nicht garantiert.'
+        : 'CoreVM shares GPU time and video memory independently of manufacturer profiles. Compute performance is not guaranteed.'}</p>
+      {devices.length > 1 && <article className="wrap-anywhere"><Card className="space-y-3">
+        <ExpertPlan endpoint={endpoint} devices={unique} duplicate={duplicates.join(', ') || undefined} />
+      </Card></article>}
+      {unique.map((gpu, index) => <GpuCard key={gpu.bdf} gpu={gpu} endpoint={endpoint} single={devices.length === 1}
+        number={unique.length > 1 ? index + 1 : undefined} />)}
+    </div>}
   </>
 }
