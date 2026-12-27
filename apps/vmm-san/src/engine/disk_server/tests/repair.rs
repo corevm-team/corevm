@@ -1008,3 +1008,87 @@ async fn resume_reused_id_new_generation_supersedes_failed_copy() {
         0
     );
 }
+
+#[tokio::test]
+async fn offline_repair_counts_pending_until_online_restart() {
+    use crate::engine::verified::resume_repairs;
+    let (dir, state, _rx) = fixture();
+    let g = pending_local_copy(&state, &dir);
+    let path = g.path(dir.0.join("old").to_str().unwrap()).unwrap();
+    fs::write(&path, b"damaged!").unwrap();
+    let pending = |s: &CoreSanState| {
+        s.db.read()
+            .query_row(
+                "SELECT COUNT(*) FROM repair_intents_v1 i JOIN backends b
+         ON b.id=i.backend_id AND b.node_id=i.node_id AND b.path=i.root
+         WHERE i.chunk_id=?1 AND i.version=?2 AND i.sha256=?3 AND i.backend_id='m'",
+                params![g.id, g.version, g.sha],
+                |r| r.get::<_, u64>(0),
+            )
+            .unwrap()
+    };
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='offline' WHERE id='m'", [])
+        .unwrap();
+    drop(state);
+    let next = restart_repair_state(&dir);
+    let resumed = resume_repairs(&next).await.unwrap();
+    let sanitized = sanitize::run_startup_sanitize(&next).await;
+    assert_eq!(pending(&next), 1);
+    assert_eq!(fs::read(&path).unwrap(), b"damaged!");
+    assert_eq!((resumed, sanitized), ((0, 1), (1, 1, 0)));
+    next.db
+        .write()
+        .execute("UPDATE backends SET status='online' WHERE id='m'", [])
+        .unwrap();
+    drop(next);
+    let online = restart_repair_state(&dir);
+    assert_eq!(sanitize::run_startup_sanitize(&online).await, (1, 0, 1));
+    assert_eq!(pending(&online), 0);
+    assert_eq!(status(&online, g.id, "m"), "synced");
+    g.verify(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(resume_repairs(&online).await.unwrap(), (0, 0));
+}
+
+#[tokio::test]
+async fn offline_repair_counts_only_bound_targets_in_mixed_batch() {
+    let (dir, state, _rx) = fixture();
+    let g = pending_local_copy(&state, &dir);
+    for id in ["ready", "reused"] {
+        let root = dir.0.join(id);
+        state
+            .db
+            .write()
+            .execute(
+                "INSERT INTO backends(id,node_id,path) VALUES (?1,'local',?2)",
+                params![id, root.to_str().unwrap()],
+            )
+            .unwrap();
+        chunk::FAIL_SYNC.with(|f| f.set(Some("space")));
+        assert!(g.install(&state, id, b"original").is_err());
+    }
+    state
+        .db
+        .write()
+        .execute_batch(
+            "UPDATE backends SET status='offline' WHERE id='m';
+         UPDATE backends SET path=path||'/replacement' WHERE id='reused';",
+        )
+        .unwrap();
+    drop(state);
+    let next = restart_repair_state(&dir);
+    assert_eq!(sanitize::run_startup_sanitize(&next).await, (1, 1, 1));
+    assert_eq!(status(&next, g.id, "ready"), "synced");
+    let ids: String = next.db.read().query_row(
+        "SELECT group_concat(backend_id) FROM (SELECT backend_id FROM repair_intents_v1 ORDER BY backend_id)",
+        [], |r|r.get(0)).unwrap();
+    assert_eq!(ids, "m,reused");
+    assert_eq!(
+        crate::engine::verified::resume_repairs(&next)
+            .await
+            .unwrap(),
+        (0, 1)
+    );
+}

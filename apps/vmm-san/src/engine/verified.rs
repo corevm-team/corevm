@@ -313,27 +313,34 @@ fn sync_existing(path: &std::path::Path, data: &[u8]) -> std::io::Result<bool> {
 // Verify the destination first, then try healthy local mirrors and peers.
 // Never infer completion from an intent alone.
 pub(super) async fn resume_repairs(state: &CoreSanState) -> Result<(u64, u64), String> {
-    let pending = {
+    let (pending, deferred) = {
         let db = state.db.read();
-        let mut stmt=db.prepare("SELECT i.chunk_id,i.backend_id,i.root FROM repair_intents_v1 i
-            JOIN file_chunks c ON c.id=i.chunk_id AND c.file_id=i.file_id AND c.sha256=i.sha256
-            JOIN file_map f ON f.id=i.file_id AND f.content_tag=i.content_tag AND f.version=i.version
-            JOIN backends b ON b.id=i.backend_id AND b.path=i.root AND b.node_id=i.node_id
-            WHERE i.node_id=?1 AND b.status='online'").map_err(|e|e.to_string())?;
-        let rows = stmt
-            .query_map([&state.node_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
+        let mut stmt = db.prepare(
+            "SELECT i.chunk_id,i.backend_id,i.root,b.status='online' FROM repair_intents_v1 i
+             JOIN file_chunks c ON c.id=i.chunk_id AND c.file_id=i.file_id AND c.sha256=i.sha256
+             JOIN file_map f ON f.id=i.file_id AND f.content_tag=i.content_tag AND f.version=i.version
+             JOIN backends b ON b.id=i.backend_id AND b.path=i.root AND b.node_id=i.node_id
+             WHERE i.node_id=?1",
+        ).map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([&state.node_id]).map_err(|e| e.to_string())?;
+        let mut pending = Vec::new();
+        let mut deferred = 0u64;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            // Keep unavailable targets in the count only, never attempt their I/O.
+            if !row.get::<_, bool>(3).map_err(|e| e.to_string())? {
+                deferred += 1;
+                continue;
+            }
+            pending.push((
+                row.get::<_, i64>(0).map_err(|e| e.to_string())?,
+                row.get::<_, String>(1).map_err(|e| e.to_string())?,
+                row.get::<_, String>(2).map_err(|e| e.to_string())?,
+            ));
+        }
+        (pending, deferred)
     };
     let mut completed = 0;
-    let total = pending.len() as u64;
+    let total = pending.len() as u64 + deferred;
     let client = crate::peer::client::PeerClient::new(&state.config.peer.secret);
     for (id, backend, root) in pending {
         let result = resume_one(state, &client, id, &backend, root).await;

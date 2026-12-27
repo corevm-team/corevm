@@ -1113,6 +1113,16 @@ async fn journal_rejects_replaced_peer_during_pull() {
         )
         .unwrap();
     }
+    let intent = || {
+        p.dst.db.read().query_row(
+            "SELECT file_id,content_tag,version,sha256,root FROM repair_intents_v1
+             WHERE chunk_id=?1 AND backend_id='b' AND node_id=?2",
+            params![id,p.dst.node_id],
+            |r| Ok((r.get::<_,i64>(0)?, r.get::<_,Vec<u8>>(1)?, r.get::<_,i64>(2)?,
+                    r.get::<_,String>(3)?, r.get::<_,String>(4)?)),
+        )
+    };
+    let original = intent().unwrap();
     let dst = p.dst.clone();
     let job = tokio::spawn(async move { resume_repairs(&dst).await.unwrap() });
     tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
@@ -1127,6 +1137,7 @@ async fn journal_rejects_replaced_peer_during_pull() {
     link(&p.dst, "replacement", &old.url);
     release.notify_one();
     assert_eq!(job.await.unwrap(), (0, 1));
+    assert_eq!(intent().unwrap(), original);
     assert_eq!(fs::read(p.path(0)).unwrap(), b"bad data");
     assert!(p.target.post("verify", &receipt).await.is_err());
     p.dst
@@ -1138,6 +1149,7 @@ async fn journal_rejects_replaced_peer_during_pull() {
         )
         .unwrap();
     assert_eq!(resume_repairs(&p.dst).await.unwrap(), (1, 0));
+    assert!(matches!(intent(), Err(rusqlite::Error::QueryReturnedNoRows)));
     assert_eq!(fs::read(p.path(0)).unwrap(), b"abcdefgh");
     assert_eq!(p.target.post("verify", &receipt).await.unwrap(), receipt);
 }
