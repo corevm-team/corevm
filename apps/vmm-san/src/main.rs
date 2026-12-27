@@ -205,7 +205,7 @@ async fn main() {
     tracing::info!("Running startup sanitize check...");
     let (san_passed, san_failed, san_repaired) =
         engine::sanitize::run_startup_sanitize(&state).await;
-    tracing::info!("Sanitize done: {} ok, {} failed, {} repaired",
+    tracing::info!("Startup checks: {} ok, {} issues (including deferred repairs and scan errors), {} repaired",
         san_passed, san_failed, san_repaired);
 
     // Transition from Sanitizing to normal quorum state
@@ -221,7 +221,7 @@ async fn main() {
             crate::state::QuorumStatus::Fenced
         };
         *state.quorum_status.write().unwrap() = normal_quorum;
-        tracing::info!("Startup sanitize complete (quorum: {:?})", normal_quorum);
+        tracing::info!("Quorum state after startup checks: {:?}", normal_quorum);
     }
 
     // ── Start background engines ────────────────────────────────────

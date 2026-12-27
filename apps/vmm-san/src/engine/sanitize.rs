@@ -22,7 +22,7 @@ pub async fn run_startup_sanitize(state: &Arc<CoreSanState>) -> (u64, u64, u64) 
     let (resumed, pending) = super::verified::resume_repairs(state)
         .await
         .unwrap_or_else(|e| {
-            tracing::error!("Failed to load pending repairs: {e}");
+            tracing::error!("Startup repair replay aborted, pending count unknown (database read failed: {e})");
             (0, 1)
         });
     let (passed, failed, repaired) =

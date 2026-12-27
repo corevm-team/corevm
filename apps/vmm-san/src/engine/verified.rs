@@ -313,10 +313,10 @@ fn sync_existing(path: &std::path::Path, data: &[u8]) -> std::io::Result<bool> {
 // Verify the destination first, then try healthy local mirrors and peers.
 // Never infer completion from an intent alone.
 pub(super) async fn resume_repairs(state: &CoreSanState) -> Result<(u64, u64), String> {
-    let (pending, deferred) = {
+    let (pending, deferred, offline) = {
         let db = state.db.read();
         let mut stmt = db.prepare(
-            "SELECT i.chunk_id,i.backend_id,i.root,b.status='online' FROM repair_intents_v1 i
+            "SELECT i.chunk_id,i.backend_id,i.root,b.status='online',b.status='offline' FROM repair_intents_v1 i
              JOIN file_chunks c ON c.id=i.chunk_id AND c.file_id=i.file_id AND c.sha256=i.sha256
              JOIN file_map f ON f.id=i.file_id AND f.content_tag=i.content_tag AND f.version=i.version
              JOIN backends b ON b.id=i.backend_id AND b.path=i.root AND b.node_id=i.node_id
@@ -325,9 +325,11 @@ pub(super) async fn resume_repairs(state: &CoreSanState) -> Result<(u64, u64), S
         let mut rows = stmt.query([&state.node_id]).map_err(|e| e.to_string())?;
         let mut pending = Vec::new();
         let mut deferred = 0u64;
+        let mut offline = 0u64;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             // Keep unavailable targets in the count only, never attempt their I/O.
             if !row.get::<_, bool>(3).map_err(|e| e.to_string())? {
+                offline += row.get::<_, u64>(4).map_err(|e| e.to_string())?;
                 deferred += 1;
                 continue;
             }
@@ -337,19 +339,29 @@ pub(super) async fn resume_repairs(state: &CoreSanState) -> Result<(u64, u64), S
                 row.get::<_, String>(2).map_err(|e| e.to_string())?,
             ));
         }
-        (pending, deferred)
+        (pending, deferred, offline)
     };
     let mut completed = 0;
     let total = pending.len() as u64 + deferred;
     let client = crate::peer::client::PeerClient::new(&state.config.peer.secret);
     for (id, backend, root) in pending {
-        let result = resume_one(state, &client, id, &backend, root).await;
+        let result = resume_one(state, &client, id, &backend, root, true).await;
         match result {
             Ok(()) => completed += 1,
             Err(e) => tracing::warn!("Repair {id} on {backend} still pending: {e}"),
         }
     }
-    Ok((completed, total - completed))
+    let remaining = total - completed;
+    if remaining == 0 {
+        tracing::info!("Startup repair replay finished, pending=0 repaired={completed}");
+    } else {
+        tracing::warn!(
+            "Startup repair replay pending={remaining} offline={offline} other_unavailable={} failed={} repaired={completed}",
+            deferred - offline,
+            remaining - deferred,
+        );
+    }
+    Ok((completed, remaining))
 }
 
 async fn resume_one(
@@ -358,10 +370,11 @@ async fn resume_one(
     id: i64,
     backend: &str,
     root: String,
+    startup: bool,
 ) -> Result<(), String> {
     use crate::services::chunk::ChunkService;
     let g = Generation::load(&state.db.read(), id)?;
-    // Filesystem and peer reads yield after the startup snapshot. Recheck
+    // Filesystem and peer reads yield after the selection snapshot. Recheck
     // the exact pending target under the same writer lock as publication.
     let publish = |bytes: &[u8], peer: Option<&Member>| -> Result<(), String> {
         let db = state.db.write();
@@ -378,7 +391,7 @@ async fn resume_one(
             |_| Ok(()),
         )
         .map_err(|e| format!("pending repair target unavailable: {e}"))?;
-        g.publish(&db, state, backend, bytes, None, true)
+        g.publish(&db, state, backend, bytes, None, startup)
     };
     let mut roots = vec![root.clone()];
     for (bid, path) in
@@ -413,4 +426,71 @@ async fn resume_one(
         }
     }
     Err("no verified repair source".into())
+}
+
+// Keep one cursor per existing repair worker. The composite key remains stable
+// when publish replaces an intent before an I/O failure.
+#[derive(Default)]
+pub(super) struct RepairCursor(Option<(i64, String)>);
+
+impl RepairCursor {
+    const LIMIT: usize = 2;
+
+    fn page(&self, state: &CoreSanState) -> rusqlite::Result<Vec<(i64, String, String)>> {
+        let db = state.db.read();
+        let mut stmt = db.prepare(
+            "SELECT i.chunk_id,i.backend_id,i.root FROM repair_intents_v1 i
+             JOIN file_chunks c ON c.id=i.chunk_id AND c.file_id=i.file_id AND c.sha256=i.sha256
+             JOIN file_map f ON f.id=i.file_id AND f.content_tag=i.content_tag AND f.version=i.version
+             JOIN backends b ON b.id=i.backend_id AND b.path=i.root AND b.node_id=i.node_id
+             WHERE i.node_id=?1 AND b.status='online'
+               AND (i.chunk_id,i.backend_id) > (?2,?3)
+             ORDER BY i.chunk_id,i.backend_id LIMIT ?4",
+        )?;
+        let (chunk, backend) = self
+            .0
+            .as_ref()
+            .map_or((i64::MIN, ""), |(id, b)| (*id, b.as_str()));
+        let rows = stmt.query_map(params![state.node_id, chunk, backend, Self::LIMIT], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        rows.collect()
+    }
+
+    pub(super) async fn retry(
+        &mut self,
+        state: &CoreSanState,
+        client: &crate::peer::client::PeerClient,
+    ) -> rusqlite::Result<()> {
+        let allowed = || {
+            state.quorum_status.read().is_ok_and(|q| {
+                matches!(
+                    *q,
+                    QuorumStatus::Active | QuorumStatus::Degraded | QuorumStatus::Solo
+                )
+            })
+        };
+        if !allowed() {
+            return Ok(());
+        }
+        let mut page = self.page(state)?;
+        if page.is_empty() && self.0.take().is_some() {
+            page = self.page(state)?;
+        }
+        let last = page.len() < Self::LIMIT;
+        for (id, backend, root) in page {
+            if !allowed() {
+                return Ok(());
+            }
+            // Advance even when this particular target remains unavailable.
+            self.0 = Some((id, backend.clone()));
+            if let Err(e) = resume_one(state, client, id, &backend, root, false).await {
+                tracing::warn!("Repair {id} on {backend} still pending: {e}");
+            }
+        }
+        if last {
+            self.0 = None;
+        }
+        Ok(())
+    }
 }

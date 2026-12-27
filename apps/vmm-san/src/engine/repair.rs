@@ -18,8 +18,12 @@ pub fn spawn(state: Arc<CoreSanState>) {
         let mut tick = interval(Duration::from_secs(10));
         let client = PeerClient::new(&state.config.peer.secret);
 
+        let mut cursor = super::verified::RepairCursor::default();
         loop {
             tick.tick().await;
+            if let Err(e) = cursor.retry(&state, &client).await {
+                tracing::warn!("Could not read pending repair page: {e}");
+            }
             run_chunk_repair(&state, &client).await;
             update_protection_status(&state);
         }

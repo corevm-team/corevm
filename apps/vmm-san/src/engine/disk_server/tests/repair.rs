@@ -1010,6 +1010,166 @@ async fn resume_reused_id_new_generation_supersedes_failed_copy() {
 }
 
 #[tokio::test]
+async fn online_return_without_restart_checks_existing_workers() {
+    for raid in ["mirror", "stripe"] {
+        let (dir, state, _rx) = fixture();
+        state
+            .db
+            .write()
+            .execute("UPDATE volumes SET ftt=0,local_raid=?1", [raid])
+            .unwrap();
+        let g = pending_local_copy(&state, &dir);
+        state
+            .db
+            .write()
+            .execute("UPDATE backends SET status='offline' WHERE id='m'", [])
+            .unwrap();
+        drop(state);
+        let next = restart_repair_state(&dir);
+        assert_eq!(sanitize::run_startup_sanitize(&next).await, (1, 1, 0));
+        *next.quorum_status.write().unwrap() = QuorumStatus::Solo;
+        next.db
+            .write()
+            .execute("UPDATE backends SET status='online' WHERE id='m'", [])
+            .unwrap();
+        let counts = || {
+            next.db.read().query_row(
+            "SELECT (SELECT COUNT(*) FROM repair_intents_v1 WHERE chunk_id=?1 AND backend_id='m'),
+                    (SELECT COUNT(*) FROM chunk_replicas WHERE chunk_id=?1 AND backend_id='m' AND state='synced')",
+            [g.id], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).unwrap()
+        };
+        assert_eq!(counts(), (1, 0));
+        let client = crate::peer::client::PeerClient::new("");
+        let mut cursor = crate::engine::verified::RepairCursor::default();
+        rebalancer::run_rebalance(&next);
+        assert_eq!(counts(), if raid == "mirror" { (0, 1) } else { (1, 0) });
+        cursor.retry(&next, &client).await.unwrap();
+        assert_eq!(counts(), (0, 1));
+        assert_eq!(status(&next, g.id, "m"), "synced");
+        g.verify(&fs::read(g.path(dir.0.join("old").to_str().unwrap()).unwrap()).unwrap())
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn online_return_bounds_work_and_rotates_past_failure() {
+    let (dir, state, _rx) = fixture();
+    let g = pending_local_copy(&state, &dir);
+    // Keep an offline target, a replaced path and an obsolete generation out
+    // of the page. Three eligible jobs remain for the same chunk.
+    for id in ["0", "1", "a", "c", "d"] {
+        let path = dir.0.join(id);
+        state
+            .db
+            .write()
+            .execute(
+                "INSERT INTO backends(id,node_id,path) VALUES (?1,'local',?2)",
+                params![id, path.to_str().unwrap()],
+            )
+            .unwrap();
+        chunk::FAIL_SYNC.with(|f| f.set(Some("space")));
+        assert!(g.install(&state, id, b"original").is_err());
+    }
+    state
+        .db
+        .write()
+        .execute_batch(
+            "UPDATE backends SET status='offline' WHERE id='m';
+         UPDATE backends SET path=path||'/new' WHERE id='0';
+         UPDATE repair_intents_v1 SET version=version+1 WHERE backend_id='1';
+         CREATE TEMP TRIGGER block_first BEFORE INSERT ON chunk_replicas
+         WHEN NEW.backend_id IN ('a','c') BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    let pending = || {
+        state.db.read().query_row(
+        "SELECT group_concat(backend_id) FROM (SELECT backend_id FROM repair_intents_v1 ORDER BY backend_id)",
+        [],|r|r.get::<_,String>(0)).unwrap()
+    };
+    let client = crate::peer::client::PeerClient::new("");
+    let mut cursor = crate::engine::verified::RepairCursor::default();
+    for q in [QuorumStatus::Fenced, QuorumStatus::Sanitizing] {
+        *state.quorum_status.write().unwrap() = q;
+        cursor.retry(&state, &client).await.unwrap();
+        assert_eq!(pending(), "0,1,a,c,d,m");
+        assert!(!g.path(dir.0.join("a").to_str().unwrap()).unwrap().exists());
+    }
+    *state.quorum_status.write().unwrap() = QuorumStatus::Active;
+    cursor.retry(&state, &client).await.unwrap();
+    assert_eq!(pending(), "0,1,a,c,d,m");
+    for id in ["a", "c"] {
+        let path = g.path(dir.0.join(id).to_str().unwrap()).unwrap();
+        g.verify(&fs::read(path).unwrap()).unwrap();
+    }
+    assert!(!g.path(dir.0.join("d").to_str().unwrap()).unwrap().exists());
+    cursor.retry(&state, &client).await.unwrap();
+    assert_eq!(pending(), "0,1,a,c,m");
+    assert_eq!(status(&state, g.id, "d"), "synced");
+    state
+        .db
+        .write()
+        .execute_batch("DROP TRIGGER block_first")
+        .unwrap();
+    cursor.retry(&state, &client).await.unwrap();
+    assert_eq!(pending(), "0,1,m");
+    assert_eq!(status(&state, g.id, "a"), "synced");
+    assert_eq!(status(&state, g.id, "c"), "synced");
+    assert!(!dir.0.join("0/new").exists());
+    assert!(!g.path(dir.0.join("1").to_str().unwrap()).unwrap().exists());
+}
+
+#[test]
+fn online_return_rechecks_quorum_after_read() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (dir, state, _rx) = fixture();
+            let g = pending_local_copy(&state, &dir);
+            state.db.write().execute_batch("DROP TRIGGER skip").unwrap();
+            let client = crate::peer::client::PeerClient::new("");
+            let mut cursor = crate::engine::verified::RepairCursor::default();
+            for q in [QuorumStatus::Sanitizing, QuorumStatus::Fenced] {
+                *state.quorum_status.write().unwrap() = QuorumStatus::Active;
+                let (release, wait) = tokio::sync::oneshot::channel::<()>();
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let worker = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = wait.blocking_recv();
+                });
+                ready.await.unwrap();
+                let retry = cursor.retry(&state, &client);
+                tokio::pin!(retry);
+                tokio::select! {
+                    biased;
+                    result=&mut retry=>panic!("expected pending read, got {result:?}"),
+                    _=std::future::ready(())=>{}
+                }
+                *state.quorum_status.write().unwrap() = q;
+                release.send(()).unwrap();
+                worker.await.unwrap();
+                retry.await.unwrap();
+                let counts: (i64, i64) = state
+                    .db
+                    .read()
+                    .query_row(
+                        "SELECT (SELECT COUNT(*) FROM repair_intents_v1),
+                     (SELECT COUNT(*) FROM chunk_replicas WHERE backend_id='m')",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(counts, (1, 0));
+            }
+            *state.quorum_status.write().unwrap() = QuorumStatus::Solo;
+            cursor.retry(&state, &client).await.unwrap();
+            assert_eq!(status(&state, g.id, "m"), "synced");
+        });
+}
+
+#[tokio::test]
 async fn offline_repair_counts_pending_until_online_restart() {
     use crate::engine::verified::resume_repairs;
     let (dir, state, _rx) = fixture();
@@ -1090,5 +1250,57 @@ async fn offline_repair_counts_only_bound_targets_in_mixed_batch() {
             .await
             .unwrap(),
         (0, 1)
+    );
+}
+
+#[tokio::test]
+async fn startup_repair_log_distinguishes_offline_success_and_read_failure() {
+    let (dir, state, _rx) = fixture();
+    pending_local_copy(&state, &dir);
+    state
+        .db
+        .write()
+        .execute("UPDATE backends SET status='offline' WHERE id='m'", [])
+        .unwrap();
+    drop(state);
+    let next = restart_repair_state(&dir);
+    let capture = || async {
+        let path = dir.0.join("startup.log");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(fs::File::create(&path).unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        sanitize::run_startup_sanitize(&next).await;
+        fs::read_to_string(path).unwrap()
+    };
+    let offline = capture().await;
+    assert!(
+        offline.contains("Startup repair replay pending=1 offline=1"),
+        "{offline}"
+    );
+    next.db
+        .write()
+        .execute("UPDATE backends SET status='online' WHERE id='m'", [])
+        .unwrap();
+    let done = capture().await;
+    assert!(
+        done.contains("Startup repair replay finished, pending=0 repaired=1"),
+        "{done}"
+    );
+    next.db
+        .write()
+        .execute_batch("ALTER TABLE repair_intents_v1 RENAME TO inaccessible")
+        .unwrap();
+    let failed = capture().await;
+    assert!(
+        failed.contains("Startup repair replay aborted, pending count unknown"),
+        "{failed}"
+    );
+    assert!(!failed.contains("Startup repair replay finished"));
+    assert_eq!(
+        *next.quorum_status.read().unwrap(),
+        QuorumStatus::Sanitizing
     );
 }
