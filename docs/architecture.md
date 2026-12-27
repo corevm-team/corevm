@@ -148,6 +148,18 @@ When the controller records an uncertain RAM activation, the policy response can
 
 A RAM-only restore or a successful QEMU transfer does not meet these criteria. Never silently replace a requested memory takeover with a reboot.
 
+### Acceptance criteria for a native RAM takeover
+
+The destination must resume the same guest that received the checkpoint. Record the HA operation, cluster, VM, destination host, RAM receiver instance and original destination VM start ID together. The destination start ID identifies a host-side launch. The guest OS boot ID and an in-memory marker must survive the move. A start record alone says nothing about whether the VM is currently running.
+
+| Observation | Required outcome |
+|---|---|
+| Before activation | The destination reports the original import and a paused VM. The complete CPU, device, memory and CoreSAN generations agree with the checkpoint. |
+| After the activation reply | A fresh observation shows that same destination VM running within the original deadline. The source remains unable to write. Check guest continuity and CoreSAN data before declaring success. |
+| Missing reply, changed start ID or expired deadline | Keep ownership unresolved for review. A historical acknowledgement or a fresh host heartbeat cannot settle it. |
+
+Run these checks separately for Debian and Windows 11 on native CoreVM. Record the observed downtime and the state of each writer alongside the guest results. A component test can verify the decision made for a supplied observation. Acceptance also requires evidence from both live hosts.
+
 The [RAM mirror](../libs/libcorevm/src/checkpoint.rs) accepts a complete baseline followed by consecutive deltas. `apply_ram_with_previous` returns the predecessor only once the entire frame has passed validation. A delta with zero changed pages still advances the generation. `accepted_ram` exposes the committed generation, changed page count and full reconstructed bytes. Bind the stream, sequence and contents to an independently authenticated manifest before acknowledging a generation. The [single-guest restart test](../tests/qemu/coresan.md#ram-frames-across-a-coresan-restart) checks recovery of these bytes from a real CoreSAN service.
 
 For component tests, distinguish a frame accepted into local RAM from a verified register import and from a durable replica acknowledgement. Read the registers back on every parked vCPU for the same frame and target instance. Discard the local observation after a stop, replacement or change of pause. If a quorum check fails or is interrupted, invalidate pending acknowledgements for that attempt. Recheck authority before activating a newly reserved attempt.
