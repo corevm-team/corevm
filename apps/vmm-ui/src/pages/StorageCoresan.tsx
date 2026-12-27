@@ -536,17 +536,21 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
 
   // Only the controller can confirm cluster coverage. backend_count describes a node pool.
   const awaitingBackends = isCluster && backendRead?.volume !== selectedVolume
-  const uncertain = isCluster && (awaitingBackends || backendRead?.failed ||
-    !backendRead?.complete || !backends.length)
-  const canRemove = operator && !uncertain
+  const uncertain = isCluster && (awaitingBackends || backendRead?.failed || !backendRead?.complete)
+  const emptyPool = isCluster && !uncertain && !backends.length
+  const canRemove = operator && !uncertain && !emptyPool
   const backendCount = awaitingBackends || (isCluster && backendRead?.failed && !backends.length)
-    ? '—' : uncertain ? backends.length + (de ? ' gemeldet' : ' reported') : backends.length
-  const backendHint = awaitingBackends
-    ? (de ? 'Speicher wird abgefragt…' : 'Loading storage details…')
-    : backendRead?.failed && !backends.length
-      ? (de ? 'Speicherdaten nicht abrufbar.' : 'Storage details unavailable.')
-      : (de ? 'Die Liste kann unvollständig sein. Prüfen Sie die Angaben auf den CoreSAN-Hosts.'
-        : 'The list may be incomplete. Check the CoreSAN hosts for storage details.')
+    ? '—' : emptyPool ? (de ? '0 bestätigt' : '0 confirmed')
+      : uncertain ? backends.length + (de ? ' gemeldet' : ' reported') : backends.length
+  const backendHint = emptyPool
+    ? (de ? 'Alle abgefragten CoreSAN-Hosts haben geantwortet. Ihre Speicherpools sind leer.'
+      : 'All queried CoreSAN hosts responded. Their storage pools are empty.')
+    : awaitingBackends
+      ? (de ? 'Speicher wird abgefragt…' : 'Loading storage details…')
+      : backendRead?.failed && !backends.length
+        ? (de ? 'Speicherdaten nicht abrufbar.' : 'Storage details unavailable.')
+        : (de ? 'Die Liste kann unvollständig sein. Prüfen Sie die Angaben auf den CoreSAN-Hosts.'
+          : 'The list may be incomplete. Check the CoreSAN hosts for storage details.')
   const backendsByNode = backends.reduce<Record<string, CoreSanBackend[]>>((acc, b) => {
     if (!acc[b.node_id]) acc[b.node_id] = []
     acc[b.node_id].push(b)
@@ -1132,8 +1136,8 @@ function VolumeInventory({ clusterId, operator }: { clusterId: string, operator:
                 </button>
                 {backendsExpanded && (
                   <div className="mt-3">
-                    {uncertain && <div lang={de ? 'de' : 'en'} className="flex flex-wrap items-center gap-2 mb-2">
-                      <p role="status" className="text-sm text-vmm-warning wrap-anywhere">{backendHint}</p>
+                    {(uncertain || emptyPool) && <div lang={de ? 'de' : 'en'} className="flex flex-wrap items-center gap-2 mb-2">
+                      <p role="status" className={emptyPool ? 'text-sm wrap-anywhere' : 'text-sm text-vmm-warning wrap-anywhere'}>{backendHint}</p>
                       {!awaitingBackends && <Button size="sm" onClick={() => {
                         backendToggle.current?.focus()
                         reloadBackends()

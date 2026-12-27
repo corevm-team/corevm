@@ -483,6 +483,54 @@ async function exercise(page, mode) {
       _host_id: hosts[index].id, _host_name: hosts[index].hostname,
     }))
     const completePool = [poolRows, 200, { 'X-CoreVM-Inventory': 'complete' }]
+    if (process.argv.includes('--volume-return') && process.argv.includes('--backend-empty-confirmed')) {
+      const de = width === 320
+      await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+      const key = 'san/volumes/' + id + '/backends'
+      overrides.set('san/volumes:c1', [[{ ...volume, backend_count: 0 }]])
+      const main = page.locator('main')
+      const toggle = main.getByRole('button', { name: /Storage Backends/ })
+      const retry = button(de ? 'Speicherdaten erneut laden' : 'Retry storage details')
+      const empty = de ? /CoreSAN-Hosts haben geantwortet.*Speicherpools sind leer/ : /CoreSAN hosts responded.*storage pools are empty/
+      const failed = de ? /Speicherdaten nicht abrufbar/ : /Storage details unavailable/
+      const partial = de ? /Liste kann unvollständig sein/ : /list may be incomplete/
+      const complete = [[], 200, { 'X-CoreVM-Inventory': 'complete' }]
+      async function expectState(expected, count) {
+        await main.getByText(expected).waitFor()
+        await toggle.and(page.locator(':focus')).waitFor()
+        assert((await toggle.innerText()).includes(count))
+        for (const text of [empty, failed, partial]) assert.equal(await main.getByText(text).count(), Number(text === expected))
+        assert.equal(await main.getByTitle(/^Remove (Host|Backend)$/).count(), 0)
+        await checkWidth(page)
+      }
+      for (role of ['viewer', 'operator', 'admin']) {
+        overrides.set(key, complete)
+        await open()
+        await main.locator('#volume-heading:focus').waitFor()
+        await toggle.press('Enter')
+        const confirmed = de ? '0 bestätigt' : '0 confirmed'
+        await expectState(empty, confirmed)
+        for (const [response, expected, count] of [
+          [[{ error: 'No online CoreSAN host in this cluster.' }, 503], failed, '—'],
+          [[[], 200, { 'X-CoreVM-Inventory': 'partial' }], partial, de ? '0 gemeldet' : '0 reported'],
+          [complete, empty, confirmed],
+        ]) {
+          overrides.set(key, response)
+          await page.keyboard.press('Tab')
+          await retry.and(page.locator(':focus')).waitFor()
+          assert(await retry.evaluate(el => {
+            const r = el.getBoundingClientRect()
+            return r.left >= 0 && r.right <= innerWidth && el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))
+          }))
+          await page.keyboard.press('Enter')
+          await expectState(expected, count)
+        }
+      }
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'confirmed empty pools, read failure, partial and recovery without removal')
+      return
+    }
     if (process.argv.includes('--volume-return') && process.argv.includes('--backends-incomplete')) {
       role = 'viewer'
       const de = width === 320
