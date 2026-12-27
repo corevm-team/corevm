@@ -80,3 +80,91 @@ async fn guest_coresan_open() {
         assert!(reader.read_slots(std::slice::from_ref(slot)).await.is_err());
     }
 }
+
+/// Invoked on the disposable CoreSAN target after restart, before target OPEN.
+#[tokio::test]
+#[ignore = "requires the isolated two-node CoreSAN restart-target lab on node2"]
+async fn guest_coresan_verify() {
+    use vmm_core::cluster::ColdSanReceipt;
+
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        source: String,
+        target: String,
+        checkpoint: String,
+        volume: String,
+        file_id: i64,
+        size_bytes: u64,
+        receipt: ColdSanReceipt,
+    }
+
+    let cwd = env::current_dir().unwrap();
+    let suffix = cwd
+        .to_str()
+        .and_then(|path| path.strip_prefix("/var/tmp/coresan."))
+        .expect("Expected private CoreSAN lab directory");
+    assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()));
+    assert_eq!(
+        fs::read_to_string("/proc/sys/kernel/hostname")
+            .unwrap()
+            .trim(),
+        "node2"
+    );
+    assert_eq!(fs::read_to_string("/sys/block/vdb/ro").unwrap().trim(), "1");
+    let mut interfaces = fs::read_dir("/sys/class/net")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path != Path::new("/sys/class/net/lo"));
+    assert!(Path::new("/sys/class/net/lo").is_dir());
+    let private = interfaces.next().expect("Missing private CoreSAN link");
+    assert!(interfaces.next().is_none());
+    // tests/qemu/coresan.py assigns this MAC to node2 on the private stream.
+    assert_eq!(
+        fs::read_to_string(private.join("address")).unwrap().trim(),
+        "52:54:00:77:00:12"
+    );
+
+    for name in ["verify.json", "header"] {
+        let metadata = fs::symlink_metadata(name).unwrap();
+        assert!(metadata.is_file() && metadata.len() <= 32 * 1024);
+    }
+    let bytes = fs::read("verify.json").unwrap();
+    let input: Input = serde_json::from_slice(&bytes).expect("Invalid CoreSAN verify input");
+    // Reject positional arrays, including nested manifest and request arrays.
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            == serde_json::to_value(&input).unwrap()
+    );
+    for id in [
+        &input.source,
+        &input.target,
+        &input.checkpoint,
+        &input.volume,
+    ] {
+        let parsed = uuid::Uuid::parse_str(id).unwrap();
+        assert!(!parsed.is_nil() && parsed.to_string() == *id);
+    }
+    assert!(input.source != input.target && input.file_id > 0 && input.size_bytes > 0);
+    let slot = ColdSanIdentity {
+        slot: ColdImageSlot::Disk(0),
+        uds_socket: Some(format!("/run/vmm-san/{}.sock", input.volume)),
+        volume_id: input.volume,
+        rel_path: "probe.raw".into(),
+        file_id: input.file_id,
+        size_bytes: input.size_bytes,
+    };
+    let header = fs::read_to_string("header").expect("Missing CoreSAN header");
+    let secret = header
+        .strip_prefix("X-CoreSAN-Secret: ")
+        .expect("Invalid CoreSAN header");
+    let reader = LocalOpenReader::new((Ipv4Addr::LOCALHOST, 17443).into(), &input.target, secret)
+        .expect("Invalid local CoreSAN configuration");
+    let pinned = [input.receipt];
+    let verified = reader
+        .verify_slots(&input.source, &input.checkpoint, &[slot], &pinned)
+        .await
+        .expect("Target receipt verification failed");
+    assert!(verified == pinned);
+    println!("\nAGENT_VERIFY_OK slots=1");
+}

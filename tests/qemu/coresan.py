@@ -12,8 +12,11 @@ import subprocess
 import tarfile
 import time
 import uuid
+
 from contextlib import ExitStack, contextmanager, nullcontext
 
+import coresan_agent
+import iso_metrics
 from iso_metrics import phase, http_status, evidence, link_observed, transfer_observed, generation_observed
 
 IPS = ('10.77.0.11', '10.77.0.12')
@@ -102,14 +105,21 @@ class Guest:
         except (RuntimeError, OSError):
             raise RuntimeError('Private guest command failed') from None
 
-    def start(self, key, cleanup):
+    def start(self, key, cleanup, agent_hashes=None):
         out = self.shell('umask 077; mkdir /lab && cd /lab && tar xf /dev/vdb && '
                          'mktemp -d /var/tmp/coresan.XXXXXXXX', 30)
         self.root = re.search(r'/var/tmp/coresan\.[a-zA-Z0-9]{8}\b', out)[0]
         self.run("test \"$(cat /sys/block/vdb/ro)\" = 1 && command -v curl && "
                  "dev=$(ls /sys/class/net | grep -vx lo) && ip link set \"$dev\" up && "
                  f'ip addr replace {self.ip}/24 dev "$dev" && hostname {self.name}')
-        config = (f'[server]\nbind="{self.ip}"\nport=17443\n[data]\ndata_dir="{self.root}/data"\n'
+        bind = self.ip
+        if agent_hashes:
+            coresan_agent.check_binaries(self, agent_hashes)
+            if self.index == 1:
+                # node2 has only lo and the private QEMU stream. The agent requires 127.0.0.1.
+                self.run('test "$(ls /sys/class/net | wc -l)" = 2 && ip link set lo up')
+                bind = '0.0.0.0'
+        config = (f'[server]\nbind="{bind}"\nport=17443\n[data]\ndata_dir="{self.root}/data"\n'
                   f'fuse_root="{self.root}/mounts"\n[peer]\nport=17444\nsecret="{key}"\n'
                   '[benchmark]\nenabled=false\n[dedup]\nenabled=false\n')
         # Backslash escapes, not literal newlines, on the interactive serial console.
@@ -337,7 +347,8 @@ def more_generations(guests, request, path, initial, pid, first):
     return receipt, data
 
 
-def replicate(guests, volume, before_put=False, restart=False, series=False):
+def replicate(guests, volume, before_put=False, restart=False, series=False, agent_hashes=None):
+    require(not agent_hashes or restart, 'Agent requires target restart')
     a, b = guests
     data = b'across-boundary' + secrets.token_hex(16).encode()
     request = dict(checkpoint_id=str(uuid.uuid4()), source_node=a.node, target_node=b.node,
@@ -398,6 +409,16 @@ def replicate(guests, volume, before_put=False, restart=False, series=False):
         with phase('restart_verify', b.name):
             require(canonical(b.api(API+'verify', receipt)) == canonical(receipt),
                     'Target receipt changed after restart')
+            if agent_hashes:
+                document = canonical(dict(source=a.node, target=b.node, checkpoint=request['checkpoint_id'],
+                                          volume=volume, file_id=file_id(volume), size_bytes=OFFSET + len(data),
+                                          receipt=receipt)).encode()
+                iso_metrics.agent_input(hashlib.sha256(document).hexdigest())
+        if agent_hashes:
+            with phase('agent_verify', b.name):
+                b.vm.preview.step('CoreSAN · aktuellen Beleg über den Zielagenten prüfen')
+                digest = coresan_agent.verify(b, agent_hashes, document)
+                iso_metrics.agent_input(digest, coresan_agent.MARKER)
     with phase('uds_target', b.name):
         _, readback = b.io(volume, series=True) if series else b.io(volume)
         require(readback == data, 'Target readback mismatch')
@@ -477,15 +498,20 @@ def link_outage(guests, command=None):
             a.vm.preview.step('CoreSAN · Verbindung und Quorum wiederhergestellt')
 
 
-def pack(root, binary):
+def pack(root, binary, agent=None):
     helper = root / 'coresan-io'
     require(binary.is_file() and not binary.is_symlink(), 'Expected regular vmm-san binary')
+    if agent is not None:
+        require(agent.is_file() and not agent.is_symlink() and not agent.samefile(binary),
+                'Expected a separate regular agent test binary')
     subprocess.run(['cc', '-static', '-Wall', '-Wextra', '-Werror', '-O2',
                     Path(__file__).with_name('coresan_io.c'), '-o', helper], check=True, timeout=60)
     lib = Path('/usr/lib/x86_64-linux-gnu')
     files = [lib / n for n in ('ld-linux-x86-64.so.2', 'libc.so.6', 'libgcc_s.so.1', 'libm.so.6', 'libfuse3.so.4')]
     with tarfile.open(root / 'tools.tar', 'w', dereference=True) as tar:
         tar.add(binary, 'vmm-san', recursive=False)
+        if agent is not None:
+            tar.add(agent, 'agent-tests', recursive=False)
         for file in [helper, *files]:
             tar.add(file, file.name, recursive=False)
 
@@ -493,8 +519,14 @@ def pack(root, binary):
 def run(root, stack, args, qemu, shell):
     from iso_metrics import identify
     with phase('coresan_payload'):
-        pack(root, args.coresan)
-        identify(args.coresan, 'san_sha256')
+        agent = getattr(args, 'coresan_agent', None)
+        pack(root, args.coresan, agent)
+        agent_hashes = None
+        if agent is not None:
+            agent_hashes = coresan_agent.payload_hashes(root / 'tools.tar')
+            iso_metrics.agent_payload(*agent_hashes)
+        else:
+            identify(args.coresan, 'san_sha256')
         disks = [root / (name + '.qcow2') for name in NODES]
         for disk in disks:
             qemu['overlay'](args.image, disk)
@@ -517,9 +549,9 @@ def run(root, stack, args, qemu, shell):
                 qemu['login'](console)
                 console.sendall(b"stty -echo; PS1=''; echo SHELL-$$\r")
                 qemu['expect'](console, rb'SHELL-\d+', 15)
-                guest.start(key, cleanup)
+                guest.start(key, cleanup, agent_hashes)
         provision(guests, key, volume)
-        replicate(guests, volume, args.interrupt_before_put, args.restart_target, args.generations)
+        replicate(guests, volume, args.interrupt_before_put, args.restart_target, args.generations, agent_hashes)
         if args.interrupt_link:
             interrupt_link(guests)
     for guest in guests:

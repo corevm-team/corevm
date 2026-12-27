@@ -189,10 +189,10 @@ class Replication(unittest.TestCase):
             self.assertEqual(guest.io(self.volume, self.payload), (123, self.payload))
             guest.release()
 
-    def record(self, link=False, stop_error=False, before_put=False, restart=False, series=False):
+    def record(self, link=False, stop_error=False, before_put=False, restart=False, series=False, agent=False):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = root / 'simulated.jsonl'
-        args = SimpleNamespace(coresan=True, generations=series, interrupt_before_put=before_put, restart_target=restart, accel='kvm', interrupt_link=link, metrics=self.path,
+        args = SimpleNamespace(coresan=True, coresan_agent=agent, generations=series, interrupt_before_put=before_put, restart_target=restart, accel='kvm', interrupt_link=link, metrics=self.path,
                                no_slirp=False, diagnose_network=False)
         with iso_metrics.measurements(args):
             for name in ('lock', 'setup'):
@@ -200,7 +200,11 @@ class Replication(unittest.TestCase):
                     pass
             with iso_metrics.GuestStack():
                 with iso_metrics.phase('coresan_payload'):
-                    iso_metrics.identify(Path(__file__), 'san_sha256')
+                    hashes = ('a'*64, 'b'*64) if agent else None
+                    if hashes:
+                        iso_metrics.agent_payload(*hashes)
+                    else:
+                        iso_metrics.identify(Path(__file__), 'san_sha256')
                 for name in ('launch', 'coresan_start', 'coresan_join', 'coresan_volume'):
                     for node in ([None] if name == 'coresan_join' else san.NODES):
                         with iso_metrics.phase(name, node):
@@ -215,7 +219,7 @@ class Replication(unittest.TestCase):
                         iso_metrics.http_status(200)
                 try:
                     with patch.object(san, 'quorum', quorum), patch.object(san.time, 'sleep'):
-                        san.replicate(self.guests, self.volume, before_put, restart, series)
+                        san.replicate(self.guests, self.volume, before_put, restart, series, hashes)
                         if link:
                             san.interrupt_link(self.guests, Mock())
                 finally:
@@ -458,6 +462,60 @@ class Replication(unittest.TestCase):
         self.assertIn('previous.pid', daemon.run.call_args_list[-1].args[0])
         with self.assertRaises(ValueError):
             iso_metrics.verify([r for r in self.rows() if r.get('phase') != 'restart_verify'])
+
+    def agent_guest(self, marker='AGENT_VERIFY_OK slots=1'):
+        self.setup_restart()
+
+        def run(script, timeout=15):
+            if script.startswith('sha256sum '):
+                return 'a'*64 + '  /lab/vmm-san\r\n' + 'b'*64 + '  /lab/agent-tests'
+            if 'base64 -d' in script:
+                self.document = base64.b64decode(script.split('printf %s ')[1].split()[0])
+                self.assertIn(hashlib.sha256(self.document).hexdigest(), script)
+                self.assertLess(len(script), 3500)
+                return ''
+            self.assertIn('/lab/agent-tests --exact agent::open_guest::guest_coresan_verify '
+                          '--ignored --nocapture --test-threads=1', script)
+            self.events.append('agent')
+            return marker
+        self.b.run.side_effect = run
+
+    def test_restart_agent_binds_replacement_before_read(self):
+        self.agent_guest()
+        self.record(restart=True, agent=True)
+        self.assertEqual(self.events[-6:], ['restart', 'superseded', 'other_volume', 'verify', 'agent', 'read'])
+        obj = json.loads(self.document)
+        self.assertEqual(obj.pop('receipt')['manifest']['request'], self.request)
+        self.assertEqual(obj, dict(source=self.a.node, target=self.b.node, volume=self.volume,
+                                   checkpoint=self.request['checkpoint_id'], file_id=san.file_id(self.volume),
+                                   size_bytes=4140))
+        rows = self.rows()
+        self.assertNotIn(self.volume, self.path.read_text())
+        result = iso_metrics.verify(rows, require_scenario='restart_target_agent')
+        self.assertEqual((result['san_sha256'], result['agent_sha256']), ('a'*64, 'b'*64))
+        self.assertEqual(result['ha'], result['migration'])
+        i = next(i for i, row in enumerate(rows) if row.get('phase') == 'agent_verify')
+        for change in (dict(node='node1'), dict(agent_marker='AGENT_VERIFY_OK slots=2'),
+                       dict(agent_sha256='e'*64), dict(san_sha256='d'*64), dict(agent_input_sha256='f'*64)):
+            with self.assertRaises(ValueError):
+                iso_metrics.verify(rows[:i]+[dict(rows[i], **change)]+rows[i+1:])
+        for altered in (rows[:i]+rows[i+1:], rows[:i]+[rows[i+1], rows[i]]+rows[i+2:]):
+            with self.assertRaises(ValueError):
+                iso_metrics.verify(altered)
+        with self.assertRaises(ValueError):
+            iso_metrics.verify(rows, require_scenario='restart_target')
+
+    def test_restart_agent_serial_failure_blocks_target(self):
+        self.agent_guest('AGENT_VERIFY_OK slots=1\nprivate-secret')
+        self.rejected('agent_verify', 'node2', restart=True, agent=True)
+        self.b.io.assert_not_called()
+
+    def test_restart_agent_requires_actual_binary_pair(self):
+        self.agent_guest()
+        self.b.run.side_effect = None
+        self.b.run.return_value = '0'*64 + '  /lab/vmm-san'
+        self.rejected('agent_verify', 'node2', restart=True, agent=True)
+        self.b.io.assert_not_called()
 
     def test_restart_rejects_replaced_node(self):
         daemon = self.setup_restart()

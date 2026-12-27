@@ -106,7 +106,7 @@ class Run:
             elif getattr(args, 'interrupt_before_put', False):
                 self.meta['scenario'] = 'before_put'
             elif getattr(args, 'restart_target', False):
-                self.meta['scenario'] = 'restart_target'
+                self.meta['scenario'] = 'restart_target_agent' if getattr(args, 'coresan_agent', None) else 'restart_target'
 
         elif self.meta['boot'] == 'serial_kernel':
             self.meta['probe_protocol'] = 'framed-v1'
@@ -218,6 +218,20 @@ def inventory_observed(count):
     fields = _active.get()
     if fields is not None:
         fields.update(volume_count=count, inventory='empty' if not count else 'listed', disk_io='untested')
+
+
+def agent_payload(service, agent):
+    run = _current.get()
+    if run:
+        run.meta.update(san_sha256=service, agent_sha256=agent)
+
+
+def agent_input(digest, marker=None):
+    fields = _active.get()
+    if fields is not None:
+        fields['agent_input_sha256'] = digest
+        if marker is not None:
+            fields['agent_marker'] = marker
 
 
 def evidence(payload, manifest):
@@ -534,7 +548,7 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
         expected.append(require('coresan_join'))
         expected.extend(require('coresan_volume', node) for node in (a, b))
         scenario = result.get('scenario', 'baseline')
-        if scenario not in ('baseline', 'before_put', 'restart_target', 'generations') or (
+        if scenario not in ('baseline', 'before_put', 'restart_target', 'restart_target_agent', 'generations') or (
                 scenario != 'baseline' and result['interrupt_link']):
             raise ValueError('Invalid CoreSAN scenario')
 
@@ -580,15 +594,33 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
                     seen.add(value)
             if row['write_sha256'] != result['payload_sha256'] or row['generation_sha256'] != result['manifest_sha256']:
                 raise ValueError('Target read did not match final generation')
-        if scenario == 'restart_target':
+        if scenario in ('restart_target', 'restart_target_agent'):
             expected.append(require('new_checkpoint', a, b))
         expected.append(require('uds_close', a))
         if scenario == 'before_put':
             expected.append(require('transfer_synced', a, b))
-        if scenario == 'restart_target':
+        if scenario in ('restart_target', 'restart_target_agent'):
             expected.extend(require(name, b) for name in
                             ('target_shutdown', 'target_restart', 'restart_quorum',
                              'reject_superseded', 'reject_other_volume', 'restart_verify'))
+        if scenario == 'restart_target_agent':
+            agent = require('agent_verify', b)
+            expected.append(agent)
+            binary = result.get('agent_sha256', '')
+            document = agent.get('agent_input_sha256', '')
+            if (not re.fullmatch('[a-f0-9]{64}', binary) or binary == result[digest]
+                    or not re.fullmatch('[a-f0-9]{64}', document)
+                    or require('restart_verify', b).get('agent_input_sha256') != document
+                    or agent.get('agent_marker') != 'AGENT_VERIFY_OK slots=1'):
+                raise ValueError('Missing target agent proof')
+            for row in rows:
+                phase_name = row.get('phase')
+                if (row.get('agent_sha256') != (None if row is rows[0] or phase_name in ('lock', 'setup') else binary)
+                        or ('agent_marker' in row) != (row is agent)
+                        or ('agent_input_sha256' in row) != (phase_name in ('restart_verify', 'agent_verify'))):
+                    raise ValueError('Mixed agent proof')
+        elif any({'agent_sha256', 'agent_marker', 'agent_input_sha256'}.intersection(row) for row in rows):
+            raise ValueError('Unexpected agent proof')
         expected.append(require('uds_target', b))
         if result['interrupt_link']:
             for name in ('link_baseline', 'link_down', 'link_restore'):
@@ -905,7 +937,7 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description='Verify one ISO or CoreSAN JSONL file or one lab log with ISO_METRIC lines.')
     parser.add_argument('log', type=Path)
-    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'generations', 'iso', 'iso_serial', 'iso_reboot'))
+    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'restart_target_agent', 'generations', 'iso', 'iso_serial', 'iso_reboot'))
     parser.add_argument('--require-iso-sha256', action='store_true', help='Require verified builder checksum')
     parser.add_argument('--check-guest-ovmf', action='store_true', help='Require installed Bookworm firmware files')
     parser.add_argument('--check-san-inventory', action='store_true', help='Require read-only inventory comparison')

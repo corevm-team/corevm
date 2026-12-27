@@ -36,6 +36,31 @@ These checks cover transport interruption and a controlled service restart. Phys
 
 A successful replication report keeps migration and high availability blocked. Those require runtime evidence for each VM slot, a verified target generation and exclusive writer handoff. RAM takeover also needs the complete paused VM state, quorum and fencing. See the [architecture and acceptance criteria](../../docs/architecture.md).
 
+### Verify the current receipt with the Linux agent
+
+For a coordinated two-node run, the optional agent check exercises the [target reader](../../apps/vmm-server/src/agent/coresan_open.rs) after the CoreSAN service restarts. Build the Linux test executable from the same checkout as the service. Run the following in Bash from the repository root with the same lab reservation and image as above.
+
+```bash
+set -euo pipefail
+cargo build --offline -p vmm-san -j 1
+agent=$(cargo test --offline -p vmm-server --bin vmm-server --no-run -j 1 --message-format=json |
+  python3 -c 'import json, sys
+paths = {m["executable"] for m in map(json.loads, sys.stdin)
+         if m.get("executable") and m["target"]["name"] == "vmm-server" and m["profile"]["test"]}
+if len(paths) != 1:
+    sys.exit("Expected one Linux agent test executable")
+print(paths.pop())')
+"$agent" --exact agent::open_guest::guest_coresan_verify --ignored --list |
+  grep -Fx 'agent::open_guest::guest_coresan_verify: test'
+mkdir -p dist/qemu-lab/QEMU
+run="dist/qemu-lab/QEMU/agent-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+python3 -B tests/qemu/lab.py --accel kvm --coresan "${CARGO_TARGET_DIR:-target}/debug/vmm-san" \
+  --restart-target --coresan-agent "$agent" --metrics "$run"
+python3 -B tests/qemu/iso_metrics.py --require-accel kvm --require-scenario restart_target_agent "$run"
+```
+
+Only the isolated target guest binds the test service to both loopback and its private link. The agent always contacts loopback. The lab checks both executable hashes, rejects the superseded receipt and a foreign volume, and verifies the current receipt again before opening the target disk. Require the single `AGENT_VERIFY_OK slots=1` marker in the agent phase, independent target readback, both service stops and successful cleanup. This scenario covers one replicated image. It cannot prove exclusive ownership or safe activation of a VM.
+
 ## AHCI reset during a CoreSAN read
 
 The [guest test](../../libs/libcorevm/src/devices/ahci/coresan_reset.rs) writes two different sectors across a chunk boundary and flushes them. A local relay holds the first read reply from the real service until after controller reset and slot reuse. The test checks guest memory, completion state and interrupt delivery before accepting the second read and confirming CLOSE. All data lives in one disposable Debian guest. This exercises the AHCI device model inside the guest, without a nested VM or a cluster.
