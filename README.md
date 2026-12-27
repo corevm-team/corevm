@@ -11,7 +11,7 @@
 
 Full PC hardware emulation with KVM acceleration — create, manage, and run real
 operating systems without depending on QEMU or any external emulator.
-Single-node or multi-node cluster deployments with DRS, restart HA and cold migration on shared storage.
+Manage individual hosts or a cluster and review placement recommendations. See [cluster readiness](docs/architecture.md#moving-a-vm) before planning a move or recovery.
 
 <br>
 
@@ -99,16 +99,16 @@ CoreVM ships with **vmm-server**, **vmm-cluster**, and **vmm-ui** — a full-fea
 ### Cluster Orchestration (vmm-cluster)
 
 - **Multi-Node Management** — central authority managing multiple vmm-server nodes
-- **DRS (Distributed Resource Scheduler)** — automatic VM load balancing with per-VM/group exclusions
-- **High Availability** — automatic VM failover when nodes go offline, with state reconciliation
-- **Cold migration** — shared storage with per-VM handover checks
-- **Host Maintenance Mode** — safely drain VMs before host maintenance
+- **DRS (Distributed Resource Scheduler)** — placement recommendations with VM and group exclusions
+- **High Availability** — restart and CoreSAN RAM mirror policies, recovery journals and diagnostics
+- **Cold migration** — admission checks for stopped VMs with CoreSAN disks
+- **Host Maintenance Mode** — choose migration or shutdown and verify which VMs remain
 - **SDN (Software-Defined Networking)** — cluster-wide virtual networks with integrated DHCP, DNS, and PXE
 - **Storage Wizard** — register a CoreSAN volume after checking its identity on each selected cluster host
 - **Notifications** — email, webhook, and log channels with configurable rules and cooldowns
 - **LDAP / Active Directory** — external authentication with group-to-role mapping
 - **Managed Mode Enforcement** — blocks direct API access on managed nodes, redirects to cluster
-- **State Reconciler** — prevents split-brain after node reconnect
+- **State Reconciler** — checks VM ownership when nodes reconnect
 - **Events & Alarms** — cluster event logging and alert system
 - **Task Tracking** — monitor long-running operations (migrations, provisioning)
 
@@ -607,16 +607,18 @@ libcorevm exposes 58 C ABI functions for dynamic loading (`dlopen`/`dlsym`):
 - [x] User & group management with audit logging
 - [x] **Cluster management** — multi-node orchestration (vmm-cluster)
 - [x] **DRS** — Distributed Resource Scheduler with exclusion rules
-- [x] **High Availability** — automatic VM failover with state reconciliation
+- [x] HA policy configuration and recovery diagnostics
+- [ ] Automatic restart with independently verified fencing
+- [ ] CoreSAN RAM takeover with verified device state and exclusive writer handoff
 - [ ] Native live migration with complete CPU, device, memory and disk state
-- [x] **Host maintenance mode** — safe node drain before maintenance
-- [x] **Datastores** — cluster-wide shared storage
+- [x] **Host maintenance mode** — impact review and task tracking
+- [x] **Datastores** — CoreSAN volume inventory across hosts
 - [x] **Storage Wizard** — register a CoreSAN volume after checking its identity on each selected cluster host
 - [x] **SDN** — software-defined networking with DHCP, DNS, and PXE
 - [x] **Notifications** — email, webhook, and log channels with rules
 - [x] **LDAP / Active Directory** — external authentication integration
 - [x] **Managed mode enforcement** — API guard on cluster-managed nodes
-- [x] **State reconciler** — split-brain prevention on node reconnect
+- [x] **State reconciler** — ownership checks on node reconnect
 - [x] **Events & Alarms** — cluster event logging and alert system
 
 ---
@@ -640,22 +642,23 @@ CoreVM includes **vmm-cluster** — a central authority for managing multiple vm
         └──────────┘  └──────────┘  └──────────┘
 ```
 
-### Key Features
+### Before moving or recovering a VM
 
-- **DRS (Distributed Resource Scheduler)** — automatically balances VM workloads across hosts, with per-VM and resource-group exclusions
-- **High Availability** — restarts failed VMs on healthy nodes, with state reconciliation on reconnect
-- **Cold migration** — shared storage with per-VM handover checks
-- **Host Maintenance Mode** — safely drain VMs before host maintenance
+Review the [migration checks](docs/architecture.md#moving-a-vm) and [recovery journal](docs/architecture.md#recovery-after-a-lost-ha-task). The controller can diagnose placement and storage conflicts. Production handoff remains blocked until CoreSAN can verify each open disk and the destination replica, and recovery requires independent fencing and activation evidence. Native live migration and automatic failover are still pending.
+
+A maintenance request can leave VMs on the host. Check the task, guest state and ownership before servicing it.
+
+### Cluster services
+
 - **SDN (Software-Defined Networking)** — cluster-wide virtual networks with integrated DHCP, DNS, and PXE boot
   - Static DHCP reservations, automatic DNS A-record registration, PXE boot configuration
   - dnsmasq config generation, VLAN support, input validation (CIDR, IP, MAC)
 - **Storage Wizard** — register a CoreSAN volume after checking its identity on each selected cluster host
-  - Automatic package detection and installation, volume creation, mount on all hosts
 - **Notifications** — email (SMTP), webhook (with HMAC signing), and log channels
   - Configurable rules with severity filters, category matching, and cooldowns
 - **LDAP / Active Directory** — external authentication with group-to-role mapping and TLS support
 - **Managed Mode Enforcement** — blocks direct API access on cluster-managed vmm-server nodes
-- **State Reconciler** — prevents split-brain after node reconnect (stops duplicate VMs, reclaims orphans)
+- **State Reconciler** — checks VM ownership when nodes reconnect
 - **Events & Alarms** — centralized event logging and alert system
 - **Task Tracking** — monitor migrations, provisioning, and other long-running operations
 
