@@ -2786,6 +2786,79 @@ async function exercise(page, mode) {
     const data = { ...installedSnapshot(), source: running('h0'), target: running('h1'),
       recovery: { cluster_start_blocked: true, ha_blocked: false, target_start: null,
         next_checks: [{ code: 'investigate_dual_writer_risk', host_id: null }] } }
+    if (process.argv.includes('--switch-vm')) {
+      role = 'operator'
+      await page.routeWebSocket('**/*', socket => socket.onMessage(() => errors.push('Unexpected console input')))
+      const twins = ['vm0', 'vm1'].map(id => ({ ...vms[0], id, state: 'paused' }))
+      overrides.set('vms', [twins])
+      for (const vm of twins) overrides.set('vms/' + vm.id, [{ vm, config: { ...vm,
+        disk_images: ['/vmm/san/archive/' + vm.id + '.raw'] } }])
+      const second = 'vms/vm1/migration/status'
+      overrides.set(second, noMigration)
+      await page.addInitScript(() => {
+        // Observe actual XHR completion (including cancellation) without changing its behaviour.
+        const open = XMLHttpRequest.prototype.open
+        window.finishedReads = 0
+        XMLHttpRequest.prototype.open = function (...args) {
+          if (String(args[1]).endsWith('/vms/vm0/migration/status'))
+            this.addEventListener('loadend', () => window.finishedReads++, { once: true })
+          return open.apply(this, args)
+        }
+      })
+      async function expert(id) {
+        await main.locator('[data-vm-id="' + id + '"]').waitFor()
+        await button('Cold migrate').press('Enter')
+        const dialog = page.getByRole('dialog', { name: 'Cold migration' })
+        await dialog.getByText(/Source state · paused/).waitFor()
+        await button('Expert mode').press('Enter')
+        await page.keyboard.press('Tab')
+        const link = dialog.getByRole('link', { name: 'Migration diagnosis' })
+        await link.and(page.locator(':focus')).waitFor()
+        assert.equal(await link.getAttribute('href'), '/vms/' + id + '?tab=migration')
+        await page.keyboard.press('Enter')
+        await main.locator('#migration-diagnosis:focus').waitFor()
+        await main.getByText('VM ID · ' + id, { exact: true }).waitFor()
+      }
+      for (const lang of ['de', 'en']) {
+        overrides.set(key, [data])
+        await visit('/vms/vm0')
+        await page.evaluate(value => Object.defineProperty(navigator, 'language', { value }), lang)
+        await expert('vm0')
+        const alert = main.getByRole('alert').filter({ hasText: lang === 'de' ? /Beide Hosts melden eine aktive VM/ : /Both hosts report an active VM/ })
+        await alert.waitFor()
+        assert.equal(await alert.getAttribute('lang'), lang)
+        let release
+        overrides.set(key, new Promise(resolve => { release = resolve }))
+        const request = page.waitForRequest(req => req.url().endsWith('/api/' + key))
+        await button('Refresh diagnosis').press('Enter')
+        await request
+        await main.getByText(/Reading migration records/).waitFor()
+        assert.equal(await alert.count(), 0)
+        if (width < 1024) await button('Open navigation').press('Enter')
+        if (await button('Inventory').getAttribute('aria-pressed') === 'false') await button('Inventory').press('Enter')
+        await page.locator('aside').getByRole('link', { name: 'billing-db · vm1', exact: true }).press('Enter')
+        await page.waitForURL(origin + '/vms/vm1')
+        await expert('vm1')
+        const empty = main.getByText('No cold migration found for this VM.')
+        await empty.waitFor()
+        await page.keyboard.press('Tab')
+        const refresh = button('Refresh diagnosis').and(page.locator(':focus'))
+        await refresh.waitFor()
+        release([data])
+        await page.waitForFunction(() => window.finishedReads === 2)
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+        assert(await refresh.isVisible())
+        assert(await empty.isVisible())
+        assert.equal(await main.getByText(/Beide Hosts melden|Both hosts report|Migration #8|VM ID · vm0/).count(), 0)
+        assert.equal(await main.getByRole('alert').count(), 0)
+        await checkWidth(page)
+      }
+      assert.deepEqual(diagnoses, [key, key, second, key, key, second].map(path => ['operator', path, 'GET']))
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'late dual-active diagnosis cannot replace the second VM or take focus in German or English')
+      return
+    }
     overrides.set(key, [data])
     await visit('/vms/vm0?tab=migration')
     const de = await page.evaluate(() => navigator.language.startsWith('de'))
