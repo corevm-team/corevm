@@ -4970,7 +4970,7 @@ async function exercise(page, mode) {
     assert.deepEqual(writes, [])
     return
   }
-  if (process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows')) {
+  if (process.argv.includes('--vgpu-mixed') || process.argv.includes('--vgpu-ambiguous') || process.argv.includes('--vgpu') || process.argv.includes('--vgpu-units') || process.argv.includes('--vgpu-rows')) {
     await vgpuChecks(page, visit, button, overrides, gpuPath, gpuKey)
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
@@ -6516,6 +6516,10 @@ async function gpuLossChecks(page, visit, button, overrides, path, key, cluster)
 }
 
 async function vgpuChecks(page, visit, button, overrides, path, key) {
+  const de = page.viewportSize().width === 320
+  if (process.argv.includes('--vgpu-mixed') || process.argv.includes('--vgpu-ambiguous')) {
+    await page.addInitScript(lang => Object.defineProperty(navigator, 'language', { value: lang }), de ? 'de-DE' : 'en-US')
+  }
   const bdf = '0000:01:00.0'
   const gpu = { model: 'RTX 5090', bdf, vendor: '10de', device: '2b85', driver: 'nvidia', profiles: [],
     vram_bytes: 32 * GiB, group_members: [], exclusive_blockers: [], iommu_group: null }
@@ -6540,6 +6544,126 @@ async function vgpuChecks(page, visit, button, overrides, path, key) {
     assert.equal(await plan.getByText(/GPU time exceeds/).count(), Number(blockers.includes('TimeOverbooked')))
     assert.equal(await plan.getByText(/exceeds the reported VRAM/).count(), Number(blockers.includes('VramOverbooked')))
     await checkWidth(page)
+  }
+  if (process.argv.includes('--vgpu-mixed')) {
+    const second = { ...gpu, bdf: '0000:02:00.0', vram_bytes: 8 * GiB }
+    const duplicate = { ...second, vram_bytes: GiB }
+    const refresh = button('Refresh GPUs')
+    const select = page.getByRole('combobox', { name: 'GPU for budget planning' })
+    const requests = []
+    page.on('request', req => {
+      if (req.method() === 'POST' && req.url().endsWith(key + '/check')) requests.push(req.postDataJSON())
+    })
+    async function inventory(devices, unique, repeated) {
+      overrides.set(key, [{ devices }])
+      await refresh.press('Enter')
+      const card = page.getByRole('article').filter({ has: page.getByRole('heading', { name: unique.model + ' · ' + unique.bdf }) })
+      await card.getByText('No manufacturer profiles reported.').waitFor()
+      assert.match(await card.innerText(), new RegExp('VRAM ' + (unique.vram_bytes / GiB) + ' GiB'))
+      assert.equal(await page.getByRole('heading', { name: repeated.model + ' · ' + repeated.bdf }).count(), 0)
+      await page.getByRole('alert').filter({ hasText: repeated.bdf }).waitFor()
+      assert.deepEqual(await select.locator('option').evaluateAll(options => options.map(o => o.value)), ['', unique.bdf])
+      assert.equal(await select.inputValue(), '')
+      assert.equal(await field('VM ID 1').inputValue(), '')
+      assert.equal(await total.count(), 0)
+      assert.equal(await plan.count(), 1)
+      await field('VM ID 1').fill('a')
+      await field('Time limit 1 (%)').fill('35')
+      await field('Video memory 1').fill('2')
+      assert(await check.isDisabled())
+      await field('Video memory 1').press('Enter')
+      assert.doesNotMatch(await plan.innerText(), /of reported VRAM left|Memory limit exceeded|VRAM capacity unknown/)
+      await checkWidth(page)
+    }
+    await inventory([second, gpu, duplicate], gpu, second)
+    await select.focus()
+    await page.keyboard.press('ArrowDown')
+    assert.equal(await select.inputValue(), bdf)
+    assert.equal(await field('Video memory 1').inputValue(), '2')
+    await plan.getByText('30 GiB of reported VRAM left in this plan.').waitFor()
+    await submit([a], [])
+    await plan.getByText(/No budget conflict reported/).waitFor()
+    await inventory([gpu, duplicate, second], gpu, second)
+    await select.focus()
+    await page.keyboard.press('ArrowDown')
+    assert.equal(await select.inputValue(), bdf)
+    await inventory([second, gpu, { ...gpu, vram_bytes: GiB }], second, gpu)
+    assert.deepEqual(requests, [{ mode: 'corevm_vgpu', bdf, assignments: [a] }])
+    console.log(page.viewportSize().width, key, 'mixed inventory keeps unique diagnostics, explicit selection and reset')
+    return
+  }
+  if (process.argv.includes('--vgpu-ambiguous')) {
+    const time = field('Time limit 1 (%)')
+    const memory = field('Video memory 1')
+    const conflict = plan.getByRole('alert').filter({ hasText: de ? /PCI-Adresse 0000:01:00.0 ist mehrfach/ : /PCI address 0000:01:00.0 more than once/ })
+    const requests = []
+    page.on('request', req => {
+      if (req.method() === 'POST' && req.url().endsWith(key + '/check')) requests.push(req.postDataJSON())
+    })
+    await field('VM ID 1').fill('a')
+    await time.fill('35')
+    await memory.fill('2')
+    await button('Add VM to plan').press('Enter')
+    await page.keyboard.type('b')
+    await page.keyboard.press('Tab')
+    await page.keyboard.type('75')
+    await page.keyboard.press('Tab')
+    await page.keyboard.type('1')
+    await submit([a, { vm_id: 'b', time_percent: 75, vram_bytes: GiB }], ['TimeOverbooked', 'AmbiguousDevice'])
+    async function visibleHelp() {
+      await conflict.and(page.locator(':focus')).waitFor()
+      assert(await conflict.evaluate(el => {
+        const r = el.getBoundingClientRect()
+        return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight &&
+          el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))
+      }))
+    }
+    await visibleHelp()
+    assert.match(await conflict.innerText(), de ? /VRAM-Kapazität ist unklar.*Refresh GPUs.*löscht.*genau einmal/ : /VRAM capacity is unconfirmed.*Refresh GPUs.*clears the draft.*only once/)
+    assert.doesNotMatch(await plan.innerText(), /Unrecognized|of reported VRAM left|No budget conflict/)
+    await button('Review time limits').press('Enter')
+    await time.and(page.locator(':focus')).waitFor()
+    await page.keyboard.press('Control+a')
+    await page.keyboard.type('20')
+    assert.equal(await memory.inputValue(), '2')
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Control+a')
+    await page.keyboard.type('8')
+    assert.equal(await time.inputValue(), '20')
+    assert.equal(await memory.inputValue(), '8')
+    await plan.getByText('5% of scheduled time left in this plan.').waitFor()
+    assert.equal(await conflict.count(), 1)
+    assert.equal(await total.count(), 0)
+    assert(await check.isDisabled())
+    await checkWidth(page)
+    overrides.set(key, [{ devices: [gpu, { ...gpu, vram_bytes: GiB }] }])
+    await button('Refresh GPUs').press('Enter')
+    await field('VM ID 2').waitFor({ state: 'detached' })
+    await conflict.waitFor()
+    assert.equal(await page.getByLabel('GPU for budget planning').count(), 0)
+    assert.equal(await field('VM ID 1').inputValue(), '')
+    await field('VM ID 1').fill('draft')
+    await time.fill('38')
+    await memory.fill('7')
+    assert(await check.isDisabled())
+    await memory.press('Enter')
+    assert.doesNotMatch(await plan.innerText(), /of reported VRAM left|Memory limit exceeded/)
+    assert.match(await plan.innerText(), /Performance is not guaranteed/)
+    await checkWidth(page)
+    overrides.set(key, [{ devices: [gpu] }])
+    await button('Refresh GPUs').press('Enter')
+    await page.getByText('No manufacturer profiles reported.').waitFor()
+    assert.equal(await conflict.count(), 0)
+    assert.equal(requests.length, 1)
+    await field('VM ID 1').fill('a')
+    await time.fill('35')
+    await memory.fill('2')
+    await submit([a], ['AmbiguousDevice'])
+    await visibleHelp()
+    assert.doesNotMatch(await plan.innerText(), /No budget conflict|Unrecognized|of reported VRAM left|Plan and inventory disagree/)
+    assert.equal(requests.length, 2)
+    console.log(page.viewportSize().width, key, 'ambiguous GPU budget and duplicate inventory, no automatic device or check')
+    return
   }
   if (process.argv.includes('--vgpu-rows')) {
     const next = button('Go to first error')

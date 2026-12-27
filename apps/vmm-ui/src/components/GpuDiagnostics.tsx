@@ -213,7 +213,7 @@ function GpuList({ endpoint, refreshId }: { endpoint: string, refreshId: string 
       setFailure(diagnosticError(error))
       throw error
     })
-    if (!Array.isArray(data.devices) || new Set(data.devices.map(d => d?.bdf)).size !== data.devices.length ||
+    if (!Array.isArray(data.devices) ||
       data.devices.some(d => typeof d?.bdf !== 'string' || !d.bdf.trim() || !isCodes(d.exclusive_blockers) ||
       !isCodes(d.group_members) || (d.profiles !== null && (!Array.isArray(d.profiles) || d.profiles.some(p => !p?.id))))) {
       throw new Error('Invalid GPU inventory')
@@ -224,10 +224,18 @@ function GpuList({ endpoint, refreshId }: { endpoint: string, refreshId: string 
   if (state === 'loading') return <p role="status">Loading GPUs…</p>
   if (state === 'error') return <p role="alert">Cannot read GPU inventory. {failure || 'Invalid host response.'}</p>
   if (!devices.length) return <p role="status">No GPU devices reported by this host. Check the host inventory, then use Refresh GPUs.</p>
+  // Exclude every occurrence of a repeated address, regardless of inventory order.
+  const counts = new Map<string, number>()
+  for (const device of devices) {
+    const address = device.bdf.trim().toLowerCase()
+    counts.set(address, (counts.get(address) ?? 0) + 1)
+  }
+  const unique = devices.filter(device => counts.get(device.bdf.trim().toLowerCase()) === 1)
+  const duplicates = [...counts].filter(([, count]) => count > 1).map(([address]) => address)
   return <>
     {devices.length > 1 && <article className="wrap-anywhere"><Card className="space-y-3">
-      <VgpuPlanner endpoint={endpoint} devices={devices} />
+      <VgpuPlanner endpoint={endpoint} devices={unique} duplicate={duplicates.join(', ') || undefined} />
     </Card></article>}
-    {devices.map(gpu => <GpuCard key={gpu.bdf} gpu={gpu} endpoint={endpoint} single={devices.length === 1} />)}
+    {unique.map(gpu => <GpuCard key={gpu.bdf} gpu={gpu} endpoint={endpoint} single={devices.length === 1} />)}
   </>
 }

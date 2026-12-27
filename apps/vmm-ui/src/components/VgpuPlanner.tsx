@@ -41,15 +41,20 @@ function deviceLabel(device: PlanDevice) {
   return `${device.model || 'GPU'} · ${device.bdf} · ${capacity}`
 }
 
-export default function VgpuPlanner({ endpoint, devices }: { endpoint: string, devices: PlanDevice[] }) {
-  const [selected, setSelected] = useState(devices[0].bdf)
+export default function VgpuPlanner({ endpoint, devices, duplicate }: { endpoint: string, devices: PlanDevice[], duplicate?: string }) {
+  const mixed = !!duplicate && devices.length > 0
+  const de = navigator.language.startsWith('de')
+  const [selected, setSelected] = useState(duplicate ? '' : devices[0]?.bdf)
+  const [ambiguous, setAmbiguous] = useState<string[]>([])
+  // A new inventory remounts this planner. Draft edits cannot resolve an address conflict.
+  const options = devices.map(device => ambiguous.includes(device.bdf) ? { ...device, vram_bytes: null } : device)
   const [rows, setRows] = useState<PlanRow[]>([empty(0)])
   const [{ step, focusId }, navigate] = useState<{ step: Step, focusId?: string }>({ step: null })
   function setStep(step: Step, focusId?: string) {
     navigate({ step, focusId })
   }
   const controls = useRef<HTMLDivElement>(null)
-  const gpu = devices.find(device => device.bdf === selected)
+  const gpu = options.find(device => device.bdf === selected)
   function direct() {
     setStep(null)
     controls.current?.querySelector('button')?.focus()
@@ -57,9 +62,9 @@ export default function VgpuPlanner({ endpoint, devices }: { endpoint: string, d
   return <>
     <div ref={controls} className="flex flex-wrap items-center justify-between gap-2">
       <h4 className="font-semibold">CoreVM vGPU budget · Planning only</h4>
-      <Button type="button" variant="outline" size="sm" onClick={step === null ? () => setStep(0) : direct}>
+      {gpu && <Button type="button" variant="outline" size="sm" onClick={step === null ? () => setStep(0) : direct}>
         {step === null ? 'Guide me' : 'Direct entry'}
-      </Button>
+      </Button>}
     </div>
     {step !== null && gpu && <StepHeading steps={steps} index={step} focusId={focusId}>
       <p className="wrap-anywhere">{deviceLabel(gpu)}</p>
@@ -69,45 +74,57 @@ export default function VgpuPlanner({ endpoint, devices }: { endpoint: string, d
       {step === 2 && <p>Check the plan for conflicts on this GPU. Go back to adjust the limits.
         A plan within both limits does not guarantee performance or available hardware.</p>}
     </StepHeading>}
-    {(step === null || step === 0) && devices.length > 1 && <label className="block">GPU for budget planning
+    {mixed && <p role="alert" lang={de ? 'de' : 'en'} className="text-vmm-warning wrap-anywhere">
+      {de ? `Mehrfach gemeldete PCI-Adressen sind ausgeschlossen (${duplicate}). Wählen Sie eine eindeutige GPU für die Planung. Prüfen Sie die doppelten Einträge auf dem Host.`
+        : `Repeated PCI addresses are excluded (${duplicate}). Choose a uniquely identified GPU for planning. Check the duplicate entries on the host.`}
+    </p>}
+    {(step === null || step === 0) && (mixed || devices.length > 1) && <label className="block">GPU for budget planning
       <select className={field} value={selected} onChange={event => setSelected(event.target.value)}>
-        {devices.map(device => <option key={device.bdf} value={device.bdf}>{deviceLabel(device)}</option>)}
+        {mixed && <option value="" disabled>{de ? 'GPU auswählen' : 'Choose a GPU'}</option>}
+        {options.map(device => <option key={device.bdf} value={device.bdf}>{deviceLabel(device)}</option>)}
       </select>
     </label>}
-    {gpu && <BudgetForm key={gpu.bdf} endpoint={endpoint} gpu={gpu} rows={rows} setRows={setRows}
-      step={step} setStep={setStep} cancel={direct} />}
+    <BudgetForm key={gpu?.bdf} conflict={devices.length === 0 ? duplicate : ambiguous.includes(selected) ? selected : undefined}
+      onConflict={address => setAmbiguous(previous => [...previous, address])} endpoint={endpoint} gpu={gpu} rows={rows} setRows={setRows}
+      step={step} setStep={setStep} cancel={direct} />
   </>
 }
 
 // Switching devices preserves the proposed rows but unmounts the previous
 // request, focus targets and verdict. Refreshing the host resets the draft.
-function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
-  endpoint: string, gpu: PlanDevice, rows: PlanRow[], setRows: (rows: PlanRow[]) => void
+function BudgetForm({ endpoint, gpu, conflict, onConflict, rows, setRows, step, setStep, cancel }: {
+  endpoint: string, gpu?: PlanDevice, conflict?: string, onConflict: (address: string) => void, rows: PlanRow[], setRows: (rows: PlanRow[]) => void
   step: Step, setStep: (step: Step, focusId?: string) => void, cancel: () => void
 }) {
   const id = useId()
-  const bdf = gpu.bdf
-  const knownMemory = Number.isSafeInteger(gpu.vram_bytes) && (gpu.vram_bytes ?? 0) > 0
+  const bdf = gpu?.bdf ?? ''
+  const capacity = gpu?.vram_bytes ?? null
+  const knownMemory = Number.isSafeInteger(capacity) && (capacity ?? 0) > 0
   const nextKey = useRef(Math.max(...rows.map(row => row.key)) + 1)
   const focusKey = useRef<number | null>(null)
   const request = useRef<AbortController | null>(null)
   const [result, setResult] = useState<PlanResult | 'loading' | 'failed' | 'timeout' | 'unavailable'>()
   const form = useRef<HTMLFormElement>(null)
+  const conflictHint = useRef<HTMLParagraphElement>(null)
+  useLayoutEffect(() => {
+    if (conflict && form.current?.contains(document.activeElement)) conflictHint.current?.focus()
+  }, [conflict])
   const [review, setReview] = useState(0)
   useLayoutEffect(() => {
     if (review) form.current?.querySelector<HTMLInputElement>('input[aria-invalid="true"]')?.focus()
   }, [review])
   const parsed = assignmentRows(rows)
-  const crossing = budgetCrossings(parsed, gpu.vram_bytes)
+  const crossing = budgetCrossings(parsed, capacity)
   const body = planRequest(bdf, rows)
   const busy = result === 'loading'
   const atLimit = rows.length >= maxAssignments
   const editing = step === null || step === 1
   const showCheck = step === null || step === 2
-  const balance = body && planBalance(body.assignments, gpu.vram_bytes)
+  const balance = body && planBalance(body.assignments, capacity)
   const timeOver = balance && balance.time < 0
   const memoryOver = balance?.memory != null && balance.memory < 0
   const blockers = typeof result === 'object' ? result.blockers : []
+  const otherBlockers = blockers.filter(code => code !== 'AmbiguousDevice')
   const reviewTime = timeOver || blockers.includes('TimeOverbooked')
   const reviewMemory = memoryOver || blockers.includes('VramOverbooked')
   function focusLimit(limit: 'time' | 'memory') {
@@ -133,13 +150,16 @@ function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
     change(rows.map((row, i) => i === index ? { ...row, ...patch } : row))
   }
   async function check() {
-    if (!showCheck || !body || busy || (request.current && !request.current.signal.aborted)) return
+    if (!gpu || conflict || !showCheck || !body || busy || (request.current && !request.current.signal.aborted)) return
     const controller = new AbortController()
     request.current = controller
     setResult('loading')
     try {
       const { data } = await api.post<PlanResult>(endpoint + '/check', body, { signal: controller.signal, timeout: 15000 })
-      if (!controller.signal.aborted) setResult(checkedPlan(data, body.assignments))
+      if (controller.signal.aborted) return
+      const checked = checkedPlan(data, body.assignments)
+      if (checked.blockers.includes('AmbiguousDevice')) onConflict(bdf)
+      setResult(checked)
     } catch (error) {
       if (controller.signal.aborted) return
       const failure = axios.isAxiosError(error) ? error : undefined
@@ -153,14 +173,19 @@ function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
 
   return <form ref={form} aria-label="CoreVM vGPU budget" className="space-y-3 border-t border-vmm-border pt-4"
     onSubmit={event => { event.preventDefault(); void check() }}>
-    {(step === null || step === 0) && <p>Plan 1–32 VM IDs on this device without mdev or MIG profiles. This check cannot establish free capacity or reserve hardware.</p>}
+    {conflict && <p lang={navigator.language.startsWith('de') ? 'de' : 'en'} ref={conflictHint} tabIndex={-1} role="alert" className="text-vmm-warning wrap-anywhere">
+      {navigator.language.startsWith('de')
+        ? `Die PCI-Adresse ${conflict} ist mehrfach gemeldet. Die VRAM-Kapazität ist unklar. Zeit und Speicher bleiben getrennt bearbeitbar. Notieren Sie Ihre Werte vor „Refresh GPUs“, da dies den Entwurf löscht. Prüfen Sie danach, ob die Adresse genau einmal vorkommt.`
+        : `The host reports PCI address ${conflict} more than once. VRAM capacity is unconfirmed. Edit time and memory independently. Note your entries before using “Refresh GPUs” because it clears the draft. Then check that the address appears only once.`}
+    </p>}
+    {gpu && (step === null || step === 0) && <p>Plan 1–32 VM IDs on this device without mdev or MIG profiles. This check cannot establish free capacity or reserve hardware.</p>}
     {editing && <dl className="grid gap-2 sm:grid-cols-2 text-vmm-text-dim">
       <div><dt className="font-medium text-vmm-text">GPU time</dt>
         <dd>Each percentage limits a VM’s share of scheduled time. All limits together must fit within 100%. Performance is not guaranteed.</dd></div>
       <div><dt className="font-medium text-vmm-text">Video memory</dt>
         <dd>Switching between GiB and MiB preserves each VM’s VRAM budget. The total must fit the reported device memory, regardless of time limits.</dd></div>
     </dl>}
-    {!knownMemory && <p role="status" className="text-vmm-warning">VRAM capacity unknown. Time limits can still be checked.
+    {gpu && !conflict && !knownMemory && <p role="status" className="text-vmm-warning">VRAM capacity unknown. Time limits can still be checked.
       Refreshing the GPU inventory clears your draft.</p>}
     {step === 2 && body && <section aria-label="Planned VM limits" className="space-y-2 wrap-anywhere">
       <h5 className="font-semibold">Proposed limits · {body.assignments.length} {rows.length === 1 ? 'VM' : 'VMs'}</h5>
@@ -216,7 +241,7 @@ function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
       </fieldset>
     })}
     {step !== 0 && balance && <div className="text-sm space-y-1" aria-live="polite">
-      <p className="font-medium">Plan balance · {bdf}</p>
+      <p className="font-medium">Plan balance{bdf && ' · ' + bdf}</p>
       <p className={timeOver ? 'text-vmm-warning' : undefined}>{timeOver
         ? `Time limit exceeded by ${-balance.time} percentage points. Reduce the combined limits to 100%.`
         : `${balance.time}% of scheduled time left in this plan.`}</p>
@@ -236,7 +261,7 @@ function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
       {editing && (!body || crossing.time >= 0 || crossing.memory >= 0) && <Button type="button" variant="outline" size="sm" onClick={() => setReview(n => n + 1)}>Go to first error</Button>}
       {step === 0 && <Button type="button" size="sm" onClick={() => setStep(1)}>Next</Button>}
       {step === 1 && <Button type="button" size="sm" disabled={!body} onClick={() => setStep(2)}>Review plan</Button>}
-      {showCheck && <Button size="sm" type="submit" disabled={!body} aria-disabled={busy || !body}>Check CoreVM budget</Button>}
+      {showCheck && <Button size="sm" type="submit" disabled={!body || !gpu} aria-disabled={busy || !body || !gpu || !!conflict}>Check CoreVM budget</Button>}
     </div>
     {step !== 0 && (reviewTime || reviewMemory) && <div className="flex flex-wrap gap-2">
       {reviewTime && <Button type="button" size="sm" variant="outline" onClick={() => focusLimit('time')}>Review time limits</Button>}
@@ -254,9 +279,9 @@ function BudgetForm({ endpoint, gpu, rows, setRows, step, setStep, cancel }: {
       {result && typeof result === 'object' && <>
         {step === 2 && <p>Budget check for {bdf} · {rows.length} {rows.length === 1 ? 'VM' : 'VMs'}. No hardware was reserved.</p>}
         <p className="font-semibold">Plan total · {result.total_time_percent}% GPU time · {memoryLabel(result.total_vram_bytes)}</p>
-        {result.blockers.length ? <ul className="list-disc pl-5 text-vmm-warning">
-          {[...new Set(result.blockers)].map(code => <li key={code}>{Object.hasOwn(reasons, code) ? reasons[code] : 'Unrecognized planner blocker · ' + code}</li>)}
-        </ul> : memoryOver || timeOver ? <p>Plan and inventory disagree. Refresh GPUs before checking again.</p> : !knownMemory ? <p>Memory budget unconfirmed.</p> : <p>No budget conflict reported. Hardware availability remains unconfirmed.</p>}
+        {otherBlockers.length ? <ul className="list-disc pl-5 text-vmm-warning">
+          {[...new Set(otherBlockers)].map(code => <li key={code}>{Object.hasOwn(reasons, code) ? reasons[code] : 'Unrecognized planner blocker · ' + code}</li>)}
+        </ul> : conflict ? null : memoryOver || timeOver ? <p>Plan and inventory disagree. Refresh GPUs before checking again.</p> : !knownMemory ? <p>Memory budget unconfirmed.</p> : <p>No budget conflict reported. Hardware availability remains unconfirmed.</p>}
       </>}
     </div>}
   </form>
