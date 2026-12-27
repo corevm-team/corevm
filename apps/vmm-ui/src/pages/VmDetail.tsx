@@ -117,7 +117,7 @@ export default function VmDetail() {
     const { data } = await api.get(`/api/vms/${id}`)
     const detail = data.vm ? { ...data.vm, config: data.config || data.vm.config } : data
     if (!detail.config || detail.id !== id) throw new Error('Invalid machine response')
-    setVm({ ...detail, disks: data.disks || [] })
+    setVm({ ...detail, disks: data.disks ?? [] })
     api.get<AuditEntry[]>(`/api/system/activity?limit=50&target_id=${id}`)
       .then(({ data }) => setActivities(data.filter(entry => entry.target_id === id)))
       .catch(() => setActivities([]))
@@ -167,9 +167,19 @@ export default function VmDetail() {
     }
   }
 
-  // Compute total disk size and usage from real data
-  const totalDiskBytes = (vm.disks || []).reduce((sum, d) => sum + (d.size_bytes || 0), 0)
-  const usedDiskBytes = (vm.disks || []).reduce((sum, d) => sum + (d.used_bytes || 0), 0)
+  const disks = Array.isArray(vm.disks) ? vm.disks : []
+  const paths = Array.isArray(vm.config.disk_images) ? vm.config.disk_images : []
+  const hasPath = (path: unknown): path is string => typeof path === 'string' && !!path.trim()
+  const hasUsage = (disk: VmDetailType['disks'][number]) =>
+    Number.isFinite(disk?.size_bytes) && disk.size_bytes > 0 && Number.isFinite(disk.used_bytes) && disk.used_bytes >= 0
+  // Empty config slots are valid. Missing metadata is not evidence of an empty disk.
+  const incomplete = !Array.isArray(vm.disks) || (disks.length
+    ? disks.some(disk => !hasPath(disk?.path) || !hasUsage(disk))
+    : !Array.isArray(vm.config.disk_images) || paths.some(path => path !== '' && !hasPath(path)))
+
+  // Never present a partial inventory as the VM's total capacity.
+  const totalDiskBytes = incomplete ? 0 : disks.reduce((sum, d) => sum + d.size_bytes, 0)
+  const usedDiskBytes = incomplete ? 0 : disks.reduce((sum, d) => sum + d.used_bytes, 0)
   const diskPercent = totalDiskBytes > 0 ? Math.round((usedDiskBytes / totalDiskBytes) * 100) : 0
 
   // ── Mobile Landscape: Fullscreen Console Mode ──────────────────────────
@@ -365,22 +375,33 @@ export default function VmDetail() {
       {activeTab === 'storage' && (
         <div className="space-y-4">
           <Card>
-            <h3 id="vm-disks" tabIndex={-1} className="mb-4 text-sm font-semibold">Attached Disks</h3>
-            {vm.disks.length === 0 ? (
-              vm.config.disk_images?.length ? <div className="space-y-2 text-sm wrap-anywhere">
-                {vm.config.disk_images.map((path, i) => path && <p key={i}>
+            <h3 id="vm-disks" tabIndex={-1} aria-describedby={incomplete ? 'disk-warning' : undefined}
+              className="mb-4 text-sm font-semibold">Attached Disks</h3>
+            {incomplete && <p id="disk-warning" lang={holdLanguage} className="mb-3 text-sm text-vmm-warning">
+              {holdLanguage === 'de'
+                ? 'Datenträgerangaben unvollständig. Lassen Sie fehlende Pfade oder Größen prüfen. Die Liste bestätigt keine CoreSAN-Schreibrechte.'
+                : 'Disk details are incomplete. Ask an administrator to check missing paths or sizes. This list does not confirm CoreSAN write access.'}
+            </p>}
+            {disks.length === 0 ? (
+              paths.some(hasPath) ? <div className="space-y-2 text-sm wrap-anywhere">
+                {paths.map((path, i) => hasPath(path) && <p key={i}>
                   <span className="text-vmm-text-muted">Disk({i}) · </span><span>{path}</span>
                 </p>)}
-                <p className="text-vmm-text-muted">Disk sizes unavailable</p>
-              </div> : <div className="text-vmm-text-muted text-sm">No disks attached</div>
+                {!incomplete && <p className="text-vmm-text-muted">Disk sizes unavailable</p>}
+              </div> : !incomplete && <div className="text-vmm-text-muted text-sm">No disks attached</div>
             ) : (
               <div className="space-y-3">
-                {vm.disks.map((disk, i) => {
-                  const pct = disk.size_bytes > 0 ? Math.round((disk.used_bytes / disk.size_bytes) * 100) : 0
+                {disks.map((disk, i) => {
+                  if (!hasPath(disk?.path) || !hasUsage(disk)) return (
+                    <p key={i} className="text-sm wrap-anywhere" lang={holdLanguage}>
+                      Disk {i} · {hasPath(disk?.path) ? disk.path : holdLanguage === 'de' ? 'Pfad fehlt' : 'Missing path'}
+                    </p>
+                  )
+                  const pct = Math.round((disk.used_bytes / disk.size_bytes) * 100)
                   return (
                     <div key={i} className="bg-vmm-bg-alt rounded-lg p-4">
-                      <div className="flex items-center justify-between mb-2">
-                        <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-1 mb-2">
+                        <div className="flex min-w-0 flex-wrap items-center gap-2 wrap-anywhere">
                           <HardDrive size={16} className="text-vmm-text-muted" />
                           <span className="text-sm font-semibold text-vmm-text">Disk {i}</span>
                           <span className="text-xs text-vmm-text-muted font-mono">({disk.path.split('/').pop()})</span>
@@ -392,7 +413,7 @@ export default function VmDetail() {
                         detail={`${formatBytes(disk.used_bytes)} / ${formatBytes(disk.size_bytes)}`}
                         value={pct}
                       />
-                      <div className="text-[10px] text-vmm-text-muted mt-1 font-mono truncate">{disk.path}</div>
+                      <div className="text-xs text-vmm-text-muted mt-1 font-mono wrap-anywhere whitespace-pre-wrap">{disk.path}</div>
                     </div>
                   )
                 })}

@@ -3445,6 +3445,47 @@ async function exercise(page, mode) {
     await page.addInitScript(value => Object.defineProperty(navigator, 'language', { value }), de ? 'de-DE' : 'en-US')
     const key = 'vms/vm0/ha'
     overrides.set(key, [{ error: 'Forbidden' }, 403])
+    if (process.argv.includes('--inventory')) {
+      role = 'viewer'
+      const paths = ['first', 'second'].map(part => '/vmm/san/archive/' + 'directory'.repeat(12) + part + '/billing.raw')
+      const detail = (disk_images, disks) => overrides.set('vms/vm0', [{ vm: vms[0], config: { ...vms[0], disk_images }, disks }])
+      const storage = '/vms/vm0?tab=storage'
+      const heading = main.locator('#vm-disks:focus')
+      const warning = main.locator('#disk-warning')
+      detail(paths, paths.map(path => ({ path, size_bytes: GiB, used_bytes: 0 })))
+      await visit('/vms/vm0?tab=ha')
+      await (await readerDisks(page, de)).press('Enter')
+      await page.waitForURL(origin + storage)
+      await heading.waitFor()
+      for (const path of paths) {
+        const line = main.getByText(path, { exact: true })
+        await line.waitFor()
+        assert(await line.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight &&
+          getComputedStyle(el).textOverflow !== 'ellipsis'))
+      }
+      assert.equal(await warning.count(), 0)
+      await checkWidth(page)
+      for (const [images, disks] of [[undefined], [['', null, paths[1]]],
+        [paths, [null, { path: paths[1], size_bytes: 0, used_bytes: 0 }]]]) {
+        detail(images, disks)
+        await visit(storage)
+        await heading.waitFor()
+        assert.equal(await heading.getAttribute('aria-describedby'), 'disk-warning')
+        assert.match(await warning.innerText(), de ? /Datenträgerangaben unvollständig.*keine CoreSAN-Schreibrechte/ : /Disk details are incomplete.*does not confirm CoreSAN write access/)
+        if (images) await main.getByText(paths[1], { exact: false }).waitFor()
+        assert.equal(await main.getByText('No disks attached').count(), 0)
+        await checkWidth(page)
+      }
+      detail([])
+      await visit(storage)
+      await main.getByText('No disks attached').waitFor()
+      assert.equal(await warning.count(), 0)
+      assert.deepEqual(protectionRequests, [])
+      assert.deepEqual(writes, [])
+      assert.deepEqual(errors, [])
+      console.log(width, 'viewer disk paths wrap, incomplete metadata distinct from empty inventory')
+      return
+    }
     async function disks() {
       const link = role === 'viewer' ? await readerDisks(page, de)
         : main.getByRole('link', { name: 'Review attached disks', exact: true })
