@@ -729,12 +729,14 @@ rm -f "$ROOTFS_DIR"/etc/ssh/ssh_host_* "$ROOTFS_DIR/var/lib/dbus/machine-id"
 
 # Check again after package scripts have run.
 chroot "$ROOTFS_DIR" /opt/vmm/check-guest-ovmf
-san_unit="$ROOTFS_DIR/etc/systemd/system/vmm-san.service"
-if [[ ! -f "$san_unit" || -L "$san_unit" ]] ||
-    ! cmp -s -- "$SCRIPT_DIR/iso/vmm-san.service" "$san_unit"; then
-    echo "Missing or changed vmm-san.service before packing. Inspect $san_unit and the build cache." >&2
-    exit 1
-fi
+for unit in vmm-server.service vmm-san.service; do
+    installed_unit="$ROOTFS_DIR/etc/systemd/system/$unit"
+    if [[ ! -f "$installed_unit" || -L "$installed_unit" ]] ||
+        ! cmp -s -- "$SCRIPT_DIR/iso/$unit" "$installed_unit"; then
+        echo "Missing or changed $unit before packing. Inspect $installed_unit and the build cache." >&2
+        exit 1
+    fi
+done
 check_cached_san "$ROOTFS_DIR"
 test -d "$ROOTFS_DIR/var/lib/vmm-san"
 
