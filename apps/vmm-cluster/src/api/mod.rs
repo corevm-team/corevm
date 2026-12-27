@@ -62,6 +62,7 @@ pub fn router() -> Router<Arc<ClusterState>> {
         .route("/api/vms/{id}/stop", post(vms::stop))
         .route("/api/vms/{id}/force-stop", post(vms::force_stop))
         .route("/api/vms/{id}/migrate", post(migration::migrate))
+        .route("/api/vms/{id}/drs", get(drs::get_vm_drs).put(drs::put_vm_drs))
         .route("/api/vms/{id}/migration/status", get(migration::status))
         .route("/api/vms/{id}/ha", get(ha::get).put(ha::update))
 

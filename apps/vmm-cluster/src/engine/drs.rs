@@ -6,14 +6,8 @@
 use std::sync::Arc;
 use tokio::time::{interval, Duration};
 use crate::state::ClusterState;
-use crate::services::host::HostService;
-use crate::services::vm::VmService;
-use crate::services::cluster::ClusterService;
-use crate::services::drs_service::DrsService;
-use crate::engine::scheduler::Scheduler;
 
 const DRS_INTERVAL_SECS: u64 = 300; // 5 minutes
-const DEFAULT_IMBALANCE_THRESHOLD: f64 = 0.3;
 
 /// Spawn the DRS engine as a background task.
 pub fn spawn(state: Arc<ClusterState>) {
@@ -26,128 +20,115 @@ pub fn spawn(state: Arc<ClusterState>) {
     });
 }
 
+mod vm_drs;
+
 fn analyze_and_recommend(state: &Arc<ClusterState>) {
-    let db = match state.db.lock() {
-        Ok(db) => db,
-        Err(_) => return,
-    };
-
-    // Get all clusters and process each
-    let clusters = match ClusterService::list(&db) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-
-    for cluster in &clusters {
-        if !cluster.drs_enabled { continue; }
-
-        // Load DRS rules for this cluster
-        let rules = DrsService::active_rules(&db, &cluster.id).unwrap_or_default();
-
-        // If no rules configured, use defaults
-        let cpu_threshold = rules.iter()
-            .find(|r| r.metric == "cpu_usage")
-            .map(|r| r.threshold)
-            .unwrap_or(80.0);
-        let ram_threshold = rules.iter()
-            .find(|r| r.metric == "ram_usage")
-            .map(|r| r.threshold)
-            .unwrap_or(90.0);
-        let rule_priority = rules.first()
-            .map(|r| r.priority.as_str())
-            .unwrap_or("medium");
-
-        let hosts = match HostService::list(&db) {
-            Ok(h) => h,
-            Err(_) => continue,
-        };
-
-        let online_hosts: Vec<_> = hosts.iter()
-            .filter(|h| h.cluster_id == cluster.id)
-            .filter(|h| h.status == "online" && !h.maintenance_mode)
-            .collect();
-
-        if online_hosts.len() < 2 { continue; }
-
-        // Calculate utilization scores
-        let scores: Vec<f64> = online_hosts.iter()
-            .map(|h| Scheduler::host_utilization(h))
-            .collect();
-
-        let mean = scores.iter().sum::<f64>() / scores.len() as f64;
-        let variance = scores.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / scores.len() as f64;
-        let std_dev = variance.sqrt();
-
-        if std_dev < DEFAULT_IMBALANCE_THRESHOLD { continue; }
-
-        // Find overloaded hosts based on configured rules
-        for (i, host) in online_hosts.iter().enumerate() {
-            if scores[i] <= 0.7 { continue; }
-
-            let cpu_overloaded = host.cpu_usage_pct > cpu_threshold;
-            let ram_pct = if host.total_ram_mb > 0 {
-                (1.0 - host.free_ram_mb as f64 / host.total_ram_mb as f64) * 100.0
-            } else { 0.0 };
-            let ram_overloaded = ram_pct > ram_threshold;
-
-            if !cpu_overloaded && !ram_overloaded { continue; }
-
-            let vms = VmService::list_by_host(&db, &host.id).unwrap_or_default();
-
-            // Find best underloaded target
-            let target = online_hosts.iter().enumerate()
-                .filter(|(j, _)| *j != i)
-                .min_by(|(a, _), (b, _)| scores[*a].partial_cmp(&scores[*b]).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(_, h)| *h);
-
-            let target_host = match target {
-                Some(h) => h,
-                None => continue,
-            };
-
-            // Load DRS exclusions for this cluster
-            let exclusions: Vec<String> = db.prepare(
-                "SELECT target_id FROM drs_exclusions WHERE cluster_id = ?1"
-            ).ok().map(|mut stmt| {
-                stmt.query_map(rusqlite::params![&cluster.id], |r| r.get::<_, String>(0))
-                    .ok().map(|rows| rows.filter_map(|r| r.ok()).collect())
-                    .unwrap_or_default()
-            }).unwrap_or_default();
-
-            // Pick smallest running VM that would fit — exclude DRS-excluded VMs
-            let candidate = vms.iter()
-                .filter(|v| v.state == "running")
-                .filter(|v| v.ram_mb as i64 <= target_host.free_ram_mb)
-                .filter(|v| !exclusions.contains(&v.id))  // Skip excluded VMs
-                .filter(|v| !v.resource_group_id.map(|rg| exclusions.contains(&rg.to_string())).unwrap_or(false))  // Skip excluded resource groups
-                .min_by_key(|v| v.ram_mb);
-
-            if let Some(vm) = candidate {
-                let reason = if cpu_overloaded {
-                    format!("Host '{}' CPU at {:.0}% (threshold: {:.0}%), Host '{}' at {:.0}%",
-                        host.hostname, host.cpu_usage_pct, cpu_threshold,
-                        target_host.hostname, target_host.cpu_usage_pct)
-                } else {
-                    format!("Host '{}' RAM at {:.0}% (threshold: {:.0}%), Host '{}' has {}MB free",
-                        host.hostname, ram_pct, ram_threshold,
-                        target_host.hostname, target_host.free_ram_mb)
-                };
-
-                // Expire old pending recommendations for this VM
-                let _ = db.execute(
-                    "UPDATE drs_recommendations SET status = 'expired' WHERE vm_id = ?1 AND status = 'pending'",
-                    rusqlite::params![&vm.id],
-                );
-
-                let _ = db.execute(
-                    "INSERT INTO drs_recommendations (cluster_id, vm_id, source_host_id, target_host_id, reason, priority) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    rusqlite::params![&cluster.id, &vm.id, &host.id, &target_host.id, &reason, rule_priority],
-                );
-
-                tracing::info!("DRS: Recommend moving VM '{}' from '{}' to '{}': {}",
-                    vm.name, host.hostname, target_host.hostname, reason);
-            }
+    if let Err(error) = vm_drs::tick(state) {
+        tracing::warn!("DRS evaluation failed: {error}");
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drs_avoids_recommending_orphaned_generation() {
+        let state = Arc::new(crate::engine::ha::tests::fixture().0);
+        {
+            let db = state.db.lock().unwrap();
+            db.execute_batch(
+            "UPDATE hosts SET cpu_cores=8,free_ram_mb=8000,cpu_usage_pct=0 WHERE id='b';
+             UPDATE hosts SET free_ram_mb=0,cpu_usage_pct=100 WHERE id='c';
+             UPDATE vms SET host_id='c' WHERE id='vm';
+             CREATE TABLE ha_generation_history(volume TEXT,object_id TEXT,operation TEXT);
+             INSERT INTO ha_generation_history VALUES('','vm','op');
+             CREATE TABLE ha_writer_history(domain TEXT PRIMARY KEY,operation TEXT,writer TEXT,writer_session TEXT);
+             INSERT INTO ha_writer_history VALUES
+               ('11223344-1122-4334-8112-123456789012','op','b','one'),
+               ('21223344-1122-4334-8112-123456789012','op','b','one');
+             INSERT INTO tasks(id,task_type,target_type,target_id,status,progress_pct)
+               VALUES('op','vm.ha_restore','vm','vm','completed',100);",
+        ).unwrap();
         }
+        let count = || {
+            state.db.lock().unwrap().query_row(
+        "SELECT count(*) FROM drs_recommendations WHERE vm_id='vm' AND source_host_id='c' AND target_host_id='b'",
+        [],|r|r.get::<_,i64>(0)).unwrap()
+        };
+        analyze_and_recommend(&state);
+        assert_eq!(count(), 1);
+        {
+            let db = state.db.lock().unwrap();
+            db.execute_batch(
+            "UPDATE drs_recommendations SET status='expired';
+             DELETE FROM tasks WHERE id='op';"
+        ).unwrap();
+            assert!(crate::engine::ha::orphaned_reservation(&db, "vm").unwrap());
+        }
+        assert!(crate::operations::VmOperation::acquire(&state, "vm").is_err());
+        analyze_and_recommend(&state);
+        assert_eq!(
+            count(),
+            1,
+            "no new recommendation while manual review is required"
+        );
+
+        // The smaller VM is blocked. A larger, eligible VM on the same host
+        // must still be considered, without touching existing recommendations.
+        {
+            let db = state.db.lock().unwrap();
+            db.execute_batch(r#"
+            INSERT INTO vms(id,name,cluster_id,host_id,state,config_json)
+            VALUES ('free','free','c','c','running','{"ram_mb":2048,"disk_images":["/vmm/san/demo/free"]}'),
+                   ('other','other','c','a','stopped','{"ram_mb":1024,"disk_images":["/vmm/san/demo/other"]}');
+            INSERT INTO drs_recommendations(cluster_id,vm_id,source_host_id,target_host_id,reason,status)
+            VALUES ('c','vm','c','b','blocked','pending'),
+                   ('c','free','a','b','another source','pending'),
+                   ('c','vm','c','b','in progress','applying'),
+                   ('c','other','a','b','unrelated','pending');
+        "#).unwrap();
+        }
+        let snapshot = || {
+            let db = state.db.lock().unwrap();
+            let mut stmt = db
+                .prepare(
+                    "SELECT id,cluster_id,vm_id,source_host_id,target_host_id,
+                    reason,priority,status,created_at
+             FROM drs_recommendations ORDER BY id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                (0..9)
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let before = snapshot();
+        analyze_and_recommend(&state);
+        let after = snapshot();
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(&after[..before.len()], before.as_slice());
+        let db = state.db.lock().unwrap();
+        let pending: i64 = db
+            .query_row(
+                "SELECT count(*) FROM drs_recommendations WHERE cluster_id='c' AND vm_id='free'
+         AND source_host_id='c' AND target_host_id='b' AND status='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 1);
+
+        // Failing to replace the free VM's recommendation must not expire it.
+        db.execute_batch(
+            "CREATE TEMP TRIGGER reject_replacement BEFORE INSERT ON drs_recommendations
+         BEGIN SELECT RAISE(ABORT,'test rejection'); END;",
+        )
+        .unwrap();
+        drop(db);
+        analyze_and_recommend(&state);
+        assert_eq!(snapshot(), after);
     }
 }

@@ -44,7 +44,7 @@ impl DrsService {
                 priority: row.get(9)?, status: row.get(10)?, created_at: row.get(11)?,
             })
         }).map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok()).collect();
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
         Ok(recs)
     }
 
@@ -95,7 +95,7 @@ impl DrsService {
                 created_at: row.get(9)?,
             })
         }).map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok()).collect();
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
         Ok(rules)
     }
 
@@ -159,3 +159,5 @@ pub struct DrsRule {
     pub priority: String,
     pub created_at: String,
 }
+
+pub(crate) mod policy;

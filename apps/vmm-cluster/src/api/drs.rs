@@ -35,12 +35,14 @@ pub async fn apply(
             .lock()
             .map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "DB lock".into()))?;
         // Resolve IDs only. Admission and the pending/source checks require the VM guard.
-        db.query_row(
+        let pair = db.query_row(
             "SELECT vm_id,target_host_id FROM drs_recommendations WHERE id=?1",
             [id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
-        .map_err(|_| AppError(StatusCode::NOT_FOUND, "Recommendation not found".into()))?
+        .map_err(|_| AppError(StatusCode::NOT_FOUND, "Recommendation not found".into()))?;
+        vm_drs::check_apply(&db, &pair.0, &pair.1)?;
+        pair
     };
 
     let job = crate::services::migration::MigrationService::reserve(
@@ -181,3 +183,6 @@ pub async fn delete_rule(
     AuditService::log(&db, user.id, "drs.rule.delete", "drs_rule", &id.to_string(), None);
     Ok(Json(serde_json::json!({"ok": true})))
 }
+
+mod vm_drs;
+pub use vm_drs::{get_vm_drs, put_vm_drs};

@@ -284,6 +284,7 @@ impl MigrationService {
             "manual"
         };
         if let Some(rec) = drs {
+            super::drs_service::DrsService::check_reservation(&tx, rec, vm_id, src, &target.node_id)?;
             let claimed = tx.execute(
                 "UPDATE drs_recommendations SET status='applying' WHERE id=?1 AND vm_id=?2
                  AND source_host_id=?3 AND target_host_id=?4 AND cluster_id=?5 AND status='pending'",
