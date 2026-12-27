@@ -27,6 +27,8 @@ use crate::memory::mmio::MmioHandler;
 pub(crate) mod binding;
 #[cfg(all(test, feature = "std"))]
 mod reset_tests;
+#[cfg(all(test, feature = "std", target_os = "linux"))]
+mod coresan_reset;
 
 /// Trait for custom disk I/O backends (e.g., SAN disk via UDS).
 /// When set on an AhciDrive, DeferredIo uses this instead of the raw fd.

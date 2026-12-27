@@ -35,3 +35,35 @@ Choose **one** option per separate run, always using a fresh metrics filename. P
 These checks cover transport interruption and a controlled service restart. Physical power loss and a partition while a VM holds the writer lease need separate evidence.
 
 A successful replication report keeps migration and high availability blocked. Those require runtime evidence for each VM slot, a verified target generation and exclusive writer handoff. RAM takeover also needs the complete paused VM state, quorum and fencing. See the [architecture and acceptance criteria](../../docs/architecture.md).
+
+## AHCI reset during a CoreSAN read
+
+The [guest test](../../libs/libcorevm/src/devices/ahci/coresan_reset.rs) writes two different sectors across a chunk boundary and flushes them. A local relay holds the first read reply from the real service until after controller reset and slot reuse. The test checks guest memory, completion state and interrupt delivery before accepting the second read and confirming CLOSE. All data lives in one disposable Debian guest. This exercises the AHCI device model inside the guest, without a nested VM or a cluster.
+
+Run only in an available single-guest slot. Use the thread name that owns the test. The example uses Allgemein. Start at the repository root with the prepared Debian nocloud image, the Linux toolchains, cached Cargo dependencies, GCC and SQLite headers. Build from one clean revision. Keep both host programs and guest files in a fresh directory.
+
+```bash
+set -eo pipefail
+d=$(mktemp -d "$PWD/dist/ahci-reset.XXXXXXXX")
+lib=/usr/lib/x86_64-linux-gnu
+mkdir "$d/libcorevm"
+cp -r libs/libcorevm/{Cargo.toml,build.rs,src,bios} "$d/libcorevm/"
+cp -r libs/stubs "$d/"
+printf '\n[workspace]\n' >>"$d/libcorevm/Cargo.toml"
+cargo +stable test --offline --manifest-path "$d/libcorevm/Cargo.toml" \
+    --no-default-features --features linux --lib -j1 --no-run --message-format=json >"$d/test-build.jsonl"
+bin=$(python3 -c 'import json,sys
+paths = [m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")]
+if len(paths) != 1: sys.exit("Expected one Linux test binary")
+print(paths[0])' <"$d/test-build.jsonl")
+strip -o "$d/hv-tests" "$bin"
+cargo build --offline -p vmm-san -j1 --target-dir "$d/service"
+strip -o "$d/vmm-san" "$d/service/debug/vmm-san"
+cc -O2 -Wall -Wextra -Werror tests/qemu/ahci_reset_fixture.c -l:libsqlite3.so.0 -o "$d/prepare"
+cp -L "$lib/libsqlite3.so.0" "$d/libsqlite3.so.0"
+python3 -B tests/qemu/single.py --thread Allgemein --accel kvm --timeout 100 \
+    tests/qemu/ahci_reset_guest.sh "$d"/{prepare,vmm-san,libsqlite3.so.0,hv-tests} \
+    "$(readlink -f "$lib/libfuse3.so.4")" "$lib"/{libgcc_s.so.1,libm.so.6,libc.so.6,ld-linux-x86-64.so.2}
+```
+
+If the system lacks SQLite headers, add the include directory from the matching cached `libsqlite3-sys` source to the compiler command. The guest script checks that the payload is read-only and only loopback is present. Require exit status zero, one successful test and the marker `held=1 stale_dma=0 stale_irq=0 completed=1 close=1`. A stale write already sent to storage requires separate reconciliation.
