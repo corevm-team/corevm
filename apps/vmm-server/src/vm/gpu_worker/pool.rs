@@ -3,7 +3,7 @@
 use super::{control, Binding, ExitEvidence, Key};
 use libcorevm::gpu::{
     booking::{
-        ledger::{Error as LedgerError, Ledger},
+        ledger::{Error as LedgerError, Ledger, SavedReservation},
         Booking,
     },
     cvb1::{Error, Rejection},
@@ -73,13 +73,27 @@ impl SessionControl<'_> {
 
 impl HostWorkers {
     /// Host identity and both generation counters come from the trusted owner.
-    /// A process restart alone does not establish a clean inventory.
+    /// Compare the independent list of outstanding bindings with the saved
+    /// plans before allowing a new worker. The caller must obtain both from
+    /// the same reconciled inventory. Missing evidence is not an empty list.
     pub(crate) fn reconciled(
         host: String,
         inventory: u64,
         previous: u64,
+        outstanding: &[Binding],
+        saved: &[SavedReservation<'_>],
     ) -> Result<Self, LedgerError> {
-        Ok(Self(Mutex::new(Ledger::new(host, inventory, previous)?)))
+        if outstanding.len() != saved.len() {
+            return Err(LedgerError::Unconfirmed);
+        }
+        let ledger = Ledger::restore(host, inventory, previous, saved)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for owner in outstanding {
+            if !seen.insert(&owner.bdf) || ledger.held(&owner.bdf).map(|p| p.0) != Some(owner) {
+                return Err(LedgerError::Unconfirmed);
+            }
+        }
+        Ok(Self(Mutex::new(ledger)))
     }
 
     fn lock(&self) -> io::Result<MutexGuard<'_, Ledger>> {
@@ -157,7 +171,7 @@ fn host_limits_stop_both_overbookings_before_the_worker_socket() {
 
     const GIB: u64 = 1 << 30;
     let budget = |percent, bytes| Booking { percent, bytes };
-    let host = HostWorkers::reconciled("lab".into(), 5, 16).unwrap();
+    let host = HostWorkers::reconciled("lab".into(), 5, 16, &[], &[]).unwrap();
     let binding = Binding {
         host: "lab".into(),
         bdf: "0000:01:00.0".into(),

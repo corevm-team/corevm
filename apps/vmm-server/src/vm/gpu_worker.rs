@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn card_reservation_precedes_spawn_and_survives_an_uncertain_launch() {
-        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16).unwrap();
+        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16, &[], &[]).unwrap();
         let second = Key { vm: 2, ..FIRST };
         let attempt = |owner: Binding, extra: Booking| {
             let (_dir, socket) = Lab::listener();
@@ -408,10 +408,66 @@ mod tests {
     }
 
     #[test]
+    fn restart_requires_all_outstanding_cards_and_blocks_a_second_owner_before_spawn() {
+        use libcorevm::gpu::booking::ledger::{Error, SavedReservation};
+        let owner = binding();
+        let initial = Booking {
+            percent: 35,
+            bytes: 2 * GIB,
+        };
+        let latest = Booking {
+            percent: 45,
+            bytes: 3 * GIB,
+        };
+        let saved = SavedReservation {
+            binding: &owner,
+            original: &[(FIRST, initial)],
+            acks: &[(1, FIRST, latest)],
+            confirmed_ordinal: 1,
+            confirmed_total: latest,
+            uncertain: true,
+        };
+        let expected = std::slice::from_ref(&owner);
+        let restore = |claims: &[Binding], plans: &[SavedReservation<'_>]| {
+            pool::HostWorkers::reconciled("lab".into(), 9, 17, claims, plans)
+        };
+        assert!(matches!(restore(expected, &[]), Err(Error::Unconfirmed)));
+        assert!(matches!(restore(&[], &[saved]), Err(Error::Unconfirmed)));
+        let successor = Binding {
+            process_generation: 18,
+            ..binding()
+        };
+        assert!(matches!(
+            restore(std::slice::from_ref(&successor), &[saved]),
+            Err(Error::Unconfirmed)
+        ));
+        let pool = restore(expected, &[saved]).unwrap();
+        let (_dir, socket) = Lab::listener();
+        let error = pool
+            .supervise(
+                &mut Command::new("/does/not/exist"),
+                successor,
+                &[(
+                    Key {
+                        process: 18,
+                        ..FIRST
+                    },
+                    initial,
+                )],
+                socket,
+                std::time::Duration::from_secs(2),
+                |_| unreachable!(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(pool.held(&owner.bdf).unwrap(), Some((binding(), latest)));
+    }
+
+    #[test]
     fn other_process_cannot_supply_a_control_socket() {
         let (lab, socket) = Lab::listener();
         let _foreign = std::os::unix::net::UnixStream::connect(lab.0.join("ctl")).unwrap();
-        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16).unwrap();
+        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16, &[], &[]).unwrap();
         let error = pool
             .supervise(
                 &mut Command::new("/bin/true"),
@@ -451,7 +507,7 @@ mod tests {
             vm_generation: 42,
             ..FIRST
         };
-        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16).unwrap();
+        let pool = pool::HostWorkers::reconciled("lab".into(), 9, 16, &[], &[]).unwrap();
         let initial = [
             (
                 FIRST,

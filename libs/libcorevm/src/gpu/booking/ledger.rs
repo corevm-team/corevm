@@ -6,7 +6,7 @@ use super::{
     Binding, Booking, Event, Reader, Snapshot,
 };
 use crate::gpu::ffi::broker::{MAX_SESSIONS, REQUIRED_BYTES};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -23,6 +23,21 @@ pub enum Error {
     Unconfirmed,
 }
 
+/// Trusted controller input for one outstanding reservation. The original
+/// plan covers every authorized connection. ACKs are positive replies only,
+/// in channel order, with the original 1-based ordinal, key and absolute value.
+#[derive(Debug, Clone, Copy)]
+pub struct SavedReservation<'a> {
+    pub binding: &'a Binding,
+    pub original: &'a [(Key, Booking)],
+    pub acks: &'a [(u64, Key, Booking)],
+    /// Independently stored checkpoint to detect incomplete replay.
+    pub confirmed_ordinal: u64,
+    pub confirmed_total: Booking,
+    /// Set for an ambiguous exit, unresolved update or previous quarantine.
+    pub uncertain: bool,
+}
+
 #[derive(Debug)]
 struct Plan {
     binding: Binding,
@@ -31,11 +46,12 @@ struct Plan {
     acknowledgements: u64,
     latest: BTreeMap<u64, u32>,
     uncertain: bool,
+    restored: bool,
 }
 
 impl Plan {
     fn projected(&self, key: Key, value: Booking) -> Result<Booking, Error> {
-        if self.uncertain || self.acknowledgements == u64::MAX {
+        if self.restored || self.uncertain || self.acknowledgements == u64::MAX {
             return Err(Error::Unconfirmed);
         }
         if self
@@ -114,7 +130,7 @@ impl Plan {
         {
             return false;
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         // Reports are in authorization order. The last pool depletion may
         // precede other writers finishing their deliveries.
         reports.iter().all(|r| {
@@ -160,6 +176,53 @@ impl Ledger {
             last_process,
             cards: BTreeMap::new(),
         })
+    }
+
+    /// Rebuild all outstanding claims before publishing a host ledger.
+    /// The caller must supply a complete, trusted snapshot and the host-wide
+    /// process high-water mark, including workers that have already exited.
+    /// On error keep admission closed. Never substitute an empty ledger.
+    ///
+    /// Recovered plans cannot resume control. They stay held until settle
+    /// validates independent exit evidence. Older inventories and previously
+    /// quarantined claims require external reconciliation.
+    pub fn restore(
+        host: String,
+        inventory: u64,
+        last_process: u64,
+        saved: &[SavedReservation<'_>],
+    ) -> Result<Self, Error> {
+        let mut ledger = Self::new(host, inventory, last_process)?;
+        let mut processes = BTreeSet::new();
+        for entry in saved {
+            let b = entry.binding;
+            if b.inventory_generation > inventory {
+                return Err(Error::StaleInventory);
+            }
+            if b.process_generation > last_process {
+                return Err(Error::StaleProcess);
+            }
+            if !processes.insert(b.process_generation) || ledger.cards.contains_key(&b.bdf) {
+                return Err(Error::Duplicate);
+            }
+            // Validate at the original inventory generation, independently
+            // of record order. Never lower the live host generation counters.
+            let mut replay = Self::new(ledger.host.clone(), b.inventory_generation, 0)?;
+            replay.reserve(b, entry.original)?;
+            for &(ordinal, key, value) in entry.acks {
+                replay.ack(b, ordinal, key, value)?;
+            }
+            let mut plan = replay.cards.remove(&b.bdf).ok_or(Error::InvalidPlan)?;
+            if plan.acknowledgements != entry.confirmed_ordinal
+                || plan.total != entry.confirmed_total
+            {
+                return Err(Error::Unconfirmed);
+            }
+            plan.restored = true;
+            plan.uncertain = entry.uncertain;
+            ledger.cards.insert(b.bdf.clone(), plan);
+        }
+        Ok(ledger)
     }
 
     /// Retain old claims until explicit external reconciliation.
@@ -261,6 +324,7 @@ impl Ledger {
                 acknowledgements: 0,
                 latest: BTreeMap::new(),
                 uncertain: false,
+                restored: false,
             },
         );
         self.last_process = binding.process_generation;
@@ -785,5 +849,231 @@ mod tests {
         assert_eq!(l.held(&a.bdf), Some((&a, budget(80, 4 * GIB))));
         l.advance_inventory(6).unwrap();
         assert_eq!(l.check_update(&a, next, old), Err(Error::StaleInventory));
+    }
+
+    #[test]
+    fn restore_replays_history_and_keeps_other_cards_and_high_water_mark() {
+        let a = card("0000:01:00.0", 11);
+        let b = card("0000:02:00.0", 15);
+        let k = key(1, 11);
+        let next = Key { generation: 2, ..k };
+        let peer = (key(2, 11), budget(40, 2 * GIB));
+        let other = (key(1, 15), budget(70, GIB));
+        let initial = budget(20, 4 * GIB);
+        let first = budget(20, 3 * GIB);
+        let second = budget(35, GIB);
+        let total = budget(75, 3 * GIB);
+        let one = SavedReservation {
+            binding: &a,
+            original: &[(k, initial), (next, initial), peer],
+            acks: &[(1, k, first), (2, next, second)],
+            confirmed_ordinal: 2,
+            confirmed_total: total,
+            uncertain: false,
+        };
+        let two = SavedReservation {
+            binding: &b,
+            original: &[other],
+            acks: &[],
+            confirmed_ordinal: 0,
+            confirmed_total: other.1,
+            uncertain: false,
+        };
+        let mut l = Ledger::restore("alpha".into(), 5, 19, &[two, one]).unwrap();
+        assert_eq!(l.held(&a.bdf), Some((&a, total)));
+        assert_eq!(l.held(&b.bdf), Some((&b, other.1)));
+        assert_eq!(l.check_update(&a, next, second), Err(Error::Unconfirmed));
+        assert_eq!(
+            l.reserve(&card(&a.bdf, 20), &[(key(1, 20), initial)]),
+            Err(Error::Occupied)
+        );
+        let evidence = last(&a, total, next, 9);
+        let reports = [report((next, second)), report(peer), report((k, first))];
+        assert_eq!(
+            l.settle(&a, true, Some(&evidence), Some(&reports)),
+            Ok(total)
+        );
+        assert_eq!(
+            l.settle(&a, true, Some(&evidence), Some(&reports)),
+            Err(Error::StaleProcess)
+        );
+        assert_eq!(
+            l.reserve(&card(&a.bdf, 19), &[(key(1, 19), initial)]),
+            Err(Error::StaleProcess)
+        );
+        l.reserve(&card(&a.bdf, 20), &[(key(1, 20), initial)])
+            .unwrap();
+        assert_eq!(l.held(&b.bdf), Some((&b, other.1)));
+        assert_eq!(l.ack(&b, 1, other.0, initial), Err(Error::Unconfirmed));
+        assert_eq!(l.held(&b.bdf), Some((&b, other.1)));
+    }
+
+    #[test]
+    fn restore_keeps_quarantine_and_never_credits_an_unproven_exit() {
+        let a = card("0000:01:00.0", 11);
+        let slot = (key(1, 11), budget(20, GIB));
+        let saved = SavedReservation {
+            binding: &a,
+            original: &[slot],
+            acks: &[],
+            confirmed_ordinal: 0,
+            confirmed_total: slot.1,
+            uncertain: false,
+        };
+        let snapshot = last(&a, slot.1, slot.0, 3);
+        let reports = [report(slot)];
+        for case in 0..5 {
+            let inventory = if case == 4 { 6 } else { 5 };
+            let mut l = Ledger::restore(
+                "alpha".into(),
+                inventory,
+                11,
+                &[SavedReservation {
+                    uncertain: case == 3,
+                    ..saved
+                }],
+            )
+            .unwrap();
+            if case < 3 {
+                assert_eq!(
+                    l.settle(
+                        &a,
+                        case != 0,
+                        (case != 1).then_some(&snapshot),
+                        (case != 2).then_some(&reports)
+                    ),
+                    Err(Error::Unconfirmed)
+                );
+            }
+            assert_eq!(
+                l.settle(&a, true, Some(&snapshot), Some(&reports)),
+                Err(if case == 4 {
+                    Error::StaleInventory
+                } else {
+                    Error::Unconfirmed
+                })
+            );
+            assert_eq!(l.held(&a.bdf), Some((&a, slot.1)));
+            let replacement = Binding {
+                inventory_generation: inventory,
+                ..card(&a.bdf, 12)
+            };
+            assert_eq!(
+                l.reserve(&replacement, &[(key(1, 12), slot.1)]),
+                Err(Error::Occupied)
+            );
+        }
+    }
+
+    #[test]
+    fn restore_rejects_mixed_or_incomplete_state_atomically() {
+        let a = card("0000:01:00.0", 11);
+        let b = card("0000:02:00.0", 12);
+        let original = budget(20, 2 * GIB);
+        let value = budget(30, GIB);
+        let k = key(1, 12);
+        let one = SavedReservation {
+            binding: &a,
+            original: &[(key(1, 11), original)],
+            acks: &[],
+            confirmed_ordinal: 0,
+            confirmed_total: original,
+            uncertain: false,
+        };
+        let two = SavedReservation {
+            binding: &b,
+            original: &[(k, original)],
+            acks: &[(1, k, value)],
+            confirmed_ordinal: 1,
+            confirmed_total: value,
+            uncertain: false,
+        };
+        let restore = |bad: SavedReservation<'_>| {
+            Ledger::restore("alpha".into(), 5, 12, &[one, bad]).unwrap_err()
+        };
+        assert_eq!(
+            restore(SavedReservation {
+                binding: &card(&a.bdf, 12),
+                ..two
+            }),
+            Error::Duplicate
+        );
+        assert_eq!(
+            restore(SavedReservation {
+                binding: &card(&b.bdf, 11),
+                ..one
+            }),
+            Error::Duplicate
+        );
+        assert_eq!(
+            restore(SavedReservation {
+                binding: &card(&b.bdf, 13),
+                ..two
+            }),
+            Error::StaleProcess
+        );
+        assert_eq!(
+            restore(SavedReservation {
+                binding: &Binding {
+                    inventory_generation: 6,
+                    ..b.clone()
+                },
+                ..two
+            }),
+            Error::StaleInventory
+        );
+        assert_eq!(
+            restore(SavedReservation {
+                binding: &Binding {
+                    host: "beta".into(),
+                    ..b.clone()
+                },
+                ..two
+            }),
+            Error::InvalidBinding
+        );
+        assert_eq!(
+            restore(SavedReservation {
+                acks: &[],
+                confirmed_total: original,
+                ..two
+            }),
+            Error::Unconfirmed
+        );
+        assert_eq!(
+            restore(SavedReservation {
+                confirmed_total: original,
+                ..two
+            }),
+            Error::Unconfirmed
+        );
+        assert_eq!(
+            restore(SavedReservation {
+                acks: &[(2, k, value)],
+                ..two
+            }),
+            Error::Unconfirmed
+        );
+        assert_eq!(
+            restore(SavedReservation {
+                acks: &[(1, key(1, 11), value)],
+                ..two
+            }),
+            Error::InvalidPlan
+        );
+        assert_eq!(
+            restore(SavedReservation {
+                acks: &[(1, k, budget(81, GIB))],
+                ..two
+            }),
+            Error::TimeExceeded
+        );
+        assert_eq!(
+            restore(SavedReservation {
+                original: &[(k, budget(20, 7 * GIB))],
+                ..two
+            }),
+            Error::VramExceeded
+        );
     }
 }

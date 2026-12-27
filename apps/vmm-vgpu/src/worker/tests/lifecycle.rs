@@ -297,10 +297,12 @@ fn exhausted_output_credits_during_policy_update_and_close() {
     let (fail, gate) = mpsc::channel();
     channel.writer = Box::new(Blocked(gate));
     let (ready, full) = mpsc::channel();
-    let (mut broker, stream) = UnixStream::pair().unwrap();
-    broker
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    use libcorevm::gpu::{
+        booking::{release::Key, Booking},
+        cvb1::{Client, Error, Rejection},
+    };
+    let (broker, stream) = UnixStream::pair().unwrap();
+    let mut control_client = Client::new(broker, 10, Duration::from_secs(5)).unwrap();
     let control = sessions::Control::new(stream, capacity, std::slice::from_ref(&cfg)).unwrap();
     let task = thread::spawn(move || {
         let mut pool = Scheduler::new(capacity).unwrap();
@@ -337,16 +339,23 @@ fn exhausted_output_credits_during_policy_update_and_close() {
     }
     full.recv_timeout(Duration::from_secs(5)).unwrap();
     client.shutdown(Shutdown::Write).unwrap();
-    let mut request = b"CVB1".to_vec();
-    request.extend(8u64.to_le_bytes());
-    request.extend(51u64.to_le_bytes());
-    request.extend(1u32.to_le_bytes());
-    request.extend(35u32.to_le_bytes());
-    request.extend((2u64 << 30).to_le_bytes());
-    broker.write_all(&request).unwrap();
-    let mut ack = [0; 3];
-    broker.read_exact(&mut ack).unwrap();
-    assert_eq!(&ack, b"OK\n");
+    let key = Key {
+        process: 10,
+        vm: 8,
+        vm_generation: 51,
+        generation: 1,
+    };
+    let limit = |bytes| Booking { percent: 35, bytes };
+    let initial = limit(2 << 30);
+    assert_eq!(control_client.update(key, initial), Ok((key, initial)));
+    // No output credit has returned. Keep the time share fixed while
+    // shrinking to the exact live allocation, then try one byte less.
+    let exact = limit(PAYLOAD);
+    assert_eq!(control_client.update(key, exact), Ok((key, exact)));
+    assert_eq!(
+        control_client.update(key, limit(PAYLOAD - 1)),
+        Err(Error::Rejected(Rejection::LimitExceeded))
+    );
     fail.send(()).unwrap();
     let reports = task.join().unwrap();
     assert_eq!(reports.len(), 1);
@@ -358,5 +367,6 @@ fn exhausted_output_credits_during_policy_update_and_close() {
         (report.frames, report.delivered, report.gpu_ns),
         (DEPTH as u64, 0, 100 * DEPTH as u128)
     );
-    assert_eq!((report.percent, report.limit_bytes), (35, 2 << 30));
+    assert_eq!((report.percent, report.limit_bytes), (35, PAYLOAD));
+    assert_eq!((report.pool_used_bytes, report.pool_reserved_bytes), (0, 0));
 }
