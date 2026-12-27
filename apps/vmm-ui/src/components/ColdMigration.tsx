@@ -27,7 +27,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   const confirmed = approval === fingerprint
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [risk, setRisk] = useState<{ preflight: string } | 'missingProof'>()
+  const [risk, setRisk] = useState<{ preflight: string } | { vm: string, cluster: string, source: string, target: string }>()
   const [checking, setChecking] = useState(false)
   const check = useRef<AbortController | null>(null)
   const [task, setTask] = useState('')
@@ -112,7 +112,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
       }
       const { task, rejection, blocked, missingProof, identityMismatch } = await migrateVm(request.vmId, source.id, request.destination)
       if (task) setTask(`/operations/tasks?id=${encodeURIComponent(task)}`)
-      else if (missingProof) setRisk('missingProof')
+      else if (missingProof) setRisk({ vm: request.vmId, cluster: vm.cluster_id, source: source.id, target: request.destination })
       else if (rejection || blocked) {
         submitted.current = false
         setApproval('')
@@ -133,11 +133,12 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
     </div>
     {risk ? <div className="space-y-3 wrap-anywhere">
       <p role="alert" id="migration-risk" className="text-vmm-warning">
-        {risk === 'missingProof'
-          ? <MigrationProofHelp />
-          : <>{risk.preflight} No migration was requested. Review VM {vm.id} before trying again.</>}
+        {'preflight' in risk
+          ? <>{risk.preflight} No migration was requested. Review VM {vm.id} before trying again.</>
+          : <MigrationProofHelp />}
       </p>
       <Link ref={diagnosis} aria-describedby="migration-risk" className="block text-vmm-accent underline"
+        state={'preflight' in risk ? undefined : { proofRefusal: risk }}
         to={'/vms/' + encodeURIComponent(vm.id) + '?tab=migration'} onClick={onClose}>Migration diagnosis</Link>
       <Button variant="outline" onClick={onClose}>Close</Button>
     </div> : uncertain ? <div className="space-y-3 wrap-anywhere">

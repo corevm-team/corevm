@@ -153,7 +153,9 @@ function Recommendation({ rec, status, admin, operator }: {
       </p>}
       {operator && <div className="flex flex-wrap gap-x-4 gap-y-2 text-vmm-accent">
         <Link onClick={remember} to={href + '?tab=ha'}>{admin ? 'Review HA' : 'HA information'}</Link>
-        {!historyBlocked && <Link ref={diagnosis} aria-describedby={proofRejected ? 'decision-' + rec.id : undefined} onClick={remember} to={href + '?tab=migration'}>Migration diagnosis</Link>}
+        {!historyBlocked && <Link ref={diagnosis} aria-describedby={proofRejected ? 'decision-' + rec.id : undefined} onClick={remember}
+          state={proofRejected ? { proofRefusal: { vm, cluster: rec.cluster_id, source: rec.source_host_id, target: decision.target } } : undefined}
+          to={href + '?tab=migration'}>Migration diagnosis</Link>}
       </div>}
       {admin && <div className="flex flex-wrap gap-2">
         <Button size="sm" aria-describedby={'destination-' + rec.id + ' requirement-' + rec.id} disabled={busy || disabled} onClick={() => act(true)}>Apply</Button>

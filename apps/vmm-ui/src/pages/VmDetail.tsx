@@ -108,6 +108,10 @@ export default function VmDetail() {
     ? <p role="alert">Cannot load this VM. Retrying… <Link className="text-vmm-accent" to="/machines/list">Return to machines</Link></p>
     : <p role="status">Loading machine…</p>
 
+  const refusal = navigation === 'PUSH' ? location.state?.proofRefusal : undefined
+  const refusedTarget = state === 'ready' && refusal?.vm === vm.id && refusal.cluster === vm.cluster_id &&
+    refusal.source === vm.host_id && typeof refusal.target === 'string' && refusal.target !== vm.host_id
+    ? refusal.target : undefined
   const isRunning = vm.state === 'running'
   const isStopped = vm.state === 'stopped'
   const policyKey = JSON.stringify([vm.id, vm.cluster_id, vm.host_id, vm.config.disk_images, state === 'error', placementRevision])
@@ -396,7 +400,7 @@ export default function VmDetail() {
         </Card>
       )}
 
-      {operator && isCluster && activeTab === 'migration' && <MigrationDiagnostics vm={vm.id} currentHost={state === 'ready' ? vm.host_id : undefined}
+      {operator && isCluster && activeTab === 'migration' && <MigrationDiagnostics vm={vm.id} refusedTarget={refusedTarget} currentHost={state === 'ready' ? vm.host_id : undefined}
         haTarget={haContext?.key === policyKey ? haContext.target : haContext?.target === undefined ? undefined : null}
         haSource={haContext?.key === policyKey ? haContext.source : haContext?.source === undefined ? undefined : null} />}
       {operator && isCluster && activeTab === 'ha' && (admin ? <VmHaPolicy

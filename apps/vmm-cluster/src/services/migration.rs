@@ -1332,8 +1332,11 @@ mod tests {
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(
                     body,
-                    json!({"error":super::super::placement::MISSING_PROOF,
-                    "vm_id":"v","target_host_id":"b"})
+                    json!({
+                        "error":super::super::placement::MISSING_PROOF,
+                        "code":"coresan_slot_proof_required",
+                        "vm_id":"v","target_host_id":"b"
+                    })
                 );
             } else if matches!(expected, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
@@ -1367,28 +1370,52 @@ mod tests {
         let app = Router::new()
             .route("/api/drs/{id}/apply", post(crate::api::drs::apply))
             .with_state(state.clone());
-        let token =
-            crate::auth::jwt::create_access_token(1, "admin", "admin", &state.jwt_secret, 1)
-                .unwrap();
-        let response = app
-            .oneshot(
-                Request::post("/api/drs/1/apply")
+        let apply = |role: &str, id: i64| {
+            let token =
+                crate::auth::jwt::create_access_token(1, role, role, &state.jwt_secret, 1).unwrap();
+            app.clone().oneshot(
+                Request::post(format!("/api/drs/{id}/apply"))
                     .header("Authorization", format!("Bearer {token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        };
+        for (role, id, status, expected) in [
+            (
+                "operator",
+                1,
+                StatusCode::FORBIDDEN,
+                json!({"error":"Admin access required"}),
+            ),
+            (
+                "admin",
+                99,
+                StatusCode::NOT_FOUND,
+                json!({"error":"Recommendation not found"}),
+            ),
+            (
+                "admin",
+                1,
+                StatusCode::CONFLICT,
+                json!({
+                    "error":super::super::placement::MISSING_PROOF,
+                    "code":"coresan_slot_proof_required",
+                    "vm_id":"v","target_host_id":"b"
+                }),
+            ),
+        ] {
+            let response = apply(role, id).await.unwrap();
+            assert_eq!(response.status(), status);
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+        }
+        state.nodes.remove("a");
+        let response = apply("admin", 1).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         assert_eq!(
-            body,
-            json!({
-                "error":super::super::placement::MISSING_PROOF,
-                "vm_id":"v","target_host_id":"b"
-            })
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error":"Source disconnected","vm_id":"v","target_host_id":"b"})
         );
         let db = state.db.lock().unwrap();
         let unchanged: bool = db
@@ -1819,6 +1846,7 @@ mod tests {
             let conflict: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(conflict["vm_id"], "v");
             assert_eq!(conflict["target_host_id"], "b");
+            assert!(conflict.get("code").is_none());
             let reason = conflict["error"].as_str().unwrap();
             // A missing runtime provider also maps to 409. Require the durable
             // operation guard to reject the request before reaching it.

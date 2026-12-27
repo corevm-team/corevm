@@ -125,3 +125,24 @@ test('manual 409 distinguishes conflicting identities from a legacy or absent re
     assert.equal(migrationRefusal(409, body, 'vm0', 'h1'), undefined)
   }
 })
+
+test('manual and DRS slot proof code requires a complete 409 identity without a start receipt', () => {
+  const code = 'coresan_slot_proof_required'
+  const ids = { vm_id: 'v', target_host_id: 't' }
+  const legacy = 'CoreSAN UDS proof and verified target receipt are required for every slot'
+  const read = (body, status = 409) => migrationRefusal(status, body, 'v', 't')
+  const coded = { ...ids, code, error: 'Nachweise fehlen' }
+  assert.equal(read(coded).missingProof, true)
+  assert.equal(read({ ...coded, error: legacy }).missingProof, true)
+  for (const status of [200, 400, 403, 422, 502]) assert(!read(coded, status)?.missingProof)
+  for (const other of [null, '', 'other', 'inspect_coresan_close_history'])
+    assert.equal(read({ ...ids, code: other, error: legacy }).missingProof, false)
+  for (const partial of [{ vm_id: 'v' }, { target_host_id: 't' }]) {
+    assert.equal(read({ ...partial, code, error: legacy }), undefined)
+    assert.equal(read({ ...partial, error: legacy }), undefined)
+  }
+  assert.equal(read({ code, error: legacy }), undefined)
+  for (const conflict of [{ vm_id: 'x' }, { target_host_id: 'x' }, { ok: true }, { success: true },
+    { action: 'migration_started' }, { task_id: 'new' }, { migration_type: 'live' }])
+    assert.equal(read({ ...coded, ...conflict }), undefined)
+})

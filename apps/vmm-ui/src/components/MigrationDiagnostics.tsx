@@ -410,7 +410,7 @@ function Report({ data: s, vm, task, hold }: { data: Snapshot, hold?: MigrationH
   </div>
 }
 
-export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, haSource, currentHost }: { vm: string, currentHost?: string | null, task?: string, taskStatus?: string, haTarget?: string | null, haSource?: string | null }) {
+export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, haSource, currentHost, refusedTarget }: { vm: string, refusedTarget?: string, currentHost?: string | null, task?: string, taskStatus?: string, haTarget?: string | null, haSource?: string | null }) {
   const [revision, setRevision] = useState(0)
   const holds = useVmStore(state => state.haHolds.get(vm))
   return <Card className="space-y-3 text-sm wrap-anywhere">
@@ -426,11 +426,11 @@ export default function MigrationDiagnostics({ vm, task, taskStatus, haTarget, h
     {haTarget !== undefined && <p className="text-vmm-warning">HA firmware destination · {haTarget ? <HostName id={haTarget} /> : 'Host unknown'}.
       The latest migration may have a different destination. Verify the firmware state for the HA request separately.</p>}
     <p>{stopRequirement} A stopped state alone does not authorize a transfer. Verify every disk and attached ISO through CoreSAN.</p>
-    <Diagnosis currentHost={currentHost} key={JSON.stringify([vm, task, taskStatus, revision])} vm={vm} task={task} taskStatus={taskStatus} />
+    <Diagnosis refusedTarget={!task && !revision ? refusedTarget : undefined} currentHost={currentHost} key={JSON.stringify([vm, task, taskStatus, revision])} vm={vm} task={task} taskStatus={taskStatus} />
   </Card>
 }
 
-function Diagnosis({ vm, task, taskStatus, currentHost }: { vm: string, currentHost?: string | null, task?: string, taskStatus?: string }) {
+function Diagnosis({ vm, task, taskStatus, currentHost, refusedTarget }: { vm: string, refusedTarget?: string, currentHost?: string | null, task?: string, taskStatus?: string }) {
   const [result, setResult] = useState<{ data: Snapshot, time: string, hold?: MigrationHold } | { message: string, empty: boolean } | null>(null)
   useEffect(() => {
     const controller = new AbortController()
@@ -469,7 +469,18 @@ function Diagnosis({ vm, task, taskStatus, currentHost }: { vm: string, currentH
     return () => controller.abort()
   }, [vm, task, taskStatus])
   if (!result) return <p role="status">Reading migration records and both hosts…</p>
-  if ('message' in result) return <><p role="status">{result.message}</p>{(task || !result.empty) && <Warning />}</>
+  if ('message' in result) return <>
+    <p role="status">{result.message}</p>
+    {result.empty && refusedTarget && <div className="space-y-2" lang={navigator.language.startsWith('de') ? 'de' : 'en'}>
+      {navigator.language.startsWith('de')
+        ? <p>Der Controller hat die Migration nach {refusedTarget} vor dem Anlegen einer Aufgabe abgelehnt. CoreSAN-Belege für die Datenträger oder die ISO fehlen.</p>
+        : <p>The controller rejected migration to {refusedTarget} before creating a task. CoreSAN evidence is missing for the disks or ISO.</p>}
+      <Link className="inline-block text-vmm-accent underline" to={'/vms/' + encodeURIComponent(vm) + '?tab=storage'}>
+        {navigator.language.startsWith('de') ? 'Datenträger dieser VM prüfen' : 'Review attached disks'}
+      </Link>
+    </div>}
+    {(task || !result.empty) && <Warning />}
+  </>
   return <>
     <p className="text-xs text-vmm-text-muted" role="status">Snapshot retrieved {result.time}. Refresh for current observations.</p>
     <Report hold={currentHost === result.hold?.target ? result.hold : undefined} data={result.data} vm={vm} task={task} />

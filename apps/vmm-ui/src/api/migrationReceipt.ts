@@ -42,13 +42,21 @@ export function migrationRejection(
   return data.error.trim()
 }
 
+const proofCode = 'coresan_slot_proof_required'
 const proofError = 'CoreSAN UDS proof and verified target receipt are required for every slot'
 
 export function migrationRefusal(status: number | undefined, response: unknown, vm: string, target: string) {
   const rejection = migrationRejection(status, response, vm, target)
   if (!rejection) return
   const body = response as Record<string, unknown>
-  return { rejection, missingProof: status === 409 && body.error === proofError && !('code' in body) }
+  const coded = body.code === proofCode
+  const legacy = !('code' in body) && body.error === proofError
+  if (status !== 409 || (!coded && !legacy)) return { rejection, missingProof: false }
+  // Old controllers omitted both IDs. A partial pair cannot identify this refusal.
+  if (coded || 'vm_id' in body || 'target_host_id' in body) {
+    if (!vm.trim() || !target.trim() || body.vm_id !== vm || body.target_host_id !== target) return
+  }
+  return { rejection, missingProof: true }
 }
 
 export function emptyMigrationHistory(status: number | undefined, data: unknown) {

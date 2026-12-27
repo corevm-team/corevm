@@ -29,6 +29,20 @@ pub struct MigrateRequest {
     _kind: ColdOnly,
 }
 
+pub(super) fn reservation_conflict(
+    error: String,
+    vm_id: &str,
+    target_host_id: &str,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut body = serde_json::json!({
+        "error": error, "vm_id": vm_id, "target_host_id": target_host_id
+    });
+    if error == crate::services::placement::MISSING_PROOF {
+        body["code"] = "coresan_slot_proof_required".into();
+    }
+    (StatusCode::CONFLICT, Json(body))
+}
+
 /// POST /api/vms/{id}/migrate — Migrate a VM to another host.
 pub async fn migrate(
     State(state): State<Arc<ClusterState>>,
@@ -45,14 +59,7 @@ pub async fn migrate(
         Some(user.id),
         None,
     )
-    .map_err(|error| {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": error, "vm_id": vm_id, "target_host_id": body.target_host_id
-            })),
-        )
-    })?;
+    .map_err(|error| reservation_conflict(error, &vm_id, &body.target_host_id))?;
     if let Ok(db) = state.db.lock() {
         AuditService::log(
             &db,

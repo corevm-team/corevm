@@ -51,15 +51,7 @@ pub async fn apply(
         Some(user.id),
         Some(id),
     )
-    .map_err(|error| {
-        // Bind the rejection to the same recommendation snapshot used for admission.
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": error, "vm_id": vm_id, "target_host_id": target_host_id
-            })),
-        )
-    })?;
+    .map_err(|error| super::migration::reservation_conflict(error, &vm_id, &target_host_id))?;
     let task = job.task.clone();
     if let Ok(db) = state.db.lock() {
         AuditService::log(

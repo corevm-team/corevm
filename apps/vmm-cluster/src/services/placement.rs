@@ -97,7 +97,7 @@ pub fn shared_storage(
     Err(MISSING_PROOF.into())
 }
 
-pub(super) const MISSING_PROOF: &str =
+pub(crate) const MISSING_PROOF: &str =
     "CoreSAN UDS proof and verified target receipt are required for every slot";
 pub(super) type ProofProvider =
     fn(&str, &str, &str, &str, &[ColdSanImage]) -> Result<ColdSanGrant, String>;
