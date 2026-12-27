@@ -4,6 +4,10 @@ export function migrationIdentityMismatch(response: unknown, vm: string, target:
     ('target_host_id' in response && response.target_host_id !== target)
 }
 
+export function migrationConflictMismatch(response: { status: number, data: unknown } | undefined, vm: string, target: string) {
+  return response?.status === 409 && migrationIdentityMismatch(response.data, vm, target)
+}
+
 // A receipt identifies the reserved task. It does not confirm the handover.
 export function migrationTaskId(
   response: unknown, mode: 'manual' | 'drs', vmId: string, targetHostId: string,

@@ -1,4 +1,4 @@
-import { migrationIdentityMismatch, migrationRefusal, migrationTaskId } from '../api/migrationReceipt'
+import { migrationConflictMismatch, migrationRefusal, migrationTaskId } from '../api/migrationReceipt'
 import { placementKey } from '../api/haPlacement'
 import { create } from 'zustand'
 import axios from 'axios'
@@ -9,7 +9,7 @@ import type {
   ClusterStats, ClusterEvent, DrsRecommendation, Alarm,
 } from '../api/types'
 
-export interface MigrationHold { source: string, target: string }
+export interface MigrationHold { source: string, target: string, identityMismatch?: boolean, requestedBy?: string }
 
 export function drsIdentity(rec: DrsRecommendation) {
   return JSON.stringify([rec.id, rec.cluster_id, rec.vm_id, rec.source_host_id, rec.target_host_id])
@@ -218,12 +218,12 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       const response = axios.isAxiosError(error) ? error.response : undefined
       const refusal = migrationRefusal(response?.status, response?.data, vm, target)
       if (refusal) return refusal
-      identityMismatch = response?.status === 409 && migrationIdentityMismatch(response.data, vm, target)
+      identityMismatch = migrationConflictMismatch(response, vm, target)
     } finally {
       session.delete(vm)
     }
     if (session !== manualRequests) return {}
-    set({ migrationHolds: new Map(get().migrationHolds).set(vm, { source, target }) })
+    set({ migrationHolds: new Map(get().migrationHolds).set(vm, { source, target, identityMismatch }) })
     return { identityMismatch }
   },
 
@@ -233,12 +233,15 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     const current = () => session === manualRequests && !session.has(vm) && !get().migrationHolds.has(vm) && rec.status === 'pending' && get().drsRecommendations.includes(rec)
     if (!current() || get().drsDecisions.has(vm)) return
     const ids = get().drsRecommendations.filter(r => r.vm_id === vm && r.status === 'pending').map(r => r.id)
+    let identityMismatch = false
     function mark(phase?: DrsDecision['phase'], task?: string, refusal?: ReturnType<typeof migrationRefusal>) {
       if (session !== manualRequests) return
       const drsDecisions = new Map(get().drsDecisions)
       if (apply && phase === 'unknown') {
         drsDecisions.delete(vm)
-        const migrationHolds = new Map(get().migrationHolds).set(vm, { source: rec.source_host_id, target: rec.target_host_id })
+        const migrationHolds = new Map(get().migrationHolds).set(vm, {
+          source: rec.source_host_id, target: rec.target_host_id, requestedBy: drsIdentity(rec), identityMismatch,
+        })
         set({ drsDecisions, migrationHolds })
         return
       }
@@ -263,6 +266,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         if (session !== manualRequests) return
         const response = axios.isAxiosError(error) ? error.response : undefined
         const reason = migrationRefusal(response?.status, response?.data, vm, rec.target_host_id)
+        identityMismatch = migrationConflictMismatch(response, vm, rec.target_host_id)
         mark(reason ? 'rejected' : 'unknown', undefined, reason)
         throw error
       } finally {

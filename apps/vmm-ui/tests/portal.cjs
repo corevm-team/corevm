@@ -1499,6 +1499,21 @@ async function exercise(page, mode) {
   }
   // Deliberately different wording proves that the code drives localization.
   const slotRefusal = { code: 'coresan_slot_proof_required', error: 'Slot evidence unavailable', vm_id: 'vm0', target_host_id: 'h1' }
+  async function checkChangedPlacement(change) {
+    const main = page.locator('main')
+    const note = main.getByText(/vor dem Anlegen einer Aufgabe|before creating a task/)
+    const disks = main.getByRole('link', { name: /Datenträger dieser VM prüfen|Review attached disks/ })
+    await note.waitFor()
+    await disks.waitFor()
+    for (const [name, placement] of [['Moved VM', change], ['Returned VM', {}]]) {
+      const vm = { ...vms[0], ...placement, name }
+      overrides.set('vms/vm0', [{ vm, config: { ...vm, disk_images: ['/vmm/san/archive/billing.raw'] } }])
+      await main.getByRole('heading', { name, exact: true }).waitFor()
+      await main.getByText('No cold migration found for this VM.').waitFor()
+      assert.equal(await note.count(), 0)
+      assert.equal(await disks.count(), 0)
+    }
+  }
   async function checkRefusedDiagnosis(german) {
     const main = page.locator('main')
     const note = main.getByText(german ? /Migration nach h1 vor dem Anlegen einer Aufgabe/ : /migration to h1 before creating a task/)
@@ -1589,7 +1604,7 @@ async function exercise(page, mode) {
           await page.locator('aside a[href="/cluster/drs"]').press('Enter')
           for (const id of [1, 2]) {
             const row = main.getByRole('article', { name: 'Recommendation ' + id, exact: true })
-            await row.getByText(/Outcome unknown for destination h1/).waitFor()
+            await row.getByText(/VM- oder Ziel-ID.*ungewiss.*VM vm0.*Ziel h1/).waitFor()
             await row.getByText(/Checking VM recovery/).waitFor({ state: 'hidden' })
             assert(await row.getByRole('button', { name: 'Apply' }).isDisabled())
           }
@@ -1621,6 +1636,7 @@ async function exercise(page, mode) {
       await focused(page.locator('#migration-diagnosis'))
       await page.getByText('No cold migration found for this VM.').waitFor()
       if (coded) await checkRefusedDiagnosis(true)
+      else await checkChangedPlacement({ host_id: 'h2' })
       assert.deepEqual(posts, [{ target_host_id: 'h1' }])
       assert.deepEqual(diagnoses, Array(coded ? 3 : 2).fill(['admin', 'vms/vm0/migration/status', 'GET']))
       assert.deepEqual(writes, [])
@@ -2297,8 +2313,8 @@ async function exercise(page, mode) {
         if (lost) return route.abort('connectionreset')
         return route.fulfill({ status: 409, json: coded ? slotRefusal : { ...context, error: 'CoreSAN UDS proof and verified target receipt are required for every slot' } })
       })
-      for (const wrongTarget of scoped ? [false, true] : [false]) {
-        if (scoped) context = { vm_id: 'vm0', target_host_id: wrongTarget ? 'h2' : 'h1' }
+      for (const mismatch of scoped ? [null, 'target', 'vm'] : [null]) {
+        if (scoped) context = { vm_id: mismatch === 'vm' ? 'foreign-vm' : 'vm0', target_host_id: mismatch === 'target' ? 'h2' : 'h1' }
         overrides.set(list, [plan])
         overrides.set('vms/vm0/migration/status', noMigration)
         await visit('/cluster/drs')
@@ -2309,12 +2325,22 @@ async function exercise(page, mode) {
         await apply(1).press('Enter')
         await reload
         const diagnosis = row(1).getByRole('link', { name: 'Migration diagnosis' })
-        if (lost || wrongTarget) {
-          await row(1).getByText(/Outcome unknown for destination h1/).waitFor()
+        if (lost || mismatch) {
+          const message = mismatch ? /VM- oder Ziel-ID.*ungewiss.*VM vm0.*Ziel h1.*wiederholen/
+            : /No confirmation.*Outcome unknown for destination h1.*Do not retry.*VM vm0/
+          await row(1).getByText(message).waitFor()
+          await diagnosis.and(page.locator(':focus')).waitFor()
+          assert.equal(await diagnosis.getAttribute('aria-describedby'), 'hold-1')
+          assert.equal(await row(1).getByText(/foreign-vm|h2/).count(), 0)
+          if (lost) assert.equal(await main.getByText(/does not match this request/).count(), 0)
           overrides.set(list, [plan.map(rec => ({ ...rec, reason: 'Refreshed after disconnect' }))])
           await button('Refresh recommendations').press('Enter')
           await row(1).getByText(/Refreshed after disconnect/).waitFor()
-          for (const id of [1, 2]) await row(id).getByText(/Outcome unknown for destination h1/).waitFor()
+          for (const id of [1, 2]) {
+            await row(id).getByText(message).waitFor()
+            await row(id).getByText(/Checking VM recovery/).waitFor({ state: 'hidden' })
+            assert.equal(await row(id).getByRole('link', { name: 'Migration diagnosis' }).getAttribute('href'), '/vms/vm0?tab=migration')
+          }
           assert.equal(await main.getByText(/Migration rejected|Migration abgelehnt|Controller rejected|verified receipt|Another recommendation/).count(), 0)
         } else {
           await row(1).getByText(proof).waitFor()
@@ -2325,15 +2351,29 @@ async function exercise(page, mode) {
         }
         for (const id of [1, 2]) assert(await apply(id).isDisabled())
         await checkWidth(page)
+        const denied = scoped && !mismatch
+        if (denied) overrides.set('vms/vm0/migration/status', [noMigration[0], 403])
         await diagnosis.press('Enter')
         await page.locator('#migration-diagnosis:focus').waitFor()
+        if (denied) {
+          await main.getByText('Operator access is required.').waitFor()
+          assert.equal(await main.getByText(/No cold migration found|vor dem Anlegen einer Aufgabe/).count(), 0)
+          assert.equal(await main.getByRole('link', { name: 'Datenträger dieser VM prüfen' }).count(), 0)
+          overrides.set('vms/vm0/migration/status', noMigration)
+          await button('Refresh diagnosis').press('Enter')
+        }
         await main.getByText('No cold migration found for this VM.').waitFor()
         assert.equal(new URL(page.url()).pathname, '/vms/vm0')
+        if (lost || mismatch) {
+          await main.getByText(/Migration request unconfirmed for VM vm0 from h0 to h1/).waitFor()
+          assert.equal(await button('Cold migrate').count(), 0)
+        }
         if (coded) await checkRefusedDiagnosis(false)
+        if (process.argv.includes('--drs-proof')) await checkChangedPlacement({ cluster_id: 'c2' })
         assert.deepEqual(posts.splice(0), ['POST'])
         assert.deepEqual(writes, [])
         assert.deepEqual(errors, [])
-        console.log(width, wrongTarget ? 'DRS foreign destination remains unconfirmed' : lost ? 'DRS lost reply locks competing destinations' : 'DRS proof rejection scoped to the selected destination')
+        console.log(width, mismatch ? 'DRS conflicting ' + mismatch + ' remains unconfirmed' : lost ? 'DRS lost reply locks competing destinations' : 'DRS proof rejection scoped to the selected destination')
       }
       return
     }

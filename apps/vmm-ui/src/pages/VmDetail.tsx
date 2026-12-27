@@ -104,14 +104,17 @@ export default function VmDetail() {
       .catch(() => setActivities([]))
   }, [id])
   const state = useInventoryRefresh(load, 3000)
+  const [expiredRefusal, setExpiredRefusal] = useState<string>()
   if (!vm) return state === 'error'
     ? <p role="alert">Cannot load this VM. Retrying… <Link className="text-vmm-accent" to="/machines/list">Return to machines</Link></p>
     : <p role="status">Loading machine…</p>
 
-  const refusal = navigation === 'PUSH' ? location.state?.proofRefusal : undefined
+  const refusal = navigation === 'PUSH' && expiredRefusal !== location.key ? location.state?.proofRefusal : undefined
   const refusedTarget = state === 'ready' && refusal?.vm === vm.id && refusal.cluster === vm.cluster_id &&
     refusal.source === vm.host_id && typeof refusal.target === 'string' && refusal.target !== vm.host_id
     ? refusal.target : undefined
+  // Returning to the original placement cannot restore an earlier rejection.
+  if (refusal && state === 'ready' && !refusedTarget) setExpiredRefusal(location.key)
   const isRunning = vm.state === 'running'
   const isStopped = vm.state === 'stopped'
   const policyKey = JSON.stringify([vm.id, vm.cluster_id, vm.host_id, vm.config.disk_images, state === 'error', placementRevision])

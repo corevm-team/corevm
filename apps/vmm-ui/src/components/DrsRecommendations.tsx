@@ -57,8 +57,15 @@ function Recommendation({ rec, status, admin, operator }: {
   const [historyBlocked, setHistoryBlocked] = useState(false)
   const [risk, setRisk] = useState('')
   const proofRejected = decision?.phase === 'rejected' && decision.proofFor === identity(rec)
+  const ownHold = hold?.requestedBy === identity(rec)
+  const german = navigator.language.startsWith('de')
   const diagnosis = useRef<HTMLAnchorElement>(null)
-  useEffect(() => { if (risk || (proofRejected && !refreshFailed)) diagnosis.current?.focus() }, [risk, proofRejected, refreshFailed])
+  const previousHold = useRef(hold)
+  useEffect(() => {
+    const justSubmitted = ownHold && previousHold.current !== hold
+    previousHold.current = hold
+    if (risk || ((proofRejected || justSubmitted) && !refreshFailed)) diagnosis.current?.focus()
+  }, [risk, proofRejected, refreshFailed, ownHold, hold])
   const warning = useRef<HTMLParagraphElement>(null)
   useEffect(() => { if (historyBlocked) warning.current?.focus() }, [historyBlocked])
   const [uncertain, setUncertain] = useState(false)
@@ -133,8 +140,15 @@ function Recommendation({ rec, status, admin, operator }: {
       {review && <p role="alert" className="text-vmm-warning">HA review required. Write ownership or activation is uncertain. Verify both hosts before migration.</p>}
       {!historyBlocked && close && <p role="alert" className="text-vmm-warning">CoreSAN CLOSE unresolved. Verify the final FLUSH and CLOSE on every source disk and confirm fencing.</p>}
       {writer && <p role="alert" className="text-vmm-warning">CoreSAN writer handoff unverified. Review migration diagnosis.</p>}
-      {hold && <p role="alert" className="text-vmm-warning">
-        Outcome unknown for destination {hold.target}. Do not retry. Check migration diagnosis for VM {vm} before another move.
+      {hold && <p role="alert" id={'hold-' + rec.id} lang={german ? 'de' : 'en'} className="text-vmm-warning">
+        {german ? <>
+          {hold.identityMismatch ? 'Die VM- oder Ziel-ID der Antwort passt nicht zum Auftrag.' : 'Die Bestätigung des Controllers fehlt.'}{' '}
+          Der Ausgang ist ungewiss. Prüfen Sie die Migration von VM {vm} zum angeforderten Ziel {hold.target} auf beiden Hosts.
+          Bis zur Klärung weder den Auftrag wiederholen noch eine Kopie starten.
+        </> : <>
+          {hold.identityMismatch ? 'The VM or destination ID in the response does not match this request.' : 'No confirmation from the controller.'}{' '}
+          Outcome unknown for destination {hold.target}. Do not retry or start either copy. Check migration diagnosis for VM {vm} on both hosts.
+        </>}
       </p>}
       {risk && <p role="alert" className="text-vmm-warning">
         {risk} No migration was requested. Review VM {vm} and refresh recommendations.
@@ -153,7 +167,7 @@ function Recommendation({ rec, status, admin, operator }: {
       </p>}
       {operator && <div className="flex flex-wrap gap-x-4 gap-y-2 text-vmm-accent">
         <Link onClick={remember} to={href + '?tab=ha'}>{admin ? 'Review HA' : 'HA information'}</Link>
-        {!historyBlocked && <Link ref={diagnosis} aria-describedby={proofRejected ? 'decision-' + rec.id : undefined} onClick={remember}
+        {!historyBlocked && <Link ref={diagnosis} aria-describedby={hold ? 'hold-' + rec.id : proofRejected ? 'decision-' + rec.id : undefined} onClick={remember}
           state={proofRejected ? { proofRefusal: { vm, cluster: rec.cluster_id, source: rec.source_host_id, target: decision.target } } : undefined}
           to={href + '?tab=migration'}>Migration diagnosis</Link>}
       </div>}

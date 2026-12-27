@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = readFileSync(new URL('../src/api/migrationReceipt.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { migrationIdentityMismatch, migrationTaskId, migrationRejection, migrationRefusal, migrationRisk } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { migrationConflictMismatch, migrationIdentityMismatch, migrationTaskId, migrationRejection, migrationRefusal, migrationRisk } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const receipt = { ok: true, action: 'migration_started', migration_type: 'cold', task_id: '87f83f0d-e8f8-4972-9add-52dac807f936' }
 for (const mode of ['manual', 'drs']) {
@@ -145,4 +145,15 @@ test('manual and DRS slot proof code requires a complete 409 identity without a 
   for (const conflict of [{ vm_id: 'x' }, { target_host_id: 'x' }, { ok: true }, { success: true },
     { action: 'migration_started' }, { task_id: 'new' }, { migration_type: 'live' }])
     assert.equal(read({ ...coded, ...conflict }), undefined)
+})
+
+test('manual and DRS distinguish a conflicting 409 from missing confirmation', () => {
+  const check = response => migrationConflictMismatch(response, 'vm0', 'h1')
+  const ids = { vm_id: 'vm0', target_host_id: 'h1' }
+  assert.equal(check(undefined), false)
+  for (const data of [null, {}, ids]) assert.equal(check({ status: 409, data }), false)
+  for (const data of [{ ...ids, vm_id: 'vm1' }, { ...ids, target_host_id: 'h2' }]) {
+    assert.equal(check({ status: 409, data }), true)
+    assert.equal(check({ status: 503, data }), false)
+  }
 })
