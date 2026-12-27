@@ -78,6 +78,8 @@ A migration start must identify the exact stored intent, installed CoreSAN check
 
 Both registration paths call [the same CoreSAN service](../apps/vmm-cluster/src/services/storage_wizard.rs). It snapshots the selected cluster members, requests fresh status from their registered agents outside the DB lock and rechecks membership before committing. The inventory stores the volume UUID in `coresan://<uuid>`, the expected name in `/vmm/san/<name>` and the CoreSAN node ID for each host. The legacy `mounted` field represents a matching volume observation. Heartbeats invalidate mismatches. Capacity uses the smallest reported value across members. An operator cannot change the identity by editing the datastore label.
 
+The [volume view](../apps/vmm-ui/src/components/coresan/VolumeMachines.tsx) finds VM references by cluster and volume UUID. Earlier mount names can identify disks even when a registration is offline. If another volume has claimed that name, the view excludes the ambiguous path and marks the result incomplete. **Check VM configurations** also looks for attached disks missing from the image index. Treat this list as a navigation aid. Confirm the live registration and writer state independently before moving a VM.
+
 The [volume proxy](../apps/vmm-cluster/src/api/san/volume_route.rs) takes `cluster_id` for volume administration. With multiple clusters the caller must select one, even if only one is online. For registered disk selection send both `cluster_id` and `volume_name` on browse and allocate-disk. Allocation requires operator access and both parameters. The controller checks the UUID, name, mounted members and the selected node’s live report, then rereads the registration before dispatch. It passes the verified name as `expected_volume_name` to the disk allocator. Unregistered volumes remain accessible for administration by UUID.
 
 Disk creation checks the expected name and reserves the relative path in the same CoreSAN transaction as the quota check. An existing path returns HTTP 409 and keeps its data. A commit must precede the replication notification. A lost response or a mismatched path or size leaves the result unconfirmed (HTTP 502). Inspect the directory before retrying.
@@ -116,9 +118,13 @@ The [RAM mirror](../libs/libcorevm/src/checkpoint.rs) accepts a complete baselin
 
 For component tests, distinguish a frame accepted into local RAM from a verified register import and from a durable replica acknowledgement. Read the registers back on every parked vCPU for the same frame and target instance. Discard the local observation after a stop, replacement or change of pause. If a quorum check fails or is interrupted, invalidate pending acknowledgements for that attempt. Recheck authority before activating a newly reserved attempt.
 
+The [HA verifier](../apps/vmm-cluster/src/engine/ha/fencing.rs) uses one absolute deadline for the entire attempt. The first writer lease or fence to expire sets that deadline. Each CoreSAN replica read and the quorum readback consume the remaining time. A stalled request is cancelled at expiry. A reply received at or after the deadline cannot validate a disk, and the same permit cannot be reused for another disk or an activation.
+
 ## Diagnosing a blocked move
 
 Before contacting the target, the remote cold migration path reads the source status. It requires a defined, stopped VM, a clear fence and explicit evidence that no writer handoff is pending. A confirmed running source with clear writer state leaves ownership in place and the request fails without a power command. Missing or contradictory observations require review. The generic power endpoint cannot bind a stop or start to a specific VM generation. This check grants no CoreSAN transfer authority.
+
+After a successful source check, the controller reads the destination host inventory and then the destination agent’s status for that VM. The agent must identify the expected node and VM, report an undefined VM with an absent runtime, a clear fence and an explicitly idle writer handoff. An ambiguous destination keeps the review hold in place after the operation lock is released. Check both inventories and the writer record before resolving the hold. The controller leaves the owner unchanged and sends no mutation request to either host on this path.
 
 The HA status field `activation_review` records uncertain RAM activation independently of an orphaned restart reservation. When both warnings are present, reconcile both before another attempt.
 
