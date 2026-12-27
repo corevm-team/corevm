@@ -1,3 +1,5 @@
+import { consoleFrames } from './consoleFrames'
+import { consolePointer } from './consolePointer'
 import { guestKeyboard } from './consoleKeyboard'
 import { useLayoutEffect, useId, useRef, useState, useCallback } from 'react'
 
@@ -87,39 +89,11 @@ function ConsoleSession({ vmId }: Props) {
     if (code !== undefined) keyboard.current.key(e.code, code, e.type === 'keydown', e.repeat)
   }
 
-  // Render JPEG frame to canvas
-  const renderFrame = useCallback((jpegBuffer: ArrayBuffer, w: number, h: number) => {
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-
-    // Set canvas internal resolution to match VM framebuffer
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w
-      canvas.height = h
-    }
-
-    const blob = new Blob([jpegBuffer], { type: 'image/jpeg' })
-    createImageBitmap(blob).then((bmp) => {
-      ctx.drawImage(bmp, 0, 0)
-      bmp.close()
-    }).catch(() => {
-      // Fallback for browsers without createImageBitmap
-      const url = URL.createObjectURL(blob)
-      const img = new Image()
-      img.onload = () => {
-        ctx.drawImage(img, 0, 0)
-        URL.revokeObjectURL(url)
-      }
-      img.src = url
-    })
-  }, [])
-
-  // Connect WebSocket — connects directly to backend port to bypass Vite proxy issues
   useLayoutEffect(() => {
     const token = localStorage.getItem('vmm_token')
-    if (!token || !vmId) return
+    const canvas = canvasRef.current
+    if (!token || !vmId || !canvas) return
+    let disposeSession: (() => void) | undefined
 
     // In dev mode Vite proxies /ws/* to the backend, so always use the current host
     const wsHost = window.location.host
@@ -132,6 +106,12 @@ function ConsoleSession({ vmId }: Props) {
     const connect = () => {
       if (!aliveRef.current) return
       const ws = new WebSocket(url)
+      const frames = consoleFrames(canvas, setResolution)
+      const detachPointer = consolePointer(canvas, ws)
+      disposeSession = () => {
+        detachPointer()
+        frames.dispose()
+      }
       ws.binaryType = 'arraybuffer'
       wsRef.current = ws
 
@@ -143,6 +123,9 @@ function ConsoleSession({ vmId }: Props) {
       ws.onclose = (ev) => {
         console.log('[console] closed', ev.code, ev.reason)
         release()
+        disposeSession?.()
+        disposeSession = undefined
+        setResolution({ w: 0, h: 0 })
         setConnected(false)
         wsRef.current = null
         if (aliveRef.current) reconnectTimer = setTimeout(connect, 2000)
@@ -162,8 +145,7 @@ function ConsoleSession({ vmId }: Props) {
           const w = buf[1] | (buf[2] << 8)
           const h = buf[3] | (buf[4] << 8)
           const jpegData = ev.data.slice(5)
-          setResolution({ w, h })
-          renderFrame(jpegData, w, h)
+          void frames.render(jpegData, w, h)
         }
       }
     }
@@ -174,6 +156,7 @@ function ConsoleSession({ vmId }: Props) {
       window.removeEventListener('blur', release)
       aliveRef.current = false
       clearTimeout(reconnectTimer)
+      disposeSession?.()
       keyboard.current?.release()
       keyboard.current = null
       if (wsRef.current) {
@@ -183,51 +166,7 @@ function ConsoleSession({ vmId }: Props) {
         wsRef.current = null
       }
     }
-  }, [vmId, renderFrame, release])
-
-  // Mouse input — send both absolute (USB tablet) and relative (PS/2)
-  const lastMouseRef = useRef<{ x: number; y: number } | null>(null)
-
-  const getMousePos = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current
-    if (!canvas) return null
-    const rect = canvas.getBoundingClientRect()
-    const x = Math.round(((e.clientX - rect.left) / rect.width) * canvas.width)
-    const y = Math.round(((e.clientY - rect.top) / rect.height) * canvas.height)
-    return { x, y }
-  }, [])
-
-  const sendMouse = useCallback((e: React.MouseEvent<HTMLCanvasElement>, forceButton?: boolean) => {
-    const ws = wsRef.current
-    if (ws?.readyState !== WebSocket.OPEN) return
-    const pos = getMousePos(e)
-    if (!pos) return
-    const buttons = e.buttons & 0x07
-
-    // Send absolute position (for USB tablet mode)
-    ws.send(JSON.stringify({ type: 'mouse_move', x: pos.x, y: pos.y, buttons }))
-
-    // Send relative delta (for PS/2 mouse mode)
-    const last = lastMouseRef.current
-    if (last) {
-      const dx = pos.x - last.x
-      const dy = -(pos.y - last.y)  // PS/2: positive Y = up, browser: positive Y = down
-      // Send if there's movement OR if it's a button press/release event
-      if (dx !== 0 || dy !== 0 || forceButton) {
-        ws.send(JSON.stringify({ type: 'mouse_rel', dx, dy, buttons }))
-      }
-    } else if (forceButton) {
-      // First event is a click — send with zero delta
-      ws.send(JSON.stringify({ type: 'mouse_rel', dx: 0, dy: 0, buttons }))
-    }
-    lastMouseRef.current = pos
-  }, [getMousePos])
-
-  const sendWheel = useCallback((e: React.WheelEvent) => {
-    e.preventDefault()
-    const delta = e.deltaY > 0 ? 1 : -1
-    if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: 'mouse_wheel', delta }))
-  }, [])
+  }, [vmId, release])
 
   const sendCtrlAltDel = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: 'ctrl_alt_del' }))
@@ -270,12 +209,9 @@ function ConsoleSession({ vmId }: Props) {
           className="w-full h-auto block cursor-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-vmm-accent"
           onKeyDown={onKey}
           onKeyUp={onKey}
-          onMouseMove={(e) => sendMouse(e)}
-          onMouseDown={(e) => { capture(); sendMouse(e, true) }}
-          onMouseUp={(e) => sendMouse(e, true)}
-          onWheel={sendWheel}
+          onMouseDown={capture}
           onContextMenu={(e) => e.preventDefault()}
-          onBlur={() => { release(); lastMouseRef.current = null }}
+          onBlur={release}
           tabIndex={-1}
         />
 
