@@ -1155,7 +1155,10 @@ impl VirtioGpu {
         let scanout = &self.scanouts[scanout_id as usize];
 
         // Generate a minimal EDID block (128 bytes).
-        let edid = generate_edid(scanout.width, scanout.height);
+        let Some(edid) = generate_edid(scanout.width, scanout.height) else {
+            // GET_DISPLAY_INFO still reports the full 32-bit scanout dimensions.
+            return self.write_response(write_bufs, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, &[]);
+        };
 
         // Response body: size (u32) + padding (u32) + 1024 bytes EDID data.
         let mut body = vec![0u8; 8 + 1024];
@@ -1631,7 +1634,11 @@ fn alloc_page_aligned(size: usize) -> Vec<u8> {
 }
 
 /// Generate a minimal 128-byte EDID block for the given resolution.
-fn generate_edid(width: u32, height: u32) -> Vec<u8> {
+fn generate_edid(width: u32, height: u32) -> Option<Vec<u8>> {
+    // The base block's detailed timing has 12 bits per active dimension.
+    if !(1..=0xfff).contains(&width) || !(1..=0xfff).contains(&height) {
+        return None;
+    }
     let mut edid = vec![0u8; 128];
 
     // Header.
@@ -1718,7 +1725,11 @@ fn generate_edid(width: u32, height: u32) -> Vec<u8> {
                 (clock, 160, 45, 44, 88, 5, 4)
             }
         };
-    let pc_10khz = (pixel_clock_khz / 10) as u16;
+    // A zero clock denotes a non-timing descriptor.
+    let pc_10khz = u16::try_from(pixel_clock_khz / 10).ok()?;
+    if pc_10khz == 0 {
+        return None;
+    }
     edid[54] = (pc_10khz & 0xFF) as u8;
     edid[55] = ((pc_10khz >> 8) & 0xFF) as u8;
 
@@ -1781,12 +1792,62 @@ fn generate_edid(width: u32, height: u32) -> Vec<u8> {
     let sum: u8 = edid[0..127].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
     edid[127] = 0u8.wrapping_sub(sum);
 
-    edid
+    Some(edid)
 }
 
 #[cfg(test)]
 mod edid_tests {
-    use super::generate_edid;
+    use super::*;
+
+    #[test]
+    fn detailed_timing_limits() {
+        for (width, height) in [(4095, 1080), (1080, 4095), (3840, 2160)] {
+            let block = generate_edid(width, height).unwrap();
+            let d = &block[54..72];
+            assert_eq!(u32::from(d[2]) | (u32::from(d[4] >> 4) << 8), width);
+            assert_eq!(u32::from(d[5]) | (u32::from(d[7] >> 4) << 8), height);
+            let clock = u32::from(u16::from_le_bytes([d[0], d[1]]));
+            assert_eq!(clock, width * height * 78 / 10_000);
+            assert_eq!(block.iter().copied().fold(0u8, u8::wrapping_add), 0);
+        }
+        assert!(generate_edid(3840, 2400).is_none()); // Clock alone exceeds 16 bits.
+        assert!(generate_edid(4096, 2160).is_none());
+        assert!(generate_edid(5120, 2880).is_none());
+        assert!(generate_edid(1, 1).is_none());
+        assert!(generate_edid(u32::MAX, u32::MAX).is_none());
+    }
+
+    #[test]
+    fn large_scanouts_keep_display_info_without_wrapped_edid() {
+        for (width, height) in [(4096u32, 256u32), (5120, 256), (256, 4096)] {
+            let mut gpu = VirtioGpu::with_framebuffer(Vec::new());
+            let mut ram = [0u8; 1056];
+            gpu.guest_mem_ptr = ram.as_mut_ptr();
+            gpu.guest_mem_len = ram.len();
+            let out = &[(0, ram.len() as u32)];
+            let mut cmd = [0u8; 48];
+            cmd[24..28].copy_from_slice(&1u32.to_le_bytes());
+            cmd[28..32].copy_from_slice(&VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM.to_le_bytes());
+            cmd[32..36].copy_from_slice(&width.to_le_bytes());
+            cmd[36..40].copy_from_slice(&height.to_le_bytes());
+            gpu.cmd_resource_create_2d(&cmd, out);
+            assert_eq!(ram[..4], VIRTIO_GPU_RESP_OK_NODATA.to_le_bytes());
+
+            cmd[24..32].fill(0);
+            cmd[44..48].copy_from_slice(&1u32.to_le_bytes());
+            gpu.cmd_set_scanout(&cmd, out);
+            assert_eq!(ram[..4], VIRTIO_GPU_RESP_OK_NODATA.to_le_bytes());
+            ram.fill(0);
+            assert_eq!(gpu.cmd_get_edid(&cmd, out), 24);
+            assert_eq!(ram[..4], VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER.to_le_bytes());
+            assert!(ram[24..].iter().all(|&b| b == 0));
+
+            gpu.cmd_get_display_info(out);
+            assert_eq!(ram[..4], VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());
+            assert_eq!(ram[32..36], width.to_le_bytes());
+            assert_eq!(ram[36..40], height.to_le_bytes());
+        }
+    }
 
     #[test]
     fn preferred_modes_are_progressive_60_hz() {
@@ -1794,7 +1855,7 @@ mod edid_tests {
             (1920, 1080, 148_500_000, (2200, 1125), (88, 44, 4, 5)),
             (1280, 720, 74_250_000, (1650, 750), (110, 40, 5, 5)),
         ] {
-            let block = generate_edid(width, height);
+            let block = generate_edid(width, height).unwrap();
             let d = &block[54..72];
             let active_x = u32::from(d[2]) | (u32::from(d[4] >> 4) << 8);
             let active_y = u32::from(d[5]) | (u32::from(d[7] >> 4) << 8);
@@ -1814,7 +1875,7 @@ mod edid_tests {
     #[test]
     fn cvm_manufacturer_and_checksum() {
         for (width, height) in [(1920, 1080), (1280, 720), (1024, 768)] {
-            let block = generate_edid(width, height);
+            let block = generate_edid(width, height).unwrap();
             assert_eq!(block.len(), 128);
             assert_eq!(block.iter().copied().fold(0u8, u8::wrapping_add), 0);
             let id = u16::from_be_bytes([block[8], block[9]]);

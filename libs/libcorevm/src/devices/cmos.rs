@@ -206,6 +206,66 @@ impl Cmos {
         }
     }
 
+    /// One completed UIP cycle. Decode only fields reached by the carry.
+    fn tick_second(&mut self) {
+        let binary = self.data[0x0b] & 0x04 != 0;
+        let decode = |v: u8| if binary { v } else { (v >> 4) * 10 + (v & 15) };
+        let encode = |v: u8| if binary { v } else { ((v / 10) << 4) | (v % 10) };
+
+        for reg in [0x00, 0x02] {
+            let value = decode(self.data[reg]);
+            if value < 59 {
+                self.data[reg] = encode(value + 1);
+                return;
+            }
+            self.data[reg] = 0;
+        }
+
+        // In 12-hour mode bit 7 denotes PM. Convert to 0..23 so that
+        // midnight, but never noon, carries into the calendar.
+        let mode_24h = self.data[0x0b] & 0x02 != 0;
+        let raw = self.data[0x04];
+        let hour = if mode_24h {
+            decode(raw)
+        } else {
+            decode(raw & 0x7f) % 12 + if raw & 0x80 != 0 { 12 } else { 0 }
+        };
+        let next = if hour >= 23 { 0 } else { hour + 1 };
+        self.data[0x04] = if mode_24h {
+            encode(next)
+        } else {
+            let face = if next % 12 == 0 { 12 } else { next % 12 };
+            encode(face) | if next >= 12 { 0x80 } else { 0 }
+        };
+        if next != 0 {
+            return;
+        }
+
+        self.data[0x06] = self.data[0x06] % 7 + 1;
+        let day = decode(self.data[0x07]);
+        let month = decode(self.data[0x08]);
+        let year = u32::from(decode(self.data[0x32])) * 100 + u32::from(decode(self.data[0x09]));
+        let last = match month {
+            2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            _ => return, // Calendar not initialized.
+        };
+        if day < last {
+            self.data[0x07] = encode(day + 1);
+            return;
+        }
+        self.data[0x07] = 1;
+        if month < 12 {
+            self.data[0x08] = encode(month + 1);
+            return;
+        }
+        self.data[0x08] = 1;
+        self.data[0x09] = encode(((year + 1) % 100) as u8);
+        self.data[0x32] = encode((((year + 1) / 100) % 100) as u8);
+    }
+
     fn periodic_rate_select(&self) -> u8 {
         self.data[0x0A] & 0x0F
     }
@@ -297,26 +357,8 @@ impl IoHandler for Cmos {
                     } else {
                         v &= !0x80; // UIP clear
                     }
-                    // When UIP transitions from set→clear, advance the seconds counter
-                    // (simulating that the RTC update completed).
                     if prev_phase != 0 && new_phase == 0 {
-                        let is_binary = (self.data[0x0B] & 0x04) != 0;
-                        if is_binary {
-                            self.data[0x00] = self.data[0x00].wrapping_add(1);
-                            if self.data[0x00] >= 60 { self.data[0x00] = 0; }
-                        } else {
-                            // BCD increment
-                            let mut sec = self.data[0x00];
-                            let lo = sec & 0x0F;
-                            let hi = sec >> 4;
-                            let s = hi * 10 + lo + 1;
-                            if s >= 60 {
-                                sec = 0;
-                            } else {
-                                sec = ((s / 10) << 4) | (s % 10);
-                            }
-                            self.data[0x00] = sec;
-                        }
+                        self.tick_second();
                     }
                 }
                 // Reading status register C clears all interrupt flags.
@@ -359,5 +401,122 @@ impl IoHandler for Cmos {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+
+    // Raw hardware bytes in order: second, minute, hour, weekday, day,
+    // month, year and century. The three alarm bytes must never change.
+    const FIELDS: [usize; 8] = [0, 2, 4, 6, 7, 8, 9, 0x32];
+
+    fn check(mode: u8, before: [u8; 8], after: [u8; 8]) {
+        let mut c = Cmos::new(16 << 20);
+        c.data[0x0b] = mode;
+        for reg in [1, 3, 5] {
+            c.data[reg] = 0xc0 | reg as u8;
+        }
+        for (reg, byte) in FIELDS.into_iter().zip(before) {
+            c.data[reg] = byte;
+        }
+        let mut expected = c.data;
+        c.write(0x70, 1, 0x8a).unwrap();
+        for n in 1..1024 {
+            let status = c.read(0x71, 1).unwrap();
+            assert_eq!(status & 0x80 != 0, n >= 512);
+        }
+        assert_eq!(c.data, expected);
+        assert_eq!(c.read(0x71, 1).unwrap() & 0x80, 0);
+        for (reg, byte) in FIELDS.into_iter().zip(after) {
+            expected[reg] = byte;
+            c.write(0x70, 1, reg as u32).unwrap();
+            assert_eq!(c.read(0x71, 1).unwrap(), u32::from(byte), "CMOS {reg:#x}");
+        }
+        assert_eq!(c.data, expected);
+    }
+
+    #[test]
+    fn bcd_minute_hour_and_month() {
+        check(
+            2,
+            [0x59, 0x09, 0x12, 4, 0x30, 4, 0x25, 0x20],
+            [0, 0x10, 0x12, 4, 0x30, 4, 0x25, 0x20],
+        );
+        check(
+            2,
+            [0x59, 0x59, 0x19, 4, 0x30, 4, 0x25, 0x20],
+            [0, 0, 0x20, 4, 0x30, 4, 0x25, 0x20],
+        );
+        check(
+            2,
+            [0x59, 0x59, 0x23, 4, 0x30, 4, 0x25, 0x20],
+            [0, 0, 0, 5, 1, 5, 0x25, 0x20],
+        );
+    }
+
+    #[test]
+    fn binary_year_and_weekday() {
+        check(
+            6,
+            [59, 9, 12, 1, 31, 12, 23, 20],
+            [0, 10, 12, 1, 31, 12, 23, 20],
+        );
+        check(
+            6,
+            [59, 59, 23, 7, 31, 12, 22, 20],
+            [0, 0, 0, 1, 1, 1, 23, 20],
+        );
+        check(
+            6,
+            [59, 59, 23, 5, 31, 12, 99, 20],
+            [0, 0, 0, 6, 1, 1, 0, 21],
+        );
+        check(
+            2,
+            [0x59, 0x59, 0x23, 6, 0x31, 0x12, 0x99, 0x19],
+            [0, 0, 0, 7, 1, 1, 0, 0x20],
+        );
+    }
+
+    #[test]
+    fn gregorian_february_in_both_formats() {
+        check(
+            2,
+            [0x59, 0x59, 0x23, 4, 0x28, 2, 0x24, 0x20],
+            [0, 0, 0, 5, 0x29, 2, 0x24, 0x20],
+        );
+        check(
+            2,
+            [0x59, 0x59, 0x23, 5, 0x29, 2, 0x24, 0x20],
+            [0, 0, 0, 6, 1, 3, 0x24, 0x20],
+        );
+        check(
+            6,
+            [59, 59, 23, 3, 28, 2, 23, 20],
+            [0, 0, 0, 4, 1, 3, 23, 20],
+        );
+        check(6, [59, 59, 23, 2, 28, 2, 0, 20], [0, 0, 0, 3, 29, 2, 0, 20]);
+        check(
+            2,
+            [0x59, 0x59, 0x23, 1, 0x28, 2, 0, 0x21],
+            [0, 0, 0, 2, 1, 3, 0, 0x21],
+        );
+    }
+
+    #[test]
+    fn twelve_hour_noon_and_midnight() {
+        check(
+            0,
+            [0x59, 0x59, 0x11, 1, 1, 1, 0x23, 0x20],
+            [0, 0, 0x92, 1, 1, 1, 0x23, 0x20],
+        );
+        check(
+            4,
+            [59, 59, 0x80 | 11, 1, 1, 1, 23, 20],
+            [0, 0, 12, 2, 2, 1, 23, 20],
+        );
+        check(4, [59, 59, 12, 2, 2, 1, 23, 20], [0, 0, 1, 2, 2, 1, 23, 20]);
     }
 }
