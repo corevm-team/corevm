@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import Mock
 from uuid import uuid4
 
 import coresan as san
@@ -205,6 +206,37 @@ class PairGuest(unittest.TestCase):
                 pair.start_source(guest, guest.hashes, self.source)
             self.assertEqual((guest.path/'pair.exit').read_text().strip(), '137')
             self.assertFalse((guest.path/'release').exists())
+
+    def test_individually_valid_second_volume_rejected_before_upload(self):
+        # Keep VM order and both payloads. Rebuild the entire second binding
+        # so the sole disagreement with the guest contract is the volume.
+        other = uid()
+        self.assertNotEqual(other, self.obj['volume'])
+        disks, confirmed = [], []
+        for i, volume in enumerate((self.obj['volume'], other)):
+            path = ('probe.raw', 'second.raw')[i]
+            fid = pair._file_id(volume, path)
+            data = self.obj['data'][i].encode()
+            proof = self.records[i]
+            disks.append(pair.LabDisk(2*i, volume, path, fid, data, proof['version'],
+                                      proof['writer_epoch'], proof['flush_id']))
+            receipt = deepcopy(self.slots[i]['receipt'])
+            manifest = receipt['manifest']
+            manifest['request'].update(volume_id=volume, file_id=fid)
+            manifest['manifest_sha256'] = san.manifest_hash(fid, proof['version'], data)
+            confirmed.append(receipt)
+
+        slots = pair.expected_pair(source=self.obj['source'], target=self.obj['target'],
+                                   checkpoint=self.obj['checkpoint'], disks=disks,
+                                   confirmed=confirmed, verified=deepcopy(confirmed))
+        self.assertEqual(slots[0], self.slots[0])
+        self.assertEqual(slots[1]['volume'], other)
+        guest = self.guest(1)
+        guest.run = Mock(side_effect=AssertionError('Unexpected guest command'))
+        document = san.canonical(dict(self.obj, slots=slots)).encode()
+        with self.assertRaisesRegex(RuntimeError, '^Invalid CoreSAN pair document$'):
+            pair.check_target(guest, guest.hashes, document)
+        guest.run.assert_not_called()
 
     def test_wrong_document_or_role(self):
         guest = self.guest(1)

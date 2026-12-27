@@ -79,6 +79,60 @@ async fn ram_review_phase_release_unsent_stays_unmarked() {
 }
 
 #[tokio::test]
+async fn ram_review_phase_release_survives_recent_task_limit() {
+    use axum::extract::{Path, State};
+    let state = Arc::new(fixture().0);
+    let changes = {
+        let db = state.db.lock().unwrap();
+        let details = r#"{"source_host":"a","target_host":"c"}"#;
+        // Keep ordering deterministic even when all tasks are created in one second.
+        db.execute(
+            "INSERT INTO tasks(id,task_type,target_type,target_id,status,details_json,created_at)
+             VALUES('old','vm.ha_restore','vm','vm','running',?1,'2000-01-01 00:00:00')",
+            [details],
+        )
+        .unwrap();
+        let request = fencing::Attempt {
+            cluster: "c",
+            vm: "vm",
+            source: "a",
+            target: "c",
+            source_san: "a",
+            target_san: "b",
+            operation: "old",
+            config: &Value::Null,
+            mode: Mode::RamMirror,
+        };
+        record_ram_review(&db, &request, details, "timeout").unwrap();
+        for _ in 0..60 {
+            let id = TaskService::create(&db, "vm.ha_restore", "vm", "vm", None, None).unwrap();
+            TaskService::start(&db, &id).unwrap();
+            TaskService::complete(&db, &id).unwrap();
+        }
+        db.execute_batch("PRAGMA query_only=ON").unwrap();
+        let recent = TaskService::list(&db, 50).unwrap();
+        assert_eq!(recent.len(), 50);
+        assert!(recent
+            .iter()
+            .all(|t| t.id != "old" && t.status == "completed"));
+        db.total_changes()
+    };
+    let user = crate::auth::middleware::AuthUser {
+        id: 1,
+        username: "test".into(),
+        role: "admin".into(),
+    };
+    let result = crate::api::ha::get(State(state.clone()), user, Path("vm".into()))
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.1))
+        .0;
+    assert_eq!(result["ram_review_phase"], "activation_sent");
+    assert_eq!(result["activation_review"], true);
+    assert_eq!(result["recovery_needs_review"], true);
+    assert_eq!(state.db.lock().unwrap().total_changes(), changes);
+}
+
+#[tokio::test]
 async fn ram_review_phase_release_is_atomic_bound_and_nested() {
     use axum::extract::{Path, State};
     let state = Arc::new(fixture().0);
