@@ -73,10 +73,12 @@ done
 run="dist/qemu-lab/QEMU/pair-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 python3 -B tests/qemu/lab.py --accel kvm --coresan "${CARGO_TARGET_DIR:-target}/debug/vmm-san" \
   --restart-target --coresan-agent "$agent" --coresan-pair --metrics "$run"
-python3 -B tests/qemu/iso_metrics.py --require-accel kvm --require-scenario restart_target_pair "$run"
+python3 -B tests/qemu/iso_metrics.py --require-accel kvm --require-scenario restart_target_confirm "$run"
 ```
 
-One source agent writes distinct data across a 4 KiB boundary on `Disk(0)` and `Disk(2)` in the same volume. The lab checks both OPEN sessions, replaces the two initial receipts with a common checkpoint and requires a confirmed CLOSE on each connection. After the target service restarts and regains quorum, both superseded receipts must yield HTTP 409. The target agent verifies the complete current set before opening either file and compares both contents.
+One source agent writes distinct data across a 4 KiB boundary on `Disk(0)` and `Disk(2)` in the same volume. The lab checks both OPEN sessions and collects two baseline receipts. It then signals the writer process once through `confirm.go`. The process checks both OPENs again and requests both receipts from its local CoreSAN service at a common checkpoint. It publishes `confirmed.json` atomically only after both requests succeed. A partial confirmation aborts the test. Do not retry that checkpoint.
+
+The `agent_confirm` phase records the two ordered receipt digests. The same digests must recur in `new_checkpoint` and `restart_verify`. The four HTTP responses in `new_checkpoint` cover two target VERIFYs and two source OPEN checks. The lab then requires a confirmed CLOSE on each connection. After the target service restarts and regains quorum, both superseded receipts must yield HTTP 409. The target agent verifies the complete current set before opening either file and compares both contents. Older `restart_target_pair` logs only prove confirmation through the lab harness.
 
 Require both `AGENT_PAIR_SOURCE_OK slots=2` and `AGENT_PAIR_TARGET_OK slots=2`, the ordered per-slot digests, both service stops and successful cleanup. This scenario checks replication and the agent's read path. It leaves the source writer's authority unchanged. VM migration and RAM takeover remain blocked.
 

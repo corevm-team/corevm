@@ -32,6 +32,8 @@ impl LocalOpenReader {
         secret.set_sensitive(true);
         let client = Client::builder()
             .no_proxy()
+            .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(0)
             .redirect(Policy::none())
             .build()
             .map_err(|_| "Cannot initialize local CoreSAN reader")?;
@@ -118,6 +120,111 @@ impl LocalOpenReader {
         vmm_core::cluster::ColdImageSlot::check_order(slots.iter().map(|slot| slot.slot))
     }
 
+    /// Confirm only a complete, trusted local capture. A failed batch may have
+    /// sealed individual receipts remotely. Never retry it or grant authority here.
+    pub(crate) async fn confirm_slots(
+        &self,
+        target: &str,
+        checkpoint: &str,
+        slots: &[ColdSanIdentity],
+        opens: &[ColdSanOpen],
+    ) -> Result<Vec<ColdSanReceipt>, String> {
+        self.confirm_with(target, checkpoint, slots, opens, |req| {
+            self.client.execute(req)
+        })
+        .await
+    }
+
+    async fn confirm_with<F>(
+        &self,
+        target: &str,
+        checkpoint: &str,
+        slots: &[ColdSanIdentity],
+        opens: &[ColdSanOpen],
+        mut send: impl FnMut(reqwest::Request) -> F,
+    ) -> Result<Vec<ColdSanReceipt>, String>
+    where
+        F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+    {
+        Self::check_slots(slots)?;
+        if opens.len() != slots.len() {
+            return Err("Incomplete CoreSAN OPEN list".into());
+        }
+        if self.node == target
+            || [&self.node[..], target, checkpoint].into_iter().any(|id| {
+                !uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == id)
+            })
+        {
+            return Err("Invalid CoreSAN confirm nodes or checkpoint".into());
+        }
+        tokio::time::timeout(DEADLINE, async {
+            let mut requests = Vec::with_capacity(slots.len());
+            let mut sessions = std::collections::HashSet::new();
+            let mut flushes = std::collections::HashSet::new();
+            for (slot, open) in slots.iter().zip(opens) {
+                let error = |reason: &str| format!("CoreSAN {:?}: {reason}", slot.slot);
+                Self::check_file(slot).map_err(error)?;
+                open.check_confirmable(slot, &self.node, std::process::id())
+                    .map_err(error)?;
+                if !sessions.insert(open.session_uuid().map_err(error)?)
+                    || !flushes.insert(open.flush_uuid().map_err(error)?)
+                {
+                    return Err(error("Reused OPEN session or FLUSH"));
+                }
+                let request = self
+                    .client
+                    .post(format!(
+                        "http://{}/api/replication/v1/confirm",
+                        self.address
+                    ))
+                    .header("X-CoreSAN-Secret", self.secret.clone())
+                    .json(&serde_json::json!({
+                        "checkpoint_id":checkpoint,"source_node":self.node,"target_node":target,
+                        "volume_id":slot.volume_id,"rel_path":slot.rel_path,"file_id":slot.file_id
+                    }))
+                    .build()
+                    .map_err(|_| error("Invalid local confirm request"))?;
+                requests.push(request);
+            }
+
+            let mut confirmed = Vec::with_capacity(slots.len());
+            let mut ids = std::collections::HashSet::new();
+            for ((slot, open), request) in slots.iter().zip(opens).zip(requests) {
+                let error = |reason: &str| format!("CoreSAN {:?}: {reason}", slot.slot);
+                let response = send(request)
+                    .await
+                    .map_err(|_| error("Local confirm query failed"))?;
+                if response.status() != StatusCode::OK {
+                    return Err(error("Source did not confirm the pinned OPEN"));
+                }
+                let receipt = Self::receipt_body(response).await.map_err(error)?;
+                let (id, _) = receipt
+                    .check_target(slot, &self.node, target, checkpoint)
+                    .map_err(error)?;
+                if !receipt.matches_open_generation(open) || !ids.insert(id) {
+                    return Err(error("Changed OPEN generation or reused receipt"));
+                }
+                confirmed.push(receipt);
+            }
+            Ok(confirmed)
+        })
+        .await
+        .map_err(|_| "CoreSAN confirm deadline exceeded".to_owned())?
+    }
+
+    async fn receipt_body(response: reqwest::Response) -> Result<ColdSanReceipt, &'static str> {
+        let body = Self::object_body(response).await?;
+        let invalid = "Invalid or changed CoreSAN target receipt";
+        // Typed decoding rejects duplicate keys, shape comparison rejects positional arrays.
+        let receipt: ColdSanReceipt = serde_json::from_slice(&body).map_err(|_| invalid)?;
+        if serde_json::from_slice::<serde_json::Value>(&body).map_err(|_| invalid)?
+            != serde_json::to_value(&receipt).map_err(|_| invalid)?
+        {
+            return Err(invalid);
+        }
+        Ok(receipt)
+    }
+
     /// The trusted provider supplies the original slot order and the matching
     /// /confirm responses. No target session or new receipt is created here.
     pub(crate) async fn verify_slots(
@@ -176,17 +283,9 @@ impl LocalOpenReader {
                 if response.status() != StatusCode::OK {
                     return Err(error("Target did not verify the pinned receipt"));
                 }
-                let body = Self::object_body(response).await.map_err(error)?;
-                let invalid = || error("Invalid or changed CoreSAN target receipt");
-                // Typed decoding rejects duplicate keys. Comparing JSON shapes also
-                // rejects positional arrays nested inside the receipt.
-                let current: ColdSanReceipt =
-                    serde_json::from_slice(&body).map_err(|_| invalid())?;
-                if &current != pinned
-                    || serde_json::from_slice::<serde_json::Value>(&body).map_err(|_| invalid())?
-                        != serde_json::to_value(pinned).map_err(|_| invalid())?
-                {
-                    return Err(invalid());
+                let current = Self::receipt_body(response).await.map_err(error)?;
+                if &current != pinned {
+                    return Err(error("Invalid or changed CoreSAN target receipt"));
                 }
                 verified.push(current);
             }
@@ -196,12 +295,17 @@ impl LocalOpenReader {
         .map_err(|_| "CoreSAN verify deadline exceeded".to_owned())?
     }
 
-    fn request(&self, slot: &ColdSanIdentity) -> Result<reqwest::Request, &'static str> {
+    fn check_file(slot: &ColdSanIdentity) -> Result<uuid::Uuid, &'static str> {
         slot.check_backend()?;
         let volume = uuid::Uuid::parse_str(&slot.volume_id).map_err(|_| "Invalid volume UUID")?;
         if volume.is_nil() || volume.to_string() != slot.volume_id || slot.file_id <= 0 {
             return Err("Invalid CoreSAN disk identity");
         }
+        Ok(volume)
+    }
+
+    fn request(&self, slot: &ColdSanIdentity) -> Result<reqwest::Request, &'static str> {
+        let volume = Self::check_file(slot)?;
         self.client
             .get(format!(
                 "http://{}/api/replication/v1/open-disks/{volume}/{}",
@@ -314,6 +418,202 @@ mod tests {
             "receipt_id":Uuid::new_v4(),"target_epoch":1,"target_tick":0
         }))
         .unwrap()
+    }
+
+    const SOURCE: &str = "31000000-0000-4000-8000-000000000001";
+    const TARGET: &str = "31000000-0000-4000-8000-000000000002";
+
+    fn confirm_pair() -> (
+        LocalOpenReader,
+        String,
+        [ColdSanIdentity; 2],
+        [ColdSanOpen; 2],
+        [Value; 2],
+    ) {
+        let reader = LocalOpenReader::new(
+            "127.0.0.1:8081".parse().unwrap(),
+            SOURCE,
+            &Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+        let checkpoint = Uuid::new_v4().to_string();
+        let slots = [disk(0), disk(2)];
+        let mut responses = slots
+            .each_ref()
+            .map(|slot| serde_json::to_value(confirmed(slot, &checkpoint)).unwrap());
+        let opens = [0, 1].map(|i| {
+            let mut observed = proof(&slots[i]);
+            observed["node_id"] = json!(SOURCE);
+            let manifest = &mut responses[i]["manifest"];
+            manifest["request"]["source_node"] = json!(SOURCE);
+            manifest["request"]["target_node"] = json!(TARGET);
+            manifest["flush_id"] = observed["flush_id"].clone();
+            serde_json::from_value(observed).unwrap()
+        });
+        (reader, checkpoint, slots, opens, responses)
+    }
+
+    #[tokio::test]
+    async fn local_confirm_posts_once_per_open_and_discards_first_on_second_conflict() {
+        let (reader, checkpoint, slots, opens, responses) = confirm_pair();
+        for status in [200, 409, 307, 201] {
+            let mut calls = 0;
+            let result = reader
+                .confirm_with(TARGET, &checkpoint, &slots, &opens, |req| {
+                    let i = calls;
+                    calls += 1;
+                    assert_eq!(req.method(), reqwest::Method::POST);
+                    assert_eq!(
+                        req.url().as_str(),
+                        "http://127.0.0.1:8081/api/replication/v1/confirm"
+                    );
+                    assert!(req.headers()["X-CoreSAN-Secret"].is_sensitive());
+                    assert_eq!(req.headers()["X-CoreSAN-Secret"], reader.secret);
+                    assert_eq!(req.headers()["content-type"], "application/json");
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(req.body().unwrap().as_bytes().unwrap())
+                            .unwrap(),
+                        responses[i]["manifest"]["request"]
+                    );
+                    std::future::ready(Ok(reply(
+                        if i == 0 { 200 } else { status },
+                        responses[i].to_string(),
+                    )))
+                })
+                .await;
+            assert_eq!(calls, 2);
+            if status == 200 {
+                assert_eq!(
+                    serde_json::to_value(result.unwrap()).unwrap(),
+                    json!(responses)
+                );
+            } else {
+                assert!(result.unwrap_err().contains("Disk(2)"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_confirm_validates_every_open_before_dispatch() {
+        let (reader, checkpoint, slots, opens, _) = confirm_pair();
+        let check =
+            async |target: &str, id: &str, slots: &[ColdSanIdentity], opens: &[ColdSanOpen]| {
+                let result = reader
+                    .confirm_with(
+                        target,
+                        id,
+                        slots,
+                        opens,
+                        |_| -> std::future::Ready<reqwest::Result<reqwest::Response>> {
+                            panic!("Unexpected confirm request")
+                        },
+                    )
+                    .await;
+                assert!(result.is_err());
+            };
+        check(SOURCE, &checkpoint, &slots, &opens).await;
+        check("invalid", &checkpoint, &slots, &opens).await;
+        check(TARGET, &Uuid::nil().to_string(), &slots, &opens).await;
+        check(TARGET, &checkpoint, &slots, &opens[..1]).await;
+        let mut reversed = opens.clone();
+        reversed.reverse();
+        check(TARGET, &checkpoint, &slots, &reversed).await;
+        let mut reversed_slots = slots.clone();
+        reversed_slots.reverse();
+        check(TARGET, &checkpoint, &reversed_slots, &reversed).await;
+        let mut bad = slots.clone();
+        bad[1].uds_socket = None;
+        check(TARGET, &checkpoint, &bad, &opens).await;
+        let first = serde_json::to_value(&opens[0]).unwrap();
+        for (key, value) in [
+            ("node_id", json!(TARGET)),
+            ("client_pid", json!(std::process::id() + 1)),
+            ("version", json!(0)),
+            ("writer_epoch", json!(0)),
+            ("flush_id", json!(Uuid::nil())),
+            (
+                "session_id",
+                json!(first["session_id"].as_str().unwrap().to_uppercase()),
+            ),
+            (
+                "flush_id",
+                json!(first["flush_id"].as_str().unwrap().to_uppercase()),
+            ),
+            ("local_instance_id", json!(Uuid::nil())),
+            ("file_id", first["file_id"].clone()),
+        ] {
+            let mut changed = serde_json::to_value(&opens).unwrap();
+            changed[1][key] = value;
+            let bad: Vec<ColdSanOpen> = serde_json::from_value(changed).unwrap();
+            check(TARGET, &checkpoint, &slots, &bad).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn local_confirm_binds_reply_to_observed_generation_and_slot() {
+        let (reader, checkpoint, slots, opens, responses) = confirm_pair();
+        let mut bodies = vec![
+            "{}".into(),
+            "[]".into(),
+            " ".repeat(MAX_BODY + 1),
+            responses[0].to_string(),
+        ];
+        for (path, value) in [
+            ("/manifest/version", json!(4)),
+            ("/manifest/writer_epoch", json!(2)),
+            ("/manifest/flush_id", json!(Uuid::new_v4())),
+            ("/manifest/request/checkpoint_id", json!(Uuid::new_v4())),
+            ("/manifest/request/target_node", json!(Uuid::new_v4())),
+            ("/manifest/request/source_node", json!(Uuid::new_v4())),
+            ("/manifest/request/file_id", json!(42)),
+            ("/receipt_id", responses[0]["receipt_id"].clone()),
+        ] {
+            let mut changed = responses[1].clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            bodies.push(changed.to_string());
+        }
+        for last in bodies {
+            let mut replies = [responses[0].to_string(), last].into_iter();
+            let result = reader
+                .confirm_with(TARGET, &checkpoint, &slots, &opens, |_| {
+                    std::future::ready(Ok(reply(200, replies.next().unwrap())))
+                })
+                .await;
+            assert!(result.unwrap_err().contains("Disk(2)"));
+            assert!(replies.next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn local_confirm_has_one_deadline_for_both_posts() {
+        let (reader, checkpoint, slots, opens, responses) = confirm_pair();
+        let mut calls = 0;
+        let result = reader
+            .confirm_with(TARGET, &checkpoint, &slots, &opens, |_| {
+                let body = responses[calls].to_string();
+                calls += 1;
+                async move {
+                    tokio::time::sleep(DEADLINE * 3 / 5).await;
+                    Ok(reply(200, body))
+                }
+            })
+            .await;
+        assert_eq!(calls, 2);
+        assert_eq!(result.unwrap_err(), "CoreSAN confirm deadline exceeded");
+    }
+
+    #[tokio::test]
+    async fn local_confirm_stops_on_first_conflict_without_retry() {
+        let (reader, checkpoint, slots, opens, responses) = confirm_pair();
+        let mut calls = 0;
+        let result = reader
+            .confirm_with(TARGET, &checkpoint, &slots, &opens, |_| {
+                calls += 1;
+                std::future::ready(Ok(reply(409, responses[0].to_string())))
+            })
+            .await;
+        assert_eq!(calls, 1);
+        assert!(result.unwrap_err().contains("Disk(0)"));
     }
 
     #[tokio::test]

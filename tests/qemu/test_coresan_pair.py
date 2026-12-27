@@ -30,8 +30,8 @@ class PairEvidence(unittest.TestCase):
                 result]
 
         def verify(events):
-            def require(phase, node):
-                return next(r for r in events if r['phase'] == phase and r['node'] == node)
+            def require(phase, node, peer=None):
+                return next(r for r in events if r['phase'] == phase and r['node'] == node and r.get('peer') == peer)
             iso_metrics.verify_pair(events, require)
 
         verify(rows)
@@ -52,3 +52,19 @@ class PairEvidence(unittest.TestCase):
                 altered = deepcopy(rows)
                 altered[index].update(bad)
                 verify(altered)
+
+        # Older host-confirmed runs cannot count as source-agent confirmations.
+        pair = ['5'*64, '6'*64]
+        rows[1:1] = [dict(phase=name, node='node1', peer='node2', receipt_digests=pair)
+                     for name in ('agent_confirm', 'new_checkpoint')]
+        rows[4]['receipt_digests'] = pair
+        with self.assertRaises(ValueError):
+            verify(rows)
+        result['scenario'] = 'restart_target_confirm'
+        verify(rows)
+        for index in (1, 2, 4):
+            for bad in (None, pair[:1], pair[::-1], pair[:1]*2, ['7'*64, pair[1]]):
+                with self.subTest(index=index, receipts=bad), self.assertRaises(ValueError):
+                    altered = deepcopy(rows)
+                    altered[index]['receipt_digests'] = bad
+                    verify(altered)

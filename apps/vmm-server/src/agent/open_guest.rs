@@ -279,16 +279,45 @@ fn pair_identity(volume: &str, index: usize, file_id: i64) -> ColdSanIdentity {
     }
 }
 
+fn absent(path: &str) -> bool {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(_) => false,
+        Err(e) => panic!("Cannot inspect pair marker {path}: {e}"),
+    }
+}
+
+async fn wait_for_pair_gate(name: &str, directory: bool) {
+    loop {
+        assert!(absent("pair.abort"));
+        if directory {
+            assert!(absent("release"), "Early CLOSE request");
+        }
+        if !absent(name) {
+            let metadata = fs::symlink_metadata(name).unwrap();
+            assert!(if directory {
+                metadata.is_dir()
+            } else {
+                metadata.is_file()
+            });
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the isolated CoreSAN pair lab on node1"]
 async fn guest_coresan_pair_source() {
-    use std::{io::ErrorKind, time::Duration};
     let (input, reader) = pair_lab(false);
-    for path in ["ready.json", "release"] {
-        assert_eq!(
-            fs::symlink_metadata(path).unwrap_err().kind(),
-            ErrorKind::NotFound
-        );
+    for path in [
+        "ready.json",
+        "release",
+        "confirm.go",
+        "confirmed.json",
+        "pair.abort",
+    ] {
+        assert!(absent(path));
     }
     let mut disks =
         PAIR_FILES.map(|(_, path)| SanDiskConnection::open(&input.volume, path).unwrap());
@@ -309,19 +338,29 @@ async fn guest_coresan_pair_source() {
     }
     fs::rename("ready.tmp", "ready.json").unwrap();
 
-    tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
-            match fs::symlink_metadata("release") {
-                Ok(metadata) => {
-                    assert!(metadata.is_file());
-                    break;
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    tokio::time::sleep(Duration::from_millis(100)).await
-                }
-                Err(_) => panic!("Cannot inspect CoreSAN release marker"),
-            }
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        // The lab first obtains independent baseline receipts. The writer
+        // process itself must then confirm both sessions at one checkpoint.
+        wait_for_pair_gate("confirm.go", true).await;
+        let current = reader.read_slots(&slots).await.unwrap();
+        assert_eq!(current.len(), ready.len());
+        for (pinned, live) in ready.iter().zip(&current) {
+            pinned.recheck(live).unwrap();
         }
+        let receipts = reader
+            .confirm_slots(&input.target, &input.checkpoint, &slots, &current)
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), 2);
+        let bytes = serde_json::to_vec(&receipts).unwrap();
+        assert!(bytes.len() <= 8192);
+        let mut file = fs::File::create_new("confirmed.tmp").unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(absent("release") && absent("confirmed.json") && absent("pair.abort"));
+        fs::rename("confirmed.tmp", "confirmed.json").unwrap();
+        wait_for_pair_gate("release", false).await;
     })
     .await
     .expect("Timed out waiting for CoreSAN release");

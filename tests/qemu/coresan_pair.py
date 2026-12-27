@@ -5,7 +5,8 @@ import uuid
 
 import coresan as san
 import coresan_slots as slots
-from iso_metrics import agent_input, evidence, pair_digests, phase
+from coresan_confirm import confirm_once
+from iso_metrics import agent_input, evidence, pair_digests, pair_receipts, phase
 
 
 def digest(data):
@@ -48,16 +49,20 @@ def replicate_pair(guests, volume, hashes):
             prior = dict(requests[i], checkpoint_id=str(uuid.uuid4()))
             old.append(san.confirm_generation(guests, prior, endpoints[i], observations[i],
                                               disk.data, slot_suffix=('', '_slot2')[i]))
+        source.vm.preview.step('CoreSAN · Quellagent bestätigt beide Datenträger gemeinsam')
+        with phase('agent_confirm', source.name, peer=target.name):
+            confirmed = confirm_once(source, target=target.node, checkpoint=common['checkpoint'], disks=disks)
+            san.require({r['receipt_id'] for r in old}.isdisjoint(r['receipt_id'] for r in confirmed),
+                        'Reused prior receipt')
+            pair_receipts(confirmed)
         with phase('new_checkpoint', source.name, peer=target.name):
-            confirmed, verified = [], []
-            for i, request in enumerate(requests):
-                receipt = source.api(san.API+'confirm', request)
-                san.require(receipt['receipt_id'] != old[i]['receipt_id'], 'Reused prior receipt')
-                confirmed.append(receipt)
+            verified = []
+            for i, receipt in enumerate(confirmed):
                 verified.append(target.api(san.API+'verify', receipt))
                 san.require(san.canonical(source.api(endpoints[i])) == san.canonical(observations[i]),
                             'Source changed during pair confirmation')
             pins = slots.expected_pair(**common, disks=disks, confirmed=confirmed, verified=verified)
+            pair_receipts(verified)
     except BaseException:
         slots.abort_source(source)
         raise
@@ -76,6 +81,7 @@ def replicate_pair(guests, volume, hashes):
         current = [target.api(san.API+'verify', receipt) for receipt in confirmed]
         checked = slots.expected_pair(**common, disks=disks, confirmed=confirmed, verified=current)
         san.require(checked == pins, 'CoreSAN pair changed after target restart')
+        pair_receipts(current)
         target_input = san.canonical(dict(**common, volume=volume, data=data, slots=pins)).encode()
         agent_input(digest(target_input))
         payloads = [digest(disk.data) for disk in disks]

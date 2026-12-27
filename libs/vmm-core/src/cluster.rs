@@ -397,6 +397,20 @@ impl ColdSanOpen {
         binding.check_backend()
     }
 
+    /// A zero generation cannot produce a valid confirmation manifest.
+    pub fn check_confirmable(
+        &self,
+        slot: &ColdSanIdentity,
+        source: &str,
+        pid: u32,
+    ) -> Result<(), &'static str> {
+        self.check_source(slot, source, pid)?;
+        if self.version <= 0 || self.writer_epoch <= 0 {
+            return Err("Missing CoreSAN OPEN version or writer epoch");
+        }
+        Ok(())
+    }
+
     /// The final cache drain creates a fresh FLUSH on the same connection.
     /// A reconnect, writer transfer or file replacement is a different task.
     pub fn after_drain(&self, latest: &Self) -> Result<(), &'static str> {
@@ -691,12 +705,16 @@ impl ColdSanReceipt {
         ))
     }
 
-    fn matches(&self, proof: &ColdSanProof, grant: &ColdSanGrant) -> bool {
-        let open = &proof.source_open;
-        self == &proof.verified
-            && self.manifest.version == open.version
+    /// Exact generation equality only. The caller must also check the slot and nodes.
+    pub fn matches_open_generation(&self, open: &ColdSanOpen) -> bool {
+        self.manifest.version == open.version
             && self.manifest.writer_epoch == open.writer_epoch
             && self.manifest.flush_id == open.flush_id
+    }
+
+    fn matches(&self, proof: &ColdSanProof, grant: &ColdSanGrant) -> bool {
+        self == &proof.verified
+            && self.matches_open_generation(&proof.source_open)
             && self
                 .check_target(
                     &proof.pinned,

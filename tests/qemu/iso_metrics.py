@@ -102,7 +102,7 @@ class Run:
                              interrupt_link=args.interrupt_link, migration='blocked', ha='blocked',
                              replication='unverified')
             if getattr(args, 'coresan_pair', False):
-                self.meta['scenario'] = 'restart_target_pair'
+                self.meta['scenario'] = 'restart_target_confirm'
             elif getattr(args, 'generations', False):
                 self.meta['scenario'] = 'generations'
             elif getattr(args, 'interrupt_before_put', False):
@@ -242,13 +242,34 @@ def pair_digests(payloads, manifests):
         fields.update(slots=[0, 2], slot_payloads=payloads, slot_manifests=manifests)
 
 
+def pair_receipts(replies):
+    fields = _active.get()
+    if fields is not None:
+        fields['receipt_digests'] = [
+            hashlib.sha256(json.dumps(r, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            for r in replies
+        ]
+
+
 def verify_pair(rows, require):
     source = require('uds_source', 'node1')
     close = require('uds_close', 'node1')
     receipts = require('restart_verify', 'node2')
     target = require('uds_target', 'node2')
     result = rows[-1]
+    bound = ()
+    if result.get('scenario') == 'restart_target_confirm':
+        sent = require('agent_confirm', 'node1', 'node2')
+        checked = require('new_checkpoint', 'node1', 'node2')
+        bound = (sent, checked, receipts)
+        values = sent.get('receipt_digests')
+        if (not isinstance(values, list) or len(values) != 2 or values[0] == values[1]
+                or any(not isinstance(v, str) or not re.fullmatch('[a-f0-9]{64}', v) for v in values)
+                or any(row.get('receipt_digests') != values for row in bound)):
+            raise ValueError('Missing or changed source agent receipts')
     for row in rows:
+        if ('receipt_digests' in row) != (row in bound):
+            raise ValueError('Wrong receipt evidence phase')
         if ('agent_input_sha256' in row) != (row in (source, close, receipts, target)):
             raise ValueError('Wrong pair input phase')
         if ('agent_marker' in row) != (row in (close, target)):
@@ -589,11 +610,12 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
         expected.append(require('coresan_join'))
         expected.extend(require('coresan_volume', node) for node in (a, b))
         scenario = result.get('scenario', 'baseline')
-        pair = scenario == 'restart_target_pair'
-        if scenario not in ('baseline', 'before_put', 'restart_target', 'restart_target_agent', 'restart_target_pair', 'generations') or (
+        confirm = scenario == 'restart_target_confirm'
+        pair = confirm or scenario == 'restart_target_pair'
+        if scenario not in ('baseline', 'before_put', 'restart_target', 'restart_target_agent', 'restart_target_pair', 'restart_target_confirm', 'generations') or (
                 scenario != 'baseline' and result['interrupt_link']):
             raise ValueError('Invalid CoreSAN scenario')
-        if not pair and any({'slots', 'slot_payloads', 'slot_manifests'}.intersection(r) for r in rows):
+        if not pair and any({'slots', 'slot_payloads', 'slot_manifests', 'receipt_digests'}.intersection(r) for r in rows):
             raise ValueError('Unexpected pair proof')
 
         def link(name):
@@ -619,6 +641,8 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
         expected.extend([require('replication_confirm', a, b), require('replication_verify', b)])
         if pair:
             expected.extend([require('replication_confirm_slot2', a, b), require('replication_verify_slot2', b)])
+        if confirm:
+            expected.append(require('agent_confirm', a, b))
         if scenario == 'generations':
             generation_keys = {'version', 'write_bytes', 'write_sha256', 'generation_sha256'}
             if any(generation_keys.intersection(row) and row.get('phase') not in
@@ -729,6 +753,9 @@ def verify(rows, *, require_scenario=None, require_accel=None, require_first_boo
                 if '200' not in responses:
                     raise ValueError('Missing offline observation')
                 required = {'200': responses['200']}
+            elif name == 'new_checkpoint' and confirm:
+                # The agent sends both CONFIRMs. The lab sees two VERIFYs and two OPENs.
+                required = {'200': 4}
             elif name == 'new_checkpoint':
                 required = {'200': 6 if pair else 3}
             elif pair and name == 'reject_superseded':
@@ -996,7 +1023,7 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(description='Verify one ISO or CoreSAN JSONL file or one lab log with ISO_METRIC lines.')
     parser.add_argument('log', type=Path)
-    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'restart_target_agent', 'restart_target_pair', 'generations', 'iso', 'iso_serial', 'iso_reboot'))
+    parser.add_argument('--require-scenario', choices=('baseline', 'before_put', 'after_close', 'restart_target', 'restart_target_agent', 'restart_target_pair', 'restart_target_confirm', 'generations', 'iso', 'iso_serial', 'iso_reboot'))
     parser.add_argument('--require-iso-sha256', action='store_true', help='Require verified builder checksum')
     parser.add_argument('--check-guest-ovmf', action='store_true', help='Require installed Bookworm firmware files')
     parser.add_argument('--check-san-inventory', action='store_true', help='Require read-only inventory comparison')
