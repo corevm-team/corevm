@@ -354,6 +354,11 @@ pub struct ColdSanOpen {
 }
 
 impl ColdSanOpen {
+    /// Match the same UDS session even when UUID formatting differs.
+    pub fn session_uuid(&self) -> Result<uuid::Uuid, &'static str> {
+        ColdSanGrant::proof_uuid(&self.session_id)
+    }
+
     /// Compare FLUSH identities without changing the exact wire representation.
     pub fn flush_uuid(&self) -> Result<uuid::Uuid, &'static str> {
         uuid::Uuid::parse_str(&self.flush_id)
@@ -784,7 +789,7 @@ impl ColdSanGrant {
                     image.slot
                 ));
             }
-            if !sessions.insert(Self::proof_uuid(&binding.source_open.session_id)?) {
+            if !sessions.insert(binding.source_open.session_uuid()?) {
                 return Err(format!("CoreSAN {:?}: reused OPEN session", image.slot));
             }
             if !flushes.insert(binding.source_open.flush_uuid()?) {

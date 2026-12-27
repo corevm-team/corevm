@@ -97,3 +97,30 @@ python3 -B tests/qemu/single.py --thread Allgemein --accel kvm --timeout 100 \
 The [device test](../../libs/libcorevm/src/devices/ahci/binding.rs) verifies an unaligned write, dirty-cache drain, readback after reopening and rejection of a stale plan. It exercises both ATA and ATAPI sessions. The guest stops its private daemon after FLUSH and before CLOSE. The sealed pair must report an unconfirmed close and detach both backends. A separate port must fail its next FLUSH before sealing. Require one passing `guest_coresan_ahci_binding`, the guest's `service-ended` check and a clean exit.
 
 The guest tests the AHCI model with a live local CoreSAN data path. The confirmation and seal callbacks are test inputs. A native paused VM, a replicated grant and the cluster's ownership transaction each need their own evidence.
+
+## Observing two open disks from the agent
+
+The [agent test](../../apps/vmm-server/src/agent/open_guest.rs) and both disk clients share a process in a disposable Debian guest. The [guest script](agent_open_guest.sh) starts one private CoreSAN service, creates two empty files and passes the local connection parameters directly to the test process. Run the script only through the single-guest helper. It uses the guest's standard CoreSAN socket directory.
+
+From the workspace root, use a matching Linux build of both packages and an available single-guest slot. The example uses the Allgemein slot and the prepared Debian nocloud image.
+
+```bash
+set -eo pipefail
+d=$(mktemp -d "$PWD/dist/agent-open.XXXXXXXX")
+lib=/usr/lib/x86_64-linux-gnu
+cargo build --offline -j1 -p vmm-san --target-dir "$d/build"
+cargo test --offline -j1 -p vmm-server --bin vmm-server --no-run \
+    --target-dir "$d/build" --message-format=json >"$d/tests.jsonl"
+bin=$(python3 -c 'import json,sys
+paths = [m["executable"] for m in map(json.loads, sys.stdin)
+         if m.get("executable") and m["target"]["name"] == "vmm-server"]
+if len(paths) != 1: sys.exit("Expected one agent test binary")
+print(paths[0])' <"$d/tests.jsonl")
+strip -o "$d/agent-open-tests" "$bin"
+strip -o "$d/vmm-san" "$d/build/debug/vmm-san"
+python3 -B tests/qemu/single.py --thread Allgemein --accel kvm --timeout 120 \
+    tests/qemu/agent_open_guest.sh "$d"/{vmm-san,agent-open-tests} \
+    "$(readlink -f "$lib/libfuse3.so.4")" "$lib"/{libgcc_s.so.1,libm.so.6,libc.so.6,ld-linux-x86-64.so.2}
+```
+
+Require exit zero, the marker `AGENT_OPEN_OK files=2 tests=1 service_stopped=1` and guest cleanup. With one disk still dirty, the agent must refuse to return the pair. After both flushes it must recognize both sessions. A write crossing the chunk boundary invalidates the second observation until the next FLUSH. Closing and reopening the same file must invalidate continuity even when its file ID and the client PID are unchanged. This test exercises the local source only. Destination verification and cluster ownership require separate evidence.
