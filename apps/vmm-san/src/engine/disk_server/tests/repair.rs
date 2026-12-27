@@ -1304,3 +1304,67 @@ async fn startup_repair_log_distinguishes_offline_success_and_read_failure() {
         QuorumStatus::Sanitizing
     );
 }
+
+#[test]
+fn online_return_new_content_keeps_only_current_intent() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+            let (dir,state,_rx)=fixture();
+            let old=pending_local_copy(&state,&dir);
+            let target=old.path(dir.0.join("old").to_str().unwrap()).unwrap();
+            let set_status=|status:&str| {
+                assert_eq!(state.db.write().execute("UPDATE backends SET status=?1 WHERE id='m'",[status]).unwrap(),1);
+            };
+            let intents=|| {
+                let db=state.db.read();
+                let mut stmt=db.prepare("SELECT version,sha256 FROM repair_intents_v1 WHERE chunk_id=?1 AND backend_id='m' AND node_id='local'").unwrap();
+                let rows=stmt.query_map([old.id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).unwrap();
+                rows.collect::<Result<Vec<_>,_>>().unwrap()
+            };
+            let client=crate::peer::client::PeerClient::new("");
+            let mut cursor=crate::engine::verified::RepairCursor::default();
+            set_status("offline");
+            cursor.retry(&state,&client).await.unwrap();
+            assert_eq!(intents(),[(old.version,old.sha.clone())]);
+            set_status("online");
+            // Stop the selected old job at its first filesystem await.
+            let (release,wait)=tokio::sync::oneshot::channel::<()>();
+            let (started,ready)=tokio::sync::oneshot::channel();
+            let worker=tokio::task::spawn_blocking(move||{
+                started.send(()).unwrap();
+                let _=wait.blocking_recv();
+            });
+            ready.await.unwrap();
+            let current;
+            {
+                let retry=cursor.retry(&state,&client);
+                tokio::pin!(retry);
+                tokio::select!{
+                    biased;
+                    result=&mut retry=>panic!("expected pending read, got {result:?}"),
+                    _=std::future::ready(())=>{}
+                }
+                set_status("offline");
+                current=seed(&state,b"new data");
+                assert_eq!(current.id,old.id);
+                assert_ne!(current.sha,old.sha);
+                assert!(current.version>old.version);
+                assert!(intents().is_empty());
+                set_status("online");
+                // Leave the newer repair pending before the older one resumes.
+                chunk::FAIL_SYNC.with(|f| f.set(Some("space")));
+                assert!(current.install(&state,"m",b"new data").is_err());
+                assert_eq!(intents(),[(current.version,current.sha.clone())]);
+                state.db.write().execute_batch("DROP TRIGGER skip").unwrap();
+                release.send(()).unwrap();
+                worker.await.unwrap();
+                retry.await.unwrap();
+            }
+            assert_eq!(intents(),[(current.version,current.sha.clone())]);
+            assert_eq!(fs::read(&target).unwrap(),b"original");
+            cursor.retry(&state,&client).await.unwrap();
+            assert!(intents().is_empty());
+            assert_eq!(status(&state,current.id,"m"),"synced");
+            current.verify(&fs::read(target).unwrap()).unwrap();
+        });
+}
