@@ -1,3 +1,4 @@
+import MigrationProofHelp from './MigrationProofHelp'
 import { migrationSelection, sourceIdentity, stoppedSource, stopRequirement } from '../api/coldSource'
 import { checkMigration, checkStoppedSource } from '../api/migrationCheck'
 import { CpuProfile } from './CpuProfile'
@@ -11,12 +12,6 @@ import useInventoryRefresh from '../hooks/useInventoryRefresh'
 import { formatRam } from '../utils/format'
 import { Review, StepHeading } from './Guide'
 import Button from './Button'
-
-const missingProof = 'CoreSAN UDS proof and verified target receipt are required for every slot'
-const proofHelp = {
-  en: 'Migration rejected. The controller needs proof of a direct CoreSAN connection (UDS) and a verified receipt from the destination for each slot. Check the source binding and destination receipt for every disk and attached ISO.',
-  de: 'Migration abgelehnt. Der Controller benötigt für jeden Steckplatz einen Nachweis der direkten CoreSAN-Verbindung (UDS) und eine geprüfte Empfangsbestätigung des Ziels. Prüfen Sie die Anbindung an der Quelle und den Zielbeleg für jeden Datenträger und jede eingebundene ISO.',
-}
 
 export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; stale: boolean; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -32,7 +27,7 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
   const confirmed = approval === fingerprint
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [risk, setRisk] = useState('')
+  const [risk, setRisk] = useState<{ preflight: string } | 'missingProof'>()
   const [checking, setChecking] = useState(false)
   const check = useRef<AbortController | null>(null)
   const [task, setTask] = useState('')
@@ -112,12 +107,12 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
         return
       }
       if (reason) {
-        setRisk(reason)
+        setRisk({ preflight: reason })
         return
       }
-      const { task, rejection, blocked } = await migrateVm(request.vmId, source.id, request.destination)
+      const { task, rejection, blocked, missingProof } = await migrateVm(request.vmId, source.id, request.destination)
       if (task) setTask(`/operations/tasks?id=${encodeURIComponent(task)}`)
-      else if (rejection === missingProof) setRisk(missingProof)
+      else if (missingProof) setRisk('missingProof')
       else if (rejection || blocked) {
         submitted.current = false
         setApproval('')
@@ -138,9 +133,9 @@ export default function ColdMigration({ vm, onClose, stale }: { vm: VmDetail; st
     </div>
     {risk ? <div className="space-y-3 wrap-anywhere">
       <p role="alert" id="migration-risk" className="text-vmm-warning">
-        {risk === missingProof
-          ? (navigator.language.startsWith('de') ? <span lang="de">{proofHelp.de}</span> : proofHelp.en)
-          : <>{risk} No migration was requested. Review VM {vm.id} before trying again.</>}
+        {risk === 'missingProof'
+          ? <MigrationProofHelp />
+          : <>{risk.preflight} No migration was requested. Review VM {vm.id} before trying again.</>}
       </p>
       <Link ref={diagnosis} aria-describedby="migration-risk" className="block text-vmm-accent underline"
         to={'/vms/' + encodeURIComponent(vm.id) + '?tab=migration'} onClick={onClose}>Migration diagnosis</Link>

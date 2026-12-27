@@ -1,4 +1,4 @@
-import { migrationRejection, migrationTaskId } from '../api/migrationReceipt'
+import { migrationRefusal, migrationTaskId } from '../api/migrationReceipt'
 import { placementKey } from '../api/haPlacement'
 import { create } from 'zustand'
 import axios from 'axios'
@@ -11,7 +11,12 @@ import type {
 
 export interface MigrationHold { source: string, target: string }
 
+export function drsIdentity(rec: DrsRecommendation) {
+  return JSON.stringify([rec.id, rec.cluster_id, rec.vm_id, rec.source_host_id, rec.target_host_id])
+}
+
 interface DrsDecision {
+  proofFor?: string
   reason?: string
   ids: number[]
   target: string
@@ -58,7 +63,7 @@ interface ClusterState {
   setMaintenance: (hostId: string, enabled: boolean) => Promise<void>
   createCluster: (name: string, description: string) => Promise<string>
   deleteCluster: (id: string) => Promise<void>
-  migrateVm: (vmId: string, source: string, target: string) => Promise<{ task?: string, rejection?: string, blocked?: boolean }>
+  migrateVm: (vmId: string, source: string, target: string) => Promise<{ task?: string, rejection?: string, missingProof?: boolean, blocked?: boolean }>
   decideDrs: (rec: DrsRecommendation, apply: boolean, check: () => Promise<boolean>) => Promise<void>
   acknowledgeAlarm: (id: number) => Promise<void>
 }
@@ -210,8 +215,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       if (task) return { task }
     } catch (error) {
       const response = axios.isAxiosError(error) ? error.response : undefined
-      const rejection = migrationRejection(response?.status, response?.data, vm, target)
-      if (rejection) return { rejection }
+      const refusal = migrationRefusal(response?.status, response?.data, vm, target)
+      if (refusal) return refusal
     } finally {
       session.delete(vm)
     }
@@ -226,7 +231,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
     const current = () => session === manualRequests && !session.has(vm) && !get().migrationHolds.has(vm) && rec.status === 'pending' && get().drsRecommendations.includes(rec)
     if (!current() || get().drsDecisions.has(vm)) return
     const ids = get().drsRecommendations.filter(r => r.vm_id === vm && r.status === 'pending').map(r => r.id)
-    function mark(phase?: DrsDecision['phase'], task?: string, reason?: string) {
+    function mark(phase?: DrsDecision['phase'], task?: string, refusal?: ReturnType<typeof migrationRefusal>) {
       if (session !== manualRequests) return
       const drsDecisions = new Map(get().drsDecisions)
       if (apply && phase === 'unknown') {
@@ -235,7 +240,8 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
         set({ drsDecisions, migrationHolds })
         return
       }
-      if (phase) drsDecisions.set(vm, { ids: phase === 'dismissed' ? [rec.id] : ids, target: rec.target_host_id, phase, task, reason })
+      if (phase) drsDecisions.set(vm, { ids: phase === 'dismissed' ? [rec.id] : ids, target: rec.target_host_id, phase, task,
+        reason: refusal?.rejection, proofFor: apply && refusal?.missingProof ? drsIdentity(rec) : undefined })
       else drsDecisions.delete(vm)
       set({ drsDecisions })
     }
@@ -254,7 +260,7 @@ export const useClusterStore = create<ClusterState>((set, get) => ({
       } catch (error) {
         if (session !== manualRequests) return
         const response = axios.isAxiosError(error) ? error.response : undefined
-        const reason = migrationRejection(response?.status, response?.data, vm, rec.target_host_id)
+        const reason = migrationRefusal(response?.status, response?.data, vm, rec.target_host_id)
         mark(reason ? 'rejected' : 'unknown', undefined, reason)
         throw error
       } finally {

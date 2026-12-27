@@ -8,7 +8,8 @@ import { drsCloseConflict } from '../api/stopEvidence'
 import { drsStatus } from '../api/haEvidence'
 import type { DrsRecommendation } from '../api/types'
 import useAccess from '../hooks/useAccess'
-import { useClusterStore } from '../stores/clusterStore'
+import MigrationProofHelp from './MigrationProofHelp'
+import { drsIdentity as identity, useClusterStore } from '../stores/clusterStore'
 import { useVmStore } from '../stores/vmStore'
 import Button from './Button'
 import Card from './Card'
@@ -19,10 +20,6 @@ type Check = ReturnType<typeof drsStatus>
 // Only keep the last origin in memory. A name or row index can refer to
 // another VM after the controller refreshes the pending list.
 let returnFocus: { entry: string, identity: string } | undefined
-
-function identity(rec: DrsRecommendation) {
-  return JSON.stringify([rec.id, rec.cluster_id, rec.vm_id, rec.source_host_id, rec.target_host_id])
-}
 
 function validId(id: string) {
   return typeof id === 'string' && id.length > 0 && id.trim() === id && id !== '.' && id !== '..'
@@ -59,8 +56,9 @@ function Recommendation({ rec, status, admin, operator }: {
   const [notice, setNotice] = useState('')
   const [historyBlocked, setHistoryBlocked] = useState(false)
   const [risk, setRisk] = useState('')
+  const proofRejected = decision?.phase === 'rejected' && decision.proofFor === identity(rec)
   const diagnosis = useRef<HTMLAnchorElement>(null)
-  useEffect(() => { if (risk) diagnosis.current?.focus() }, [risk])
+  useEffect(() => { if (risk || (proofRejected && !refreshFailed)) diagnosis.current?.focus() }, [risk, proofRejected, refreshFailed])
   const warning = useRef<HTMLParagraphElement>(null)
   useEffect(() => { if (historyBlocked) warning.current?.focus() }, [historyBlocked])
   const [uncertain, setUncertain] = useState(false)
@@ -142,18 +140,20 @@ function Recommendation({ rec, status, admin, operator }: {
         {risk} No migration was requested. Review VM {vm} and refresh recommendations.
       </p>}
       {notice && <p role="alert">{notice}</p>}
-      {decision && !notice && !historyBlocked && <p role="status" className="text-vmm-warning">
+      {decision && !notice && !historyBlocked && <p role="status" id={'decision-' + rec.id} className="text-vmm-warning">
         {decision.phase === 'requested' ? <>Cold migration requested for destination {decision.target}.{' '}
           <Link className="text-vmm-accent" to={'/operations/tasks?id=' + encodeURIComponent(decision.task!)}>Review migration task</Link>.
           {' '}Do not apply another proposal from this plan.</>
           : decision.phase === 'unknown' ? 'Dismissal unconfirmed. Check the current recommendations.'
+          : proofRejected ? <MigrationProofHelp />
+          : decision.proofFor ? <>Another recommendation for destination {decision.target} was rejected. Refresh recommendations before reviewing this proposal.</>
           : decision.phase === 'rejected' ? 'Controller rejected the request. ' + decision.reason + ' Review the VM and refresh recommendations.'
           : decision.phase === 'dismissed' ? 'Dismissal acknowledged. Waiting for the controller to remove this recommendation.'
           : 'Checking the decision for destination ' + decision.target + '. Other actions for this VM are paused.'}
       </p>}
       {operator && <div className="flex flex-wrap gap-x-4 gap-y-2 text-vmm-accent">
         <Link onClick={remember} to={href + '?tab=ha'}>{admin ? 'Review HA' : 'HA information'}</Link>
-        {!historyBlocked && <Link ref={diagnosis} onClick={remember} to={href + '?tab=migration'}>Migration diagnosis</Link>}
+        {!historyBlocked && <Link ref={diagnosis} aria-describedby={proofRejected ? 'decision-' + rec.id : undefined} onClick={remember} to={href + '?tab=migration'}>Migration diagnosis</Link>}
       </div>}
       {admin && <div className="flex flex-wrap gap-2">
         <Button size="sm" aria-describedby={'destination-' + rec.id + ' requirement-' + rec.id} disabled={busy || disabled} onClick={() => act(true)}>Apply</Button>

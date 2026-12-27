@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = readFileSync(new URL('../src/api/migrationReceipt.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 } })
-const { migrationTaskId, migrationRejection, migrationRisk } = await import('data:text/javascript,' + encodeURIComponent(outputText))
+const { migrationTaskId, migrationRejection, migrationRefusal, migrationRisk } = await import('data:text/javascript,' + encodeURIComponent(outputText))
 
 const receipt = { ok: true, action: 'migration_started', migration_type: 'cold', task_id: '87f83f0d-e8f8-4972-9add-52dac807f936' }
 for (const mode of ['manual', 'drs']) {
@@ -98,4 +98,18 @@ test('legacy agents need explicit CoreSAN writer evidence on both hosts', () => 
   assert.equal(read(false, false), undefined)
   for (const status of [403, 404]) assert.match(read(undefined, undefined, status), /controller access/)
   assert.equal(migrationRisk(404, { error: 'No cold migration for VM' }, 'vm1', 'h1'), undefined)
+})
+
+test('CoreSAN proof guidance requires the exact confirmed migration conflict', () => {
+  const error = 'CoreSAN UDS proof and verified target receipt are required for every slot'
+  const read = (body, status = 409) => migrationRefusal(status, body, 'v', 't')
+  assert(read({ error }).missingProof)
+  assert(read({ error, vm_id: 'v', target_host_id: 't' }).missingProof)
+  for (const body of [{ error: error + ' ' }, { error: 'Other' }, { error, code: 'inspect_coresan_close_history' }])
+    assert.equal(read(body).missingProof, false)
+  assert.equal(read({ error }, 403).missingProof, false)
+  for (const extra of [{ vm_id: 'other' }, { target_host_id: 'other' }, { ok: true }, { task_id: 'started' }])
+    assert.equal(read({ error, ...extra }), undefined)
+  assert.equal(read({ error }, 502), undefined)
+  assert.equal(migrationRefusal(undefined, undefined, 'v', 't'), undefined)
 })

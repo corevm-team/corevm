@@ -37,6 +37,15 @@ export function migrationRejection(
   return data.error.trim()
 }
 
+const proofError = 'CoreSAN UDS proof and verified target receipt are required for every slot'
+
+export function migrationRefusal(status: number | undefined, response: unknown, vm: string, target: string) {
+  const rejection = migrationRejection(status, response, vm, target)
+  if (!rejection) return
+  const body = response as Record<string, unknown>
+  return { rejection, missingProof: status === 409 && body.error === proofError && !('code' in body) }
+}
+
 export function emptyMigrationHistory(status: number | undefined, data: unknown) {
   return status === 404 && !!data && typeof data === 'object' && 'error' in data &&
     data.error === 'No cold migration for VM' && Object.keys(data).length === 1
