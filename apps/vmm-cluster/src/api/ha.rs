@@ -78,7 +78,12 @@ fn status(id: &str, p: &Policy) -> Json<Value> {
     {
         blockers.push("VM protection state disagrees with HA mode".into());
     }
-    if p.recovery_needs_review {
+    if p.orphaned_restart {
+        blockers.push(
+            "Restart reservation unresolved. Verify the activation and storage ownership before retrying."
+                .into(),
+        );
+    } else if p.recovery_needs_review {
         blockers.push(
             "HA activation uncertain. Verify both hosts and storage ownership before retrying."
                 .into(),
@@ -604,5 +609,54 @@ mod tests {
             .unwrap()
             .iter()
             .all(|g| g["host_id"] != "b"));
+    }
+
+    #[tokio::test]
+    async fn read_only_status_distinguishes_restart_task_loss_per_vm() {
+        let state = Arc::new(fixture().0);
+        {
+            let db = state.db.lock().unwrap();
+            db.execute_batch(
+                "INSERT INTO vms(id,name,cluster_id,host_id,state,config_json)
+                 SELECT 'other','other','c','a',state,config_json FROM vms WHERE id='vm';
+                 CREATE TABLE ha_restart_reservations(
+                   operation TEXT PRIMARY KEY,vm_id TEXT,target_host_id TEXT,completed INTEGER);
+                 INSERT INTO ha_restart_reservations VALUES
+                   ('private-operation','vm','private-target',0),
+                   ('closed','other','private-host',1);
+                 CREATE TABLE ha_generation_history(volume TEXT,object_id TEXT,operation TEXT);
+                 INSERT INTO ha_generation_history VALUES('','other','missing-restore');
+                 PRAGMA query_only=ON;",
+            )
+            .unwrap();
+        }
+        let before = state.db.lock().unwrap().total_changes();
+        for (vm, restart) in [("vm", true), ("other", false)] {
+            let status = get(State(state.clone()), user("admin"), Path(vm.into()))
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.1))
+                .0;
+            assert_eq!(status["vm_id"], vm);
+            assert_eq!(status["recovery_needs_review"], true);
+            assert!(!status.to_string().contains("private-"));
+            assert!(!status.to_string().contains("missing-restore"));
+            assert_eq!(
+                status["blockers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b.as_str().unwrap().contains("Restart reservation")),
+                restart
+            );
+            for view in [&status, &status["ram_mirror"]] {
+                assert_eq!(
+                    view["missing_evidence"].as_array().unwrap().contains(
+                        &json!({"code":"unresolved_restart_reservation","role":"cluster"})
+                    ),
+                    restart
+                );
+            }
+        }
+        assert_eq!(state.db.lock().unwrap().total_changes(), before);
     }
 }

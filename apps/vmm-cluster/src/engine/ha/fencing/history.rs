@@ -10,9 +10,13 @@ pub(in crate::engine::ha) fn orphaned_reservation(
     db: &Connection,
     vm: &str,
 ) -> rusqlite::Result<bool> {
+    Ok(orphaned_restart(db, vm)? || orphaned_generation(db, vm)?)
+}
+
+pub(in crate::engine::ha) fn orphaned_restart(db: &Connection, vm: &str) -> rusqlite::Result<bool> {
     // Running and review tasks have their own interlock. A terminal task,
     // even one marked completed by hand, cannot close a reservation.
-    if history_exists(db, "ha_restart_reservations")?
+    Ok(history_exists(db, "ha_restart_reservations")?
         && db
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM main.ha_restart_reservations r
@@ -21,10 +25,13 @@ pub(in crate::engine::ha) fn orphaned_reservation(
            AND t.target_type='vm' AND t.task_type='vm.ha_restart'
            AND t.status IN ('running','needs_review')))",
             )?
-            .query_row([vm], |row| row.get::<_, bool>(0))?
-    {
-        return Ok(true);
-    }
+            .query_row([vm], |row| row.get::<_, bool>(0))?)
+}
+
+pub(in crate::engine::ha) fn orphaned_generation(
+    db: &Connection,
+    vm: &str,
+) -> rusqlite::Result<bool> {
     if !history_exists(db, "ha_generation_history")? {
         return Ok(false);
     }

@@ -63,6 +63,7 @@ pub(crate) struct Policy {
     pub busy: bool,
     pub(super) close_hold: Option<super::close::Hold>,
     pub recovery_needs_review: bool,
+    pub orphaned_restart: bool,
     pub config: Value,
     pub source_host: Option<String>,
     pub target_host: Option<String>,
@@ -73,7 +74,8 @@ impl Policy {
     pub(crate) fn load(db: &Connection, id: &str) -> rusqlite::Result<Option<Self>> {
         let durable = durable(db)?;
         let close_hold = super::close::hold(db, id)?;
-        let orphaned = super::orphaned_reservation(db, id)?;
+        let orphaned_restart = super::fencing::orphaned_restart(db, id)?;
+        let orphaned = orphaned_restart || super::fencing::orphaned_generation(db, id)?;
         db.query_row(
             "SELECT p.mode,p.updated_at,v.ha_protected,v.config_json,
                 c.ha_enabled IS 1,c.ha_host_monitoring IS 1,
@@ -124,6 +126,7 @@ impl Policy {
                     monitoring: row.get(5)?,
                     busy: orphaned || close_hold.is_some() || row.get(6)?,
                     close_hold,
+                    orphaned_restart,
                     recovery_needs_review: orphaned || row.get(7)?,
                     config,
                 })
@@ -147,6 +150,9 @@ impl Policy {
             .unwrap_or_default();
         if let Some(hold) = &self.close_hold {
             gaps.push(super::diagnostics::close_gap(hold));
+        }
+        if self.orphaned_restart {
+            gaps.push(super::diagnostics::restart_gap());
         }
         gaps
     }

@@ -46,6 +46,7 @@ enum Code {
     Quorum,
     HostFence,
     VerifyCoresanFlushAndClose,
+    UnresolvedRestartReservation,
     AtomicActivation,
     ConsistentCheckpoint,
     DiskInventory,
@@ -70,6 +71,14 @@ pub(crate) struct Gap<'a> {
     scope: Scope<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slot: Option<usize>,
+}
+
+pub(super) fn restart_gap() -> Gap<'static> {
+    Gap {
+        code: Code::UnresolvedRestartReservation,
+        scope: Scope::Cluster,
+        slot: None,
+    }
 }
 
 pub(super) fn close_gap(hold: &super::close::Hold) -> Gap<'_> {

@@ -5,7 +5,7 @@
 
 mod coresan;
 mod history;
-pub(super) use history::orphaned_reservation;
+pub(super) use history::{orphaned_generation, orphaned_reservation, orphaned_restart};
 pub(super) mod readback;
 mod votes;
 
