@@ -237,3 +237,115 @@ fn lost_control_before_rejected_reconnect_never_opens_unused_key() {
     task.join().unwrap();
     assert_eq!(live.read(&mut [0]).unwrap(), 0);
 }
+
+#[test]
+fn native_cpu_child_with_real_challenge() {
+    use std::{
+        os::unix::{fs::DirBuilderExt, net::UnixListener},
+        process::{Child, Command, Stdio},
+    };
+    struct Lab(PathBuf, Option<Child>);
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.1 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = fs::remove_file(self.0.join("worker"));
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("native-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let mut lab = Lab(dir, None);
+    let path = lab.0.join("worker");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let child = lab.1.insert(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "worker::tests::native::external_cpu_worker",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(
+                "COREVM_CVG1_SESSION",
+                format!("7@51:35:2147483648:cap:{}", path.display()),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let timeout = Duration::from_secs(5);
+    let start = Instant::now();
+    let mut host = loop {
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(start.elapsed() < timeout && child.try_wait().unwrap().is_none());
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    socket::probe(&host, child.id() as i32, timeout).unwrap();
+    host.set_nonblocking(false).unwrap();
+    host.set_read_timeout(Some(timeout)).unwrap();
+    host.set_write_timeout(Some(timeout)).unwrap();
+    for n in 0..2 {
+        let mut pixels = [0; PIXELS];
+        for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(&[
+                (i % 64 + n) as u8,
+                (i / 64 + 97 * n) as u8,
+                (7 * i + 53 * n) as u8,
+                (17 * i + 11 * n) as u8,
+            ]);
+        }
+        host.write_all(b"CVG1").unwrap();
+        host.write_all(&pixels).unwrap();
+        let mut reply = [0; PIXELS];
+        host.read_exact(&mut reply).unwrap();
+        assert!(pixels
+            .iter()
+            .zip(reply)
+            .enumerate()
+            .all(|(i, (&a, b))| b == if i % 4 == 3 { a } else { !a }));
+    }
+    drop(host);
+    let end = Instant::now() + timeout;
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let output = lab.1.take().unwrap().wait_with_output().unwrap();
+    let log = String::from_utf8(output.stderr).unwrap();
+    eprint!("{log}");
+    assert!(output.status.success());
+    let records: Vec<_> = log
+        .split_inclusive('\n')
+        .filter_map(|line| Release::parse(17, line).unwrap())
+        .collect();
+    let [r] = records.as_slice() else {
+        panic!("expected exactly one release")
+    };
+    assert_eq!(
+        r.key,
+        Key {
+            process: 17,
+            vm: 7,
+            vm_generation: 51,
+            generation: 1
+        }
+    );
+    assert_eq!(
+        (r.percent, r.limit_bytes, r.reason),
+        (35, 2 << 30, Reason::Eof)
+    );
+    assert_eq!((r.frames, r.delivered, r.discarded), (3, 3, 0));
+    assert_eq!((r.pool_used_bytes, r.pool_reserved_bytes), (0, 0));
+}

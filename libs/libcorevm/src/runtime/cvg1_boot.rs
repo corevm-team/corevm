@@ -241,6 +241,62 @@ fn kvm_cvg1_linux_guest() {
     let renderer = path("RENDERER");
     let adapter = input("ADAPTER");
     let capacity: u64 = input("POOL_BYTES").parse().unwrap();
+    guest_with_worker(capacity, |session| {
+        let mut cmd = Command::new(renderer);
+        cmd.arg("--worker")
+            .arg(adapter)
+            .arg(capacity.to_string())
+            .arg(session);
+        cmd
+    });
+}
+
+fn cpu_worker(binary: PathBuf, session: String) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.env_clear()
+        .env("COREVM_CVG1_SESSION", session)
+        .args([
+            "--ignored",
+            "--exact",
+            "worker::tests::native::external_cpu_worker",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .stdout(Stdio::null());
+    cmd
+}
+
+#[test]
+fn cpu_child_runs_only_the_session_fixture() {
+    let session = "7@51:35:2147483648:cap:/lab/worker";
+    let cmd = cpu_worker("/lab/test-child".into(), session.into());
+    let args: Vec<_> = cmd.get_args().collect();
+    assert_eq!(
+        args,
+        [
+            "--ignored",
+            "--exact",
+            "worker::tests::native::external_cpu_worker",
+            "--test-threads=1",
+            "--nocapture",
+        ]
+    );
+    assert_eq!(cmd.get_envs().count(), 1);
+    let (key, value) = cmd.get_envs().next().unwrap();
+    assert_eq!(key, "COREVM_CVG1_SESSION");
+    assert_eq!(value.unwrap(), session);
+}
+
+#[test]
+#[ignore = "exclusive lab lock, KVM, matching Linux initramfs and CPU test child required"]
+fn kvm_cvg1_linux_cpu_worker() {
+    let worker = path("CPU_WORKER");
+    let capacity = input("LIMIT_BYTES").parse().unwrap();
+    guest_with_worker(capacity, |session| cpu_worker(worker, session));
+    eprintln!("CPU worker only: challenge, two exact guest frames, release verified");
+}
+
+fn guest_with_worker(capacity: u64, command: impl FnOnce(String) -> Command) {
     let percent = input("PERCENT").parse().unwrap();
     let limit = input("LIMIT_BYTES").parse().unwrap();
     let serial = fs::File::create_new(path("LAB").join("com1.raw")).unwrap();
@@ -255,11 +311,7 @@ fn kvm_cvg1_linux_guest() {
     let budget = target.budget(percent, limit, 1);
     let prefix = prefixes(capacity, &[budget]).unwrap();
     let mut worker = Worker(
-        Command::new(renderer)
-            .arg("--worker")
-            .arg(adapter)
-            .arg(capacity.to_string())
-            .arg(format!("{}{}", prefix[0], socket.display()))
+        command(format!("{}{}", prefix[0], socket.display()))
             .stdin(Stdio::null())
             .stderr(Stdio::from(fs::File::create_new(&log).unwrap()))
             .spawn()

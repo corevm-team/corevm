@@ -258,6 +258,16 @@ fn rejected_policy_identifies_offender_before_render() {
             .unwrap();
         assert!(err.contains("vm=71 generation=0"));
         assert!(err.ends_with(&format!("violations=1 reason={code}")));
+        // The CLI must reject the entire plan before looking up any endpoint.
+        let args = [
+            "test".into(),
+            (8u64 << 30).to_string(),
+            "--control".into(),
+            "/missing/control".into(),
+            "31@1:20:4294967296:weighted:/missing/first".into(),
+            format!("71@2:{pct}:{limit}:cap:/missing/second"),
+        ];
+        assert_eq!(start(args.into_iter()).unwrap_err(), err);
     }
 }
 
@@ -546,5 +556,6 @@ mod booking;
 mod budgets;
 mod cvb1;
 mod lifecycle;
+mod native;
 mod prestart;
 mod settlement;

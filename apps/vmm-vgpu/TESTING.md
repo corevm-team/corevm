@@ -365,3 +365,51 @@ prüft den servereigenen CVB1-Socket, abgelehnte Überbuchungen, zwei gültige
 Änderungen und zwei Freigaben. Beide verwenden den CPU-Testpfad ohne
 Vulkan-Initialisierung, Renderer, Hostadapter oder Gast. Sie liefern keinen
 Nachweis für native PCI-Bindung, Hardwarequoten oder GPU-Leistung.
+
+## Nativer CVG1-Transport mit separatem CPU-Testprozess
+
+Der ignorierte Test `worker::tests::native::external_cpu_worker` ist nur
+im Rust-Testprogramm vorhanden. Er verwendet den Worker mit einer Sitzung,
+ohne Renderer, Adapter, CVB1-Steuerkanal oder Reconnect. Der synthetische
+Zeitwert beträgt 1 ms pro Anfrage. Es gibt keinen produktiven CPU-Fallback.
+
+Lokal prüft der folgende Elterntest über einen privaten Unix-Socket die
+Peer-PID, die zufällige FFI-Challenge, beide Linux-Gastmuster und die
+Abschlusstelemetrie. Das Testprogramm direkt starten, damit sich der
+Elterntest über `current_exe()` selbst als Kind starten kann.
+
+```bash
+worker="$PWD/dist/qemu-lab/GPU/worker/vgpu-tests"
+TMPDIR="$PWD/dist/qemu-lab/GPU" "$worker" --exact \
+  worker::tests::prestart::native_cpu_child_with_real_challenge \
+  --test-threads=1 --nocapture
+```
+
+Für den nativen Laborverbraucher vor dem Start einen UnixListener im
+eigenen privaten Verzeichnis (0700, gleiche UID) binden. Den absoluten
+Socketpfad an das von `gpu::ffi::broker::prefixes` erzeugte Präfix der
+einzigen Zuteilung anhängen. Der Pool entspricht dem Byte-Limit der Sitzung.
+Beispiel mit bereits gebundenem `socket` und Testprogramm `worker`
+
+```bash
+COREVM_CVG1_SESSION="7@51:35:2147483648:cap:$socket" \
+  "$worker" --ignored --exact worker::tests::native::external_cpu_worker \
+  --test-threads=1 --nocapture
+```
+
+Der Hypervisor startet das Programm direkt als Kind mit
+`Command::env("COREVM_CVG1_SESSION", format!("{}{}", prefix[0], socket.display()))`.
+Den akzeptierten Stream mit der PID dieses Kindes an `target.verify`
+übergeben. stderr getrennt in eine neue Datei leiten oder laufend lesen.
+Die erste Anfrage ist die Challenge. Danach müssen die Muster 0 und 1 aus
+`guest/cvg1-test.c::fill` in dieser Reihenfolge eintreffen. Je Anfrage
+`CVG1` plus 16 384 Bytes RGBA, je Antwort 16 384 Bytes mit invertiertem
+RGB und unverändertem Alpha. Nach dem Gastlauf alle Brokerkopien schließen.
+Der Elternprozess begrenzt die Wartezeit und beendet und erntet das Kind
+auch bei Fehlern.
+
+Erfolg erfordert Exit 0 und genau einen passenden `vgpu_release` auf stderr.
+VM, Startgeneration, Prozent und Byte-Limit müssen mit dem Präfix übereinstimmen.
+Erwartet werden generation=1, frames=3, delivered=3, discarded=0, reason=eof
+und beide Poolzähler auf null. Die native Abnahme erfordert zusätzlich den
+seriellen Gastnachweis. Ein reiner Sockettest deckt die PCI-Bindung nicht ab.
