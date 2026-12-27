@@ -27,7 +27,15 @@ interface Props {
 
 interface UploadRow {
   path: string
-  state: 'Not sent' | 'Awaiting confirmation' | 'Confirmed' | 'Unconfirmed'
+  state: 'Not sent' | 'Checking volume · Not sent' | 'Awaiting confirmation' | 'Confirmed' | 'Unconfirmed'
+}
+
+function invalidUploadName(name: string) {
+  if (!name) return 'The file name is empty.'
+  if (name.trim() !== name) return 'The name starts or ends with whitespace.'
+  if (name === '.' || name === '..') return 'This name refers to a directory.'
+  if (name.includes('/')) return 'The name contains a slash.'
+  return 'The name contains a control character.'
 }
 
 interface DeleteTarget {
@@ -49,6 +57,9 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
   const active = useRef<DeleteTarget | null>(null)
   const folderRequest = useRef<AbortController | null>(null)
   const batch = useRef<AbortController | null>(null)
+  const transfer = useRef<XMLHttpRequest | null>(null)
+  const uploadStatus = useRef<HTMLParagraphElement>(null)
+  const stopButton = useRef<HTMLDivElement>(null)
   const mounted = useRef(false)
   useLayoutEffect(() => {
     mounted.current = true
@@ -57,17 +68,24 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
       active.current?.check.abort()
       folderRequest.current?.abort()
       batch.current?.abort()
+      batch.current = null
+      transfer.current?.abort()
+      transfer.current = null
     }
   }, [])
   const doFetch = sanFetch || fetch
   const [currentPath, setCurrentPath] = useState('')
-  const [listing, setListing] = useState<{ path: string, entries: BrowseEntry[] | null }>()
+  const [listing, setListing] = useState<{ path: string, revision: number, entries: BrowseEntry[] | null }>()
   const [revision, setRevision] = useState(0)
   const loading = listing?.path !== currentPath
   const entries = listing?.entries || []
   const [mkdirOpen, setMkdirOpen] = useState(false)
   const [newDirName, setNewDirName] = useState('')
   const [creating, setCreating] = useState(false)
+  const [pendingFolder, setPendingFolder] = useState<{ name: string, revision: number }>()
+  const needsRefresh = !!pendingFolder && (!listing?.entries || listing.revision <= pendingFolder.revision)
+  const existing = entries.find(entry => entry.name === newDirName)
+  const canCreate = pathPart(newDirName) && !existing && !needsRefresh && !loading && !!listing?.entries
   const newFolder = useRef<HTMLDivElement>(null)
   const folderForm = useRef<HTMLFormElement>(null)
   useLayoutEffect(() => {
@@ -78,6 +96,7 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
     folderRequest.current?.abort()
     folderRequest.current = null
     setCreating(false)
+    setPendingFolder(undefined)
     setMkdirOpen(false)
     setNewDirName('')
   }
@@ -109,11 +128,11 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
           new Set(data.map(entry => entry.name)).size !== data.length) throw Error()
         if (signal.aborted) return
         discardDelete()
-        setListing({ path: currentPath, entries: data })
+        setListing({ path: currentPath, revision, entries: data })
       }).catch(() => {
         if (signal.aborted) return
         discardDelete()
-        setListing({ path: currentPath, entries: null })
+        setListing({ path: currentPath, revision, entries: null })
       })
     return () => controller.abort()
   }, [open, currentPath, doFetch, sanApi, volumeId, revision])
@@ -140,10 +159,11 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
   }
 
   async function handleMkdir() {
-    if (!mkdirOpen || !pathPart(newDirName) || folderRequest.current) return
+    if (!mkdirOpen || !canCreate || folderRequest.current) return
     const path = currentPath ? `${currentPath}/${newDirName}` : newDirName
     const request = new AbortController()
     folderRequest.current = request
+    setPendingFolder(undefined)
     setCreating(true)
     setWriteError('')
     const verified = !beforeWrite || await beforeWrite(request.signal).catch(() => false)
@@ -157,9 +177,10 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
     folderRequest.current = null
     setCreating(false)
     if (!response?.ok) {
-      setWriteError(verified
-        ? `Creation of /${path} is unconfirmed. Check the directory before trying again. Your name is preserved.`
-        : 'No folder created. Check volume access before trying again.')
+      if (verified) {
+        setPendingFolder({ name: newDirName, revision })
+        folderForm.current?.querySelector('input')?.focus()
+      } else setWriteError('No folder created. Check volume access before trying again.')
       return
     }
     discardFolder()
@@ -197,20 +218,46 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
 
   const [uploadPercent, setUploadPercent] = useState(0)
   const [uploads, setUploads] = useState<UploadRow[]>([])
+  const [nameError, setNameError] = useState('')
 
-  const uploadFile = (url: string, file: File): Promise<boolean> => {
-    return new Promise((resolve) => {
+  useLayoutEffect(() => {
+    if (uploading) uploadStatus.current?.focus()
+  }, [uploading])
+
+  function stopUpload() {
+    const request = batch.current
+    if (!request) return
+    // Detach first. abort() may dispatch callbacks synchronously, and a late
+    // response must never update a stopped batch or the next selection.
+    batch.current = null
+    request.abort()
+    const xhr = transfer.current
+    transfer.current = null
+    xhr?.abort()
+    setUploads(rows => rows.map(row => {
+      if (row.state === 'Checking volume · Not sent') return { ...row, state: 'Not sent' }
+      if (row.state === 'Awaiting confirmation') return { ...row, state: 'Unconfirmed' }
+      return row
+    }))
+    setUploading(false)
+    uploadStatus.current?.focus()
+  }
+
+  function uploadFile(url: string, file: File, sent: () => void): Promise<boolean> {
+    return new Promise(resolve => {
       const xhr = new XMLHttpRequest()
       xhr.open('PUT', url)
       xhr.setRequestHeader('Content-Type', 'application/octet-stream')
       const token = localStorage.getItem('vmm_token')
       if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
-      xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable) setUploadPercent(Math.round((e.loaded / e.total) * 100))
+      xhr.upload.onprogress = e => {
+        if (transfer.current === xhr && e.lengthComputable) setUploadPercent(Math.round((e.loaded / e.total) * 100))
       }
       xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300)
       xhr.onerror = xhr.onabort = xhr.ontimeout = () => resolve(false)
       xhr.send(file)
+      transfer.current = xhr
+      sent()
     })
   }
 
@@ -228,24 +275,35 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
       setUploads([...rows])
     }
     setUploads([...rows])
+    setNameError('')
     setWriteError('')
     setUploading(true)
     setUploadPercent(0)
     for (const [index, file] of files.entries()) {
-      if (request.signal.aborted || !pathPart(file.name)) break
-      if (beforeWrite && !await beforeWrite(request.signal).catch(() => false)) break
       if (request.signal.aborted) break
+      if (!pathPart(file.name)) {
+        setNameError(`File ${index + 1} · ${JSON.stringify(file.name)}. ${invalidUploadName(file.name)} This file and all following files were not sent. Rename it locally before selecting it again.`)
+        break
+      }
+      update(index, 'Checking volume · Not sent')
+      const verified = !beforeWrite || await beforeWrite(request.signal).catch(() => false)
+      if (batch.current !== request) return
+      if (!verified || request.signal.aborted) {
+        update(index, 'Not sent')
+        break
+      }
       setUploadPercent(0)
-      update(index, 'Awaiting confirmation')
       // Navigation stops the queue. An already sent file still needs its own receipt.
       const ok = await uploadFile(
         sanApi(`/api/volumes/${volumeId}/files/${encodeURIComponent(rows[index].path)}`), file,
+        () => update(index, 'Awaiting confirmation'),
       ).catch(() => false)
-      if (!mounted.current) return
-      update(index, ok ? 'Confirmed' : 'Unconfirmed')
+      if (batch.current !== request) return
+      transfer.current = null
+      update(index, ok ? 'Confirmed' : rows[index].state === 'Awaiting confirmation' ? 'Unconfirmed' : 'Not sent')
       if (!ok) break
     }
-    if (!mounted.current) return
+    if (batch.current !== request) return
     batch.current = null
     setUploading(false)
     if (!request.signal.aborted) setRevision(n => n + 1)
@@ -255,7 +313,10 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
 
   return (
     <Dialog open={open} onClose={() => {
-      if (uploading) return
+      if (uploading) {
+        stopButton.current?.querySelector('button')?.focus()
+        return
+      }
       discardDelete()
       discardFolder()
       onClose()
@@ -295,10 +356,19 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
         {uploads.length > 0 && (
           <section aria-label="Upload results" className="space-y-2 p-3 rounded-lg border border-vmm-border text-sm wrap-anywhere">
             <h3 className="font-semibold">Upload to {volumeName}</h3>
-            <p role="status">{uploading
-              ? 'Changing folders stops the queue after any file already sent.'
+            <p ref={uploadStatus} tabIndex={-1} role="status">{uploading
+              ? uploads.some(row => row.state === 'Awaiting confirmation')
+                ? 'Stop to end the local transfer and cancel the queue. The server may already have received data.'
+                : 'Checking the volume before sending. Stop to cancel the check and remaining files.'
               : uploads.every(row => row.state === 'Confirmed') ? 'All files confirmed.'
-              : 'Upload stopped. Check unconfirmed files at their original paths before selecting files again. Nothing is retried automatically.'}</p>
+              : uploads.some(row => row.state === 'Unconfirmed')
+                ? 'Upload stopped. The server may have received data. Check unconfirmed files at their original paths. Nothing is retried automatically.'
+                : 'Queue stopped. Files marked Not sent were never submitted. Nothing is retried automatically.'}</p>
+            {nameError && <p role="alert" className="whitespace-pre-wrap text-vmm-warning">{nameError}</p>}
+            {uploading && <div ref={stopButton}>
+              <Button type="button" variant="outline" onClick={stopUpload}>Stop upload</Button>
+              <p>Changing folders stops the queue after any file already sent. Stop the upload to close this dialog now.</p>
+            </div>}
             <ul tabIndex={0} className="max-h-[28vh] overflow-y-auto divide-y divide-vmm-border">
               {uploads.map((row, i) => <li key={i} className="py-1">
                 <span>/{row.path}</span>
@@ -377,7 +447,20 @@ function VolumeSession({ clusterId, open, onClose, volumeId, volumeName, sanApi,
             <TextInput value={newDirName} onChange={(e) => setNewDirName(e.target.value)} readOnly={creating}
               placeholder="Folder name" aria-label="Folder name" className="min-w-0 !py-1.5" />
             {newDirName && !pathPart(newDirName) && <p role="alert">Enter a single folder name without slashes or surrounding spaces.</p>}
-            <Button type="submit" variant="primary" size="sm" disabled={!pathPart(newDirName)} aria-disabled={creating}>
+            {pendingFolder && needsRefresh && <>
+              <p role="alert">Creation of /{currentPath ? currentPath + '/' : ''}{pendingFolder.name} is unconfirmed.
+                Refresh the folder to check its contents without sending another creation request.</p>
+              <Button type="button" size="sm" variant="outline" aria-disabled={loading} onClick={() => {
+                if (loading) return
+                setListing(undefined)
+                setRevision(n => n + 1)
+                folderForm.current?.querySelector('input')?.focus()
+              }}>Refresh folder</Button>
+            </>}
+            {!needsRefresh && existing && <p role="status">{existing.is_dir ? 'Folder already listed' : 'File already listed'} · {existing.name}. Choose a different name or cancel.</p>}
+            {!needsRefresh && pendingFolder?.name === newDirName && !existing &&
+              <p role="status">This name was absent from the refreshed listing. Choose Create to try again.</p>}
+            <Button type="submit" variant="primary" size="sm" disabled={!canCreate} aria-disabled={creating}>
               {creating ? 'Creating…' : 'Create'}
             </Button>
             <Button type="button" variant="ghost" size="sm" onClick={() => {
