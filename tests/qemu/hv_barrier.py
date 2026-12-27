@@ -9,6 +9,7 @@ import re
 import secrets
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -26,7 +27,46 @@ def require(ok, label):
         raise RuntimeError(label)
 
 
-def isolation_command(san, binary):
+MARKERS = {
+    TEST.encode(): 'BINARY_BARRIER_TEST_MISSING',
+    b'COREVM_HV_LAB_VOLUME': 'BINARY_LAB_VOLUME_MISSING',
+    b'VMM_SAN_SOCK_DIR': 'BINARY_SOCKET_DIR_MISSING',
+    FILE: 'BINARY_BARRIER_DISK_MISSING',
+}
+
+
+def check_binary(binary, digest):
+    """Read only. Presence of fixture strings is never guest evidence."""
+    require(re.fullmatch('[0-9a-f]{64}', digest), 'BINARY_SHA256_INVALID')
+    try:
+        fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            require(stat.S_ISREG(os.fstat(fd).st_mode) and os.access(binary, os.X_OK),
+                    'BINARY_NOT_EXECUTABLE')
+            header = stream.read(64)
+            stream.seek(0)
+            checksum = hashlib.sha256()
+            missing = dict(MARKERS)
+            overlap = max(map(len, missing)) - 1
+            tail = b''
+            while block := stream.read(1024 * 1024):
+                checksum.update(block)
+                if missing:
+                    window = tail + block
+                    missing = {key: code for key, code in missing.items() if key not in window}
+                    tail = window[-overlap:]
+    except OSError:
+        raise RuntimeError('BINARY_UNAVAILABLE') from None
+    require(checksum.hexdigest() == digest, 'BINARY_MISMATCH')
+    if missing:
+        raise RuntimeError(next(iter(missing.values())))
+    # A script containing the fixture strings is not a native Linux test.
+    require(len(header) == 64 and header.startswith(b'\x7fELF\x02\x01\x01')
+            and struct.unpack_from('<HH', header, 16) in ((2, 62), (3, 62))
+            and struct.unpack_from('<Q', header, 24)[0] != 0, 'BINARY_NOT_X86_64_ELF')
+
+
+def isolation_command(san, binary, digest):
     # No host root, home, /etc, /run, /sys, physical disk or FUSE device.
     # Only the prebuilt test, daemon, script and system runtimes are readable.
     return ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--clearenv',
@@ -37,7 +77,7 @@ def isolation_command(san, binary):
             '--tmpfs', '/tmp', '--chdir', '/tmp',
             '--ro-bind', str(san), '/vmm-san', '--ro-bind', str(binary), '/test',
             '--ro-bind', str(Path(__file__).resolve()), '/barrier.py',
-            '/usr/bin/python3', '-IB', '/barrier.py',
+            '/usr/bin/python3', '-IB', '/barrier.py', digest,
             *(os.readlink('/proc/self/ns/'+key) for key in NS)]
 
 
@@ -127,8 +167,10 @@ def check_result(output):
             'expected one successful KVM barrier test')
 
 
-def worker(parent):
+def worker(parent, digest):
     check_isolation(parent)
+    # Verify the actual read-only bind before creating data or starting CoreSAN.
+    check_binary(Path('/test'), digest)
     with tempfile.TemporaryDirectory(prefix='hv-', dir='/tmp') as tmp:
         root = Path(tmp)
         for directory in ('sock', 'data', 'chunks', 'mounts'):
@@ -164,7 +206,8 @@ def worker(parent):
     print('BARRIER_OK', flush=True)
 
 
-def run(san, binary):
+def run(san, binary, digest):
+    check_binary(binary, digest)
     import single
     with single.reservation('Allgemein', single.qemu['LOCK']):
         single.accelerator('kvm')
@@ -173,7 +216,7 @@ def run(san, binary):
                     'missing executable or isolation')
         with single.qemu['VMPreview']('Allgemein · KVM/CoreSAN-Schranke') as preview:
             preview.step('Native KVM-Prüfung · zwei geparkte vCPUs, keine Bildausgabe')
-            proc = subprocess.Popen(isolation_command(san.resolve(), binary.resolve()),
+            proc = subprocess.Popen(isolation_command(san.resolve(), binary.resolve(), digest),
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, start_new_session=True)
             try:
@@ -193,16 +236,43 @@ def run(san, binary):
     print('KVM CoreSAN barrier passed, 1 test, 8192 bytes. No migration or HA evidence.')
 
 
+def cli():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--check-binary', action='store_true',
+                      help='Only check SHA-256, native ELF header and barrier markers. No KVM, service, test data or execution.')
+    mode.add_argument('--san', type=Path, help='Run the isolated KVM test with this vmm-san executable')
+    parser.add_argument('--test-binary', required=True, type=Path, help='Native libcorevm test executable')
+    parser.add_argument('--sha256', required=True, help='Approved SHA-256 of the native test executable')
+    args = parser.parse_args()
+    try:
+        if args.check_binary:
+            check_binary(args.test_binary, args.sha256)
+            print('BINARY_BARRIER_MARKERS_PRESENT')
+            return
+
+        def interrupt(signum, frame):
+            raise SystemExit(128+signum)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, interrupt)
+        run(args.san, args.test_binary, args.sha256)
+    except RuntimeError as error:
+        raise SystemExit(f'KVM barrier failed ({error}). No fallback.') from None
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(f'KVM barrier failed ({type(error).__name__}). Check isolation and binaries.') from None
+
+
 if __name__ == '__main__':
     if __file__ == '/barrier.py':
         try:
-            worker(sys.argv[1:])
+            worker(sys.argv[2:], sys.argv[1])
         except Exception as exc:
             # Only fixed labels may leave the namespace, never test or daemon output.
             code = 'timeout' if isinstance(exc, subprocess.TimeoutExpired) else 'worker'
             if isinstance(exc, subprocess.CalledProcessError):
                 code = 'native'
             if isinstance(exc, RuntimeError) and str(exc) in (
+                    *MARKERS.values(), 'BINARY_NOT_X86_64_ELF', 'BINARY_MISMATCH', 'BINARY_UNAVAILABLE', 'BINARY_NOT_EXECUTABLE',
                     'missing private namespace', 'unexpected network interface', 'host storage visible',
                     'CoreSAN startup failed', 'CoreSAN API rejected fixture', 'volume UDS missing',
                     'wrong UDS owner', 'UDS reply', 'expected one successful KVM barrier test',
@@ -211,17 +281,4 @@ if __name__ == '__main__':
             print('BARRIER_FAILED '+code, flush=True)
             raise SystemExit(1) from None
     else:
-        parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument('--san', required=True, type=Path)
-        parser.add_argument('--test-binary', required=True, type=Path)
-        args = parser.parse_args()
-        def interrupt(signum, frame):
-            raise SystemExit(128+signum)
-        for sig in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(sig, interrupt)
-        try:
-            run(args.san, args.test_binary)
-        except RuntimeError as error:
-            raise SystemExit(f'KVM barrier failed ({error}). No fallback.') from None
-        except (OSError, subprocess.SubprocessError) as error:
-            raise SystemExit(f'KVM barrier failed ({type(error).__name__}). Check isolation and binaries.') from None
+        cli()

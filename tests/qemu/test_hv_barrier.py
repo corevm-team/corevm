@@ -5,6 +5,7 @@ from pathlib import Path
 import signal
 import struct
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
@@ -22,8 +23,66 @@ class Barrier(unittest.TestCase):
         self.kvm = self.enterContext(patch.object(single, 'accelerator', return_value='kvm'))
         self.preview = self.enterContext(patch.dict(single.qemu, VMPreview=MagicMock()))
 
+    def test_binary_preflight_and_normal_run_reject_before_setup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp)/'fixture'
+            binary.touch(mode=0o700)
+            args = ['hv_barrier.py', '--test-binary', str(binary), '--sha256']
+            cases = [(b'old', 'BINARY_BARRIER_TEST_MISSING'),
+                     (b'#!/bin/sh\n# '+b' '.join(hv.MARKERS), 'BINARY_NOT_X86_64_ELF'),
+                     (b'VMM_SAN_SOCK_DIR hv-barrier-', 'BINARY_BARRIER_TEST_MISSING')]
+            for marker, code in hv.MARKERS.items():
+                cases.append((b' '.join(m for m in hv.MARKERS if m != marker), code))
+            for data, code in cases:
+                binary.write_bytes(data)
+                digest = hv.hashlib.sha256(data).hexdigest()
+                for mode in (['--check-binary'], ['--san', '/fixture/san']):
+                    with patch('sys.argv', args+[digest]+mode), self.assertRaisesRegex(SystemExit, code):
+                        hv.cli()
+            with self.assertRaisesRegex(RuntimeError, 'BINARY_MISMATCH'):
+                hv.run(Path('san'), binary, '0'*64)
+            with self.assertRaisesRegex(RuntimeError, 'BINARY_UNAVAILABLE'):
+                hv.check_binary(Path(tmp)/'missing', '0'*64)
+        self.reserve.assert_not_called()
+        self.kvm.assert_not_called()
+        self.popen.assert_not_called()
+        self.test.assert_not_called()
+        self.socket.assert_not_called()
+
+    def test_marker_across_block_boundary_only_reports_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('builtins.print') as output:
+            binary = Path(tmp)/'fixture'
+            header = bytearray(64)
+            header[:7] = b'\x7fELF\x02\x01\x01'
+            struct.pack_into('<HHIQ', header, 16, 3, 62, 1, 4096)
+            data = bytes(header).ljust(1024*1024-7, b'x') + b' '.join(hv.MARKERS)
+            binary.touch(mode=0o700)
+            binary.write_bytes(data)
+            args = ['hv_barrier.py', '--check-binary', '--test-binary', str(binary),
+                    '--sha256', hv.hashlib.sha256(data).hexdigest()]
+            with patch('sys.argv', args):
+                hv.cli()
+            output.assert_called_once_with('BINARY_BARRIER_MARKERS_PRESENT')
+            with patch('sys.argv', args+['--san', 'other']), patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit):
+                hv.cli()
+        self.reserve.assert_not_called()
+        self.kvm.assert_not_called()
+        self.popen.assert_not_called()
+        self.test.assert_not_called()
+
+    def test_recheck_bound_binary_before_temporary_data(self):
+        with patch.object(hv, 'check_isolation'), patch.object(hv.tempfile, 'TemporaryDirectory') as tmp, \
+                patch.object(hv, 'check_binary', side_effect=RuntimeError('BINARY_MISMATCH')) as check:
+            with self.assertRaisesRegex(RuntimeError, 'BINARY_MISMATCH'):
+                hv.worker([], 'a'*64)
+            check.assert_called_once_with(Path('/test'), 'a'*64)
+            tmp.assert_not_called()
+        self.popen.assert_not_called()
+        self.test.assert_not_called()
+
     def test_isolation_and_no_host_mounts(self):
-        cmd = hv.isolation_command(Path('/fixture/san'), Path('/fixture/test'))
+        cmd = hv.isolation_command(Path('/fixture/san'), Path('/fixture/test'), 'a'*64)
+        self.assertEqual(cmd[cmd.index('/barrier.py', cmd.index('-IB')) + 1], 'a'*64)
         self.assertIn('--unshare-all', cmd)
         self.assertIn('--clearenv', cmd)
         self.assertIn('--die-with-parent', cmd)
@@ -37,19 +96,20 @@ class Barrier(unittest.TestCase):
 
     def test_wrong_namespace_never_starts_service(self):
         with self.assertRaises(RuntimeError):
-            hv.worker(['/proc/self/ns/'+key for key in hv.NS])
+            hv.worker(['/proc/self/ns/'+key for key in hv.NS], 'a'*64)
         self.popen.assert_not_called()
         self.test.assert_not_called()
 
     def test_busy_or_unavailable_kvm_before_spawn(self):
+        self.enterContext(patch.object(hv, 'check_binary'))
         self.reserve.side_effect = SystemExit('busy')
         with self.assertRaises(SystemExit):
-            hv.run(Path('missing'), Path('missing'))
+            hv.run(Path('missing'), Path('missing'), 'a'*64)
         self.reserve.assert_called_once_with('Allgemein', single.qemu['LOCK'])
         self.reserve.side_effect = None
         self.kvm.side_effect = SystemExit('missing KVM')
         with self.assertRaises(SystemExit):
-            hv.run(Path('missing'), Path('missing'))
+            hv.run(Path('missing'), Path('missing'), 'a'*64)
         self.kvm.assert_called_once_with('kvm')
         self.popen.assert_not_called()
 
@@ -95,13 +155,14 @@ class Barrier(unittest.TestCase):
         self.test.assert_not_called()
 
     def test_worker_uses_same_new_socket_dir_and_reaps_daemon_on_failure(self):
+        self.enterContext(patch.object(hv, 'check_binary'))
         daemon = self.popen.return_value
         daemon.poll.return_value = None
         daemon.wait.return_value = 0
         self.test.side_effect = subprocess.TimeoutExpired('fixture', 1)
         with patch.object(hv, 'check_isolation'), patch.object(hv, 'provision'), patch.object(hv, 'initialize'):
             with self.assertRaises(subprocess.TimeoutExpired):
-                hv.worker([])
+                hv.worker([], 'a'*64)
         env = self.test.call_args.kwargs['env']
         self.assertEqual(env, self.popen.call_args.kwargs['env'])
         self.assertRegex(env['COREVM_HV_LAB_VOLUME'], '^hv-barrier-[0-9a-f]{24}$')
@@ -114,18 +175,20 @@ class Barrier(unittest.TestCase):
         daemon.wait.assert_called_once()
 
     def test_isolation_failure_does_not_retry_directly(self):
+        self.enterContext(patch.object(hv, 'check_binary'))
         with patch.object(Path, 'is_file', return_value=True), patch.object(Path, 'is_symlink', return_value=False), \
                 patch.object(hv.os, 'access', return_value=True):
             proc = self.popen.return_value
             proc.communicate.return_value = (b'', None)
             proc.returncode = 1
             with self.assertRaises(RuntimeError):
-                hv.run(Path('/mock/san'), Path('/mock/test'))
+                hv.run(Path('/mock/san'), Path('/mock/test'), 'a'*64)
             self.popen.assert_called_once()
             self.assertEqual(self.popen.call_args.args[0][0], '/usr/bin/bwrap')
             self.test.assert_not_called()
 
     def test_namespace_timeout_reaps_only_new_session(self):
+        self.enterContext(patch.object(hv, 'check_binary'))
         with patch.object(Path, 'is_file', return_value=True), patch.object(Path, 'is_symlink', return_value=False), \
                 patch.object(hv.os, 'access', return_value=True), patch.object(hv.os, 'killpg') as stop:
             proc = self.popen.return_value
@@ -133,7 +196,7 @@ class Barrier(unittest.TestCase):
             proc.poll.return_value = None
             proc.communicate.side_effect = subprocess.TimeoutExpired('fixture', 1)
             with self.assertRaises(subprocess.TimeoutExpired):
-                hv.run(Path('/mock/san'), Path('/mock/test'))
+                hv.run(Path('/mock/san'), Path('/mock/test'), 'a'*64)
             self.assertTrue(self.popen.call_args.kwargs['start_new_session'])
             stop.assert_called_once_with(123, signal.SIGKILL)
             proc.wait.assert_called_once()
