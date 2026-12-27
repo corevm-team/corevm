@@ -43,6 +43,7 @@ fn fixture() -> (TempDir, Arc<CoreSanState>, Receiver<WriteEvent>) {
         peers: Default::default(),
         config: Default::default(),
         config_path: None,
+        receipt_scans: Default::default(),
         disk_writers: Default::default(),
         node_id: "local".into(),
         hostname: "test".into(),

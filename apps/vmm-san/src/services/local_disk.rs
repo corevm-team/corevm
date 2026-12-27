@@ -56,6 +56,24 @@ pub(crate) fn lookup(
     .optional()
 }
 
+/// Resolve the entire reserved order in one local read snapshot or return none.
+pub(crate) fn lookup_batch<'a>(
+    db: &mut Connection,
+    expected_node: &str,
+    disks: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> rusqlite::Result<Option<Vec<LocalDisk>>> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let mut result = Vec::new();
+    for (volume, path) in disks {
+        let Some(disk) = lookup(&tx, expected_node, volume, path)? else {
+            return Ok(None);
+        };
+        result.push(disk);
+    }
+    tx.commit()?;
+    Ok((!result.is_empty()).then_some(result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,7 +83,12 @@ mod tests {
 
     fn fixture() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        crate::db::init(&db).unwrap();
+        populate(&db);
+        db
+    }
+
+    fn populate(db: &Connection) {
+        crate::db::init(db).unwrap();
         db.execute_batch("CREATE TABLE node_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
             .unwrap();
         db.execute("INSERT INTO node_settings VALUES('node_id',?1)", [NODE])
@@ -81,7 +104,6 @@ mod tests {
             params![deterministic_file_id(VOL, PATH), VOL, PATH],
         )
         .unwrap();
-        db
     }
 
     #[test]
@@ -156,5 +178,64 @@ mod tests {
         assert_eq!(lookup(&db, NODE, VOL, PATH).unwrap(), None);
         db.execute_batch("DROP TABLE node_settings").unwrap();
         assert!(lookup(&db, NODE, VOL, PATH).is_err());
+    }
+    #[test]
+    fn batch_missing_second_returns_nothing() {
+        let mut db = fixture();
+        db.execute_batch("PRAGMA query_only=ON").unwrap();
+        assert_eq!(
+            lookup_batch(&mut db, NODE, [(VOL, PATH), (VOL, "missing")]).unwrap(),
+            None
+        );
+        assert!(db.is_autocommit());
+    }
+
+    #[test]
+    fn batch_keeps_one_wal_snapshot_across_competing_commit() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let path = std::env::current_dir()
+            .unwrap()
+            .join(format!(".san-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        let dir = Scratch(path);
+        let path = dir.0.join("pair.db");
+        let writer = Connection::open(&path).unwrap();
+        populate(&writer);
+        let second = "vm/second.raw";
+        writer
+            .execute(
+                "INSERT INTO file_map(id,volume_id,rel_path,size_bytes) VALUES(?1,?2,?3,77)",
+                params![deterministic_file_id(VOL, second), VOL, second],
+            )
+            .unwrap();
+        let mut reader = Connection::open(&path).unwrap();
+        reader.execute_batch("PRAGMA query_only=ON").unwrap();
+        let pair = [(VOL, PATH), (VOL, second)];
+        // The second iterator step occurs after the first SELECT pins the WAL view.
+        let requests = pair.into_iter().inspect(|&(_, path)| {
+            if path == second {
+                assert_eq!(
+                    writer
+                        .execute(
+                            "UPDATE file_map SET size_bytes=88 WHERE rel_path=?1",
+                            [second]
+                        )
+                        .unwrap(),
+                    1
+                );
+            }
+        });
+        let old = lookup_batch(&mut reader, NODE, requests).unwrap().unwrap();
+        assert_eq!(old.len(), 2);
+        assert_eq!(old[0].rel_path, PATH);
+        assert_eq!(old[1].rel_path, second);
+        assert_eq!(old[1].size_bytes, 77);
+        let current = lookup_batch(&mut reader, NODE, pair).unwrap().unwrap();
+        assert_eq!(current[1].size_bytes, 88);
     }
 }

@@ -585,6 +585,91 @@ pub(crate) fn finish(
     Ok(Json(receipt))
 }
 
+// One non-waiting slot per local file, shared by SEAL and VERIFY.
+type ScanSlots = Arc<dashmap::DashMap<i64, ()>>;
+
+struct ScanPermit(ScanSlots, i64);
+
+impl Drop for ScanPermit {
+    fn drop(&mut self) {
+        self.0.remove(&self.1);
+    }
+}
+
+async fn admitted<T: Send + 'static>(
+    slots: &ScanSlots,
+    file: i64,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    match slots.try_entry(file) {
+        Some(dashmap::mapref::entry::Entry::Vacant(slot)) => {
+            slot.insert(());
+        }
+        _ => return Err((StatusCode::SERVICE_UNAVAILABLE, "receipt scan busy".into())),
+    }
+    let permit = ScanPermit(slots.clone(), file);
+    // Dropping the HTTP future detaches the blocking task. Its permit must
+    // survive cancellation, including time queued in the blocking pool.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(failure)?
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_does_not_release_a_running_scan() {
+        let slots = ScanSlots::default();
+        let other = slots.clone();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            admitted(&other, 17, move || {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+            .await
+        });
+        started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let busy = admitted(&slots, 17, || -> Result<()> { panic!("duplicate scan") })
+            .await
+            .unwrap_err();
+        assert_eq!(busy.0, StatusCode::SERVICE_UNAVAILABLE);
+        admitted(&slots, 18, || Ok(())).await.unwrap();
+        resume.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while slots.contains_key(&17) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        admitted(&slots, 17, || Ok(())).await.unwrap();
+        assert!(slots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_scan_releases_slot() {
+        let slots = ScanSlots::default();
+        assert_eq!(
+            admitted(&slots, 1, || Err::<(), _>(reject("mismatch")))
+                .await
+                .unwrap_err(),
+            reject("mismatch")
+        );
+        admitted(&slots, 1, || Ok(())).await.unwrap();
+        assert!(slots.is_empty());
+    }
+}
+
 pub(crate) async fn seal(
     State(state): State<Arc<CoreSanState>>,
     headers: HeaderMap,
@@ -593,9 +678,10 @@ pub(crate) async fn seal(
     authorize(&state, &headers)?;
     let dst = state.clone();
     let check = m.clone();
-    let scanned = tokio::task::spawn_blocking(move || scan(&dst, ScanRequest::Seal(&check)))
-        .await
-        .map_err(failure)??;
+    let scanned = admitted(&state.receipt_scans, m.request.file_id, move || {
+        scan(&dst, ScanRequest::Seal(&check))
+    })
+    .await?;
     let current: Manifest = peer_request(&state, &scanned.address, "validate", &m).await?;
     if current != m {
         return Err(reject("source no longer confirms this manifest"));
@@ -611,12 +697,12 @@ pub(crate) async fn verify(
     Json(receipt): Json<Receipt>,
 ) -> Result<Json<Receipt>> {
     authorize(&state, &headers)?;
-    tokio::task::spawn_blocking(move || {
+    let slots = state.receipt_scans.clone();
+    admitted(&slots, receipt.manifest.request.file_id, move || {
         let scanned = scan(&state, ScanRequest::Verify(&receipt))?;
         finish(&state, receipt.manifest.clone(), Some(receipt), scanned)
     })
     .await
-    .map_err(failure)?
 }
 
 /// Only the actual UDS connection can establish this local binding. A path

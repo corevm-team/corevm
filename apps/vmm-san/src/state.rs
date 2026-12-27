@@ -119,6 +119,7 @@ pub struct CoreSanState {
     pub started_at: std::time::Instant,
     /// Channel to push write events for immediate replication to peers.
     pub write_tx: WriteSender,
+    pub receipt_scans: std::sync::Arc<DashMap<i64, ()>>,
     pub disk_writers: crate::engine::disk_server::Writers,
     /// Current quorum status — checked on every write.
     pub quorum_status: std::sync::RwLock<QuorumStatus>,

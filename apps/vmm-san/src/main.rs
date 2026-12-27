@@ -193,6 +193,7 @@ async fn main() {
         hostname,
         started_at: std::time::Instant::now(),
         write_tx,
+        receipt_scans: Default::default(),
         disk_writers: Default::default(),
         quorum_status: std::sync::RwLock::new(initial_quorum),
         is_leader: std::sync::atomic::AtomicBool::new(false),
